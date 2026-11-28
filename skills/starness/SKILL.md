@@ -25,7 +25,7 @@ Follow this 4-step design sequence before writing code:
 Do not flatten complex workflows into a giant list of unrelated states with duplicated error/cancel edges. Pick the state node that matches the shape of the problem:
 - **`state(...)`** — One atomic step (wait for an external event, or run one `invoke` and branch on `on_done` / `on_error`).
 - **`compound_state(...)`** — Group a multi-step sub-workflow (e.g., `working { thinking <-> acting }` or `rolling_out { canary -> baking -> promoting }`). Put shared `INTERRUPT`, `CANCEL`, or `PAUSE` transitions **once** on the parent `compound_state`; exiting it automatically cancels whichever child `invoke` or `after` timer is active.
-- **`parallel_state(...)`** — Run independent branches concurrently (e.g., 3 coding harnesses reviewing a PR for quorum, or smoke tests + security scan). Each region is a `compound_state` ending in its own `final_state()`; the parent's `on_done` fires automatically once **every** region completes.
+- **`parallel_state(...)`** — Run independent branches concurrently (e.g., 3 coding harnesses reviewing a PR for quorum, or smoke tests + security scan). Pass single-invoke branches concisely via `branches = { "claude": invoke_agent(...), ... }` (which synthesizes `<branch>_run -> <branch>_done` automatically), or full multi-step regions via `states = { ... }`; the parent's `on_done` fires automatically once **every** region completes.
 - **`shallow_history()` / `deep_history()`** — Support pause/resume. Transition out of a `compound_state` to `paused`, then transition back to its history node to resume in the exact substate you left off.
 - **`final_state(output = ...)`** — Terminal outcome (`published`, `resolved`, `aborted`, `failed`).
 
