@@ -971,4 +971,102 @@ chart: StateMachine = machine(
             "expected Typecheck error, got {err3:?}"
         );
     }
+
+    #[test]
+    fn parallel_state_branches_synthesizes_run_and_done_regions() {
+        let src = r#"
+load("@starness/acp", "agy_agent", "artifact", "artifact_tool", "claude_agent", "codex_agent", "invoke_agent")
+load("@starness/exec", "invoke_cmd")
+
+Verdict = record(low_risk = bool, reason = str)
+Ctx = record(
+    pr_number = field(str, "123"),
+    approvals = field(int, 0),
+    dissent = field(list[str], []),
+)
+S = state_space("reviewing", "merging", "commenting", "merged", "needs_human", "failed")
+
+verdict_tool = artifact_tool("submit_verdict", description = "Record verdict", schema = Verdict, required = True)
+
+def record_verdict(ctx: Ctx, ev: dict) -> Ctx:
+    v = artifact(ev, "submit_verdict", Verdict)
+    return update(
+        ctx,
+        approvals = ctx.approvals + (1 if v.low_risk else 0),
+        dissent = ctx.dissent + ([] if v.low_risk else [v.reason]),
+    )
+
+def has_quorum(ctx: Ctx, _ev: dict) -> bool:
+    return ctx.approvals >= 2
+
+def reviewer(agent):
+    return invoke_agent(
+        agent = agent,
+        prompt = lambda ctx: "Review PR #" + ctx.pr_number,
+        tools = [verdict_tool],
+        on_done = outcome(assign = record_verdict),
+    )
+
+chart: StateMachine = machine(
+    id = "pr_auto_merge",
+    initial = S.reviewing,
+    context = Ctx(),
+    states = {
+        S.reviewing: parallel_state(
+            branches = {
+                "claude": reviewer(claude_agent(id = "claude")),
+                "codex": reviewer(codex_agent(id = "codex")),
+                "agy": reviewer(agy_agent(id = "agy")),
+            },
+            on_done = [
+                outcome(target = S.merging, guard = has_quorum),
+                outcome(target = S.commenting),
+            ],
+        ),
+        S.merging: state(
+            invoke = invoke_cmd(
+                cmd = lambda ctx: ["gh", "pr", "merge", ctx.pr_number, "--auto", "--squash"],
+                on_done = S.merged,
+                on_error = S.failed,
+            ),
+        ),
+        S.commenting: state(
+            invoke = invoke_cmd(
+                cmd = lambda ctx: ["gh", "pr", "comment", ctx.pr_number, "--body", "\n".join(ctx.dissent)],
+                on_done = S.needs_human,
+                on_error = S.failed,
+            ),
+        ),
+        S.merged: final_state(output = {"status": "merged"}),
+        S.needs_human: final_state(output = {"status": "needs_human"}),
+        S.failed: final_state(output = {"status": "failed"}),
+    },
+)
+"#;
+        let compiled = compile_starlark_str("pr_quorum.star", src, None)
+            .expect("parallel_state(branches=...) should compile and validate");
+        let reviewing = compiled
+            .ir
+            .states
+            .get(&starness_ir::StateId::from("reviewing"))
+            .expect("reviewing parallel state");
+        let starness_ir::StateKind::Parallel { states: regions } = &reviewing.kind else {
+            panic!("expected Parallel state, got {:?}", reviewing.kind);
+        };
+        let claude = regions
+            .get(&starness_ir::StateId::from("claude"))
+            .expect("synthesized claude region");
+        let starness_ir::StateKind::Compound {
+            initial,
+            states: claude_states,
+        } = &claude.kind
+        else {
+            panic!("expected Compound region, got {:?}", claude.kind);
+        };
+        assert_eq!(initial, &starness_ir::StateId::from("claude_run"));
+        assert!(claude_states.contains_key(&starness_ir::StateId::from("claude_run")));
+        assert!(claude_states.contains_key(&starness_ir::StateId::from("claude_done")));
+        assert!(regions.contains_key(&starness_ir::StateId::from("codex")));
+        assert!(regions.contains_key(&starness_ir::StateId::from("agy")));
+    }
 }

@@ -27,8 +27,8 @@ use crate::types::{
     StarlarkAfter, StarlarkAgentTool, StarlarkGuard, StarlarkInvoke, StarlarkMachine,
     StarlarkOutcome, StarlarkSecret, StarlarkStateId, StarlarkStateNode, StarlarkStateSpace,
     StarlarkTransition, StateNodeDataGen, SymbolOrEnum, TransitionDataGen, TypeShapeHolder,
-    build_and_validate_machine, clone_node_to_value, clone_transition_to_value,
-    unpack_invoke_input_value,
+    build_and_validate_machine, clone_invoke_to_value, clone_node_to_value,
+    clone_transition_to_value, unpack_invoke_input_value,
 };
 
 fn validate_mcp_tool_name(name: &str, fn_label: &str) -> anyhow::Result<String> {
@@ -661,10 +661,16 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
 
     /// Declares an orthogonal parallel state where all child regions are active simultaneously.
     /// `on_done` fires automatically once every child region reaches a `final_state`.
+    ///
+    /// Pass full child regions via `states = { S.a: compound_state(...), ... }`, or pass
+    /// single-invoke regions concisely via `branches = { "a": invoke_agent(...), ... }` which
+    /// synthesizes `<branch> { <branch>_run -> <branch>_done }` automatically.
     fn parallel_state<'v>(
-        #[starlark(require = named)] states: UnpackDictEntries<
-            &'v StarlarkStateId,
-            &'v StarlarkStateNode<'v>,
+        #[starlark(require = named)] states: Option<
+            UnpackDictEntries<&'v StarlarkStateId, &'v StarlarkStateNode<'v>>,
+        >,
+        #[starlark(require = named)] branches: Option<
+            UnpackDictEntries<SymbolOrEnum, &'v StarlarkInvoke<'v>>,
         >,
         #[starlark(require = named, default = UnpackList::default())] on: UnpackList<
             &StarlarkTransition<'v>,
@@ -690,11 +696,116 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
         #[starlark(require = named)] meta: Option<Value<'v>>,
         #[starlark(require = named)] description: Option<&str>,
     ) -> anyhow::Result<StarlarkStateNode<'v>> {
-        let children = states
-            .entries
-            .into_iter()
-            .map(|(k, v)| (k.0.0.clone(), clone_node_to_value(&v.data)))
-            .collect();
+        let mut children: Vec<(String, StateNodeDataGen<Value<'v>>)> = Vec::new();
+        let mut seen: IndexSet<String> = IndexSet::new();
+
+        if let Some(states_entries) = states {
+            for (k, v) in states_entries.entries {
+                if !seen.insert(k.0.0.clone()) {
+                    bail!("duplicate parallel region `{}`", k.0.0);
+                }
+                children.push((k.0.0.clone(), clone_node_to_value(&v.data)));
+            }
+        }
+
+        if let Some(branch_entries) = branches {
+            for (name, inv) in branch_entries.entries {
+                let branch = name.0.trim().to_owned();
+                if branch.is_empty() {
+                    bail!("parallel_state `branches` key must not be empty");
+                }
+                if !seen.insert(branch.clone()) {
+                    bail!("duplicate parallel region `{branch}`");
+                }
+                let run_id = format!("{branch}_run");
+                let done_id = format!("{branch}_done");
+
+                let mut cloned_inv = clone_invoke_to_value(&inv.data);
+                if cloned_inv.on_done.is_empty() {
+                    cloned_inv.on_done.push(OutcomeDataGen {
+                        target: Some(done_id.clone()),
+                        guard: None,
+                        actions: Vec::new(),
+                        assign: None,
+                        reenter: false,
+                        description: None,
+                    });
+                } else {
+                    for out in &mut cloned_inv.on_done {
+                        if out.target.is_none() {
+                            out.target = Some(done_id.clone());
+                        }
+                    }
+                }
+                if cloned_inv.on_error.is_empty() {
+                    cloned_inv.on_error.push(OutcomeDataGen {
+                        target: Some(done_id.clone()),
+                        guard: None,
+                        actions: Vec::new(),
+                        assign: None,
+                        reenter: false,
+                        description: None,
+                    });
+                } else {
+                    for out in &mut cloned_inv.on_error {
+                        if out.target.is_none() {
+                            out.target = Some(done_id.clone());
+                        }
+                    }
+                }
+
+                let run_node = StateNodeDataGen {
+                    kind: NodeKindDataGen::Atomic,
+                    entry: Vec::new(),
+                    exit: Vec::new(),
+                    on: Vec::new(),
+                    always: Vec::new(),
+                    after: Vec::new(),
+                    invoke: vec![cloned_inv],
+                    on_done: Vec::new(),
+                    output: None,
+                    tags: Vec::new(),
+                    meta: None,
+                    description: None,
+                };
+                let done_node = StateNodeDataGen {
+                    kind: NodeKindDataGen::Final,
+                    entry: Vec::new(),
+                    exit: Vec::new(),
+                    on: Vec::new(),
+                    always: Vec::new(),
+                    after: Vec::new(),
+                    invoke: Vec::new(),
+                    on_done: Vec::new(),
+                    output: None,
+                    tags: Vec::new(),
+                    meta: None,
+                    description: None,
+                };
+                let region_node = StateNodeDataGen {
+                    kind: NodeKindDataGen::Compound {
+                        initial: run_id.clone(),
+                        children: vec![(run_id, run_node), (done_id, done_node)],
+                    },
+                    entry: Vec::new(),
+                    exit: Vec::new(),
+                    on: Vec::new(),
+                    always: Vec::new(),
+                    after: Vec::new(),
+                    invoke: Vec::new(),
+                    on_done: Vec::new(),
+                    output: None,
+                    tags: Vec::new(),
+                    meta: None,
+                    description: None,
+                };
+                children.push((branch, region_node));
+            }
+        }
+
+        if children.is_empty() {
+            bail!("parallel_state(...) requires at least one entry in `states` or `branches`");
+        }
 
         Ok(StarlarkStateNode {
             data: StateNodeDataGen {
