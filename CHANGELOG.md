@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.2](https://github.com/starness-dev/starness/compare/v0.1.1...v0.1.2) (2026-11-28)
+
+
+### Features
+
+* **starlark:** add parallel_state(branches = ...) shorthand for single-invoke parallel regions ([41f6fca](https://github.com/starness-dev/starness/commit/41f6fca288ece03e68041bda493d89b0dcf534bf))
+
 ## [0.1.1](https://github.com/starness-dev/starness/compare/v0.1.0...v0.1.1) (2026-11-27)
 
 
