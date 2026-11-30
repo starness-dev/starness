@@ -5,8 +5,10 @@
   "private": true,
   "scripts": {
     "sync-install": "mkdir -p public && cp ../scripts/install.sh public/install.sh",
-    "dev": "npm run sync-install && astro dev",
-    "build": "npm run sync-install && astro build",
+    "generate-llms": "node scripts/generate-llms.mjs",
+    "prepare-assets": "npm run sync-install && npm run generate-llms",
+    "dev": "npm run prepare-assets && astro dev",
+    "build": "npm run prepare-assets && astro build",
     "preview": "astro preview"
   },
   "dependencies": {
