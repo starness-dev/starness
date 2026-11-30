@@ -1,0 +1,56 @@
+---
+title: Quickstart
+description: Run your first Starness AI workflow in the terminal TUI, Web Studio, or headless CLI.
+---
+
+## 1. Run an Interactive Chat Harness in the TUI
+
+Clone the examples or grab [`01_chat_harness.star`](https://github.com/starness-dev/starness/blob/main/examples/01_chat_harness.star) and its optional UI view-sheet [`01_chat_harness.ui.json`](https://github.com/starness-dev/starness/blob/main/examples/01_chat_harness.ui.json):
+
+```bash
+# Store your key once (or export OPENAI_API_KEY="sk-...")
+starness secrets set OPENAI_API_KEY
+
+# Launch the interactive Ratatui TUI (streaming Markdown + drag-and-drop files)
+starness run -i examples/01_chat_harness.star --ui examples/01_chat_harness.ui.json
+```
+
+Inside the TUI:
+- Type a prompt and press `Enter` (or drag a file straight into your terminal window to attach it).
+- Press `Esc` while the assistant is streaming to send `INTERRUPT` and cancel the in-flight stream cleanly.
+- Toggle drawers anytime with `t` (live trace), `g` (live statechart diagram), or `x` (context JSON).
+- Type `/exit` to finish the session.
+
+## 2. Launch the Embedded Web Studio (`starness serve`)
+
+```bash
+starness serve examples/01_chat_harness.star \
+  --ui examples/01_chat_harness.ui.json \
+  --bind 127.0.0.1:8080 \
+  --db starness.db
+```
+
+Open **`http://127.0.0.1:8080/ui`** in your browser to interact with the exact same `.star` + `.ui.json` workflow — complete with drag-and-drop file uploads, live streaming, Mermaid diagram, and SQLite persistence across restarts.
+
+## 3. Optional: Verify & Visualize Without Running
+
+Every `run` and `serve` automatically typechecks and verifies your machine before execution. You can also check and diagram workflows ahead of time with zero I/O:
+
+```bash
+starness check examples/*.star
+starness diagram examples/02_coding_harness.star
+```
+
+## 4. Drive Headless Over Stdin or HTTP + SSE
+
+```bash
+# Headless with JSONL trace to stdout
+starness run examples/01_chat_harness.star --events-stdin --trace -
+```
+
+Send events line-by-line:
+
+```json
+{"type":"PROMPT","text":"Explain Harel statecharts in two sentences."}
+{"type":"PROMPT","text":"/exit"}
+```

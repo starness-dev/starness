@@ -1,0 +1,47 @@
+---
+title: Durable Hosting (starness serve)
+description: Host multi-machine, multi-instance workflows with SQLite WAL persistence, SSE streaming, file uploads, and embedded Web Studio.
+---
+
+`starness serve` turns any `.star` file (or directory of `.star` files) into a durable, multi-instance HTTP + SSE daemon with SQLite WAL persistence and the embedded Web Studio at `/ui`.
+
+```bash
+starness serve examples/01_chat_harness.star \
+  --ui examples/01_chat_harness.ui.json \
+  --bind 127.0.0.1:8080 \
+  --db starness.db
+```
+
+With `--db starness.db`, waiting and active instances survive restarts and automatically rehydrate on startup.
+
+## HTTP & SSE API
+
+| Route | Purpose |
+| :--- | :--- |
+| `GET /ui` | Embedded Starness Web Studio (`@json-render/react` + live Mermaid diagram + SSE trace inspector) |
+| `GET /health` | Daemon liveness, loaded machines, active actor count, DB target |
+| `GET /trace` | Server-wide SSE / JSONL firehose across all machines and instances |
+| `GET /machines` | List registered machines & instance counts |
+| `GET /machines/:machine/diagram` | Rendered Mermaid `stateDiagram-v2` |
+| `POST /machines/:machine/instances` | Create & start an instance (`{"id"?, "context"?, "idempotent"?}`) |
+| `GET /machines/:machine/instances/:id` | Current `InstanceSnapshot` (enriched with active `ui` and `allowed_events`) |
+| `POST /machines/:machine/instances/:id/events` | Dispatch an event (non-blocking; returns updated snapshot immediately) |
+| `POST /machines/:machine/instances/:id/files` | Upload an attachment (`X-Filename`, raw bytes up to 16 MiB); returns `{path, name, mime, size}` |
+| `GET /machines/:machine/instances/:id/trace` | Per-instance SSE stream (`text/event-stream`, or `?format=jsonl`) |
+| `DELETE /machines/:machine/instances/:id` | Cancel an instance (`?purge=true` also deletes from SQLite & removes uploaded temp files) |
+
+## Example `curl` Session
+
+```bash
+# 1. Start an instance
+ID=$(curl -s -X POST http://127.0.0.1:8080/machines/chat_harness/instances \
+  -H 'content-type: application/json' -d '{}' | jq -r .id)
+
+# 2. Stream live tokens and transitions
+curl -N http://127.0.0.1:8080/machines/chat_harness/instances/$ID/trace &
+
+# 3. Send an event
+curl -s -X POST http://127.0.0.1:8080/machines/chat_harness/instances/$ID/events \
+  -H 'content-type: application/json' \
+  -d '{"type":"PROMPT","text":"Summarize Harel statecharts."}' | jq '{status, active_states}'
+```

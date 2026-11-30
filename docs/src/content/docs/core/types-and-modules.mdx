@@ -1,0 +1,39 @@
+---
+title: Types, Context & Modules
+description: Typed records, enums, state_space handles, immutable updates, and multi-file load().
+---
+
+## Core Type Declarations
+
+Declare all state identifiers, event enums, and context records upfront so Starness verifies every reference statically before execution:
+
+```python
+ChatEvent = enum("PROMPT", "INTERRUPT")
+
+ChatCtx = record(
+    model = field(str, "gpt-6-luna"),
+    messages = field(list[LlmMessage], []),
+    error = field(str, ""),
+)
+
+S = state_space("gather_input", "thinking", "done", "failed")
+```
+
+- **No raw string targets**: Passing `"thinking"` instead of `S.thinking` fails static typechecking before evaluation.
+- **Immutable `update(ctx, ...)`**: Starlark values are immutable; `assign` reducers always return `update(ctx, field = new_val)`, which validates field names and types immediately.
+- **Enum values**: Use `MyEnum.VALUE.value` when comparing against raw JSON strings or storing in a `str` field.
+
+## Top-Down File Layout (`build_machine()`)
+
+For workflows with helper functions, put `def build_machine() -> StateMachine:` near the top right after your type declarations, followed by named guards and reducers, ending with `chart: StateMachine = build_machine()`. Readers immediately see the full state machine on screen 1, and named functions render cleanly in `starness diagram` (`[has_quorum]` instead of `[lambda]`).
+
+## Multi-File Modularity (`load`)
+
+Split shared `record` schemas, `enum` definitions, model configs, and guard helpers across files using relative `load(...)`:
+
+```python
+load("./types.star", "ReviewCtx", "Finding", "Verdict")
+load("./guards.star", "has_quorum")
+```
+
+Starness resolves and statically typechecks the entire `load(...)` dependency graph together.

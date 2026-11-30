@@ -1,0 +1,35 @@
+:root {
+  --sl-color-accent-low: #0c2d48;
+  --sl-color-accent: #38bdf8;
+  --sl-color-accent-high: #bae6fd;
+}
+
+:root[data-theme="light"] {
+  --sl-color-accent-low: #e0f2fe;
+  --sl-color-accent: #0284c7;
+  --sl-color-accent-high: #0c4a6e;
+}
+
+.starness-mermaid {
+  margin: 1.5rem 0;
+  padding: 1.25rem;
+  border-radius: 0.75rem;
+  border: 1px solid var(--sl-color-hairline);
+  background: var(--sl-color-bg-nav);
+  overflow-x: auto;
+  display: flex;
+  justify-content: center;
+}
+
+.starness-mermaid pre.mermaid {
+  margin: 0;
+  background: transparent;
+  border: none;
+}
+
+.starness-subhead {
+  font-size: 1.15rem;
+  color: var(--sl-color-gray-2);
+  margin-top: -0.5rem;
+  margin-bottom: 1.5rem;
+}

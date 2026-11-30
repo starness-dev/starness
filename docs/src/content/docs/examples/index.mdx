@@ -1,0 +1,126 @@
+---
+title: Curated Examples Walkthrough
+description: Progressive, pure-Starlark workflows from a minimal chat harness to multi-harness ACP peer review.
+---
+
+Every example in [`examples/`](https://github.com/starness-dev/starness/tree/main/examples) is pure Starlark — zero custom Rust required — and passes `starness check examples/*.star`.
+
+---
+
+## 01 — Multi-Turn AI Chat Harness (`01_chat_harness.star`)
+
+**Modules:** `@starness/llm`, `@starness/secrets`, `--ui`
+
+The cleanest starting point: typed `list[LlmMessage]` history, streaming tokens, drag-and-drop file attachments via `attachments_from(ev.get("files", []))`, `Esc` interrupt shortcut, and visible `failed` error alerts.
+
+```bash
+starness run -i examples/01_chat_harness.star --ui examples/01_chat_harness.ui.json
+```
+
+```mermaid
+stateDiagram-v2
+    [*] --> gather_input
+    thinking : invoke / llm
+
+    gather_input --> done : PROMPT [lambda]
+    gather_input --> thinking : PROMPT [lambda] / assign lambda
+    thinking --> gather_input : done.invoke.chat_turn / assign lambda
+    thinking --> failed : error.invoke.chat_turn / assign lambda
+    thinking --> gather_input : INTERRUPT
+    done --> [*]
+    failed --> [*]
+```
+
+---
+
+## 02 — Coding Harness with Permission Gate (`02_coding_harness.star`)
+
+**Modules:** `@starness/llm`, `@starness/decide`, `@starness/exec`, `invoke_all`, `@starness/secrets`, `--ui`
+
+Builds on `01` by adding a `working` compound state (`thinking` → `classifying_permission` → `acting` / `awaiting_approval`). Safe read-only bash batches auto-run concurrently via `invoke_all`; destructive commands are denied; anything uncertain pauses for human approval. One `INTERRUPT` on `working` cancels whichever child invoke is active.
+
+```bash
+starness run -i examples/02_coding_harness.star --ui examples/02_coding_harness.ui.json
+```
+
+```mermaid
+stateDiagram-v2
+    [*] --> gather_input
+    state working {
+        [*] --> thinking
+        thinking : invoke / llm
+        classifying_permission : invoke / decide decide
+        acting : invoke / __starness_builtin_batch__
+    }
+
+    gather_input --> done : PROMPT [is_exit_prompt]
+    gather_input --> working : PROMPT [has_prompt] / assign append_user_prompt
+    gather_input --> done : EXIT
+    thinking --> classifying_permission : done.invoke.coding_turn [lambda] / assign queue_tool_calls
+    thinking --> gather_input : done.invoke.coding_turn / assign record_final_reply
+    thinking --> failed : error.invoke.coding_turn / assign record_error
+    classifying_permission --> acting : done.invoke.permission_gate [decision_allows] / assign record_decision_allow
+    classifying_permission --> thinking : done.invoke.permission_gate [decision_denies] / assign record_decision_deny
+    classifying_permission --> awaiting_approval : done.invoke.permission_gate / assign prepare_human_approval
+    classifying_permission --> awaiting_approval : error.invoke.permission_gate / assign prepare_approval_on_decide_error
+    awaiting_approval --> acting : APPROVE
+    awaiting_approval --> thinking : DENY / assign record_human_denial
+    acting --> thinking : done.invoke.run_bash_batch / assign record_batch_results
+    acting --> failed : error.invoke.run_bash_batch / assign record_error
+    working --> gather_input : INTERRUPT / assign record_interrupt
+    working --> done : EXIT
+    done --> [*]
+    failed --> [*]
+```
+
+---
+
+## 03 — Coding Harness + Remote MCP Server (`03_coding_harness_mcp.star`)
+
+**Modules:** `@starness/llm`, `@starness/decide`, `@starness/exec`, `@starness/mcp`, `invoke_all`, `@starness/secrets`, `--ui`
+
+Extends `02` by connecting a remote Streamable HTTP MCP server (such as Linear via `starness auth login https://mcp.linear.app/mcp`) and executing mixed local `bash` + remote `mcp_call` batches concurrently inside `invoke_all`, all gated by `@starness/decide`.
+
+---
+
+## 04 — Multi-Harness Coding + Peer Review over ACP (`04_coding_review_acp.star`)
+
+**Modules:** `@starness/acp`, `@starness/exec`, `--ui`
+
+Connects two independent ACP coding harnesses: Harness #1 implements the task and submits a typed `ImplementationReport`, `git diff` runs deterministically, Harness #2 peer-reviews in read-only mode submitting typed `Finding`s + `ReviewVerdict` (auto-looping on rejection up to `max_attempts`), and humans sign off in `DiffReview`.
+
+```bash
+starness run -i examples/04_coding_review_acp.star --ui examples/04_coding_review_acp.ui.json
+```
+
+```mermaid
+stateDiagram-v2
+    [*] --> gather_task
+    implementing : invoke / acp implementer (agy)
+    capturing_diff : invoke / exec git
+    reviewing : invoke / acp reviewer (claude)
+
+    gather_task --> implementing : SUBMIT_TASK [has_task_text] / assign record_task
+    gather_task --> aborted : ABORT
+    implementing --> capturing_diff : done.invoke.implement_task / assign record_implementation
+    implementing --> failed : error.invoke.implement_task / assign record_error
+    capturing_diff --> reviewing : done.invoke.git_diff / assign record_diff
+    capturing_diff --> failed : error.invoke.git_diff / assign record_error
+    reviewing --> implementing : done.invoke.peer_review [review_needs_revision] / assign record_review_and_retry
+    reviewing --> human_review : done.invoke.peer_review / assign record_review_for_human
+    reviewing --> failed : error.invoke.peer_review / assign record_error
+    human_review --> approved : APPROVE
+    human_review --> implementing : REQUEST_CHANGES / assign record_human_feedback
+    human_review --> aborted : ABORT
+    approved --> [*]
+    aborted --> [*]
+    failed --> [*]
+```
+
+---
+
+## UI Showcase (`ui_showcase.star`)
+
+**Modules:** `--ui`
+
+A 5-step catalog exercising all 20 dual-target Web Studio (shadcn AI Elements) and Ratatui TUI widgets (`Conversation`, `PromptInput`, `ToolCall`, `Reasoning`, `TaskList`, `Terminal`, `MarkdownReview`, `DiffReview`, `Table`, and form controls).

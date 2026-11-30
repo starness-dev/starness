@@ -1,0 +1,67 @@
+---
+title: Install & Agent Skill
+description: Install the signed Starness CLI binary via Homebrew, shell installer, or Cargo, plus the built-in Agent Skill.
+---
+
+import { Tabs, TabItem } from "@astrojs/starlight/components";
+
+Starness ships as a **single, self-contained binary** (bundled SQLite, `rustls` TLS, and embedded Web Studio — zero runtime dependencies). macOS release binaries are signed with Apple Developer ID and notarized.
+
+## Install the CLI
+
+<Tabs>
+  <TabItem label="Homebrew (macOS / Linux)">
+    ```bash
+    brew install starness-dev/tap/starness
+    ```
+  </TabItem>
+  <TabItem label="Shell Installer">
+    ```bash
+    curl -fsSL https://starness.dev/install.sh | sh
+    ```
+    Verifies the SHA256 checksum and installs `starness` to `~/.local/bin` (override with `STARNESS_INSTALL_DIR`).
+  </TabItem>
+  <TabItem label="Cargo (from source)">
+    ```bash
+    cargo install --git https://github.com/starness-dev/starness starness-cli
+    ```
+  </TabItem>
+</Tabs>
+
+Verify the installation:
+
+```bash
+starness --version
+```
+
+## Install the Starness Agent Skill
+
+Give your coding agent (Antigravity, Claude Code, Codex, Cursor, etc.) built-in knowledge of the Starness DSL, `@starness/*` modules, and verification loop:
+
+```bash
+npx skills add starness-dev/starness
+```
+
+Or copy `skills/starness` directly from the repository:
+
+```bash
+# Antigravity (global)
+cp -r skills/starness ~/.gemini/antigravity/skills/starness
+
+# Claude Code (global)
+cp -r skills/starness ~/.claude/skills/starness
+
+# Project-local (.agents/skills)
+cp -r skills/starness .agents/skills/starness
+```
+
+## Configure API Keys Safely
+
+Store API keys once in your OS Keychain (macOS Keychain, Linux Secret Service, Windows Credential Manager) — `starness` resolves them at runtime and scrubs them as `<secret:NAME>` from all traces and error messages:
+
+```bash
+starness secrets set OPENAI_API_KEY
+starness secrets check OPENAI_API_KEY
+```
+
+*(You can also export `OPENAI_API_KEY` as a standard environment variable.)*

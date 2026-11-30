@@ -1,0 +1,56 @@
+---
+title: "@starness/http & @starness/exec"
+description: Deterministic REST/JSON HTTP calls and shell commands with automatic cancellation on state exit.
+---
+
+## HTTP (`@starness/http`)
+
+Make async HTTP/JSON requests with automatic cancellation if the state exits early (e.g. on `INTERRUPT` or timeout):
+
+```python
+load("@starness/http", "HttpMethod", "http_request", "invoke_http")
+load("@starness/secrets", "secret")
+
+invoke_http(
+    request = lambda ctx: http_request(
+        method = HttpMethod.POST,
+        url = ctx.api_url + "/deploy",
+        headers = {"Authorization": secret("DEPLOY_TOKEN", prefix = "Bearer ")},
+        json = {"sha": ctx.sha},
+    ),
+    on_done = outcome(target = S.verifying, assign = save_deploy_id),
+    on_error = outcome(target = S.failed, assign = save_error),
+)
+```
+
+## CLI Commands (`@starness/exec`)
+
+Run shell commands, test suites, or CLIs with streaming `stdout`/`stderr` trace progress and automatic `kill_on_drop` cancellation on state exit:
+
+```python
+load("@starness/exec", "exec_result", "exec_spec", "invoke_cmd")
+
+invoke_cmd(
+    id = "run_tests",
+    cmd = ["cargo", "test", "--workspace"],
+    cwd = ".",
+    timeout_ms = 60000,
+    check = False,
+    on_done = outcome(target = S.reviewing, assign = save_test_output),
+    on_error = outcome(target = S.failed, assign = save_error),
+)
+```
+
+### Bounded-Concurrency Parallel Fan-Out (`invoke_all`)
+
+Combine `exec_spec(...)`, HTTP requests, and MCP calls in a single bounded-concurrency batch using the prelude's `invoke_all` and `batch_item`:
+
+```python
+invoke_all(
+    id = "run_bash_batch",
+    items = build_exec_batch,   # returns [batch_item(id = call.id, spec = exec_spec(...)), ...]
+    max_concurrency = 4,
+    on_done = outcome(target = S.thinking, assign = record_batch_results),
+    on_error = outcome(target = S.failed, assign = record_error),
+)
+```

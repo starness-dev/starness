@@ -1,0 +1,43 @@
+---
+title: "@starness/decide"
+description: Fast calibrated decision models with noul, choice, score, probability thresholds, and fail-safe human escalation.
+---
+
+`@starness/decide` gives your statecharts fast, calibrated probabilities for yes/no gates (`noul`), enum routing (`choice`), and ordinal ratings (`score`) — letting you automate high-confidence decisions while pausing cleanly for a human whenever confidence is low or the model refuses.
+
+```python
+load(
+    "@starness/decide",
+    "choice", "confidence", "invoke_decision", "is_yes",
+    "jev", "noul", "prob", "refused", "score", "selected",
+)
+
+Team = enum("BILLING", "TECHNICAL", "SECURITY")
+
+invoke_decision(
+    provider = jev(),  # or openai_decision(model = "gpt-6-luna")
+    evidence = lambda ctx: {"subject": ctx.subject, "body": ctx.body},
+    questions = {
+        # Binary predicate (`noul`) with calibrated probability threshold
+        "refund": noul("Is the customer asking for a refund?", threshold = 0.85),
+        # Multi-class `choice` over an enum (`optional = True` allows refusal when uncertain)
+        "team": choice("Which team owns this ticket?", options = {
+            Team.BILLING: "Invoices and refunds",
+            Team.TECHNICAL: "Bugs and outages",
+            Team.SECURITY: "Account takeover or vulnerabilities",
+        }, optional = True),
+        # Ordinal `score` across named levels
+        "urgency": score("How urgent is this?", levels = ["routine", "today", "urgent", "critical"]),
+    },
+    on_done = [
+        outcome(target = S.auto_refund, guard = lambda _c, ev: is_yes(ev, "refund") and prob(ev, "team") >= 0.8),
+        outcome(target = S.awaiting_human),
+    ],
+    # Fail safe to human review if the decision endpoint is unavailable
+    on_error = outcome(target = S.awaiting_human),
+)
+```
+
+### Helper Functions
+- `is_yes(ev, name)` / `prob(ev, name)` / `confidence(ev, name)` / `refused(ev, name)`
+- `selected(ev, name)` (for `choice`), `level(ev, name)` / `score_value(ev, name)` (for `score`)

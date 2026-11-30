@@ -1,0 +1,39 @@
+---
+title: "@starness/mcp"
+description: Call tools on local stdio or remote Streamable HTTP MCP servers with optional OAuth 2.1 PKCE keychain auth.
+---
+
+`@starness/mcp` calls tools on external Model Context Protocol servers deterministically (over `stdio` or Streamable HTTP), either directly via `invoke_mcp` or inside parallel `invoke_all` batches.
+
+```python
+load("@starness/mcp", "invoke_mcp", "mcp_http_server", "mcp_stdio_server")
+load("@starness/secrets", "secret")
+
+tracker = mcp_http_server(
+    id = "linear",
+    url = "https://mcp.linear.app/mcp",
+    # Optional static header — or omit `headers` and use `starness auth login <url>` for OAuth 2.1 PKCE!
+)
+
+# Or local stdio MCP server:
+# gh = mcp_stdio_server(id = "gh", command = "npx", args = ["-y", "@modelcontextprotocol/server-github"])
+
+invoke_mcp(
+    server = tracker,
+    tool = "list_issues",
+    arguments = lambda ctx: {"team": ctx.team},
+    check_tool_error = True,
+    on_done = outcome(target = S.next, assign = save_issues),
+    on_error = outcome(target = S.failed, assign = save_error),
+)
+```
+
+## OAuth 2.1 PKCE for Remote MCP Servers
+
+Connect OAuth-protected remote MCP servers (like Linear) with zero tokens in your `.star` file:
+
+```bash
+starness auth login https://mcp.linear.app/mcp
+```
+
+Credentials are persisted in the OS Keychain (`starness.mcp.oauth`) and refreshed automatically at runtime.

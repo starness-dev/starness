@@ -1,0 +1,72 @@
+---
+title: Statechart DSL
+description: Complete reference for state, compound_state, parallel_state, history, transitions, outcomes, timers, and invoke_all.
+---
+
+## State Nodes
+
+### `state(...)` — Atomic State
+Waits for external events (`on`), runs one or more `invoke` services, or fires `always` / `after` transitions.
+
+### `compound_state(...)` — Nested Hierarchy
+Groups related child states under a shared parent with an `initial` child. Transitions on the parent (`INTERRUPT`, `CANCEL`, `PAUSE`) apply to every child state and cancel any active child `invoke` or `after` timer automatically:
+
+```python
+S.working: compound_state(
+    initial = S.thinking,
+    on = [transition(event = "INTERRUPT", target = S.gather_input)],
+    states = {
+        S.thinking: state(invoke = ...),
+        S.acting: state(invoke = ...),
+    },
+)
+```
+
+### `parallel_state(...)` — Concurrent Regions
+Runs independent regions simultaneously and fires `on_done` automatically once every region finishes.
+
+- **Single-invoke shorthand (`branches = { ... }`)**: Synthesizes `<branch> { <branch>_run -> <branch>_done }` automatically so you only declare your domain states:
+  ```python
+  S.reviewing: parallel_state(
+      branches = {
+          "claude": reviewer(claude_agent(id = "claude")),
+          "codex": reviewer(codex_agent(id = "codex")),
+      },
+      on_done = [
+          outcome(target = S.merging, guard = has_quorum),
+          outcome(target = S.commenting),
+      ],
+  )
+  ```
+- **Multi-step regions (`states = { ... }`)**: Pass full `compound_state` regions ending in `final_state()` whenever a branch needs multiple internal steps.
+
+### `shallow_history()` & `deep_history()` — Pause & Resume
+Place a history pseudo-state inside a `compound_state` and transition back to it on `RESUME` to re-enter the exact substate you paused in:
+
+```python
+S.deploying: compound_state(
+    initial = S.canary,
+    on = [transition(event = "PAUSE", target = S.paused)],
+    states = {
+        S.hist: shallow_history(target = S.canary),
+        S.canary: state(...),
+        S.baking: state(...),
+    },
+),
+S.paused: state(on = [transition(event = "RESUME", target = S.hist)]),
+```
+
+### `final_state(output = ...)`
+Marks a terminal state (either completing a parallel/compound region or completing the entire machine).
+
+---
+
+## Transitions, Outcomes, Timers & Guards
+
+- **`transition(event, target, guard = None, assign = None, actions = [], reenter = False)`** — External transition; exits current state, cancels active invokes/timers, runs `assign` reducer, and enters `target`.
+- **`internal_transition(event, guard = None, assign = None, actions = [])`** — Updates context without exiting/re-entering the state.
+- **`forbid(event)`** — Swallows an event in a child state so a parent `compound_state` cannot handle it.
+- **`outcome(target = None, guard = None, assign = None, actions = [])`** — Ordered branch for `on_done`, `on_error`, `always`, and `after`. Evaluated top-to-bottom; first matching guard wins.
+- **`after(delay = ms_or_fn, target = ..., assign = ...)`** — Fixed millisecond or dynamic `lambda ctx: int` timer (e.g. `500 * (2 ** ctx.attempt)` for exponential backoff), cancelled automatically on state exit.
+- **Guard combinators**: `state_in(S.other_state)`, `all_of(g1, g2)`, `any_of(g1, g2)`, `not_(g)`, `named_guard("HOST_GUARD")`.
+- **Dynamic parallel fan-out (`invoke_all` / `batch_item`)**: Bounded-concurrency fan-out over mixed `exec`, `http`, and `mcp` specs with per-item `{id, ok, output, error}` isolation and one-shot cancellation on state exit.

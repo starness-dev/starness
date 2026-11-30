@@ -1,0 +1,45 @@
+---
+title: "@starness/acp"
+description: Connect any ACP v1 coding harness with typed, schema-validated MCP handoffs via read_tool and artifact_tool.
+---
+
+`@starness/acp` (also aliased as `@starness/agents`) lets any **Agent Client Protocol (ACP v1)** coding harness — Claude Code (`claude_agent`), Codex (`codex_agent`), Antigravity (`agy_agent`), OpenCode, or any `acp_agent(...)` (including another `starness acp` workflow) — collaborate inside one verified statechart.
+
+## Typed Handoffs via Turn-Scoped MCP Tools
+
+Starness spins up a turn-scoped MCP bridge for each agent invocation:
+- **`read_tool(name, description, handler)`**: Exposes pure Starlark queries over `ctx` to the agent.
+- **`artifact_tool(name, description, schema, mode, required)`**: Validates the agent's structured output against a Starlark `record(...)`. When `required = True`, exiting without submitting a valid artifact automatically routes to `on_error`.
+
+```python
+load(
+    "@starness/acp",
+    "ArtifactMode", "agy_agent", "artifact", "artifact_list",
+    "artifact_tool", "claude_agent", "codex_agent", "invoke_agent", "read_tool",
+)
+
+Plan = record(summary = str, files = list[str])
+
+invoke_agent(
+    agent = claude_agent(id = "planner"),  # swap freely with agy_agent, codex_agent, or acp_agent(...)
+    prompt = lambda ctx: "Plan the fix for: " + ctx.task,
+    context = lambda ctx: {"errors": ctx.test_errors},
+    tools = [
+        read_tool("get_errors", description = "Inspect failing test output", handler = lambda ctx, _args: ctx.test_errors),
+        artifact_tool("submit_plan", description = "Submit plan", schema = Plan, mode = ArtifactMode.replace, required = True),
+    ],
+    on_done = outcome(
+        target = S.implementing,
+        assign = lambda ctx, ev: update(ctx, plan = artifact(ev, "submit_plan", Plan).summary),
+    ),
+    on_error = outcome(target = S.failed, assign = save_error),
+)
+```
+
+## Expose Any Workflow as an ACP Agent
+
+Any `.star` file can itself be served over stdio as an ACP v1 agent for Zed, Neovim, JetBrains, or a parent Starness workflow:
+
+```bash
+starness acp examples/04_coding_review_acp.star
+```

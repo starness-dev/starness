@@ -1,0 +1,77 @@
+---
+title: "@starness/llm"
+description: Provider-neutral LLMs, typed LlmMessage/LlmAttachment records, native tool loops, structured extraction, and prompt caching.
+---
+
+`@starness/llm` provides provider-neutral chat, streaming, constrained-decoding `Record` extraction, native tool calling, file/image attachments, and prompt caching (powered by `genai`).
+
+## Pattern A — Constrained-Decoding Structured Extraction
+
+Pass a Starlark `record(...)` to `schema = ...` and extract a validated record with `llm_structured(ev, MyRecord)`:
+
+```python
+load("@starness/llm", "invoke_llm", "llm_structured")
+
+Summary = record(headline = str, breaking = bool, tags = list[str])
+
+invoke_llm(
+    model = "gpt-6-luna",
+    system = "Summarize the release.",
+    prompt = lambda ctx: ctx.commits,
+    schema = Summary,
+    stream = True,
+    on_done = outcome(
+        target = S.next,
+        assign = lambda ctx, ev: update(ctx, headline = llm_structured(ev, Summary).headline),
+    ),
+    on_error = outcome(target = S.failed, assign = save_error),
+)
+```
+
+## Pattern B — Multi-Turn Tool Loop with Typed `LlmMessage` & Attachments
+
+Declare `messages = field(list[LlmMessage], [])` in context, convert dragged/uploaded files with `attachments_from(ev.get("files", []))`, and always round-trip assistant turns via `assistant_msg(ev)` so tool calls, reasoning blocks, and thought signatures are preserved losslessly:
+
+```python
+load(
+    "@starness/llm",
+    "CachePolicy", "LlmMessage", "ToolCall", "ToolChoice",
+    "assistant_msg", "attachments_from", "has_tool_calls",
+    "invoke_llm", "llm_tool_call", "tool_def", "tool_result", "user_msg",
+)
+
+BashArgs = record(command = str)
+
+# 1. Append user message + optional file attachments:
+#    ctx.messages + [user_msg(str(ev.get("text", "")).strip(), attachments = attachments_from(ev.get("files", [])))]
+# 2. Invoke LLM with tools + system prompt caching:
+invoke_llm(
+    model = "gpt-6-luna",
+    system = "You are a coding assistant.",
+    system_cache = CachePolicy.ephemeral,  # "ephemeral" | "memory" | "5m" | "1h" | "24h"
+    messages = lambda ctx: ctx.messages,
+    tools = [tool_def("bash", description = "Run a shell command", schema = BashArgs)],
+    tool_choice = ToolChoice.auto,
+    on_done = [
+        outcome(
+            target = S.acting,
+            guard = lambda _c, ev: has_tool_calls(ev),
+            assign = lambda ctx, ev: update(
+                ctx,
+                messages = ctx.messages + [assistant_msg(ev)],
+                pending_call = llm_tool_call(ev),
+            ),
+        ),
+        outcome(
+            target = S.gather_input,
+            assign = lambda ctx, ev: update(ctx, messages = ctx.messages + [assistant_msg(ev)]),
+        ),
+    ],
+    on_error = outcome(
+        target = S.failed,
+        assign = lambda ctx, ev: update(ctx, error = str(ev.get("error", "LLM request failed"))),
+    ),
+)
+# 3. After executing the tool, append `tool_result(ctx.pending_call, output)`
+#    (passing the full ToolCall populates both `call_id` and `fn_name` across OpenAI, Anthropic, and Gemini).
+```

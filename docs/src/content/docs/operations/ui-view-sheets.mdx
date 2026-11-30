@@ -1,0 +1,64 @@
+---
+title: External UI View-Sheets (*.ui.json)
+description: Keep workflows 100% headless while declaring dual-target Ratatui TUI and Web Studio interfaces outside your .star file.
+---
+
+Starness keeps `.star` files **100% headless**. To attach a human-in-the-loop interface, pair any `.star` machine with an optional `*.ui.json` view-sheet (`--ui`). The exact same JSON spec renders natively in:
+- **Ratatui TUI** (`starness run -i workflow.star --ui workflow.ui.json`)
+- **Embedded Web Studio** (`starness serve workflow.star --ui workflow.ui.json`, served at `/ui`)
+
+Starness statically validates every view name, state target, and dispatched event against your `.star` machine automatically (or via `starness check workflow.star --ui workflow.ui.json`).
+
+## Example View-Sheet
+
+```json
+{
+  "machine": "chat_harness",
+  "views": {
+    "gather_input": {
+      "root": "root",
+      "elements": {
+        "root": { "type": "Stack", "props": { "direction": "vertical", "gap": "md" }, "children": ["transcript", "prompt_bar"] },
+        "transcript": {
+          "type": "Conversation",
+          "props": { "title": "Conversation", "messages": { "$state": "/messages" } }
+        },
+        "prompt_bar": {
+          "type": "PromptInput",
+          "props": {
+            "label": "Message",
+            "placeholder": "Ask anything or drag a file… (/exit to quit)",
+            "submit_event": "PROMPT",
+            "field_name": "text",
+            "allow_attachments": true
+          }
+        }
+      }
+    },
+    "thinking": {
+      "root": "root",
+      "elements": {
+        "root": { "type": "Stack", "props": { "direction": "vertical", "gap": "md" }, "children": ["transcript", "btn_interrupt"] },
+        "transcript": { "type": "Conversation", "props": { "title": "Conversation", "messages": { "$state": "/messages" } } },
+        "btn_interrupt": {
+          "type": "Button",
+          "props": { "label": "Interrupt", "event": "INTERRUPT", "variant": "danger", "shortcut": "Esc" }
+        }
+      }
+    },
+    "failed": {
+      "root": "root",
+      "elements": {
+        "root": { "type": "Stack", "props": { "direction": "vertical", "gap": "md" }, "children": ["err"] },
+        "err": { "type": "Alert", "props": { "variant": "danger", "title": "Error", "message": { "$state": "/error" } } }
+      }
+    }
+  }
+}
+```
+
+## Key Dual-Target Capabilities
+- **20 widgets**: `Stack`, `Card`, `Markdown`, `Alert`, `KeyValue`, `Table`, `Badge`, `TextInput`, `Textarea`, `Select`, `MultiSelect`, `Button`, `Confirm`, `MarkdownReview`, `DiffReview`, plus shadcn AI Elements (`Conversation`, `PromptInput`, `ToolCall`, `Reasoning`, `TaskList`, `Terminal`).
+- **Drag-and-drop file attachments**: Set `"allow_attachments": true` on `PromptInput` — works via native drag-and-drop/file picker in Web Studio and bracketed-paste drag-and-drop in macOS/Linux terminals.
+- **Declarative shortcuts**: Set `"shortcut": "Esc"` on any `Button` to bind a keyboard shortcut in both Web Studio and Ratatui TUI.
+- **Custom frontends**: Prefer your own React/iOS/Slack UI? Ignore `*.ui.json` and drive any machine directly over `starness serve`'s HTTP + SSE API.
