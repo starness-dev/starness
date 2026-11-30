@@ -4,6 +4,7 @@ description = "CLI and Language Server for starness typed Starlark statecharts"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+homepage.workspace = true
 repository.workspace = true
 readme.workspace = true
 

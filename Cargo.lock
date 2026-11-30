@@ -4427,7 +4427,7 @@ dependencies = [
 
 [[package]]
 name = "starness-cli"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -4449,7 +4449,7 @@ dependencies = [
 
 [[package]]
 name = "starness-ir"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "indexmap 2.14.2",
  "serde",
@@ -4459,7 +4459,7 @@ dependencies = [
 
 [[package]]
 name = "starness-runtime"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4491,7 +4491,7 @@ dependencies = [
 
 [[package]]
 name = "starness-starlark"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "allocative",
  "anyhow",

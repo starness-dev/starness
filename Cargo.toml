@@ -11,6 +11,7 @@ members = [
 version = "0.1.2"
 edition = "2024"
 license = "Apache-2.0"
+homepage = "https://starness.dev"
 repository = "https://github.com/starness-dev/starness"
 readme = "README.md"
 
