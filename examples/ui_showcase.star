@@ -104,7 +104,7 @@ def append_showcase_prompt(ctx: ShowcaseCtx, ev: dict) -> ShowcaseCtx:
 
 S = state_space("display", "inputs", "markdown_review", "diff_review", "ai_elements", "done")
 
-chart: StateMachine = machine(
+chart: StateChart = statechart(
     id = "ui_showcase",
     description = "5-step catalog showcase exercising all 20 Web + TUI widgets (including AI Elements)",
     initial = S.display,

@@ -91,8 +91,8 @@ reviewer = claude_agent(
 # ── Statechart Definition ────────────────────────────────────────────────────
 # Wrapped in `build_machine()` so the pipeline reads top-down before its helpers.
 
-def build_machine() -> StateMachine:
-    return machine(
+def build_chart() -> StateChart:
+    return statechart(
         id = "coding_review_acp",
         description = "Multi-harness coding and peer review over @starness/acp with DiffReview sign-off",
         initial = S.gather_task,
@@ -331,4 +331,4 @@ def record_error(ctx: ReviewCtx, ev: dict) -> ReviewCtx:
         status_label = "Failed",
     )
 
-chart: StateMachine = build_machine()
+chart: StateChart = build_chart()

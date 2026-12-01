@@ -104,8 +104,8 @@ MAX_OUTPUT_CHARS = 8000
 # ── Statechart Definition ────────────────────────────────────────────────────
 # Wrapped in `build_machine()` so the statechart reads top-down before its helpers.
 
-def build_machine() -> StateMachine:
-    return machine(
+def build_chart() -> StateChart:
+    return statechart(
         id = "coding_harness_mcp",
         description = "Coding harness connected to a remote MCP server (OAuth 2.1 / Streamable HTTP)",
         initial = S.gather_input,
@@ -531,4 +531,4 @@ def record_interrupt(ctx: McpHarnessCtx, _ev: dict) -> McpHarnessCtx:
 def record_error(ctx: McpHarnessCtx, ev: dict) -> McpHarnessCtx:
     return update(ctx, error = str(ev.get("error", "Coding MCP harness error")))
 
-chart: StateMachine = build_machine()
+chart: StateChart = build_chart()

@@ -99,8 +99,8 @@ MAX_OUTPUT_CHARS = 8000
 # Wrapped in `build_machine()` so the statechart sits at the top of the file while
 # referencing the named guards, reducers, and batch builders defined below.
 
-def build_machine() -> StateMachine:
-    return machine(
+def build_chart() -> StateChart:
+    return statechart(
         id = "coding_harness",
         description = "Multi-turn coding harness with @starness/decide permission gate and invoke_all",
         initial = S.gather_input,
@@ -488,4 +488,4 @@ def record_interrupt(ctx: CodingCtx, _ev: dict) -> CodingCtx:
 def record_error(ctx: CodingCtx, ev: dict) -> CodingCtx:
     return update(ctx, error = str(ev.get("error", "Coding harness error")))
 
-chart: StateMachine = build_machine()
+chart: StateChart = build_chart()

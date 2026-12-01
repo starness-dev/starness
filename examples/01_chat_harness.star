@@ -42,7 +42,7 @@ SYSTEM_PROMPT = "You are a concise, helpful assistant."
 #        |                        |----(INTERRUPT)---> gather_input
 #        |--(PROMPT "/exit")--> done
 #                                 |----(on_error)----> failed
-chart: StateMachine = machine(
+chart: StateChart = statechart(
     id = "chat_harness",
     description = "Minimal multi-turn AI chat harness powered by @starness/llm",
     initial = S.gather_input,

@@ -17,7 +17,7 @@ Starness gives you **deterministic control flow** around non-deterministic AI. D
 ## Why Starness?
 
 - **Verified before they run** — Every `run` and `serve` statically typechecks your `record` context, validates every state target and graph path, and rejects `secret(...)` values accidentally stored in persisted context.
-- **Visual by default** — Run `starness diagram <file.star>` to render any workflow as a verified Mermaid statechart, or watch live transitions in the built-in Ratatui TUI (`starness run -i --ui`) and embedded Web Studio (`starness serve --ui`).
+- **Visual by default** — Run `starness diagram <file.star>` to render any workflow as a verified Mermaid statechart, or watch live transitions in the built-in Ratatui TUI (`starness run -i --ui`) and embedded Web UI (`starness serve --ui`).
 - **Declarative & shareable** — An entire agent, harness, or multi-step workflow fits in a single readable `.star` file with zero compile step, clean Git diffs, and optional multi-file modularity via `load(...)`.
 - **Decision models, LLMs & ACP** — Combine fast calibrated decision models (`@starness/decide`), provider-neutral LLMs & native tool loops (`@starness/llm`), any ACP v1 coding harness (`@starness/acp`), MCP servers, HTTP, and CLI commands in one machine.
 
@@ -33,14 +33,16 @@ load("@starness/llm", "invoke_llm", "llm_text")
 
 TicketEvent = enum("APPROVE", "REJECT")
 Ctx = record(
+    model = field(str, "claude-haiku-5-5"),  # Override via --context '{"model":"gpt-6-luna"}'
     ticket = field(str, ""),
     reply = field(str, ""),
+    feedback = field(str, ""),
     error = field(str, ""),
 )
 S = state_space("triaging", "auto_replying", "awaiting_human", "resolved", "rejected", "failed")
 
-def build_machine() -> StateMachine:
-    return machine(
+def build_chart() -> StateChart:
+    return statechart(
         id = "ticket_triage",
         initial = S.triaging,
         context = Ctx(),
@@ -48,7 +50,7 @@ def build_machine() -> StateMachine:
             # Step 1: Fast decision model checks whether this ticket is routine enough to auto-answer.
             S.triaging: state(
                 invoke = invoke_decision(
-                    provider = jev(),
+                    provider = jev(),  # Swap decision providers anytime (e.g., jev(), openai_decision(...))
                     evidence = lambda ctx: {"ticket": ctx.ticket},
                     questions = {"routine": noul("Can this be answered automatically?", threshold = 0.85)},
                     on_done = [
@@ -61,7 +63,7 @@ def build_machine() -> StateMachine:
             # Step 2a: High-confidence routine ticket -> draft a reply with an LLM.
             S.auto_replying: state(
                 invoke = invoke_llm(
-                    model = "gpt-6-luna",
+                    model = lambda ctx: ctx.model,
                     prompt = lambda ctx: "Draft a concise reply to:\n" + ctx.ticket,
                     on_done = outcome(target = S.resolved, assign = save_reply),
                     on_error = outcome(target = S.failed, assign = save_error),
@@ -71,7 +73,11 @@ def build_machine() -> StateMachine:
             S.awaiting_human: state(
                 on = [
                     transition(event = TicketEvent.APPROVE, target = S.auto_replying),
-                    transition(event = TicketEvent.REJECT, target = S.rejected),
+                    transition(
+                        event = TicketEvent.REJECT,
+                        target = S.rejected,
+                        assign = lambda ctx, ev: update(ctx, feedback = str(ev.get("feedback", ""))),
+                    ),
                 ],
             ),
             S.resolved: final_state(),
@@ -89,7 +95,7 @@ def save_reply(ctx: Ctx, ev: dict) -> Ctx:
 def save_error(ctx: Ctx, ev: dict) -> Ctx:
     return update(ctx, error = str(ev.get("error", "")))
 
-chart: StateMachine = build_machine()
+chart: StateChart = build_chart()
 ```
 
 Starness workflows are **statecharts** — state machines with superpowers: nested states (`compound_state`), parallel branches (`parallel_state`), timers (`after`), and pause/resume history (`shallow_history` / `deep_history`). Running `starness diagram <file.star>` renders the verified diagram automatically:
@@ -98,7 +104,7 @@ Starness workflows are **statecharts** — state machines with superpowers: nest
 stateDiagram-v2
     [*] --> triaging
     triaging : invoke / decide typesafe (jev-1.14.0)
-    auto_replying : invoke / llm gpt-6-luna
+    auto_replying : invoke / llm
 
     triaging --> auto_replying : done.invoke.typesafe_decision [is_routine]
     triaging --> awaiting_human : done.invoke.typesafe_decision
@@ -139,8 +145,8 @@ verdict_tool = artifact_tool(
     required = True,
 )
 
-def build_machine() -> StateMachine:
-    return machine(
+def build_chart() -> StateChart:
+    return statechart(
         id = "pr_auto_merge",
         initial = S.reviewing,
         context = Ctx(),
@@ -198,7 +204,7 @@ def record_verdict(ctx: Ctx, ev: dict) -> Ctx:
 def has_quorum(ctx: Ctx, _ev: dict) -> bool:
     return ctx.approvals >= 2
 
-chart: StateMachine = build_machine()
+chart: StateChart = build_chart()
 ```
 
 ---
@@ -215,7 +221,7 @@ brew install starness-dev/tap/starness
 npx skills add starness-dev/starness
 ```
 
-Run your first interactive workflow in the TUI or Web Studio:
+Run your first interactive workflow in the TUI or Web UI:
 
 ```bash
 # Store your API key once in the OS Keychain (or export OPENAI_API_KEY="sk-...")
@@ -224,7 +230,7 @@ starness secrets set OPENAI_API_KEY
 # Launch the interactive Ratatui TUI (streaming, Markdown, drag-and-drop file attachments)
 starness run -i examples/01_chat_harness.star --ui examples/01_chat_harness.ui.json
 
-# Or serve with SQLite WAL persistence + embedded Web Studio at http://127.0.0.1:8080/ui
+# Or serve with SQLite WAL persistence + embedded Web UI at http://127.0.0.1:8080/ui
 starness serve examples/01_chat_harness.star --ui examples/01_chat_harness.ui.json --bind 127.0.0.1:8080 --db starness.db
 ```
 
@@ -242,7 +248,7 @@ Every example in [`examples/`](examples/) is pure Starlark and passes `starness 
 | [`02_coding_harness.star`](examples/02_coding_harness.star) + [`.ui.json`](examples/02_coding_harness.ui.json) | `llm`, `decide`, `exec`, `invoke_all`, `--ui` | Coding harness with `@starness/decide` probabilistic permission gate (`ALLOW` / `ASK_HUMAN` / `DENY`) and parallel tool calls |
 | [`03_coding_harness_mcp.star`](examples/03_coding_harness_mcp.star) + [`.ui.json`](examples/03_coding_harness_mcp.ui.json) | `llm`, `decide`, `exec`, `mcp`, `invoke_all`, `--ui` | Remote Streamable HTTP MCP server (with OAuth 2.1 PKCE keychain auth) alongside local `bash` tools in mixed `invoke_all` batches |
 | [`04_coding_review_acp.star`](examples/04_coding_review_acp.star) + [`.ui.json`](examples/04_coding_review_acp.ui.json) | `acp`, `exec`, `--ui` | Two-harness ACP pipeline: Harness #1 implements, `git diff` runs deterministically, Harness #2 reviews with typed artifacts, human signs off |
-| [`ui_showcase.star`](examples/ui_showcase.star) + [`.ui.json`](examples/ui_showcase.ui.json) | `--ui` | 5-step catalog showcase of all 20 dual-target Web Studio (shadcn AI Elements) & Ratatui TUI widgets |
+| [`ui_showcase.star`](examples/ui_showcase.star) + [`.ui.json`](examples/ui_showcase.ui.json) | `--ui` | 5-step catalog showcase of all 20 dual-target Web UI (shadcn AI Elements) & Ratatui TUI widgets |
 
 Walkthroughs and diagrams for every example are at **[starness.dev/examples](https://starness.dev/examples/)**.
 
@@ -255,7 +261,7 @@ Shoutout to [David K Piano](https://x.com/DavidKPiano) (creator of XState), who 
 - **[`starlark-rust`](https://github.com/facebook/starlark-rust)** — Starlark evaluator, static typechecker, and LSP foundation.
 - **[`xstate-statemachine`](https://github.com/basiltt/xstate-statemachine-rs)** — Rust XState v5 / SCXML statechart engine.
 - **[`genai`](https://github.com/jeremychone/rust-genai)**, **[`decision-rs`](https://crates.io/crates/decision-rs)**, and **[`rmcp`](https://github.com/modelcontextprotocol/rust-sdk)** — Provider-neutral LLM, calibrated decision model, and MCP clients.
-- **[`ratatui`](https://ratatui.rs/)**, **[`json-render`](https://github.com/vercel-labs/json-render)**, **[`shadcn/ui`](https://ui.shadcn.com/) + [AI Elements](https://ai-sdk.dev/elements)**, and **[`mermaid`](https://mermaid.js.org/)** — Dual-target TUI, embedded Web Studio, and live diagrams.
+- **[`ratatui`](https://ratatui.rs/)**, **[`json-render`](https://github.com/vercel-labs/json-render)**, **[`shadcn/ui`](https://ui.shadcn.com/) + [AI Elements](https://ai-sdk.dev/elements)**, and **[`mermaid`](https://mermaid.js.org/)** — Dual-target TUI, embedded Web UI, and live diagrams.
 - **[`tokio`](https://tokio.rs/)**, **[`rusqlite`](https://github.com/rusqlite/rusqlite)**, **[`reqwest`](https://github.com/seanmonstar/reqwest)**, **[`clap`](https://github.com/clap-rs/clap)**, **[`keyring`](https://github.com/open-source-cooperative/keyring-rs)** & **[`secrecy`](https://github.com/iqlusioninc/crates/tree/main/secrecy)** — Async runtime, SQLite persistence, HTTP, CLI, and OS Keychain secret hygiene.
 
 ---
