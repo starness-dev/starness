@@ -52,9 +52,9 @@ enum Commands {
         #[arg(required = true)]
         files: Vec<PathBuf>,
 
-        /// Exported variable name holding the `StateMachine` (defaults to `chart`).
-        #[arg(long, default_value = "chart")]
-        export: String,
+        /// Exported variable name holding the `StateChart` (auto-discovered when omitted).
+        #[arg(long)]
+        export: Option<String>,
 
         /// Optional external `*.ui.json` view-sheet file(s) or directory to validate against matching machines.
         #[arg(long = "ui", value_name = "PATH")]
@@ -66,9 +66,9 @@ enum Commands {
         /// Path to the `.star` statechart file.
         file: PathBuf,
 
-        /// Exported variable name holding the `StateMachine` (defaults to `chart`).
-        #[arg(long, default_value = "chart")]
-        export: String,
+        /// Exported variable name holding the `StateChart` (auto-discovered when omitted).
+        #[arg(long)]
+        export: Option<String>,
     },
 
     /// Execute a `.star` statechart with built-in HTTP, command, and ACP drivers.
@@ -76,9 +76,9 @@ enum Commands {
         /// Path to the `.star` statechart file.
         file: PathBuf,
 
-        /// Exported variable name holding the `StateMachine` (defaults to `chart`).
-        #[arg(long, default_value = "chart")]
-        export: String,
+        /// Exported variable name holding the `StateChart` (auto-discovered when omitted).
+        #[arg(long)]
+        export: Option<String>,
 
         /// Optional JSON object merged into the machine's initial `context`.
         #[arg(long)]
@@ -119,9 +119,9 @@ enum Commands {
         #[arg(required = true)]
         paths: Vec<PathBuf>,
 
-        /// Exported variable name holding the `StateMachine` (defaults to `chart`).
-        #[arg(long, default_value = "chart")]
-        export: String,
+        /// Exported variable name holding the `StateChart` (auto-discovered when omitted).
+        #[arg(long)]
+        export: Option<String>,
 
         /// Optional external `*.ui.json` view-sheet file(s) or directory to attach to matching machines.
         #[arg(long = "ui", value_name = "PATH")]
@@ -141,9 +141,9 @@ enum Commands {
         /// Path to the `.star` statechart file.
         file: PathBuf,
 
-        /// Exported variable name holding the `StateMachine` (defaults to `chart`).
-        #[arg(long, default_value = "chart")]
-        export: String,
+        /// Exported variable name holding the `StateChart` (auto-discovered when omitted).
+        #[arg(long)]
+        export: Option<String>,
     },
 
     /// Expose a `.star` statechart over `stdio` as a Model Context Protocol (MCP) server.
@@ -151,9 +151,9 @@ enum Commands {
         /// Path to the `.star` statechart file.
         file: PathBuf,
 
-        /// Exported variable name holding the `StateMachine` (defaults to `chart`).
-        #[arg(long, default_value = "chart")]
-        export: String,
+        /// Exported variable name holding the `StateChart` (auto-discovered when omitted).
+        #[arg(long)]
+        export: Option<String>,
 
         /// Spawn a fresh independent statechart instance per tool call when `instance_id` is omitted.
         #[arg(long)]
@@ -279,8 +279,8 @@ enum AuthCommand {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
-        Commands::Check { files, export, ui } => run_check(&files, &export, &ui),
-        Commands::Diagram { file, export } => run_diagram(&file, &export),
+        Commands::Check { files, export, ui } => run_check(&files, export.as_deref(), &ui),
+        Commands::Diagram { file, export } => run_diagram(&file, export.as_deref()),
         Commands::Run {
             file,
             export,
@@ -293,7 +293,7 @@ fn main() -> ExitCode {
             trace,
         } => run_execute(
             &file,
-            &export,
+            export.as_deref(),
             context.as_deref(),
             force_async,
             &events,
@@ -308,13 +308,13 @@ fn main() -> ExitCode {
             ui,
             bind,
             db,
-        } => run_serve(&paths, &export, &ui, &bind, &db),
-        Commands::Acp { file, export } => run_acp_server(&file, &export),
+        } => run_serve(&paths, export.as_deref(), &ui, &bind, &db),
+        Commands::Acp { file, export } => run_acp_server(&file, export.as_deref()),
         Commands::Mcp {
             file,
             export,
             ephemeral,
-        } => run_mcp_server(&file, &export, ephemeral),
+        } => run_mcp_server(&file, export.as_deref(), ephemeral),
         Commands::Lsp => run_lsp(),
         Commands::Secrets { action } => run_secrets(action),
         Commands::Auth { action } => run_auth(action),
@@ -629,7 +629,7 @@ fn load_ui_view_sheets(paths: &[PathBuf]) -> Result<HashMap<String, (PathBuf, Ui
     Ok(map)
 }
 
-fn run_check(files: &[PathBuf], export: &str, ui_paths: &[PathBuf]) -> ExitCode {
+fn run_check(files: &[PathBuf], export: Option<&str>, ui_paths: &[PathBuf]) -> ExitCode {
     let mut ui_sheets = match load_ui_view_sheets(ui_paths) {
         Ok(m) => m,
         Err(msg) => {
@@ -640,7 +640,7 @@ fn run_check(files: &[PathBuf], export: &str, ui_paths: &[PathBuf]) -> ExitCode 
 
     let mut had_error = false;
     for file in files {
-        match compile_starlark_file(file, Some(export)) {
+        match compile_starlark_file(file, export) {
             Ok(compiled) => {
                 if let Some((ui_path, sheet)) = ui_sheets.remove(&compiled.ir.id) {
                     match sheet.validate_against(&compiled.ir) {
@@ -694,8 +694,8 @@ fn run_check(files: &[PathBuf], export: &str, ui_paths: &[PathBuf]) -> ExitCode 
     }
 }
 
-fn run_diagram(file: &Path, export: &str) -> ExitCode {
-    let compiled = match compile_starlark_file(file, Some(export)) {
+fn run_diagram(file: &Path, export: Option<&str>) -> ExitCode {
+    let compiled = match compile_starlark_file(file, export) {
         Ok(c) => c,
         Err(err) => {
             eprintln!("ERROR {}:\n{err}", file.display());
@@ -718,7 +718,7 @@ fn run_diagram(file: &Path, export: &str) -> ExitCode {
 #[allow(clippy::too_many_arguments)]
 fn run_execute(
     file: &Path,
-    export: &str,
+    export: Option<&str>,
     context_override: Option<&str>,
     force_async: bool,
     raw_events: &[String],
@@ -734,7 +734,7 @@ fn run_execute(
             return ExitCode::from(1);
         }
     };
-    let mut compiled = match compile_starlark_file(file, Some(export)) {
+    let mut compiled = match compile_starlark_file(file, export) {
         Ok(c) => c,
         Err(err) => {
             eprintln!("ERROR {}:\n{err}", file.display());
@@ -1359,7 +1359,7 @@ fn collect_star_files(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
 
 fn run_serve(
     paths: &[PathBuf],
-    export: &str,
+    export: Option<&str>,
     ui_paths: &[PathBuf],
     bind: &str,
     db: &str,
@@ -1384,7 +1384,7 @@ fn run_serve(
     let mut seen_ids = HashSet::new();
 
     for file in &star_files {
-        let compiled = match compile_starlark_file(file, Some(export)) {
+        let compiled = match compile_starlark_file(file, export) {
             Ok(c) => c,
             Err(err) => {
                 eprintln!("ERROR {}:\n{err}", file.display());
@@ -1453,8 +1453,8 @@ fn run_serve(
     })
 }
 
-fn run_acp_server(file: &Path, export: &str) -> ExitCode {
-    let compiled = match compile_starlark_file(file, Some(export)) {
+fn run_acp_server(file: &Path, export: Option<&str>) -> ExitCode {
+    let compiled = match compile_starlark_file(file, export) {
         Ok(c) => c,
         Err(err) => {
             eprintln!("ERROR {}:\n{err}", file.display());
@@ -1486,8 +1486,8 @@ fn run_acp_server(file: &Path, export: &str) -> ExitCode {
     }
 }
 
-fn run_mcp_server(file: &Path, export: &str, ephemeral: bool) -> ExitCode {
-    let compiled = match compile_starlark_file(file, Some(export)) {
+fn run_mcp_server(file: &Path, export: Option<&str>, ephemeral: bool) -> ExitCode {
+    let compiled = match compile_starlark_file(file, export) {
         Ok(c) => c,
         Err(err) => {
             eprintln!("ERROR {}:\n{err}", file.display());

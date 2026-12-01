@@ -1337,11 +1337,11 @@ impl<'v> Freeze for StarlarkMachineGen<Value<'v>> {
 
 impl<V: ValueLifetimeless> Display for StarlarkMachineGen<V> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "machine(id={:?})", self.ir.0.id)
+        write!(f, "statechart(id={:?})", self.ir.0.id)
     }
 }
 
-#[starlark_value(type = "StateMachine")]
+#[starlark_value(type = "StateChart")]
 impl<'v, V: ValueLike<'v>> StarlarkValue<'v> for StarlarkMachineGen<V>
 where
     Self: ProvidesStaticType<'v>,

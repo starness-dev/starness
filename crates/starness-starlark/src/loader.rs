@@ -105,7 +105,16 @@ pub enum ChartCompileError {
     #[error("module `{module}` does not export `{symbol}`")]
     MissingExport { module: String, symbol: String },
 
-    #[error("export `{symbol}` in `{module}` has type `{actual}`, expected `StateMachine`")]
+    #[error("module `{module}` does not export any `StateChart`")]
+    NoStateChartExport { module: String },
+
+    #[error("module `{module}` exports multiple `StateChart` values ({}); pass `--export <name>` to choose one", .candidates.join(", "))]
+    AmbiguousExport {
+        module: String,
+        candidates: Vec<String>,
+    },
+
+    #[error("export `{symbol}` in `{module}` has type `{actual}`, expected `StateChart`")]
     InvalidExportType {
         module: String,
         symbol: String,
@@ -220,7 +229,7 @@ pub fn compile_starlark_file(
         path: module_id.clone(),
         source,
     })?;
-    compile_with_resolver(&module_id, &source, export_symbol.unwrap_or("chart"), &FsResolver)
+    compile_with_resolver_opt(&module_id, &source, export_symbol, &FsResolver)
 }
 
 /// Compiles an inline Starlark string with no external `load(...)` dependencies.
@@ -229,10 +238,10 @@ pub fn compile_starlark_str(
     source: &str,
     export_symbol: Option<&str>,
 ) -> Result<CompiledChart, ChartCompileError> {
-    compile_with_resolver(
+    compile_with_resolver_opt(
         filename,
         source,
-        export_symbol.unwrap_or("chart"),
+        export_symbol,
         &InMemoryResolver::default(),
     )
 }
@@ -242,6 +251,15 @@ pub fn compile_with_resolver(
     module_id: &str,
     source: &str,
     export_symbol: &str,
+    resolver: &dyn SourceResolver,
+) -> Result<CompiledChart, ChartCompileError> {
+    compile_with_resolver_opt(module_id, source, Some(export_symbol), resolver)
+}
+
+fn compile_with_resolver_opt(
+    module_id: &str,
+    source: &str,
+    export_symbol: Option<&str>,
     resolver: &dyn SourceResolver,
 ) -> Result<CompiledChart, ChartCompileError> {
     let cache: Mutex<HashMap<String, CachedModule>> = Mutex::new(HashMap::new());
@@ -388,25 +406,67 @@ impl ChartCompileError {
 
 fn extract_compiled_chart(
     module_id: &str,
-    export_symbol: &str,
+    export_symbol: Option<&str>,
     frozen_module: &FrozenModule,
     loaded_modules: &[FrozenModule],
 ) -> Result<CompiledChart, ChartCompileError> {
-    let exported: OwnedFrozenValue = frozen_module
-        .get_option(export_symbol)
-        .map_err(|e| ChartCompileError::Eval(format!("{e:#}")))?
-        .ok_or_else(|| ChartCompileError::MissingExport {
-            module: module_id.to_owned(),
-            symbol: export_symbol.to_owned(),
-        })?;
-
-    let Some(machine) = exported.value().downcast_ref::<FrozenStarlarkMachine>() else {
-        return Err(ChartCompileError::InvalidExportType {
-            module: module_id.to_owned(),
-            symbol: export_symbol.to_owned(),
-            actual: exported.value().get_type().to_owned(),
-        });
+    let exported: OwnedFrozenValue = match export_symbol {
+        Some(symbol) => {
+            let val = frozen_module
+                .get_option(symbol)
+                .map_err(|e| ChartCompileError::Eval(format!("{e:#}")))?
+                .ok_or_else(|| ChartCompileError::MissingExport {
+                    module: module_id.to_owned(),
+                    symbol: symbol.to_owned(),
+                })?;
+            if val.value().downcast_ref::<FrozenStarlarkMachine>().is_none() {
+                return Err(ChartCompileError::InvalidExportType {
+                    module: module_id.to_owned(),
+                    symbol: symbol.to_owned(),
+                    actual: val.value().get_type().to_owned(),
+                });
+            }
+            val
+        }
+        None => {
+            let mut candidates: Vec<(String, OwnedFrozenValue)> = Vec::new();
+            for name in frozen_module.names() {
+                if let Ok(Some(val)) = frozen_module.get_option(name.as_str())
+                    && val.value().downcast_ref::<FrozenStarlarkMachine>().is_some()
+                {
+                    candidates.push((name.as_str().to_owned(), val));
+                }
+            }
+            match candidates.len() {
+                0 => {
+                    return Err(ChartCompileError::NoStateChartExport {
+                        module: module_id.to_owned(),
+                    });
+                }
+                1 => candidates.into_iter().next().unwrap().1,
+                _ => {
+                    if let Some((_, chart_val)) =
+                        candidates.iter().find(|(name, _)| name == "chart")
+                    {
+                        chart_val.clone()
+                    } else {
+                        let mut names: Vec<String> =
+                            candidates.into_iter().map(|(n, _)| n).collect();
+                        names.sort();
+                        return Err(ChartCompileError::AmbiguousExport {
+                            module: module_id.to_owned(),
+                            candidates: names,
+                        });
+                    }
+                }
+            }
+        }
     };
+
+    let machine = exported
+        .value()
+        .downcast_ref::<FrozenStarlarkMachine>()
+        .expect("verified FrozenStarlarkMachine above");
 
     let heap = frozen_module.frozen_heap();
 

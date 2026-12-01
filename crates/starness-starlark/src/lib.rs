@@ -1069,4 +1069,37 @@ chart: StateMachine = machine(
         assert!(regions.contains_key(&starness_ir::StateId::from("codex")));
         assert!(regions.contains_key(&starness_ir::StateId::from("agy")));
     }
+
+    #[test]
+    fn statechart_constructor_and_auto_export_discovery_work() {
+        let single_src = r#"
+S = state_space("idle", "done")
+triage: StateChart = statechart(
+    id = "triage",
+    initial = S.idle,
+    states = {
+        S.idle: state(on = [transition(event = "GO", target = S.done)]),
+        S.done: final_state(),
+    },
+)
+"#;
+        let compiled = compile_starlark_str("triage.star", single_src, None)
+            .expect("single StateChart export should auto-discover");
+        assert_eq!(compiled.ir.id, "triage");
+
+        let multi_src = r#"
+S = state_space("a", "b")
+first: StateChart = statechart(id = "first", initial = S.a, states = {S.a: final_state()})
+second: StateChart = statechart(id = "second", initial = S.b, states = {S.b: final_state()})
+"#;
+        let err = compile_starlark_str("multi.star", multi_src, None)
+            .expect_err("multiple StateChart exports without `chart` should error");
+        assert!(
+            matches!(err, ChartCompileError::AmbiguousExport { .. }),
+            "expected AmbiguousExport, got {err:?}"
+        );
+        let picked = compile_starlark_str("multi.star", multi_src, Some("second"))
+            .expect("explicit --export should select matching StateChart");
+        assert_eq!(picked.ir.id, "second");
+    }
 }

@@ -134,6 +134,7 @@ fn unpack_optional_meta(val: Option<Value<'_>>) -> anyhow::Result<Option<JsonHol
     StarlarkSecret as Secret,
     StarlarkInvoke as Invoke,
     StarlarkStateNode as StateNode,
+    StarlarkMachine as StateChart,
     StarlarkMachine as StateMachine
 )]
 pub fn register_dsl(builder: &mut GlobalsBuilder) {
@@ -915,6 +916,21 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
     }
 
     /// Constructs and validates a complete Harel statechart.
+    fn statechart<'v>(
+        #[starlark(require = named)] id: &str,
+        #[starlark(require = named)] initial: &StarlarkStateId,
+        #[starlark(require = named)] states: UnpackDictEntries<
+            &'v StarlarkStateId,
+            &'v StarlarkStateNode<'v>,
+        >,
+        #[starlark(require = named)] context: Option<Value<'v>>,
+        #[starlark(require = named)] output: Option<Value<'v>>,
+        #[starlark(require = named)] description: Option<&str>,
+    ) -> anyhow::Result<StarlarkMachine<'v>> {
+        build_statechart_dsl(id, initial, states, context, output, description)
+    }
+
+    /// Backwards-compatible alias for `statechart(...)`.
     fn machine<'v>(
         #[starlark(require = named)] id: &str,
         #[starlark(require = named)] initial: &StarlarkStateId,
@@ -926,46 +942,7 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
         #[starlark(require = named)] output: Option<Value<'v>>,
         #[starlark(require = named)] description: Option<&str>,
     ) -> anyhow::Result<StarlarkMachine<'v>> {
-        let (context_json, initial_record_context) = match context {
-            Some(val) if !val.is_none() => {
-                let is_record = Record::from_value(val).is_some();
-                let json = val.to_json_value()?;
-                if !json.is_object() {
-                    bail!(
-                        "machine `context` must be a dict or record, got `{}`",
-                        val.get_type()
-                    );
-                }
-                (json, is_record.then_some(val))
-            }
-            _ => (serde_json::json!({}), None),
-        };
-
-        let entries = states
-            .entries
-            .into_iter()
-            .map(|(k, v)| (k.0.clone(), clone_node_to_value(&v.data)))
-            .collect();
-
-        match build_and_validate_machine(
-            id.to_owned(),
-            initial.0.clone(),
-            context_json,
-            initial_record_context,
-            unpack_optional_json(output)?.map(|j| j.0),
-            description.map(str::to_owned),
-            entries,
-        ) {
-            Ok(machine) => Ok(machine),
-            Err(errors) => {
-                let joined = errors
-                    .into_iter()
-                    .map(|e| format!("  - {e}"))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                bail!("invalid statechart `{id}`:\n{joined}")
-            }
-        }
+        build_statechart_dsl(id, initial, states, context, output, description)
     }
 
     /// Declares a turn-scoped MCP artifact/write tool validated against a Starlark `record(...)`.
@@ -1223,5 +1200,55 @@ pub fn chart_dialect() -> Dialect {
     Dialect {
         enable_types: DialectTypes::Enable,
         ..Dialect::Extended
+    }
+}
+
+fn build_statechart_dsl<'v>(
+    id: &str,
+    initial: &StarlarkStateId,
+    states: UnpackDictEntries<&'v StarlarkStateId, &'v StarlarkStateNode<'v>>,
+    context: Option<Value<'v>>,
+    output: Option<Value<'v>>,
+    description: Option<&str>,
+) -> anyhow::Result<StarlarkMachine<'v>> {
+    let (context_json, initial_record_context) = match context {
+        Some(val) if !val.is_none() => {
+            let is_record = Record::from_value(val).is_some();
+            let json = val.to_json_value()?;
+            if !json.is_object() {
+                bail!(
+                    "statechart `context` must be a dict or record, got `{}`",
+                    val.get_type()
+                );
+            }
+            (json, is_record.then_some(val))
+        }
+        _ => (serde_json::json!({}), None),
+    };
+
+    let entries = states
+        .entries
+        .into_iter()
+        .map(|(k, v)| (k.0.clone(), clone_node_to_value(&v.data)))
+        .collect();
+
+    match build_and_validate_machine(
+        id.to_owned(),
+        initial.0.clone(),
+        context_json,
+        initial_record_context,
+        unpack_optional_json(output)?.map(|j| j.0),
+        description.map(str::to_owned),
+        entries,
+    ) {
+        Ok(machine) => Ok(machine),
+        Err(errors) => {
+            let joined = errors
+                .into_iter()
+                .map(|e| format!("  - {e}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            bail!("invalid statechart `{id}`:\n{joined}")
+        }
     }
 }
