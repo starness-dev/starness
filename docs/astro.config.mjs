@@ -58,6 +58,26 @@ export default defineConfig({
       },
       head: [
         {
+          tag: "meta",
+          attrs: { property: "og:image", content: "https://starness.dev/og-image.png" },
+        },
+        {
+          tag: "meta",
+          attrs: { property: "og:image:width", content: "1200" },
+        },
+        {
+          tag: "meta",
+          attrs: { property: "og:image:height", content: "630" },
+        },
+        {
+          tag: "meta",
+          attrs: { name: "twitter:card", content: "summary_large_image" },
+        },
+        {
+          tag: "meta",
+          attrs: { name: "twitter:image", content: "https://starness.dev/og-image.png" },
+        },
+        {
           tag: "link",
           attrs: { rel: "preconnect", href: "https://fonts.googleapis.com" },
         },
