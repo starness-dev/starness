@@ -3420,3 +3420,36 @@ fn serve_instance_file_upload_sanitizes_name_infers_mime_and_cleans_up_on_purge(
     let _ = child.wait();
     let _ = std::fs::remove_file(&db_path);
 }
+
+#[test]
+fn test_examples_suites_pass_with_json_report_and_filter() {
+    let out = Command::new(bin_path())
+        .arg("test")
+        .arg(workspace_file("examples"))
+        .arg("--json")
+        .output()
+        .expect("run starness test examples --json");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout:\n{stdout}\nstderr:\n{stderr}");
+
+    let report: serde_json::Value = serde_json::from_str(&stdout).expect("valid JSON report");
+    assert_eq!(report["failed"], 0, "expected 0 failures:\n{stdout}");
+    assert_eq!(report["passed"], 14, "expected 14 passing scenarios:\n{stdout}");
+    assert_eq!(report["suites"].as_array().unwrap().len(), 5);
+
+    // Also verify `--filter` narrows execution cleanly
+    let filtered = Command::new(bin_path())
+        .arg("test")
+        .arg(workspace_file("examples/04_coding_review_acp_test.star"))
+        .arg("--filter")
+        .arg("missing_required")
+        .arg("--json")
+        .output()
+        .expect("run starness test --filter");
+    assert!(filtered.status.success());
+    let f_json: serde_json::Value =
+        serde_json::from_str(&String::from_utf8_lossy(&filtered.stdout)).unwrap();
+    assert_eq!(f_json["passed"], 1);
+    assert_eq!(f_json["failed"], 0);
+}
