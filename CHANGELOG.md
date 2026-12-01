@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.3](https://github.com/starness-dev/starness/compare/v0.1.2...v0.1.3) (2026-12-01)
+
+
+### Features
+
+* **starlark:** add StateChart/statechart() and single-export auto-discovery ([39ab5b7](https://github.com/starness-dev/starness/commit/39ab5b731cb62ebadcb5920613768e1fff495e82))
+
 ## [0.1.2](https://github.com/starness-dev/starness/compare/v0.1.1...v0.1.2) (2026-11-28)
 
 
