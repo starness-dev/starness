@@ -13,6 +13,7 @@ use starlark::values::{FrozenValue, OwnedFrozenValue, ValueLike};
 use thiserror::Error;
 
 use crate::dsl::{chart_dialect, chart_globals};
+use crate::inspect::{AstScan, scan_ast_module};
 use crate::schema::{TypeRegistry, TypeShape, with_active_type_registry};
 use crate::stdlib::resolve_builtin_module;
 use crate::testing::{CompiledTestSuite, FrozenStarlarkTestSuite};
@@ -76,6 +77,8 @@ pub struct CompiledChart {
     pub type_registry: TypeRegistry,
     /// Optional frozen `RecordType` constructor if `machine(context = ...)` used a Starlark `record(...)`.
     pub context_record_type: Option<OwnedFrozenValue>,
+    /// Static AST metadata (imported `@starness/*` modules, `secret(...)` sites, capability hints).
+    pub ast_scan: AstScan,
 }
 
 /// Errors produced when parsing, typechecking, or evaluating a `.star` statechart.
@@ -231,6 +234,7 @@ impl FileLoader for MapFileLoader {
 struct CachedModule {
     interface: Interface,
     frozen: FrozenModule,
+    ast_scan: AstScan,
 }
 
 /// Compiles a `.star` file from disk, resolving any `load(...)` statements relative to the file.
@@ -328,6 +332,7 @@ pub fn compile_test_suite_with_resolver(
         export_symbol,
         &root.frozen,
         &all_loaded_modules.into_inner().unwrap(),
+        root.ast_scan,
     )
 }
 
@@ -370,11 +375,23 @@ pub fn compile_starlark_artifact_file(
                 symbol: symbol.to_owned(),
             })?;
         if val.value().downcast_ref::<FrozenStarlarkTestSuite>().is_some() {
-            return extract_compiled_test_suite(&module_id, Some(symbol), &root.frozen, &loaded)
-                .map(|s| CompiledArtifact::TestSuite(Box::new(s)));
+            return extract_compiled_test_suite(
+                &module_id,
+                Some(symbol),
+                &root.frozen,
+                &loaded,
+                root.ast_scan,
+            )
+            .map(|s| CompiledArtifact::TestSuite(Box::new(s)));
         }
-        return extract_compiled_chart(&module_id, Some(symbol), &root.frozen, &loaded)
-            .map(|c| CompiledArtifact::Chart(Box::new(c)));
+        return extract_compiled_chart(
+            &module_id,
+            Some(symbol),
+            &root.frozen,
+            &loaded,
+            root.ast_scan,
+        )
+        .map(|c| CompiledArtifact::Chart(Box::new(c)));
     }
 
     // Prefer TestSuite when the module exports a TestSuite (test files often also re-export `chart`).
@@ -386,11 +403,11 @@ pub fn compile_starlark_artifact_file(
             .is_some_and(|v| v.value().downcast_ref::<FrozenStarlarkTestSuite>().is_some())
     });
     if has_test_suite {
-        return extract_compiled_test_suite(&module_id, None, &root.frozen, &loaded)
+        return extract_compiled_test_suite(&module_id, None, &root.frozen, &loaded, root.ast_scan)
             .map(|s| CompiledArtifact::TestSuite(Box::new(s)));
     }
 
-    extract_compiled_chart(&module_id, None, &root.frozen, &loaded)
+    extract_compiled_chart(&module_id, None, &root.frozen, &loaded, root.ast_scan)
         .map(|c| CompiledArtifact::Chart(Box::new(c)))
 }
 
@@ -418,6 +435,7 @@ fn compile_with_resolver_opt(
         export_symbol,
         &root.frozen,
         &all_loaded_modules.into_inner().unwrap(),
+        root.ast_scan,
     )
 }
 
@@ -442,6 +460,13 @@ fn compile_module_recursive(
     let ast = AstModule::parse(module_id, source.to_owned(), &dialect)
         .map_err(|e| ChartCompileError::Parse(format!("{e:#}")))?;
 
+    let is_builtin_mod = module_id.starts_with("@starness/");
+    let mut ast_scan = if is_builtin_mod {
+        AstScan::default()
+    } else {
+        scan_ast_module(&ast)
+    };
+
     let mut load_interfaces: HashMap<String, Interface> = HashMap::new();
     let mut load_modules: HashMap<String, FrozenModule> = HashMap::new();
 
@@ -459,6 +484,9 @@ fn compile_module_recursive(
             visiting,
             all_loaded_modules,
         )?;
+        if !is_builtin_mod && !dep_id.starts_with("@starness/") {
+            ast_scan.merge(&dep_compiled.ast_scan);
+        }
         load_interfaces.insert(load_str.to_owned(), dep_compiled.interface);
         load_modules.insert(load_str.to_owned(), dep_compiled.frozen);
     }
@@ -527,6 +555,7 @@ fn compile_module_recursive(
     let compiled = CachedModule {
         interface,
         frozen: frozen.dupe(),
+        ast_scan,
     };
     all_loaded_modules.lock().unwrap().push(frozen);
     cache
@@ -547,6 +576,7 @@ fn extract_compiled_chart(
     export_symbol: Option<&str>,
     frozen_module: &FrozenModule,
     loaded_modules: &[FrozenModule],
+    ast_scan: AstScan,
 ) -> Result<CompiledChart, ChartCompileError> {
     let exported: OwnedFrozenValue = match export_symbol {
         Some(symbol) => {
@@ -610,6 +640,7 @@ fn extract_compiled_chart(
         machine,
         frozen_module.frozen_heap(),
         loaded_modules,
+        ast_scan,
     ))
 }
 
@@ -618,6 +649,7 @@ fn extract_compiled_test_suite(
     export_symbol: Option<&str>,
     frozen_module: &FrozenModule,
     loaded_modules: &[FrozenModule],
+    ast_scan: AstScan,
 ) -> Result<CompiledTestSuite, ChartCompileError> {
     let exported: OwnedFrozenValue = match export_symbol {
         Some(symbol) => {
@@ -685,7 +717,7 @@ fn extract_compiled_test_suite(
         .ok_or_else(|| ChartCompileError::Eval("TestSuite machine is not a FrozenStarlarkMachine".to_owned()))?;
 
     let heap = frozen_module.frozen_heap();
-    let chart = compile_frozen_machine(machine, heap, loaded_modules);
+    let chart = compile_frozen_machine(machine, heap, loaded_modules, ast_scan);
 
     let mut callbacks = Vec::with_capacity(suite.callbacks.len());
     for cb in &suite.callbacks {
@@ -706,6 +738,7 @@ fn compile_frozen_machine(
     machine: &FrozenStarlarkMachine,
     heap: &starlark::values::FrozenHeapRef,
     loaded_modules: &[FrozenModule],
+    ast_scan: AstScan,
 ) -> CompiledChart {
     let mut guards = HashMap::with_capacity(machine.guard_slots.len());
     for (slot, frozen_fn) in machine.guard_slots.iter().copied().enumerate() {
@@ -810,6 +843,7 @@ fn compile_frozen_machine(
         tools,
         type_registry,
         context_record_type,
+        ast_scan,
     }
 }
 
