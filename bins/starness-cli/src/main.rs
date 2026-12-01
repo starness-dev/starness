@@ -15,12 +15,13 @@ use starness_ir::{ActionDef, StateId, StateKind, StateNodeDef, UiViewSheet};
 use starness_runtime::builtins::acp::serve_chart_as_acp_agent;
 use starness_runtime::{
     HostCallbacks, McpServerOptions, ServeDefinition, ServeOptions, StarnessActor,
-    StarnessSyncRunner, TraceReceiver, active_states_have_autonomous_work, bind_serve_listener,
-    render_mermaid, serve_chart_as_mcp_stdio, serve_charts_http,
+    StarnessSyncRunner, TestSuiteReport, TraceReceiver, active_states_have_autonomous_work,
+    bind_serve_listener, render_mermaid, run_test_suite, serve_chart_as_mcp_stdio,
+    serve_charts_http,
 };
 use starness_starlark::{
-    CompiledChart, chart_dialect, chart_globals, compile_starlark_file, is_builtin_service,
-    resolve_builtin_module,
+    CompiledArtifact, CompiledChart, chart_dialect, chart_globals, compile_starlark_artifact_file,
+    compile_starlark_file, compile_test_suite_file, is_builtin_service, resolve_builtin_module,
 };
 use starlark::analysis::EvalMessage;
 use starlark::docs::DocModule;
@@ -46,19 +47,38 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Parse, statically typecheck, evaluate, and validate `.star` statechart files.
+    /// Parse, statically typecheck, evaluate, and validate `.star` statechart and test files.
     Check {
-        /// One or more `.star` statechart files to validate.
+        /// One or more `.star` statechart or `@starness/test` files to validate.
         #[arg(required = true)]
         files: Vec<PathBuf>,
 
-        /// Exported variable name holding the `StateChart` (auto-discovered when omitted).
+        /// Exported variable name holding the `StateChart` or `TestSuite` (auto-discovered when omitted).
         #[arg(long)]
         export: Option<String>,
 
         /// Optional external `*.ui.json` view-sheet file(s) or directory to validate against matching machines.
         #[arg(long = "ui", value_name = "PATH")]
         ui: Vec<PathBuf>,
+    },
+
+    /// Run deterministic offline `@starness/test` suites.
+    Test {
+        /// One or more `*_test.star` files (or directories searched recursively for `*_test.star`).
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+
+        /// Exported variable name holding the `TestSuite` (auto-discovered when omitted).
+        #[arg(long)]
+        export: Option<String>,
+
+        /// Only run scenarios whose name contains this substring.
+        #[arg(long)]
+        filter: Option<String>,
+
+        /// Emit machine-readable JSON test report.
+        #[arg(long)]
+        json: bool,
     },
 
     /// Render a Mermaid `stateDiagram-v2` graph from a `.star` statechart file.
@@ -280,6 +300,12 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
         Commands::Check { files, export, ui } => run_check(&files, export.as_deref(), &ui),
+        Commands::Test {
+            paths,
+            export,
+            filter,
+            json,
+        } => run_test(&paths, export.as_deref(), filter.as_deref(), json),
         Commands::Diagram { file, export } => run_diagram(&file, export.as_deref()),
         Commands::Run {
             file,
@@ -640,8 +666,8 @@ fn run_check(files: &[PathBuf], export: Option<&str>, ui_paths: &[PathBuf]) -> E
 
     let mut had_error = false;
     for file in files {
-        match compile_starlark_file(file, export) {
-            Ok(compiled) => {
+        match compile_starlark_artifact_file(file, export) {
+            Ok(CompiledArtifact::Chart(compiled)) => {
                 if let Some((ui_path, sheet)) = ui_sheets.remove(&compiled.ir.id) {
                     match sheet.validate_against(&compiled.ir) {
                         Ok(()) => {
@@ -674,6 +700,14 @@ fn run_check(files: &[PathBuf], export: Option<&str>, ui_paths: &[PathBuf]) -> E
                     );
                 }
             }
+            Ok(CompiledArtifact::TestSuite(suite)) => {
+                println!(
+                    "OK {} (test suite for `{}`, {} scenario(s))",
+                    file.display(),
+                    suite.chart.ir.id,
+                    suite.scenarios.len()
+                );
+            }
             Err(err) => {
                 had_error = true;
                 eprintln!("ERROR {}:\n{err}", file.display());
@@ -688,6 +722,122 @@ fn run_check(files: &[PathBuf], export: Option<&str>, ui_paths: &[PathBuf]) -> E
         );
     }
     if had_error {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+fn collect_test_files(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+    fn walk_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
+            .map_err(|e| format!("failed to read directory `{}`: {e}", dir.display()))?
+            .filter_map(|e| e.ok().map(|de| de.path()))
+            .collect();
+        entries.sort();
+        for p in entries {
+            if p.is_dir() {
+                walk_dir(&p, out)?;
+            } else if p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with("_test.star"))
+            {
+                out.push(p);
+            }
+        }
+        Ok(())
+    }
+
+    let mut files = Vec::new();
+    for path in paths {
+        if path.is_dir() {
+            walk_dir(path, &mut files)?;
+        } else {
+            files.push(path.clone());
+        }
+    }
+    Ok(files)
+}
+
+fn run_test(
+    paths: &[PathBuf],
+    export: Option<&str>,
+    filter: Option<&str>,
+    json_output: bool,
+) -> ExitCode {
+    let files = match collect_test_files(paths) {
+        Ok(f) => f,
+        Err(msg) => {
+            eprintln!("ERROR {msg}");
+            return ExitCode::from(1);
+        }
+    };
+    if files.is_empty() {
+        eprintln!("ERROR no `*_test.star` files found");
+        return ExitCode::from(1);
+    }
+
+    let mut had_failure = false;
+    let mut all_reports: Vec<(String, TestSuiteReport)> = Vec::new();
+    let mut total_passed = 0usize;
+    let mut total_failed = 0usize;
+
+    for file in &files {
+        let suite = match compile_test_suite_file(file, export) {
+            Ok(s) => s,
+            Err(err) => {
+                had_failure = true;
+                eprintln!("ERROR {}:\n{err}", file.display());
+                continue;
+            }
+        };
+        let report = run_test_suite(&suite, filter);
+        total_passed += report.passed;
+        total_failed += report.failed;
+        if !report.all_passed() {
+            had_failure = true;
+        }
+        if !json_output {
+            println!(
+                "SUITE {} (machine `{}`, {} passed, {} failed, {}ms)",
+                file.display(),
+                report.machine_id,
+                report.passed,
+                report.failed,
+                report.duration_ms
+            );
+            for sc in &report.scenarios {
+                if sc.passed {
+                    println!("  PASS {} ({}ms, {} transitions)", sc.name, sc.duration_ms, sc.transitions);
+                } else {
+                    println!("  FAIL {} ({}ms, {} transitions)", sc.name, sc.duration_ms, sc.transitions);
+                    for fail in &sc.failures {
+                        println!("       - {fail}");
+                    }
+                }
+            }
+        }
+        all_reports.push((file.display().to_string(), report));
+    }
+
+    if json_output {
+        let payload = serde_json::json!({
+            "passed": total_passed,
+            "failed": total_failed,
+            "suites": all_reports.into_iter().map(|(file, report)| {
+                serde_json::json!({
+                    "file": file,
+                    "report": report,
+                })
+            }).collect::<Vec<_>>(),
+        });
+        println!("{}", serde_json::to_string_pretty(&payload).unwrap_or_default());
+    } else {
+        println!("\nSummary: {total_passed} passed, {total_failed} failed");
+    }
+
+    if had_failure {
         ExitCode::from(1)
     } else {
         ExitCode::SUCCESS
