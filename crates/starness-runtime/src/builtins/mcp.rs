@@ -688,7 +688,7 @@ fn eval_read_tool(
     })
 }
 
-fn eval_and_validate_artifact(
+pub(crate) fn eval_and_validate_artifact(
     tool_name: &str,
     shape: &starness_starlark::TypeShape,
     schema_ctor: &OwnedFrozenValue,

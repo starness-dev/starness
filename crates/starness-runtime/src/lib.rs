@@ -6,7 +6,13 @@ pub mod mcp_auth;
 pub mod mcp_server;
 pub mod serve;
 pub mod store;
+pub mod testing;
 pub mod trace;
+
+pub use testing::{
+    InvocationRequest, RecordedInvocation, ScenarioAbort, ScenarioReport, StubInvoker,
+    TestSuiteReport, run_scenario, run_test_suite,
+};
 
 pub use mcp_auth::{
     KeychainCredentialStore, McpOAuthLoginSummary, mcp_oauth_login, mcp_oauth_logout,
