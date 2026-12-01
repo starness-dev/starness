@@ -1,6 +1,6 @@
 ---
 name: starness
-description: Design, write, verify, diagram, and operate typed Starlark workflows, AI agents, and coding harnesses with `starness`. Use whenever creating or editing `.star` statechart files, choosing between `@starness/{decide,llm,acp,mcp,http,exec,secrets}`, debugging `starness check` / `run` / `diagram` output, or hosting workflows with `starness serve`.
+description: Design, write, verify, test, diagram, and operate typed Starlark workflows, AI agents, and coding harnesses with `starness`. Use whenever creating or editing `.star` statechart or `*_test.star` files, choosing between `@starness/{decide,llm,acp,mcp,http,exec,secrets,test}`, debugging `starness check` / `test` / `run` / `diagram` output, or hosting workflows with `starness serve`.
 ---
 
 # Starness Coding & Architecture Playbook
@@ -45,6 +45,7 @@ Never use a heavyweight autonomous agent for work that belongs to a lighter, fas
 | Dynamic parallel tool/service fan-out | `invoke_all` / `batch_item` *(prelude)* | Bounded-concurrency fan-out over mixed `exec`, `http`, and `mcp` specs with per-item `{id, ok, output, error}` isolation, deterministic ordering, and one-shot `INTERRUPT` cancellation |
 | Human-in-the-loop UI (Web & TUI) | `*.ui.json` (`--ui`) | Keep `.star` files 100% pure headless statecharts; attach optional external `json-render` view-sheets (20 widgets including shadcn AI Elements `Conversation`, `PromptInput`, `ToolCall`, `Reasoning`, `TaskList`, `Terminal`) with static event verification (`starness check --ui`), embedded Web Studio (`/ui`), and Ratatui TUI (`starness run -i --ui`) |
 | API keys & tokens | `@starness/secrets` | Late-bound `env` / `file` / OS `keychain` secrets scrubbed as `<secret:NAME>` from traces & errors |
+| Deterministic offline tests | `@starness/test` | Sealed, pure-data stubs for all 6 effect domains + `invoke_all`, virtual clock (`advance_time`), and static validation in `starness check` / `starness test` |
 
 > Read [`references/modules.md`](references/modules.md) for when, why, and how to use each `@starness/*` module with full idioms and signatures.
 
@@ -90,9 +91,10 @@ chart: StateChart = statechart(
 
 ### Step 4: Run the Verification Loop (Zero I/O First)
 Always verify before executing any external calls:
-1. **`starness check <file.star>`** — Static typecheck, graph reachability, dangling `StateId`s, duplicate MCP tools, and `secret(...)`-in-`context` check. Fix every error here first.
-2. **`starness diagram <file.star>`** — Inspect the Mermaid `stateDiagram-v2` to confirm hierarchy, parallel regions, `on_done`/`on_error` branches, and terminal states match intent.
-3. **`starness run <file.star> --trace -`** (add `--context '{...}'` and `--events-stdin` for interactive workflows) — Inspect lossless JSONL trace records (`started`, `transition`, `service_started`, `service_progress`, `service_finished`).
+1. **`starness check <file.star>`** — Static typecheck, graph reachability, dangling `StateId`s, duplicate MCP tools, `secret(...)`-in-`context` check, and `@starness/test` stub/schema validation. Fix every error here first.
+2. **`starness test <file_test.star>`** — Run deterministic offline `@starness/test` scenarios (sealed stubs, `stub_sequence`, virtual clock `advance_time`, post-run `expect` assertions) with zero API spend.
+3. **`starness diagram <file.star>`** — Inspect the Mermaid `stateDiagram-v2` to confirm hierarchy, parallel regions, `on_done`/`on_error` branches, and terminal states match intent.
+4. **`starness run <file.star> --trace -`** (add `--context '{...}'` and `--events-stdin` for interactive workflows) — Inspect lossless JSONL trace records (`started`, `transition`, `service_started`, `service_progress`, `service_finished`).
 
 > Read [`references/serve-and-ops.md`](references/serve-and-ops.md) when hosting durable multi-instance workflows with `starness serve --db`, wiring webhooks/human approvals over HTTP + SSE, or exposing a workflow via `starness acp`.
 

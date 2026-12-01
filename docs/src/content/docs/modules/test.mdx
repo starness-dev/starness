@@ -1,0 +1,206 @@
+---
+title: "@starness/test"
+description: Deterministic offline testing for Starness statecharts — structural stubs for all 6 effect domains + invoke_all, virtual clock, recorded invocation inspection, and ahead-of-time static verification.
+---
+
+`@starness/test` lets you write deterministic, sealed, offline test suites for any `.star` statechart. It maps each built-in effect domain (`decide`, `llm`, `acp`, `exec`, `mcp`, `http`) — plus `invoke_all` batches — to pure-data canned stubs and an append-only execution log, executing synchronously on `SimulatedClock` in milliseconds with zero network calls or token spend.
+
+---
+
+## Core Design
+
+- **Zero input matchers on stubs** — Stubs bind structurally to `StateId`s, parallel branch / agent / batch IDs, or `(server, tool)` MCP pairs rather than brittle URL regexes or CLI string matchers.
+- **Sealed offline execution** — Any `invoke_*` without a matching stub aborts the scenario immediately (`UnstubbedInvoke`).
+- **Production adapter semantics** — Stub payloads pass through the real runtime validators and routers:
+  - `stub_agent("coder", artifacts = {})` trips your production `required = True` and `validate = ...` `artifact_tool` gates and routes to `on_error`.
+  - `stub_cmd(S.merging, exit_code = 1)` respects the state's `check = True/False` flag.
+  - `stub_http(S.webhook, status = 503)` returns `ok: False`, while `error = "..."` simulates a transport/timeout error and routes to `on_error`.
+- **Ahead-of-time static checks** — Because `suite(machine = chart, ...)` holds a direct reference to your compiled `StateChart`, `starness check` validates every stub target, kind, artifact schema, decision question key, context record field, state target, and event name before a single test runs.
+
+---
+
+## Running Tests
+
+```bash
+# Statically verify both statecharts and *_test.star suites (zero execution)
+starness check examples/*.star
+
+# Run all *_test.star files in a directory (or pass explicit file paths)
+starness test examples/
+
+# Filter by scenario name substring and emit machine-readable JSON for CI
+starness test examples/04_coding_review_acp_test.star --filter missing_required --json
+```
+
+---
+
+## Structural Addressing & Precedence
+
+| Target Form | Example | What It Matches |
+| :--- | :--- | :--- |
+| `StateId` | `S.triaging`, `S.merging` | The `invoke_*` attached to an atomic state. |
+| Branch / Agent / Batch ID | `"claude"`, `"call_git"` | A named `parallel_state(branches = {...})` branch, ACP `agent(id = "claude")`, `invoke(id = ...)`, or `invoke_all` `batch_item(id = ...)`. |
+| Scoped Target | `"S.reviewing.claude"` | Disambiguates a branch or invoke ID under a specific parent state. |
+| Server + Tool Pair | `"github", tool = "get_pr"` | An MCP tool invoked via `invoke_mcp` or inside an `invoke_all` batch. |
+
+- **Override precedence:** Scenario-level `stubs` shadow suite-level `stubs` sharing the same key (last registration wins).
+- **Stateful sequences:** `stub_sequence(target, items = [...], repeat_last = False)` pops outcomes in FIFO order across retries/turns; when exhausted, it either repeats the last item (`repeat_last = True`) or aborts the scenario (`repeat_last = False`, default).
+- **Dynamic responses:** Passing `respond = lambda req: ...` computes a canned payload from the typed request struct without making assertions.
+- **Forced errors:** Passing `error = "..."` (or a structured dict) on any `stub_*` routes directly to `on_error`.
+
+---
+
+## API Reference
+
+### Suite & Scenario Containers
+
+```python
+suite(
+    machine: StateChart,
+    stubs: list[dict] = [],
+    scenarios: list[dict] = [],
+) -> TestSuite
+
+scenario(
+    name: str,
+    context = {},                    # Overrides default fields on machine.context
+    stubs: list[dict] = [],          # Shadows suite-level stubs by StubKey
+    steps: list[dict] = [],          # Driven sequentially as machine reaches quiescence
+    expect: list[dict] = [],         # Post-run assertions on state, context, output & log
+    max_transitions: int = 256,      # Guards infinite loops in unguarded cycles
+) -> dict
+
+stub_sequence(
+    target: StateId | str,
+    items: list[dict],               # Inner stub_* entries may omit `target`
+    repeat_last: bool = False,
+) -> dict
+```
+
+### Domain Stubs
+
+```python
+# @starness/decide
+decision_answer(answer = None, prob = 1.0, rationale = "", refused = False, confidence = None)
+stub_decision(target = None, answers = {}, respond = None, error = None)
+
+# @starness/llm
+stub_llm(target = None, text = "", output = None, tool_calls = [], usage = {"input_tokens": 0, "output_tokens": 0}, respond = None, error = None)
+
+# @starness/acp
+stub_agent(target = None, text = "", artifacts = {}, respond = None, error = None)
+
+# @starness/exec
+stub_cmd(target = None, exit_code = 0, stdout = "", stderr = "", respond = None, error = None)
+
+# @starness/mcp
+stub_mcp(target = None, tool = None, result = {}, is_error = False, respond = None, error = None)
+
+# @starness/http
+stub_http(target = None, status = 200, json = None, body = "", headers = {}, respond = None, error = None)
+```
+
+### Interactive Steps
+
+```python
+send_event(event, payload = {})      # Dispatches an event (EnumVariant or str) once quiescent
+advance_time(duration: str | int)    # Advances virtual clock (e.g. "500ms", "30s", "24h", or int ms)
+assert_state(state: StateId | list[StateId])  # Mid-flight checkpoint
+```
+
+### Post-Run Expectations
+
+```python
+assert_terminal(state: StateId)
+assert_quiescent(state: StateId)
+assert_visited(states: list[StateId], exact: bool = False)
+assert_not_visited(states: list[StateId])
+assert_context(**expected_fields)
+assert_context_where(pred, label: str = "")
+assert_output(expected)
+assert_invoked(target: StateId | str, tool: str | None = None, times: int | None = None, check = None, label: str = "")
+```
+
+### Recorded `call` Fields in `assert_invoked(..., check = lambda call: ...)`
+
+Secrets remain redacted in recorded invocations (`env_keys` only for `exec`, `<secret:NAME>` for `http` headers):
+
+| Domain | `call.kind` | Recorded Attributes |
+| :--- | :--- | :--- |
+| Decide | `"decide"` | `call.state`, `call.provider`, `call.evidence` (`dict`), `call.questions` (`list[str]`) |
+| LLM | `"llm"` | `call.state`, `call.model`, `call.prompt` (`str`), `call.system` (`str`), `call.tools` (`list[str]`) |
+| ACP | `"acp"` | `call.state`, `call.agent_id`, `call.harness`, `call.prompt` (`str`), `call.tools` (`list[str]`) |
+| Exec | `"exec"` | `call.state`, `call.cmd` (`list[str]`), `call.cwd` (`str \| None`), `call.env_keys` (`list[str]`) |
+| MCP | `"mcp"` | `call.state`, `call.server`, `call.tool`, `call.args` (`dict`) |
+| HTTP | `"http"` | `call.state`, `call.method`, `call.url`, `call.headers` (`dict`), `call.json`, `call.body` (`str`) |
+
+---
+
+## Example: Testing a Multi-Harness ACP Peer Review Workflow
+
+```python
+load(
+    "04_coding_review_acp.star",
+    "Finding", "ImplementationReport", "ReviewEvent", "ReviewVerdict", "S", "chart",
+)
+load(
+    "@starness/test",
+    "assert_context", "assert_invoked", "assert_not_visited", "assert_state",
+    "assert_terminal", "scenario", "send_event", "stub_agent", "stub_cmd",
+    "stub_sequence", "suite",
+)
+
+tests = suite(
+    machine = chart,
+    stubs = [
+        stub_agent(
+            "implementer",
+            artifacts = {
+                "submit_implementation": ImplementationReport(
+                    summary = "Added retry backoff",
+                    files_changed = ["src/retry.rs"],
+                ),
+            },
+        ),
+        stub_cmd(S.capturing_diff, stdout = "diff --git a/src/retry.rs b/src/retry.rs\n+pub fn backoff() {}"),
+    ],
+    scenarios = [
+        scenario(
+            name = "reviewer_rejects_then_approves",
+            stubs = [
+                stub_sequence(
+                    "reviewer",
+                    items = [
+                        stub_agent(
+                            artifacts = {
+                                "add_finding": [Finding(severity = "high", file = "src/retry.rs", message = "Guard zero jitter")],
+                                "submit_verdict": ReviewVerdict(approved = False, summary = "Needs fix"),
+                            },
+                        ),
+                        stub_agent(
+                            artifacts = {
+                                "add_finding": [],
+                                "submit_verdict": ReviewVerdict(approved = True, summary = "LGTM"),
+                            },
+                        ),
+                    ],
+                ),
+            ],
+            steps = [
+                send_event(ReviewEvent.SUBMIT_TASK, {"text": "Add exponential backoff"}),
+                assert_state(S.human_review),
+                send_event(ReviewEvent.APPROVE),
+            ],
+            expect = [
+                assert_terminal(S.approved),
+                assert_not_visited([S.failed, S.aborted]),
+                assert_context(attempt = 2, reviewer_approved = True),
+                assert_invoked("implementer", times = 2),
+                assert_invoked("reviewer", times = 2),
+            ],
+        ),
+    ],
+)
+```
+
+See all five shipped example test suites (`*_test.star`) in [`examples/`](https://github.com/starness-dev/starness/tree/main/examples).

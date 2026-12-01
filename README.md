@@ -17,6 +17,7 @@ Starness gives you **deterministic control flow** around non-deterministic AI. D
 ## Why Starness?
 
 - **Verified before they run** — Every `run` and `serve` statically typechecks your `record` context, validates every state target and graph path, and rejects `secret(...)` values accidentally stored in persisted context.
+- **Deterministic offline testing** — Author typed test suites with `@starness/test` and run `starness test` to exercise all 6 effect domains (`decide`, `llm`, `acp`, `exec`, `mcp`, `http`), `invoke_all` batches, parallel branches, and virtual clocks in milliseconds with zero network or token spend.
 - **Visual by default** — Run `starness diagram <file.star>` to render any workflow as a verified Mermaid statechart, or watch live transitions in the built-in Ratatui TUI (`starness run -i --ui`) and embedded Web UI (`starness serve --ui`).
 - **Declarative & shareable** — An entire agent, harness, or multi-step workflow fits in a single readable `.star` file with zero compile step, clean Git diffs, and optional multi-file modularity via `load(...)`.
 - **Decision models, LLMs & ACP** — Combine fast calibrated decision models (`@starness/decide`), provider-neutral LLMs & native tool loops (`@starness/llm`), any ACP v1 coding harness (`@starness/acp`), MCP servers, HTTP, and CLI commands in one machine.
@@ -232,15 +233,18 @@ starness run -i examples/01_chat_harness.star --ui examples/01_chat_harness.ui.j
 
 # Or serve with SQLite WAL persistence + embedded Web UI at http://127.0.0.1:8080/ui
 starness serve examples/01_chat_harness.star --ui examples/01_chat_harness.ui.json --bind 127.0.0.1:8080 --db starness.db
+
+# Run all deterministic offline @starness/test suites (zero API keys required)
+starness test examples/
 ```
 
-See the full **[Quickstart](https://starness.dev/getting-started/quickstart/)**, **[Core Language](https://starness.dev/core/statecharts/)**, **[Built-in Modules](https://starness.dev/modules/llm/)**, and **[CLI & LSP Reference](https://starness.dev/operations/cli-and-lsp/)** on **[starness.dev](https://starness.dev)**.
+See the full **[Quickstart](https://starness.dev/getting-started/quickstart/)**, **[Core Language](https://starness.dev/core/statecharts/)**, **[Built-in Modules](https://starness.dev/modules/llm/)**, **[Testing (`@starness/test`)](https://starness.dev/modules/test/)**, and **[CLI & LSP Reference](https://starness.dev/operations/cli-and-lsp/)** on **[starness.dev](https://starness.dev)**.
 
 ---
 
 ## Examples Gallery
 
-Every example in [`examples/`](examples/) is pure Starlark and passes `starness check examples/*.star`:
+Every example in [`examples/`](examples/) is pure Starlark, passes `starness check examples/*.star`, and ships with a deterministic `@starness/test` suite (`starness test examples/`):
 
 | Example | Modules | Highlights |
 | :--- | :--- | :--- |

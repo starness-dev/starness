@@ -276,3 +276,28 @@ secret("PROD_TOKEN", source = SecretSource.keychain, service = "starness", prefi
   }
 }
 ```
+
+---
+
+## `@starness/test` — Deterministic Offline Testing
+
+Write `*_test.star` files that `load(...)` your `StateChart` and verify every branch, retry loop, timer, artifact validator, and human-in-the-loop transition with **zero network/process I/O**.
+
+- **Containers:** `suite(machine, stubs = [], scenarios = [])`, `scenario(name, context = {}, stubs = [], steps = [], expect = [], max_transitions = 256)`, `stub_sequence(target, items, repeat_last = False)`
+- **Domain Stubs (pure data — zero matchers):**
+  - `stub_decision(target, answers = {...}, respond = None, error = None)` + `decision_answer(answer, prob = 1.0, rationale = "", refused = False, confidence = None)`
+  - `stub_llm(target, text = "", output = None, tool_calls = [], usage = ..., respond = None, error = None)`
+  - `stub_agent(target, text = "", artifacts = {}, respond = None, error = None)` — runs production `artifact_tool` schema, `required = True`, and `validate` checks!
+  - `stub_cmd(target, exit_code = 0, stdout = "", stderr = "", respond = None, error = None)` — respects `check = True/False`
+  - `stub_mcp(target, tool = None, result = {}, is_error = False, respond = None, error = None)` — target by `StateId` or `(server_id, tool = "...")`
+  - `stub_http(target, status = 200, json = None, body = "", headers = {}, respond = None, error = None)`
+- **Steps:** `send_event(event, payload = {})`, `advance_time("30s")` (`ms`/`s`/`m`/`h`/`d` or int ms), `assert_state(state_or_list)`
+- **Expectations:** `assert_terminal(S.done)`, `assert_quiescent(S.waiting)`, `assert_visited([...], exact = False)`, `assert_not_visited([...])`, `assert_context(**fields)`, `assert_context_where(pred, label = "")`, `assert_output(expected)`, `assert_invoked(target, tool = None, times = None, check = lambda call: ..., label = "")`
+- **Structural addressing:** target atomic states via `S.my_state`, parallel branches/agents/batch items via `"claude"` or scoped `"S.reviewing.claude"`, and MCP tools via `("github", tool = "get_pr")`. Unstubbed invokes abort the scenario immediately (`UnstubbedInvoke`).
+- **Static checks in `starness check`:** validates target existence & kind compatibility, `artifact_tool` schemas, `invoke_decision` question keys, `context` record fields, state IDs, and handled `send_event` names ahead of time.
+
+```bash
+starness check examples/04_coding_review_acp_test.star
+starness test examples/ --json
+starness test examples/04_coding_review_acp_test.star --filter missing_required
+```

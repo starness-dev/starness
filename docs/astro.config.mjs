@@ -157,6 +157,7 @@ export default defineConfig({
             { label: "@starness/mcp", slug: "modules/mcp" },
             { label: "@starness/http", slug: "modules/http" },
             { label: "@starness/exec", slug: "modules/exec" },
+            { label: "@starness/test", slug: "modules/test" },
           ],
         },
         {
