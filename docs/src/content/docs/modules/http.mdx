@@ -1,0 +1,127 @@
+---
+title: "@starness/http"
+description: Complete reference for @starness/http — deterministic REST and JSON HTTP requests, secrets in headers, timeouts, and parallel fan-out.
+---
+
+`@starness/http` makes deterministic async HTTP/JSON requests (powered by `reqwest` + `rustls`) for webhooks, REST APIs, health checks, and internal services. In-flight requests are cancelled automatically if the state exits or is interrupted.
+
+---
+
+## Core Entry Point: `invoke_http`
+
+```python
+invoke_http(
+    *,
+    request: HttpRequest | Callable[[Ctx], HttpRequest],
+    id: str | None = None,
+    on_done = None,
+    on_error = None,
+) -> Invoke
+```
+
+| Parameter | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `request` | `HttpRequest \| (ctx) -> HttpRequest` | *required* | Request specification built with `http_request(...)`, either static or computed dynamically from `ctx`. |
+| `id` | `str` | `None` | Optional invoke ID for diagram labels (`done.invoke.<id>`) and trace events. |
+| `on_done` | `Outcome \| list[Outcome] \| StateId` | `None` | Transition(s) when the HTTP request completes. |
+| `on_error` | `Outcome \| list[Outcome] \| StateId` | `None` | Transition(s) on network error, DNS/TLS failure, timeout, or non-2xx HTTP status. |
+
+---
+
+## Request Constructor: `http_request` & `HttpMethod`
+
+```python
+HttpMethod = enum("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD")
+
+http_request(
+    *,
+    url: str,
+    method: HttpMethod | str = "GET",
+    headers: dict[str, str | Secret] = {},
+    json = None,
+    body: str | None = None,
+    timeout_ms: int = 30000,
+) -> HttpRequest
+```
+
+| Parameter | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `url` | `str` | *required* | Full `http://` or `https://` target URL. |
+| `method` | `HttpMethod \| str` | `"GET"` | HTTP verb (`HttpMethod.GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`). |
+| `headers` | `dict[str, str \| Secret]` | `{}` | Request headers. Values may be `secret(...)` handles (e.g. `{"Authorization": secret("API_TOKEN", prefix = "Bearer ")}`) — resolved late on the wire and scrubbed from traces. |
+| `json` | `any` | `None` | JSON-serializable Starlark value (`dict`, `list`, `record`, etc.). Automatically sets `Content-Type: application/json`. |
+| `body` | `str` | `None` | Raw string body (use when sending non-JSON payloads like form data or plain text). |
+| `timeout_ms` | `int` | `30000` | Request timeout in milliseconds (must be `> 0`). |
+
+---
+
+## Response Shape (`ev["output"]`)
+
+In `on_done` guards and `assign` reducers, `ev["output"]` is a dict containing:
+
+| Field | Type | Description |
+| :--- | :--- | :--- |
+| `status` | `int` | HTTP status code (e.g. `200`, `201`). |
+| `ok` | `bool` | `True` for 2xx status codes. |
+| `headers` | `dict[str, str]` | Response headers (lowercase keys). |
+| `body` | `str` | Raw response body as UTF-8 text. |
+| `json` | `any \| None` | Parsed JSON body when the response is valid JSON (`None` otherwise). |
+
+---
+
+## Example: Authenticated Webhook POST
+
+```python
+load("@starness/http", "HttpMethod", "http_request", "invoke_http")
+load("@starness/secrets", "secret")
+
+invoke_http(
+    id = "notify_webhook",
+    request = lambda ctx: http_request(
+        method = HttpMethod.POST,
+        url = ctx.webhook_url,
+        headers = {
+            "Authorization": secret("WEBHOOK_TOKEN", prefix = "Bearer "),
+        },
+        json = {"ticket_id": ctx.ticket_id, "status": "resolved"},
+        timeout_ms = 15000,
+    ),
+    on_done = outcome(
+        target = S.notified,
+        assign = lambda ctx, ev: update(ctx, response_status = ev["output"]["status"]),
+    ),
+    on_error = outcome(
+        target = S.failed,
+        assign = lambda ctx, ev: update(ctx, error = str(ev.get("error", "HTTP error"))),
+    ),
+)
+```
+
+---
+
+## Parallel HTTP Fan-Out with `invoke_all`
+
+Fetch multiple URLs concurrently with bounded concurrency using the prelude `invoke_all(...)`:
+
+```python
+invoke_all(
+    items = lambda ctx: [
+        http_request(url = url, method = HttpMethod.GET, timeout_ms = 10000)
+        for url in ctx.feed_urls
+    ],
+    max_concurrency = 4,
+    on_done = outcome(target = S.aggregate, assign = save_responses),
+    on_error = S.failed,
+)
+```
+
+---
+
+## Common Questions & Gotchas
+
+- **Do I need to pass both `json` and `body`?**
+  No — pass `json = {...}` for JSON APIs (which sets `Content-Type: application/json` automatically) or `body = "..."` for raw text/form payloads.
+- **How do I keep bearer tokens out of traces and snapshots?**
+  Always wrap credentials in `secret("TOKEN_NAME", prefix = "Bearer ")` inside `headers`. Never interpolate a raw token string into `ctx`.
+- **How do I implement retry with exponential backoff?**
+  Route `on_error` to a `retrying` state with a dynamic timer: `after(delay = lambda ctx: 500 * (2 ** ctx.attempts), target = S.fetching)`.

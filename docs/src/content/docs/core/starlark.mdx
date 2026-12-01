@@ -1,0 +1,46 @@
+---
+title: Starlark Language
+description: Why Starness uses Starlark — a battle-tested, deterministic, Python-like language from Google and Meta.
+---
+
+Starness workflows are written in **[Starlark](https://starlark-lang.org/)**, the deterministic, Python-like dialect originally created for Google's Bazel and Meta's Buck build systems (and powered in Starness by Meta's [`starlark-rust`](https://github.com/facebook/starlark-rust) evaluator and static typechecker).
+
+## Why Starlark for AI Workflows?
+
+- **Familiar Python-like syntax**: Uses `def`, `lambda`, `if`/`else`, list comprehensions, dicts, and type annotations (`def is_bug(_ctx: Ctx, ev: dict) -> bool:`). Both developers and coding agents already know how to read and write it.
+- **Sandboxed & deterministic**: Evaluating a `.star` file cannot read arbitrary files, open sockets, or mutate hidden global state. Every side effect (LLM call, decision model, ACP agent, MCP tool, HTTP request, shell command) must be declared explicitly inside a state's `invoke`.
+- **Static typechecking before anything runs**: Starness runs ahead-of-time static typechecking on every module and top-level DSL call — catching misspelled `record` fields, invalid `enum` values, wrong callback signatures, and dangling state targets before any I/O executes.
+- **Immutable by design**: Loaded modules and frozen `record` values are deeply immutable, so parallel branches (`parallel_state`) and concurrent HTTP instances (`starness serve`) never race on shared mutable state.
+- **Zero compile step & clean Git diffs**: No build pipeline, no virtualenv, no lockfiles. A complete workflow is a single readable `.star` file that diffs cleanly in code review and can be shared or remixed immediately.
+- **Modular when you grow**: Split shared `record` schemas, `enum` types, model configs, and guard helpers across files using `load("common.star", ...)` alongside built-in virtual modules like `load("@starness/llm", ...)`.
+
+## Quick Syntax Cheat Sheet
+
+```python
+# 1. Load built-in modules or local sibling files
+load("@starness/llm", "invoke_llm", "llm_text")
+load("./shared.star", "Ctx", "S")
+
+# 2. Pure helper functions with optional type annotations
+def is_short(text: str) -> bool:
+    return len(text.strip()) < 200
+
+# 3. Immutable shallow record updates (never mutate `ctx` in place)
+def save_reply(ctx: Ctx, ev: dict) -> Ctx:
+    return update(ctx, reply = llm_text(ev))
+
+# 4. List comprehensions and ternary expressions work just like Python
+non_empty = [line.strip() for line in lines if line.strip() != ""]
+```
+
+## Key Differences from Python
+
+| Feature | Python | Starlark in Starness |
+| :--- | :--- | :--- |
+| Top-level I/O (`open()`, `requests`) | Allowed | **Forbidden** — all I/O happens via `invoke_*` declarations |
+| Classes & inheritance | Allowed | Use typed `record(...)` and `enum(...)` instead |
+| `while` loops / unbounded recursion | Allowed | **Forbidden** — evaluation always terminates |
+| `try` / `except` | Allowed | Use explicit `on_error` transitions in your statechart |
+| Mutating frozen module globals | Allowed | **Forbidden** — use `update(ctx, ...)` for immutable copies |
+
+Next: see [Types, Context & Modules](/core/types-and-modules/) for `record`, `enum`, `state_space`, and multi-file `load(...)`.

@@ -5,24 +5,16 @@ description: Deterministic control flow around non-deterministic AI using Harel 
 
 AI models are non-deterministic. Your **control flow** shouldn't be.
 
-Most agent frameworks bury retry loops, cancellation, human approval pauses, and tool permission gates inside ad-hoc `while` loops and mutable Python dictionaries. As soon as you add parallel reviews, interrupts, or pause/resume, the control flow becomes impossible to inspect or verify without running the whole pipeline.
+Most agent frameworks bury retry loops, cancellation, human approval pauses, and tool permission gates inside ad-hoc `while` loops and mutable dictionaries. As soon as you add parallel reviews, interrupts, or pause/resume, the control flow becomes impossible to inspect or verify without running the whole pipeline.
 
 ## Statecharts: State Machines with Superpowers
 
 Starness models every workflow as a **Harel statechart** (the same formalism behind XState and SCXML):
 
-- **Explicit states & transitions**: Every possible path (happy path, retry, human escalation, interrupt, error) is declared upfront and verified for reachability before the machine runs.
+- **Explicit states & transitions**: Every possible path (happy path, retry, human escalation, interrupt, error) is declared upfront and verified for reachability before the statechart runs.
 - **Nested states (`compound_state`)**: Group a multi-step agent loop (`thinking <-> acting`) under a parent `working` state. One `INTERRUPT` transition on `working` cleanly cancels whichever child LLM stream, decision call, or subprocess is active.
 - **Concurrent branches (`parallel_state`)**: Fan out independent agents or checks simultaneously and converge automatically in `on_done` once every branch finishes.
 - **Pause & resume (`shallow_history` / `deep_history`)**: Leave a multi-step flow to wait for a human or external event, then resume in the exact substate you left off.
 - **Lifecycle-bound timers & invokes (`after`, `invoke`)**: Every subprocess, HTTP call, streaming LLM, and ACP agent is bound to the lifetime of its state — exiting the state tears it down automatically.
 
-## Why Starlark?
-
-[Starlark](https://starlark-lang.org/) is the deterministic Python dialect built for Google's Bazel and Meta's Buck:
-
-- **Familiar**: Reads like typed Python (`def`, `record`, `enum`, `lambda`, list comprehensions) — both developers and coding agents already know it.
-- **Sandboxed & deterministic**: Evaluating a `.star` file cannot perform arbitrary filesystem or network I/O; all side effects happen explicitly through Starness `invoke` declarations.
-- **Zero-compile & shareable**: Drop a single `.star` file into Git, review the diff, render its diagram with `starness diagram`, and run it anywhere with one binary.
-
-> Shoutout to [David K Piano](https://x.com/DavidKPiano) (creator of XState), who introduced me to statecharts. Starness's runtime is powered by [`xstate-statemachine`](https://github.com/basiltt/xstate-statemachine-rs), a Rust implementation of XState v5 / SCXML statecharts.
+To see why Starness pairs statecharts with Starlark, read [Starlark Language](/core/starlark/).

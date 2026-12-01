@@ -1,0 +1,9 @@
+---
+// Force dark Observatory theme regardless of OS preference or prior localStorage state.
+---
+<script is:inline>
+  document.documentElement.dataset.theme = "dark";
+  try {
+    localStorage.setItem("starlight-theme", "dark");
+  } catch {}
+</script>

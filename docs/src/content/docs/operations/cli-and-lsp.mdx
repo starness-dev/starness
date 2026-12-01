@@ -1,18 +1,22 @@
 ---
-title: CLI Reference & Editor LSP
-description: Every starness subcommand plus the built-in Starlark Language Server.
+title: CLI Reference & Agent LSP
+description: Every starness subcommand plus the built-in Starlark Language Server for coding agents.
 ---
 
 ## Core Commands
 
 | Command | Description |
 | :--- | :--- |
-| `starness run <file.star> [--ui <ui.json>] [-i]` | Run a workflow headlessly (or interactively in the Ratatui TUI with `-i`). Supports `--context '{...}'`, `--events-stdin`, and `--trace -\|file.jsonl`. |
-| `starness serve <file_or_dir> [--ui <ui.json>] [--bind 127.0.0.1:8080] [--db starness.db]` | Host durable multi-instance workflows over HTTP + SSE with embedded Web Studio at `/ui`. |
+| `starness run <file.star> [--ui <ui.json>] [-i]` | Run a workflow headlessly (or interactively in the Terminal TUI with `-i`). Supports `--context '{...}'`, `--events-stdin`, and `--trace -\|file.jsonl`. |
+| `starness serve <file_or_dir> [--ui <ui.json>] [--bind 127.0.0.1:8080] [--db starness.db]` | Host durable multi-instance workflows over HTTP + SSE with the built-in Web UI at `/ui`. |
 | `starness check <files...> [--ui <ui.json>]` | Optional ahead-of-time static typecheck, graph reachability check, secret-in-context check, and UI view-sheet validation (zero I/O). |
 | `starness diagram <file.star>` | Output the verified control flow as a Mermaid `stateDiagram-v2`. |
 | `starness secrets <set\|check\|delete> <NAME>` | Manage API keys in the OS Keychain (macOS Keychain, Linux Secret Service, Windows Credential Manager). |
 | `starness auth <login\|status\|logout> <MCP_URL>` | Authenticate against OAuth 2.1 PKCE remote MCP servers and store tokens in the OS Keychain. |
-| `starness acp <file.star>` | Expose any `.star` workflow as an ACP v1 agent over stdio (for Zed, Neovim, JetBrains, or parent workflows). |
+| `starness acp <file.star>` | Expose any `.star` workflow as an ACP v1 agent over stdio (for parent workflows or ACP clients). |
 | `starness mcp <file.star> [--ephemeral]` | Expose a `.star` workflow as a stdio MCP server. |
-| `starness lsp` | Launch the Starness Starlark Language Server for real-time static typechecking and autocomplete in your editor. |
+| `starness lsp` | Launch the Starness Starlark Language Server over stdio so your coding agent (or any LSP client) gets real-time static typechecking, diagnostics, and symbol completion on `.star` files. |
+
+## Export Selection (`--export`)
+
+All execution and inspection commands (`check`, `diagram`, `run`, `serve`, `acp`, `mcp`) automatically discover the exported `StateChart` when a `.star` file defines a single one. If a file exports multiple `StateChart`s, pass `--export <var_name>` to choose which one to run.

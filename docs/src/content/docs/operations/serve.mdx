@@ -1,9 +1,9 @@
 ---
 title: Durable Hosting (starness serve)
-description: Host multi-machine, multi-instance workflows with SQLite WAL persistence, SSE streaming, file uploads, and embedded Web Studio.
+description: Host multi-machine, multi-instance workflows with SQLite WAL persistence, SSE streaming, file uploads, and embedded Web UI.
 ---
 
-`starness serve` turns any `.star` file (or directory of `.star` files) into a durable, multi-instance HTTP + SSE daemon with SQLite WAL persistence and the embedded Web Studio at `/ui`.
+`starness serve` turns any `.star` file (or directory of `.star` files) into a durable, multi-instance HTTP + SSE daemon with SQLite WAL persistence and the embedded Web UI at `/ui`.
 
 ```bash
 starness serve examples/01_chat_harness.star \
@@ -18,7 +18,7 @@ With `--db starness.db`, waiting and active instances survive restarts and autom
 
 | Route | Purpose |
 | :--- | :--- |
-| `GET /ui` | Embedded Starness Web Studio (`@json-render/react` + live Mermaid diagram + SSE trace inspector) |
+| `GET /ui` | Embedded Starness Web UI (`@json-render/react` + live Mermaid diagram + SSE trace inspector) |
 | `GET /health` | Daemon liveness, loaded machines, active actor count, DB target |
 | `GET /trace` | Server-wide SSE / JSONL firehose across all machines and instances |
 | `GET /machines` | List registered machines & instance counts |

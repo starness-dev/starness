@@ -1,0 +1,140 @@
+---
+title: "@starness/exec"
+description: Complete reference for @starness/exec — deterministic CLI commands, ExecSpec, exit code handling, automatic cancellation, and parallel invoke_all batches.
+---
+
+`@starness/exec` runs local shell commands, builds, test suites, and CLIs deterministically inside a state. Every child process is bound to the lifetime of its state (`kill_on_drop`) — exiting or interrupting the state kills the subprocess immediately.
+
+---
+
+## Core Entry Point: `invoke_cmd`
+
+```python
+invoke_cmd(
+    *,
+    cmd: list[str] | ExecSpec | Callable[[Ctx], list[str] | ExecSpec],
+    id: str | None = None,
+    cwd: str | None = None,
+    env: dict[str, str | Secret] = {},
+    stdin: str | None = None,
+    timeout_ms: int = 60000,
+    check: bool = True,
+    on_done = None,
+    on_error = None,
+) -> Invoke
+```
+
+| Parameter | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `cmd` | `list[str] \| ExecSpec \| (ctx) -> list[str] \| ExecSpec` | *required* | Argument vector (e.g. `["git", "diff"]` — no implicit shell expansion), an `exec_spec(...)`, or a lambda returning either from `ctx`. |
+| `cwd` | `str` | `None` | Working directory for the command (used when `cmd` is a static `list[str]`; for dynamic commands, set `cwd` inside `exec_spec(...)`). |
+| `env` | `dict[str, str \| Secret]` | `{}` | Extra environment variables merged into the child process. Accepts `secret(...)` handles (scrubbed from traces). |
+| `stdin` | `str` | `None` | Optional UTF-8 string piped to the process's `stdin`. |
+| `timeout_ms` | `int` | `60000` | Timeout in milliseconds (must be `> 0`). Exceeding the timeout kills the process and routes to `on_error`. |
+| `check` | `bool` | `True` | When `True`, non-zero exit codes route to `on_error`. When `False`, non-zero exit codes still route to `on_done` so you can inspect `res.code` and `res.stderr` (essential for LLM coding loops!). |
+| `id` | `str` | `None` | Optional invoke ID for diagram labels and trace events. |
+| `on_done` / `on_error` | `Outcome \| list[Outcome] \| StateId` | `None` | Transitions on completion or failure. |
+
+---
+
+## Command Spec & Typed Result Helpers
+
+### `exec_spec`
+
+Use `exec_spec(...)` whenever `cmd` is computed dynamically from `ctx` and you also want to set `cwd`, `env`, `stdin`, `timeout_ms`, or `check`:
+
+```python
+exec_spec(
+    *,
+    cmd: list[str],
+    cwd: str | None = None,
+    env: dict[str, str | Secret] = {},
+    stdin: str | None = None,
+    timeout_ms: int = 60000,
+    check: bool = True,
+) -> ExecSpec
+```
+
+### `exec_result` & `ExecResult`
+
+```python
+ExecResult = record(
+    code = int,
+    stdout = str,
+    stderr = str,
+    ok = bool,
+)
+
+def exec_result(event: dict) -> ExecResult
+```
+
+Use `exec_result(ev)` in `on_done` guards and `assign` reducers for clean typed access to `res.code`, `res.stdout`, `res.stderr`, and `res.ok`.
+
+---
+
+## Example 1: Deterministic `git diff`
+
+```python
+load("@starness/exec", "exec_result", "invoke_cmd")
+
+invoke_cmd(
+    id = "git_diff",
+    cmd = ["git", "diff", "--stat"],
+    timeout_ms = 15000,
+    on_done = outcome(
+        target = S.reviewing,
+        assign = lambda ctx, ev: update(ctx, diff = exec_result(ev).stdout),
+    ),
+    on_error = outcome(
+        target = S.failed,
+        assign = lambda ctx, ev: update(ctx, error = str(ev.get("error", ""))),
+    ),
+)
+```
+
+## Example 2: Running LLM-Requested Shell Commands (`check = False`)
+
+In a coding harness, a failing test command (`exit code 1`) is **expected** and should be fed back to the LLM rather than crashing the statechart. Set `check = False`:
+
+```python
+load("@starness/exec", "exec_result", "exec_spec", "invoke_cmd")
+
+invoke_cmd(
+    id = "run_bash",
+    cmd = lambda ctx: exec_spec(
+        cmd = ["sh", "-c", ctx.pending_command],
+        cwd = ctx.workdir if ctx.workdir != "" else None,
+        timeout_ms = 60000,
+        check = False,
+    ),
+    on_done = outcome(
+        target = S.thinking,
+        assign = lambda ctx, ev: record_tool_output(ctx, exec_result(ev)),
+    ),
+)
+```
+
+## Example 3: Bounded-Concurrency Parallel Commands (`invoke_all`)
+
+```python
+invoke_all(
+    items = lambda ctx: [
+        exec_spec(cmd = ["sh", "-c", c], check = False)
+        for c in ctx.commands
+    ],
+    max_concurrency = 4,
+    on_done = outcome(target = S.thinking, assign = record_batch_results),
+    on_error = S.failed,
+)
+```
+
+---
+
+## Common Questions & Gotchas
+
+- **Why pass `["git", "diff"]` instead of `"git diff"`?**
+  Passing an explicit `list[str]` argv avoids shell-injection bugs by default. When you intentionally need shell features (pipes, redirects, globs), invoke `["sh", "-c", command_str]` explicitly.
+- **Why did `cwd` / `check = False` on `invoke_cmd` get ignored when `cmd` is a lambda?**
+  When `cmd` is a `lambda ctx: ...`, `invoke_cmd` passes that lambda directly as the runtime input builder. Return `exec_spec(cmd = [...], cwd = ..., check = False)` from the lambda so every option is evaluated together.
+- **What happens on `INTERRUPT` or state exit?**
+  Starness spawns child processes with `kill_on_drop(true)` — transitioning out of the state terminates the running command immediately.

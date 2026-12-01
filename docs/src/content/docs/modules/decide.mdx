@@ -1,43 +1,187 @@
 ---
 title: "@starness/decide"
-description: Fast calibrated decision models with noul, choice, score, probability thresholds, and fail-safe human escalation.
+description: Complete reference for @starness/decide — calibrated decision models, noul/choice/score questions, providers, probability gates, and refusal handling.
 ---
 
-`@starness/decide` gives your statecharts fast, calibrated probabilities for yes/no gates (`noul`), enum routing (`choice`), and ordinal ratings (`score`) — letting you automate high-confidence decisions while pausing cleanly for a human whenever confidence is low or the model refuses.
+`@starness/decide` powers fast, calibrated routing gates using [`decision-rs`](https://crates.io/crates/decision-rs). Unlike free-form LLM prompts, decision models return **calibrated probabilities** and explicit **refusals** — letting you gate autonomous actions (like auto-refunds or auto-running shell commands) on numeric confidence thresholds and fail safe to a human whenever certainty is too low.
+
+---
+
+## Core Entry Point: `invoke_decision`
+
+```python
+invoke_decision(
+    *,
+    provider: DecisionProvider | Callable[[Ctx], DecisionProvider],
+    evidence: dict | str | Callable[[Ctx], Any],
+    questions: dict[str, DecisionQuestion],
+    images: list[DecisionImage] | Callable[[Ctx], list[DecisionImage]] | None = None,
+    timeout_ms: int = 15000,
+    id: str | None = None,
+    on_done = None,
+    on_error = None,
+) -> Invoke
+```
+
+| Parameter | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `provider` | `DecisionProvider \| (ctx) -> DecisionProvider` | *required* | Decision model backend (`jev()`, `openai_decision()`, `gemini_decision()`, `openrouter_decision()`, `cloudflare_decision()`). |
+| `evidence` | `dict \| str \| (ctx) -> Any` | *required* | The data being evaluated (e.g. `lambda ctx: {"ticket": ctx.ticket}`). |
+| `questions` | `dict[str, DecisionQuestion]` | *required* | Non-empty map of question names → `noul(...)`, `choice(...)`, or `score(...)`. All questions are evaluated in a single request. |
+| `images` | `list[DecisionImage] \| (ctx) -> list[DecisionImage]` | `None` | Optional images built with `decision_image(...)` for multimodal decisions. |
+| `timeout_ms` | `int` | `15000` | Timeout in milliseconds (`1..=120000`). |
+| `id` | `str` | `<provider>_decision` | Optional invoke ID for diagram labels and traces. |
+| `on_done` / `on_error` | `Outcome \| list[Outcome] \| StateId` | `None` | Always route `on_error` to a safe fallback (e.g. `S.awaiting_human`) for permission gates. |
+
+---
+
+## Question Constructors
+
+### `noul` — Binary Yes/No Predicate
+
+```python
+noul(
+    instructions: str,
+    *,
+    yes: str | None = None,
+    no: str | None = None,
+    threshold: float | int = 0.5,
+    optional: bool = False,
+) -> DecisionQuestion
+```
+
+- `yes` and `no`: Optional explicit criteria strings defining what counts as "yes" vs. "no". If you pass one, you must pass both.
+- `threshold`: Default probability cutoff (`0.0..=1.0`, default `0.5`) used by `is_yes(ev, name)`.
+- `optional`: When `True`, the model may refuse to answer (`refused(ev, name) == True`) if evidence is insufficient.
+
+### `choice` — Multi-Class Classification
+
+```python
+choice(
+    instructions: str,
+    *,
+    options: dict | list,
+    optional: bool = False,
+) -> DecisionQuestion
+```
+
+- `options`: At least 2 entries. Accepts a `dict` mapping `enum` values or strings to descriptions (`{Team.BILLING: "Invoices and refunds"}`), a list of `(key, description)` pairs, or a list of bare strings/enums.
+- Read the result with `selected(ev, name)` and its probability with `prob(ev, name)`.
+
+### `score` — Ordinal Rating Scale
+
+```python
+score(
+    instructions: str,
+    *,
+    levels: dict | list,
+    optional: bool = False,
+) -> DecisionQuestion
+```
+
+- `levels`: Ordered list/dict of at least 2 levels from lowest to highest (e.g. `["routine", "today", "urgent", "critical"]` or `{"low": "Minor impact", "high": "Outage"}`).
+- Read the discrete level with `level(ev, name)` and numeric score with `score_value(ev, name)`.
+
+### `decision_image` — Multimodal Evidence
+
+```python
+decision_image(
+    *,
+    path: str | None = None,
+    base64: str | None = None,
+    detail: ImageDetail | str = "auto",  # "auto" | "low" | "high"
+) -> DecisionImage
+```
+
+Provide exactly one of `path` or `base64`.
+
+---
+
+## Decision Providers
+
+All providers accept `model`, `api_key` (defaults to the provider's `@starness/secrets` env/keychain secret when `endpoint` is omitted), and optional custom `endpoint`:
+
+| Constructor | Default Model | Default Secret |
+| :--- | :--- | :--- |
+| `jev(model="jev-1.14.0", *, api_key=None, endpoint=None)` | `"jev-1.14.0"` | `TYPESAFE_API_KEY` |
+| `openai_decision(model="gpt-6-luna", *, api_key=None, endpoint=None)` | `"gpt-6-luna"` | `OPENAI_API_KEY` |
+| `gemini_decision(model="gemini-decision-1", *, api_key=None, endpoint=None)` | `"gemini-decision-1"` | `GEMINI_API_KEY` |
+| `openrouter_decision(model="typesafe/jev-1.14", *, api_key=None, endpoint=None)` | `"typesafe/jev-1.14"` | `OPENROUTER_API_KEY` |
+| `cloudflare_decision(model="clef", *, account_id=None, api_key=None, endpoint=None)` | `"clef"` | `CLOUDFLARE_ACCOUNT_ID` + `CLOUDFLARE_API_TOKEN` |
+
+---
+
+## Answer & Guard Helpers
+
+Every helper takes `(ev, name)` where `ev` is the `on_done` event dict and `name` is the key in `questions`:
+
+| Helper | Return Type | Behavior |
+| :--- | :--- | :--- |
+| `is_yes(ev, name, threshold=None)` | `bool` | Returns `True` if not refused and `probability >= threshold` (defaults to the `noul` question's `threshold`). |
+| `prob(ev, name)` | `float` | Calibrated probability in `[0.0, 1.0]`; returns `0.0` if refused. |
+| `selected(ev, name)` | `str \| None` | Selected option key for a `choice` question (`None` if refused). Compare against `MyEnum.FOO.value`. |
+| `level(ev, name)` | `str \| None` | Selected level name for a `score` question (`None` if refused). |
+| `score_value(ev, name)` | `float \| None` | Numeric score for a `score` question (`None` if refused). |
+| `confidence(ev, name)` | `float \| None` | Confidence score if provided by the backend (`None` if refused). |
+| `refused(ev, name)` | `bool` | `True` when an `optional = True` question refused to decide. |
+| `answer(ev, name)` | `dict` | Raw answer dict for custom inspection. |
+
+---
+
+## Complete Routing Example
 
 ```python
 load(
     "@starness/decide",
-    "choice", "confidence", "invoke_decision", "is_yes",
-    "jev", "noul", "prob", "refused", "score", "selected",
+    "choice", "invoke_decision", "is_yes", "jev", "noul", "prob", "refused", "score", "selected",
 )
 
 Team = enum("BILLING", "TECHNICAL", "SECURITY")
 
 invoke_decision(
-    provider = jev(),  # or openai_decision(model = "gpt-6-luna")
+    provider = jev(),  # Swap freely: openai_decision(), gemini_decision(), etc.
     evidence = lambda ctx: {"subject": ctx.subject, "body": ctx.body},
     questions = {
-        # Binary predicate (`noul`) with calibrated probability threshold
-        "refund": noul("Is the customer asking for a refund?", threshold = 0.85),
-        # Multi-class `choice` over an enum (`optional = True` allows refusal when uncertain)
-        "team": choice("Which team owns this ticket?", options = {
-            Team.BILLING: "Invoices and refunds",
-            Team.TECHNICAL: "Bugs and outages",
-            Team.SECURITY: "Account takeover or vulnerabilities",
-        }, optional = True),
-        # Ordinal `score` across named levels
+        "refund": noul(
+            "Is the customer asking for a refund?",
+            yes = "Explicitly requests money back or invoice reversal.",
+            no = "General question or feature request.",
+            threshold = 0.85,
+        ),
+        "team": choice(
+            "Which team owns this ticket?",
+            options = {
+                Team.BILLING: "Invoices and refunds",
+                Team.TECHNICAL: "Bugs and outages",
+                Team.SECURITY: "Account takeover or vulnerabilities",
+            },
+            optional = True,
+        ),
         "urgency": score("How urgent is this?", levels = ["routine", "today", "urgent", "critical"]),
     },
     on_done = [
-        outcome(target = S.auto_refund, guard = lambda _c, ev: is_yes(ev, "refund") and prob(ev, "team") >= 0.8),
+        outcome(
+            target = S.auto_refund,
+            guard = lambda _c, ev: (
+                not refused(ev, "team")
+                and selected(ev, "team") == Team.BILLING.value
+                and is_yes(ev, "refund")
+                and prob(ev, "team") >= 0.85
+            ),
+        ),
         outcome(target = S.awaiting_human),
     ],
-    # Fail safe to human review if the decision endpoint is unavailable
     on_error = outcome(target = S.awaiting_human),
 )
 ```
 
-### Helper Functions
-- `is_yes(ev, name)` / `prob(ev, name)` / `confidence(ev, name)` / `refused(ev, name)`
-- `selected(ev, name)` (for `choice`), `level(ev, name)` / `score_value(ev, name)` (for `score`)
+---
+
+## Common Questions & Gotchas
+
+- **Why compare `selected(ev, "team") == Team.BILLING.value` instead of `== Team.BILLING`?**
+  `selected(...)` returns a plain `str` (or `None`), while `Team.BILLING` is an `enum` value. Using `.value` ensures an exact string comparison.
+- **What happens if a decision provider times out or errors?**
+  For safety-critical gates (like auto-running shell commands or issuing refunds), always wire `on_error` to your human-approval state (`S.awaiting_human`) rather than silently approving.
+- **Should I ask 3 separate `invoke_decision` calls or put 3 questions in one `questions` dict?**
+  Put them in one `questions` dict whenever they share the same `evidence` — Starness evaluates them in a single round-trip.

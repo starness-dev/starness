@@ -1,57 +1,154 @@
 ---
 title: "@starness/llm"
-description: Provider-neutral LLMs, typed LlmMessage/LlmAttachment records, native tool loops, structured extraction, and prompt caching.
+description: Complete reference for @starness/llm — provider-neutral LLMs, typed messages, native tool loops, structured Record extraction, attachments, and prompt caching.
 ---
 
-`@starness/llm` provides provider-neutral chat, streaming, constrained-decoding `Record` extraction, native tool calling, file/image attachments, and prompt caching (powered by `genai`).
+`@starness/llm` provides provider-neutral LLM invocations powered by [`genai`](https://github.com/jeremychone/rust-genai). Use it for:
 
-## Pattern A — Constrained-Decoding Structured Extraction
+1. **Single-shot text or structured `Record` extraction** (`prompt = ...`, `schema = MyRecord`).
+2. **Multi-turn chat and custom tool-calling harnesses** (`messages = lambda ctx: ctx.messages`, `tools = [tool_def(...)]`) with full statechart control over interrupts, permission gates, and parallel tool execution.
 
-Pass a Starlark `record(...)` to `schema = ...` and extract a validated record with `llm_structured(ev, MyRecord)`:
+---
+
+## Core Entry Point: `invoke_llm`
+
+```python
+invoke_llm(
+    *,
+    model: LlmModel | str | Callable[[Ctx], LlmModel | str],
+    prompt: str | Callable[[Ctx], str] | None = None,
+    messages: list[LlmMessage] | Callable[[Ctx], list[LlmMessage]] | None = None,
+    system: str | Callable[[Ctx], str] | None = None,
+    system_cache: CachePolicy | str | None = None,
+    context = None,
+    tools: list = [],
+    tool_choice: ToolChoice | str | None = None,
+    schema = None,
+    stream: bool = True,
+    timeout_ms: int = 60000,
+    id: str | None = None,
+    on_done = None,
+    on_error = None,
+) -> Invoke
+```
+
+| Parameter | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `model` | `str \| LlmModel \| (ctx) -> str \| LlmModel` | *required* | Model identifier (e.g. `"claude-haiku-5-5"`, `"gpt-6-luna"`, `"gemini-2.5-flash"`) or `llm_model(...)`. Pass `lambda ctx: ctx.model` to let callers override the model via `--context`. |
+| `prompt` | `str \| (ctx) -> str` | `None` | Single-shot user prompt. Required if `messages` is omitted. |
+| `messages` | `list[LlmMessage] \| (ctx) -> list[LlmMessage]` | `None` | Full multi-turn conversation history. Required if `prompt` is omitted. |
+| `system` | `str \| (ctx) -> str` | `None` | Optional system prompt prepended to the turn. |
+| `system_cache` | `CachePolicy \| str` | `None` | Prompt caching hint for the system message (`CachePolicy.ephemeral`, `memory`, `5m`, `1h`, `24h`). |
+| `context` | `any \| (ctx) -> any` | `None` | Optional structured dict/value injected as a `<context>...</context>` block alongside `prompt`. |
+| `tools` | `list[dict]` | `[]` | List of tool definitions built with `tool_def(...)`. |
+| `tool_choice` | `ToolChoice \| str` | `None` | Controls tool calling: `ToolChoice.auto`, `ToolChoice.none`, `ToolChoice.required`, or a specific tool name string. |
+| `schema` | `Record` type | `None` | Starlark `record(...)` type compiled into a constrained JSON Schema; extract the typed reply with `llm_structured(ev, MyRecord)`. |
+| `stream` | `bool` | `True` | Streams token deltas to TUI, Web UI, and SSE `/trace` (`service_progress`). Exiting the state cancels the stream immediately. |
+| `timeout_ms` | `int` | `60000` | Request timeout in milliseconds (must be `> 0`). |
+| `id` | `str` | `None` | Optional invoke ID for diagram labels and trace events (`done.invoke.<id>`). |
+| `on_done` | `Outcome \| list[Outcome] \| StateId` | `None` | Transition(s) on success. |
+| `on_error` | `Outcome \| list[Outcome] \| StateId` | `None` | Transition(s) on network, provider, timeout, or schema validation error. |
+
+---
+
+## Model Configuration: `llm_model` & Enums
+
+When you need sampling parameters, a custom endpoint, explicit secret binding, or reasoning effort, wrap the model name in `llm_model(...)`:
+
+```python
+llm_model(
+    model: str,
+    *,
+    api_key: str | Secret | None = None,
+    endpoint: str | None = None,
+    temperature: float | int | None = None,
+    max_tokens: int | None = None,
+    top_p: float | int | None = None,
+    reasoning_effort: ReasoningEffort | str | None = None,
+) -> LlmModel
+```
+
+- **Automatic provider & key detection**: If `api_key` is omitted, Starness infers the provider from the model name (`claude-*` → `ANTHROPIC_API_KEY`, `gpt-*` → `OPENAI_API_KEY`, `gemini-*` → `GEMINI_API_KEY`) and resolves the key from environment variables or the OS Keychain.
+- **`ReasoningEffort`**: `enum("zero", "minimal", "low", "medium", "high", "xhigh", "max")` (also accepts `"none"` as `"zero"`).
+- **`CachePolicy`**: `enum("ephemeral", "memory", "5m", "1h", "24h")`.
+- **`ToolChoice`**: `enum("auto", "none", "required")`.
+
+---
+
+## Messages & Multimodal Attachments
+
+Store conversation history in your `record` context as `messages = field(list[LlmMessage], [])`:
+
+| Function | Signature | Purpose |
+| :--- | :--- | :--- |
+| `system_msg` | `system_msg(text, *, cache=None) -> LlmMessage` | Build an explicit system message inside a `messages` list. |
+| `user_msg` | `user_msg(text="", *, attachments=[], cache=None) -> LlmMessage` | Build a user turn with text and/or `list[LlmAttachment]`. At least one of `text` or `attachments` must be non-empty. |
+| `assistant_msg` | `assistant_msg(event_or_text, *, cache=None) -> LlmMessage` | Pass the `on_done` `ev` dict directly to round-trip assistant text, **tool calls, reasoning blocks, and provider thought signatures** losslessly. Also accepts a plain string. |
+| `attachment` | `attachment(*, path=None, base64=None, url=None, mime=None, name=None) -> LlmAttachment` | Attach a local file (`path`), inline `base64` (requires `mime`), or remote `url` (requires `mime`). Exactly one source must be set. |
+| `attachments_from` | `attachments_from(items: list) -> list[LlmAttachment]` | Normalize `ev.get("files", [])` from TUI drag-and-drop or Web UI file uploads into typed `list[LlmAttachment]`. |
+
+---
+
+## Tool Calling & Result Helpers
+
+| Function / Type | Signature | Purpose |
+| :--- | :--- | :--- |
+| `tool_def` | `tool_def(name, *, description="", schema=None, strict=None, cache=None) -> dict` | Declare a callable tool. Pass any Starlark `record(...)` as `schema` — Starness derives its JSON Schema automatically. |
+| `ToolCall` | `record(id=str, name=str, args=dict)` | Typed record returned by `llm_tool_call` / `llm_tool_calls`. |
+| `has_tool_calls` | `has_tool_calls(ev) -> bool` | Guard helper: returns `True` if the assistant requested at least one tool call. |
+| `llm_tool_call` | `llm_tool_call(ev) -> ToolCall \| None` | Returns the first requested `ToolCall` (or `None`). |
+| `llm_tool_calls` | `llm_tool_calls(ev) -> list[ToolCall]` | Returns all requested `ToolCall`s for parallel execution (e.g. with `invoke_all`). |
+| `tool_result` | `tool_result(call_or_id, content, *, fn_name=None, cache=None) -> LlmMessage` | Build a tool result message. Pass the `ToolCall` record directly so both `call_id` and `fn_name` are preserved across OpenAI, Anthropic, and Gemini. |
+| `tool_results_msg` | `tool_results_msg(results: list[LlmMessage], *, cache=None) -> LlmMessage` | Batch multiple `tool_result(...)` records into a single turn message after parallel tool execution. |
+
+---
+
+## Response Extraction Helpers
+
+| Function | Signature | Purpose |
+| :--- | :--- | :--- |
+| `llm_text` | `llm_text(ev) -> str` | Extract the assistant's text reply from an `on_done` event (empty string if the turn only emitted tool calls). |
+| `llm_structured` | `llm_structured(ev, RecordType) -> Record` | Validate and rehydrate the structured JSON response into a typed Starlark `Record` matching `schema = RecordType`. |
+
+---
+
+## Pattern 1: Structured Extraction (`schema = Record`)
 
 ```python
 load("@starness/llm", "invoke_llm", "llm_structured")
 
-Summary = record(headline = str, breaking = bool, tags = list[str])
+Category = enum("BUG", "FEATURE", "DOCS")
+Triage = record(category = Category, summary = str)
 
 invoke_llm(
-    model = "gpt-6-luna",
-    system = "Summarize the release.",
-    prompt = lambda ctx: ctx.commits,
-    schema = Summary,
-    stream = True,
+    model = lambda ctx: ctx.model,
+    prompt = lambda ctx: "Categorize this issue:\n" + ctx.issue,
+    schema = Triage,
     on_done = outcome(
-        target = S.next,
-        assign = lambda ctx, ev: update(ctx, headline = llm_structured(ev, Summary).headline),
+        target = S.done,
+        assign = lambda ctx, ev: update(ctx, summary = llm_structured(ev, Triage).summary),
     ),
-    on_error = outcome(target = S.failed, assign = save_error),
+    on_error = S.failed,
 )
 ```
 
-## Pattern B — Multi-Turn Tool Loop with Typed `LlmMessage` & Attachments
-
-Declare `messages = field(list[LlmMessage], [])` in context, convert dragged/uploaded files with `attachments_from(ev.get("files", []))`, and always round-trip assistant turns via `assistant_msg(ev)` so tool calls, reasoning blocks, and thought signatures are preserved losslessly:
+## Pattern 2: Multi-Turn Tool Loop
 
 ```python
 load(
     "@starness/llm",
-    "CachePolicy", "LlmMessage", "ToolCall", "ToolChoice",
-    "assistant_msg", "attachments_from", "has_tool_calls",
-    "invoke_llm", "llm_tool_call", "tool_def", "tool_result", "user_msg",
+    "CachePolicy", "LlmMessage", "ToolCall", "assistant_msg",
+    "has_tool_calls", "invoke_llm", "llm_tool_call", "tool_def", "tool_result",
 )
 
 BashArgs = record(command = str)
 
-# 1. Append user message + optional file attachments:
-#    ctx.messages + [user_msg(str(ev.get("text", "")).strip(), attachments = attachments_from(ev.get("files", [])))]
-# 2. Invoke LLM with tools + system prompt caching:
 invoke_llm(
-    model = "gpt-6-luna",
-    system = "You are a coding assistant.",
-    system_cache = CachePolicy.ephemeral,  # "ephemeral" | "memory" | "5m" | "1h" | "24h"
+    model = lambda ctx: ctx.model,
+    system = "You are a pragmatic coding assistant.",
+    system_cache = CachePolicy.ephemeral,
     messages = lambda ctx: ctx.messages,
     tools = [tool_def("bash", description = "Run a shell command", schema = BashArgs)],
-    tool_choice = ToolChoice.auto,
     on_done = [
         outcome(
             target = S.acting,
@@ -67,11 +164,19 @@ invoke_llm(
             assign = lambda ctx, ev: update(ctx, messages = ctx.messages + [assistant_msg(ev)]),
         ),
     ],
-    on_error = outcome(
-        target = S.failed,
-        assign = lambda ctx, ev: update(ctx, error = str(ev.get("error", "LLM request failed"))),
-    ),
+    on_error = S.failed,
 )
-# 3. After executing the tool, append `tool_result(ctx.pending_call, output)`
-#    (passing the full ToolCall populates both `call_id` and `fn_name` across OpenAI, Anthropic, and Gemini).
 ```
+
+---
+
+## Common Questions & Gotchas
+
+- **Why use `assistant_msg(ev)` instead of `assistant_msg(llm_text(ev))`?**
+  Passing `ev` preserves the raw provider message (tool call IDs, reasoning blocks, and thought signatures). If you only pass `llm_text(ev)`, tool call turns lose their tool-use blocks and the next provider request will fail when you append `tool_result(...)`.
+- **How do I let users override the model at runtime?**
+  Store `model = field(str, "claude-haiku-5-5")` on your `Ctx` record and pass `model = lambda ctx: ctx.model` to `invoke_llm`. Callers can then run `starness run my.star --context '{"model":"gpt-6-luna"}'`.
+- **What happens if a user interrupts (`INTERRUPT`) mid-stream?**
+  Exiting the state cancels the underlying HTTP stream immediately — no zombie requests or orphaned tokens.
+- **Can I combine `schema` and `tools` on the same call?**
+  Prefer using `schema` for structured extraction states and `tools` for tool-calling states; many providers disallow constrained JSON schema output and function calling in the same request.

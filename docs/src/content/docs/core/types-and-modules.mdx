@@ -25,7 +25,7 @@ S = state_space("gather_input", "thinking", "done", "failed")
 
 ## Top-Down File Layout (`build_machine()`)
 
-For workflows with helper functions, put `def build_machine() -> StateMachine:` near the top right after your type declarations, followed by named guards and reducers, ending with `chart: StateMachine = build_machine()`. Readers immediately see the full state machine on screen 1, and named functions render cleanly in `starness diagram` (`[has_quorum]` instead of `[lambda]`).
+For workflows with helper functions, put `def build_chart() -> StateChart:` near the top right after your type declarations, followed by named guards and reducers, ending with `chart: StateChart = build_chart()`. Readers immediately see the full statechart on screen 1, and named functions render cleanly in `starness diagram` (`[has_quorum]` instead of `[lambda]`). Any single exported `StateChart` is auto-discovered by the CLI.
 
 ## Multi-File Modularity (`load`)
 

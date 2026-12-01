@@ -1,13 +1,14 @@
 ---
 title: External UI View-Sheets (*.ui.json)
-description: Keep workflows 100% headless while declaring dual-target Ratatui TUI and Web Studio interfaces outside your .star file.
+description: Keep workflows 100% headless while declaring dual-target TUI and Web UI interfaces outside your .star file.
 ---
 
-Starness keeps `.star` files **100% headless**. To attach a human-in-the-loop interface, pair any `.star` machine with an optional `*.ui.json` view-sheet (`--ui`). The exact same JSON spec renders natively in:
-- **Ratatui TUI** (`starness run -i workflow.star --ui workflow.ui.json`)
-- **Embedded Web Studio** (`starness serve workflow.star --ui workflow.ui.json`, served at `/ui`)
+Starness keeps `.star` files **100% headless**. To attach a lightweight human-in-the-loop interface for prototyping or running a workflow, pair any `.star` statechart with an optional `*.ui.json` view-sheet (`--ui`). The exact same JSON spec renders natively in:
 
-Starness statically validates every view name, state target, and dispatched event against your `.star` machine automatically (or via `starness check workflow.star --ui workflow.ui.json`).
+- **Terminal TUI** (`starness run -i workflow.star --ui workflow.ui.json`)
+- **Built-in Web UI** (`starness serve workflow.star --ui workflow.ui.json`, served at `/ui`)
+
+Starness statically validates every view name, state target, and dispatched event against your `.star` statechart automatically (or ahead of time via `starness check workflow.star --ui workflow.ui.json`).
 
 ## Example View-Sheet
 
@@ -58,7 +59,20 @@ Starness statically validates every view name, state target, and dispatched even
 ```
 
 ## Key Dual-Target Capabilities
-- **20 widgets**: `Stack`, `Card`, `Markdown`, `Alert`, `KeyValue`, `Table`, `Badge`, `TextInput`, `Textarea`, `Select`, `MultiSelect`, `Button`, `Confirm`, `MarkdownReview`, `DiffReview`, plus shadcn AI Elements (`Conversation`, `PromptInput`, `ToolCall`, `Reasoning`, `TaskList`, `Terminal`).
-- **Drag-and-drop file attachments**: Set `"allow_attachments": true` on `PromptInput` — works via native drag-and-drop/file picker in Web Studio and bracketed-paste drag-and-drop in macOS/Linux terminals.
-- **Declarative shortcuts**: Set `"shortcut": "Esc"` on any `Button` to bind a keyboard shortcut in both Web Studio and Ratatui TUI.
-- **Custom frontends**: Prefer your own React/iOS/Slack UI? Ignore `*.ui.json` and drive any machine directly over `starness serve`'s HTTP + SSE API.
+
+- **20 built-in widgets**: `Stack`, `Card`, `Markdown`, `Alert`, `KeyValue`, `Table`, `Badge`, `TextInput`, `Textarea`, `Select`, `MultiSelect`, `Button`, `Confirm`, `MarkdownReview`, `DiffReview`, plus AI widgets (`Conversation`, `PromptInput`, `ToolCall`, `Reasoning`, `TaskList`, `Terminal`).
+- **Drag-and-drop file attachments**: Set `"allow_attachments": true` on `PromptInput` — works via native drag-and-drop/file picker in the Web UI and bracketed-paste drag-and-drop in macOS/Linux terminals.
+- **Declarative shortcuts**: Set `"shortcut": "Esc"` on any `Button` to bind a keyboard shortcut in both the Web UI and Terminal TUI.
+- **Custom frontends & TUIs**: When you outgrow the built-in views, ignore `*.ui.json` and build custom web apps, custom TUIs, CLI tools, or desktop clients over `starness serve`'s HTTP + SSE API.
+
+## UI Showcase (`ui_showcase.star`)
+
+Explore all 20 dual-target widgets interactively using [`examples/ui_showcase.star`](https://github.com/starness-dev/starness/blob/main/examples/ui_showcase.star) and [`examples/ui_showcase.ui.json`](https://github.com/starness-dev/starness/blob/main/examples/ui_showcase.ui.json):
+
+```bash
+# Preview all 20 widgets in the Terminal TUI
+starness run -i examples/ui_showcase.star --ui examples/ui_showcase.ui.json
+
+# Or open them in the built-in Web UI at http://127.0.0.1:8080/ui
+starness serve examples/ui_showcase.star --ui examples/ui_showcase.ui.json --bind 127.0.0.1:8080
+```

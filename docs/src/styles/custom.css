@@ -1,30 +1,321 @@
+/* Starness — Celestial Cartography / Observatory Theme */
+
 :root {
-  --sl-color-accent-low: #0c2d48;
+  /* Observatory Dark Palette */
+  --sl-font: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --sl-font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  --sl-color-white: #f8fafc;
+  --sl-color-gray-1: #e2e8f0;
+  --sl-color-gray-2: #cbd5e1;
+  --sl-color-gray-3: #94a3b8;
+  --sl-color-gray-4: #475569;
+  --sl-color-gray-5: #1e293b;
+  --sl-color-gray-6: #0d1424;
+  --sl-color-black: #070b14;
+
+  --sl-color-bg: #070b14;
+  --sl-color-bg-nav: #0a101e;
+  --sl-color-bg-sidebar: #090f1c;
+  --sl-color-hairline: rgba(125, 211, 252, 0.14);
+  --sl-color-hairline-light: rgba(125, 211, 252, 0.1);
+
+  --sl-color-accent-low: #0c253d;
   --sl-color-accent: #38bdf8;
   --sl-color-accent-high: #bae6fd;
+
+  --starness-gold: #fbbf24;
+  --starness-gold-soft: rgba(251, 191, 36, 0.16);
+  --starness-cyan-soft: rgba(56, 189, 248, 0.14);
+  --starness-grid-dot: rgba(125, 211, 252, 0.16);
 }
 
 :root[data-theme="light"] {
+  /* Star Almanac Light Palette */
+  --sl-color-white: #0f172a;
+  --sl-color-gray-1: #1e293b;
+  --sl-color-gray-2: #334155;
+  --sl-color-gray-3: #475569;
+  --sl-color-gray-4: #94a3b8;
+  --sl-color-gray-5: #e2e0d6;
+  --sl-color-gray-6: #f2f0e8;
+  --sl-color-black: #fafaf7;
+
+  --sl-color-bg: #fafaf7;
+  --sl-color-bg-nav: #f4f3ec;
+  --sl-color-bg-sidebar: #f6f5ef;
+  --sl-color-hairline: rgba(15, 23, 42, 0.11);
+  --sl-color-hairline-light: rgba(15, 23, 42, 0.07);
+
   --sl-color-accent-low: #e0f2fe;
   --sl-color-accent: #0284c7;
   --sl-color-accent-high: #0c4a6e;
+
+  --starness-gold: #b45309;
+  --starness-gold-soft: rgba(180, 83, 9, 0.12);
+  --starness-cyan-soft: rgba(2, 132, 199, 0.1);
+  --starness-grid-dot: rgba(15, 23, 42, 0.12);
 }
 
+/* Headings & Navbar brand consistency with landing page */
+h1,
+h2,
+h3,
+.site-title {
+  font-family: "Space Grotesk", var(--sl-font);
+  letter-spacing: -0.02em;
+}
+
+.site-title span {
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  font-weight: 700;
+}
+
+/* Translucent observatory top bar & space backdrop integration for docs */
+:root:not([data-theme="light"]) .page,
+:root:not([data-theme="light"]) .main-frame {
+  position: relative;
+  z-index: 1;
+  background: transparent;
+}
+
+:root:not([data-theme="light"]) .sidebar-pane {
+  background: rgba(7, 13, 28, 0.72);
+  backdrop-filter: blur(14px);
+}
+
+:root:not([data-theme="light"]) .main-pane {
+  background: rgba(3, 7, 18, 0.42);
+}
+
+header.header {
+  background: color-mix(in srgb, var(--sl-color-bg-nav) 76%, transparent);
+  backdrop-filter: blur(14px);
+  border-bottom: 1px solid var(--sl-color-hairline);
+}
+
+/* Splash page subtle starfield + celestial glow */
+[data-has-hero] .page {
+  background-image:
+    radial-gradient(ellipse 75% 45% at 72% 8%, var(--starness-cyan-soft), transparent 70%),
+    radial-gradient(ellipse 45% 30% at 20% 4%, var(--starness-gold-soft), transparent 65%),
+    radial-gradient(circle 1px at 14% 16%, rgba(226, 232, 240, 0.45) 0, transparent 100%),
+    radial-gradient(circle 1px at 38% 9%, rgba(226, 232, 240, 0.35) 0, transparent 100%),
+    radial-gradient(circle 1.2px at 62% 14%, rgba(251, 191, 36, 0.45) 0, transparent 100%),
+    radial-gradient(circle 1px at 86% 22%, rgba(226, 232, 240, 0.4) 0, transparent 100%);
+  background-repeat: no-repeat;
+}
+
+:root[data-theme="light"] [data-has-hero] .page {
+  background-image:
+    radial-gradient(ellipse 75% 45% at 72% 8%, var(--starness-cyan-soft), transparent 70%),
+    radial-gradient(ellipse 45% 30% at 20% 4%, var(--starness-gold-soft), transparent 65%);
+}
+
+/* Hero layout & CTA polish */
+.hero {
+  padding-block: clamp(2.5rem, 6vw, 4.5rem);
+}
+
+.hero h1 {
+  font-size: clamp(2.75rem, 5.5vw, 4.25rem);
+  line-height: 1.04;
+  background: linear-gradient(135deg, var(--sl-color-white) 35%, var(--sl-color-accent-high) 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+:root[data-theme="light"] .hero h1 {
+  background: linear-gradient(135deg, #0f172a 40%, #0369a1 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+}
+
+.hero .tagline {
+  font-size: clamp(1.05rem, 1.8vw, 1.25rem);
+  line-height: 1.55;
+  color: var(--sl-color-gray-2);
+}
+
+.hero img {
+  filter: drop-shadow(0 20px 44px rgba(2, 8, 23, 0.55));
+}
+
+:root[data-theme="light"] .hero img {
+  filter: drop-shadow(0 16px 32px rgba(15, 23, 42, 0.1));
+}
+
+/* Primary CTA in Polaris Gold */
+.sl-link-button.primary {
+  background: var(--starness-gold);
+  border-color: var(--starness-gold);
+  color: #070b14;
+  font-weight: 600;
+}
+
+.sl-link-button.primary:hover {
+  filter: brightness(1.08);
+}
+
+:root[data-theme="light"] .sl-link-button.primary {
+  color: #ffffff;
+}
+
+/* Feature cards with subtle starlight top sheen */
+.card {
+  position: relative;
+  border-radius: 0.9rem;
+  border: 1px solid var(--sl-color-hairline);
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--sl-color-gray-6) 86%, var(--sl-color-accent) 14%) 0%,
+    var(--sl-color-gray-6) 40%
+  );
+  transition: border-color 180ms ease, transform 180ms ease;
+}
+
+.card:hover {
+  border-color: color-mix(in srgb, var(--sl-color-accent) 55%, transparent);
+  transform: translateY(-2px);
+}
+
+.card .icon {
+  border-color: color-mix(in srgb, var(--starness-gold) 45%, transparent);
+  background: var(--starness-gold-soft);
+  color: var(--starness-gold);
+}
+
+/* Inline code pills — distinct background and subtle border */
+.sl-markdown-content :not(pre) > code,
+.card :not(pre) > code {
+  background: rgba(56, 189, 248, 0.14);
+  border: 1px solid rgba(56, 189, 248, 0.28);
+  color: #bae6fd;
+  padding: 0.12em 0.42em;
+  border-radius: 0.35rem;
+  font-size: 0.875em;
+  font-weight: 500;
+}
+
+:root[data-theme="light"] .sl-markdown-content :not(pre) > code,
+:root[data-theme="light"] .card :not(pre) > code {
+  background: #e6eff7;
+  border: 1px solid #cbd9e6;
+  color: #0c4a6e;
+}
+
+/* Inline [?] tooltip (hover, keyboard focus, and mobile tap) */
+.starness-tip {
+  position: relative;
+  display: inline-flex;
+  align-items: baseline;
+  gap: 0.22em;
+  font-weight: 600;
+  color: var(--sl-color-white);
+}
+
+.starness-tip-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 1.15em;
+  height: 1.15em;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--sl-color-accent) 55%, transparent);
+  background: var(--starness-cyan-soft);
+  color: var(--sl-color-accent-high);
+  font-family: var(--sl-font-mono);
+  font-size: 0.72em;
+  font-weight: 700;
+  line-height: 1;
+  cursor: pointer;
+  vertical-align: 0.15em;
+  transition: background 140ms ease, border-color 140ms ease;
+}
+
+.starness-tip-btn:hover,
+.starness-tip-btn:focus-visible {
+  background: var(--sl-color-accent);
+  border-color: var(--sl-color-accent);
+  color: #070b14;
+  outline: none;
+}
+
+:root[data-theme="light"] .starness-tip-btn:hover,
+:root[data-theme="light"] .starness-tip-btn:focus-visible {
+  color: #ffffff;
+}
+
+.starness-tip-popup {
+  position: absolute;
+  left: 0;
+  top: calc(100% + 0.5rem);
+  z-index: 40;
+  width: min(21rem, 85vw);
+  padding: 0.7rem 0.9rem;
+  border-radius: 0.65rem;
+  border: 1px solid var(--sl-color-hairline);
+  background: #0d182d;
+  color: #f1f5f9;
+  font-family: var(--sl-font);
+  font-size: 0.85rem;
+  font-weight: 400;
+  line-height: 1.45;
+  box-shadow: 0 14px 32px rgba(2, 8, 23, 0.55);
+  opacity: 0;
+  visibility: hidden;
+  transform: translateY(-4px);
+  transition: opacity 150ms ease, transform 150ms ease, visibility 150ms ease;
+  pointer-events: none;
+}
+
+:root[data-theme="light"] .starness-tip-popup {
+  background: #ffffff;
+  color: #0f172a;
+  border-color: #cbd5e1;
+  box-shadow: 0 14px 32px rgba(15, 23, 42, 0.14);
+}
+
+.starness-tip:hover .starness-tip-popup,
+.starness-tip:focus-within .starness-tip-popup {
+  opacity: 1;
+  visibility: visible;
+  transform: translateY(0);
+}
+
+/* Clean, high-legibility Mermaid Diagram Viewport */
 .starness-mermaid {
   margin: 1.5rem 0;
-  padding: 1.25rem;
-  border-radius: 0.75rem;
+  padding: 1.75rem 1.5rem;
+  border-radius: 0.9rem;
   border: 1px solid var(--sl-color-hairline);
-  background: var(--sl-color-bg-nav);
+  background-color: var(--sl-color-gray-6);
   overflow-x: auto;
   display: flex;
   justify-content: center;
 }
 
+:root[data-theme="light"] .starness-mermaid {
+  background-color: #ffffff;
+  border-color: #cbd5e1;
+}
+
 .starness-mermaid pre.mermaid {
   margin: 0;
+  width: 100%;
+  display: flex;
+  justify-content: center;
   background: transparent;
   border: none;
+}
+
+.starness-mermaid svg {
+  width: 100%;
+  max-width: 780px;
+  height: auto;
 }
 
 .starness-subhead {

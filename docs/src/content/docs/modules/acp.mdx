@@ -1,45 +1,164 @@
 ---
 title: "@starness/acp"
-description: Connect any ACP v1 coding harness with typed, schema-validated MCP handoffs via read_tool and artifact_tool.
+description: Complete reference for @starness/acp — connecting ACP v1 coding harnesses with turn-scoped MCP tools, typed artifacts, and best practices for exposing workflows via starness acp.
 ---
 
-`@starness/acp` (also aliased as `@starness/agents`) lets any **Agent Client Protocol (ACP v1)** coding harness — Claude Code (`claude_agent`), Codex (`codex_agent`), Antigravity (`agy_agent`), OpenCode, or any `acp_agent(...)` (including another `starness acp` workflow) — collaborate inside one verified statechart.
+`@starness/acp` (also aliased as `@starness/agents`) lets you treat **Claude Code, Codex, Antigravity, OpenCode, or any ACP v1 coding harness** as a first-class statechart node.
 
-## Typed Handoffs via Turn-Scoped MCP Tools
+For each `invoke_agent` turn, Starness automatically spawns an **ephemeral, turn-scoped MCP server** exposing your declared `read_tool(...)` and `artifact_tool(...)` tools. When `required = True` is set on an `artifact_tool`, the harness **must** submit a schema-valid artifact before the turn can transition to `on_done` — otherwise Starness routes deterministically to `on_error`.
 
-Starness spins up a turn-scoped MCP bridge for each agent invocation:
-- **`read_tool(name, description, handler)`**: Exposes pure Starlark queries over `ctx` to the agent.
-- **`artifact_tool(name, description, schema, mode, required)`**: Validates the agent's structured output against a Starlark `record(...)`. When `required = True`, exiting without submitting a valid artifact automatically routes to `on_error`.
+---
+
+## Core Entry Point: `invoke_agent`
+
+```python
+invoke_agent(
+    *,
+    agent: AcpAgent,
+    prompt: str | Callable[[Ctx], str],
+    context: dict | Callable[[Ctx], dict] | None = None,
+    tools: list[AgentTool] = [],
+    id: str | None = None,
+    on_done = None,
+    on_error = None,
+) -> Invoke
+```
+
+| Parameter | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `agent` | `AcpAgent` | *required* | Harness configuration built with `claude_agent(...)`, `codex_agent(...)`, `agy_agent(...)`, or generic `acp_agent(...)`. |
+| `prompt` | `str \| (ctx) -> str` | *required* | Instructions sent to the harness for this turn. |
+| `context` | `dict \| (ctx) -> dict` | `None` | Optional structured context dict attached to the prompt. |
+| `tools` | `list[AgentTool]` | `[]` | Turn-scoped MCP tools (`read_tool(...)` / `artifact_tool(...)`). Duplicate tool names fail statically at compile time. |
+| `id` | `str` | `agent.id` | Invoke ID used in diagram labels (`done.invoke.<id>`) and trace events. |
+| `on_done` / `on_error` | `Outcome \| list[Outcome] \| StateId` | `None` | Transitions on turn completion or failure (including missing `required = True` artifacts). |
+
+---
+
+## Agent Constructors
+
+| Constructor | Key Parameters & Defaults | Notes |
+| :--- | :--- | :--- |
+| `claude_agent(...)` | `id="claude"`, `command="claude"`, `args=[]`, `model=""`, `use_acp_adapter=False`, `permission_mode=""`, `cwd=None`, `env={}`, `config={}`, `timeout_ms=300000` | Runs native `claude` CLI by default (`AgentProtocol.CLAUDE_CLI`); set `use_acp_adapter = True` to run via `@agentclientprotocol/claude-agent-acp`. |
+| `codex_agent(...)` | `id="codex"`, `command="codex"`, `args=[]`, `model=""`, `use_acp_adapter=False`, `sandbox=""`, `cwd=None`, `env={}`, `config={}`, `timeout_ms=300000` | Runs native `codex` CLI by default (`AgentProtocol.CODEX_CLI`); set `use_acp_adapter = True` to run via `@agentclientprotocol/codex-acp`. |
+| `agy_agent(...)` | `id="agy"`, `command="agy"`, `args=["acp"]`, `model=""`, `cwd=None`, `env={}`, `config={}`, `timeout_ms=300000` | Runs Antigravity over native `AgentProtocol.ACP`. |
+| `acp_agent(...)` | `id`, `command`, `args=[]`, `model=""`, `protocol="ACP"`, `cwd=None`, `env={}`, `config={}`, `timeout_ms=300000` | Generic constructor for any ACP v1 harness (OpenCode, Zed agents, or another `starness acp` workflow!). |
+
+- `AgentProtocol = enum("ACP", "CLAUDE_CLI", "CODEX_CLI")`
+- `env` accepts `dict[str, str | Secret]` — credentials resolve late and are scrubbed from traces.
+- Exiting the state kills the child harness process cleanly.
+
+---
+
+## Turn-Scoped MCP Tools & Artifact Extraction
+
+### `artifact_tool` — Enforced Structured Output
+
+```python
+artifact_tool(
+    name: str,
+    *,
+    schema: Record,
+    description: str = "",
+    mode: ArtifactMode | str = ArtifactMode.replace,  # "replace" | "append" | "once"
+    required: bool = True,
+    validate: Callable[[Ctx, Record], str | None] | None = None,
+) -> AgentTool
+```
+
+- `schema`: Any Starlark `record(...)` (including nested `record`s and `enum`s). Compiled to JSON Schema and validated before accepting the tool call.
+- `mode`:
+  - `ArtifactMode.replace` (default): Latest submission overwrites previous ones; read with `artifact(ev, name, RecordType)`.
+  - `ArtifactMode.append`: Collects multiple submissions in order (e.g. multiple `Finding`s during code review); read with `artifact_list(ev, name, RecordType)`.
+  - `ArtifactMode.once`: Accepts a single submission and rejects duplicates.
+- `required`: When `True` (default), if the harness finishes its turn without calling this tool with valid arguments, `invoke_agent` fails and routes to `on_error`.
+- `validate`: Optional Starlark callback `(ctx, value) -> str | None`. Return `None` to accept, or an error string to reject the tool call and let the agent fix and retry within the same turn!
+
+### `read_tool` — Scoped Context Queries
+
+```python
+read_tool(
+    name: str,
+    *,
+    description: str = "",
+    schema: Record | None = None,
+    handler: Callable[[Ctx, Any], Any],
+) -> AgentTool
+```
+
+Exposes a read-only Starlark function over `ctx` as an MCP tool so the harness can pull large data (like diffs, test logs, or specs) on demand instead of stuffing everything into the initial prompt.
+
+### Extracting Artifacts in `on_done`
+
+| Helper | Signature | Purpose |
+| :--- | :--- | :--- |
+| `artifact` | `artifact(ev, tool_name, RecordType) -> Record` | Extract the single validated `Record` submitted via `ArtifactMode.replace` or `once`. |
+| `artifact_list` | `artifact_list(ev, tool_name, RecordType) -> list[Record]` | Extract all validated `Record`s submitted via `ArtifactMode.append`. |
+
+---
+
+## Example: Planning → Implementation Handoff
 
 ```python
 load(
     "@starness/acp",
-    "ArtifactMode", "agy_agent", "artifact", "artifact_list",
-    "artifact_tool", "claude_agent", "codex_agent", "invoke_agent", "read_tool",
+    "ArtifactMode", "agy_agent", "artifact", "artifact_tool",
+    "claude_agent", "invoke_agent", "read_tool",
 )
 
 Plan = record(summary = str, files = list[str])
 
 invoke_agent(
-    agent = claude_agent(id = "planner"),  # swap freely with agy_agent, codex_agent, or acp_agent(...)
+    agent = claude_agent(id = "planner"),
     prompt = lambda ctx: "Plan the fix for: " + ctx.task,
-    context = lambda ctx: {"errors": ctx.test_errors},
     tools = [
-        read_tool("get_errors", description = "Inspect failing test output", handler = lambda ctx, _args: ctx.test_errors),
-        artifact_tool("submit_plan", description = "Submit plan", schema = Plan, mode = ArtifactMode.replace, required = True),
+        read_tool("get_test_logs", description = "Read failing test output", handler = lambda ctx, _args: ctx.test_logs),
+        artifact_tool(
+            "submit_plan",
+            description = "Submit the implementation plan",
+            schema = Plan,
+            mode = ArtifactMode.replace,
+            required = True,
+            validate = lambda _ctx, p: "files must not be empty" if len(p.files) == 0 else None,
+        ),
     ],
     on_done = outcome(
         target = S.implementing,
         assign = lambda ctx, ev: update(ctx, plan = artifact(ev, "submit_plan", Plan).summary),
     ),
-    on_error = outcome(target = S.failed, assign = save_error),
+    on_error = S.failed,
 )
 ```
 
-## Expose Any Workflow as an ACP Agent
+---
 
-Any `.star` file can itself be served over stdio as an ACP v1 agent for Zed, Neovim, JetBrains, or a parent Starness workflow:
+## Exposing Any Workflow as an ACP Agent (`starness acp`)
+
+Any `.star` statechart can itself be exposed as an **ACP v1 agent over stdio**:
 
 ```bash
 starness acp examples/04_coding_review_acp.star
 ```
+
+This lets you plug a Starness workflow directly into **Zed, Neovim, JetBrains**, or **nest it inside a parent Starness workflow** via `acp_agent(id = "sub_workflow", command = "starness", args = ["acp", "child.star"])`.
+
+### Best Practices for Building ACP-Compatible Statecharts
+
+Because ACP clients interact with an agent as a **turn-based session** (`session/prompt` → streaming updates → turn completes → next `session/prompt`, plus optional `session/cancel`), design workflows meant for `starness acp` around these conventions:
+
+1. **Model a quiescent input state**: Start in (and return to) an idle waiting state (e.g. `gather_input` or `ready`) that listens for a `PROMPT` event carrying `ev["text"]` (and optional attachments). When an ACP client sends a prompt, Starness dispatches `PROMPT` and waits until the statechart returns to a quiescent or final state.
+2. **Handle `INTERRUPT` cleanly**: Put your multi-step work inside a `compound_state` (e.g. `working { thinking <-> acting }`) with an `INTERRUPT` transition back to `gather_input`. When the ACP client sends `session/cancel`, Starness fires `INTERRUPT` and tears down in-flight LLM streams or subprocesses automatically.
+3. **Keep turns deterministic and bounded**: Cap internal retry loops (e.g. `attempts < 3`) so a single ACP prompt turn cannot loop forever.
+4. **Emit clear final text or artifacts**: Store the assistant's final reply cleanly in context (e.g. `assistant_msg(ev)` in `ctx.messages`, or a final summary field) so the ACP client receives a crisp turn response.
+5. **Compose small, specialized workflows**: Instead of one giant 40-state file, expose focused workflows (e.g. `security_auditor.star`, `migration_planner.star`) via `starness acp` and combine them in a parent statechart with `parallel_state(branches = ...)`.
+
+---
+
+## Common Questions & Gotchas
+
+- **When should I use `use_acp_adapter = True` on `claude_agent` / `codex_agent`?**
+  Leave it `False` (default) to use the native `claude` / `codex` CLI directly with zero Node/npx startup overhead. Set `use_acp_adapter = True` if you specifically want to route through the official `@agentclientprotocol/*` npm adapters.
+- **What if an agent submits invalid data to `artifact_tool`?**
+  The turn-scoped MCP server returns a structured validation error directly to the agent, giving it a chance to self-correct within the same turn before finishing.
+- **How do I run multiple harnesses in parallel?**
+  Use `parallel_state(branches = { "claude": invoke_agent(...), "codex": invoke_agent(...), "agy": invoke_agent(...) }, on_done = ...)`. Each branch gets its own isolated turn-scoped MCP server.

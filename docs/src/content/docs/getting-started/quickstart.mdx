@@ -1,6 +1,6 @@
 ---
 title: Quickstart
-description: Run your first Starness AI workflow in the terminal TUI, Web Studio, or headless CLI.
+description: Run your first Starness AI workflow in the terminal TUI, built-in Web UI, or headless CLI.
 ---
 
 ## 1. Run an Interactive Chat Harness in the TUI
@@ -8,10 +8,10 @@ description: Run your first Starness AI workflow in the terminal TUI, Web Studio
 Clone the examples or grab [`01_chat_harness.star`](https://github.com/starness-dev/starness/blob/main/examples/01_chat_harness.star) and its optional UI view-sheet [`01_chat_harness.ui.json`](https://github.com/starness-dev/starness/blob/main/examples/01_chat_harness.ui.json):
 
 ```bash
-# Store your key once (or export OPENAI_API_KEY="sk-...")
+# Store your key once (see Secrets & Hygiene for details)
 starness secrets set OPENAI_API_KEY
 
-# Launch the interactive Ratatui TUI (streaming Markdown + drag-and-drop files)
+# Launch the interactive TUI (streaming Markdown + drag-and-drop files)
 starness run -i examples/01_chat_harness.star --ui examples/01_chat_harness.ui.json
 ```
 
@@ -21,7 +21,7 @@ Inside the TUI:
 - Toggle drawers anytime with `t` (live trace), `g` (live statechart diagram), or `x` (context JSON).
 - Type `/exit` to finish the session.
 
-## 2. Launch the Embedded Web Studio (`starness serve`)
+## 2. Launch the Built-in Web UI (`starness serve`)
 
 ```bash
 starness serve examples/01_chat_harness.star \
@@ -34,7 +34,7 @@ Open **`http://127.0.0.1:8080/ui`** in your browser to interact with the exact s
 
 ## 3. Optional: Verify & Visualize Without Running
 
-Every `run` and `serve` automatically typechecks and verifies your machine before execution. You can also check and diagram workflows ahead of time with zero I/O:
+Every `run` and `serve` automatically typechecks and verifies your statechart before execution. You can also check and diagram workflows ahead of time with zero I/O:
 
 ```bash
 starness check examples/*.star

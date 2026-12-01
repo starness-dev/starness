@@ -1,39 +1,155 @@
 ---
 title: "@starness/mcp"
-description: Call tools on local stdio or remote Streamable HTTP MCP servers with optional OAuth 2.1 PKCE keychain auth.
+description: Complete reference for @starness/mcp — calling local stdio and remote Streamable HTTP MCP servers, result helpers, and OAuth 2.1 PKCE authentication.
 ---
 
-`@starness/mcp` calls tools on external Model Context Protocol servers deterministically (over `stdio` or Streamable HTTP), either directly via `invoke_mcp` or inside parallel `invoke_all` batches.
+`@starness/mcp` lets a statechart call tools on external **Model Context Protocol (MCP)** servers directly — with deterministic arguments, typed results, and zero LLM required in the loop. Use it to fetch tickets from Linear/GitHub before an LLM turn, write approved results back to a tracker, or mix remote MCP calls with local shell commands inside `invoke_all`.
+
+---
+
+## Core Entry Point: `invoke_mcp`
 
 ```python
-load("@starness/mcp", "invoke_mcp", "mcp_http_server", "mcp_stdio_server")
-load("@starness/secrets", "secret")
+invoke_mcp(
+    *,
+    server: McpServer | Callable[[Ctx], McpServer],
+    tool: str | Callable[[Ctx], str],
+    arguments: dict | Callable[[Ctx], dict] = {},
+    check_tool_error: bool = True,
+    id: str | None = None,
+    on_done = None,
+    on_error = None,
+) -> Invoke
+```
 
-tracker = mcp_http_server(
+| Parameter | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `server` | `McpServer \| (ctx) -> McpServer` | *required* | Server definition from `mcp_stdio_server(...)`, `mcp_http_server(...)`, or `mcp_server(...)`. |
+| `tool` | `str \| (ctx) -> str` | *required* | Exact MCP tool name to call (must be non-empty). |
+| `arguments` | `dict \| (ctx) -> dict` | `{}` | JSON-serializable tool arguments dict (static or computed from `ctx`). |
+| `check_tool_error` | `bool` | `True` | When `True`, an MCP tool returning `isError: true` routes to `on_error`. Set `False` to receive `is_error == True` inside `on_done` (useful when feeding tool errors back to an LLM). |
+| `id` | `str` | `<server.id>_<tool>` | Optional invoke ID for diagram labels and trace events. |
+| `on_done` / `on_error` | `Outcome \| list[Outcome] \| StateId` | `None` | Transitions on success or transport/auth/tool error. |
+
+---
+
+## Server Constructors
+
+### `mcp_stdio_server` — Local Subprocess MCP Server
+
+```python
+mcp_stdio_server(
+    *,
+    id: str,
+    command: str,
+    args: list[str] = [],
+    cwd: str | None = None,
+    env: dict[str, str | Secret] = {},
+    timeout_ms: int = 30000,
+) -> McpServer
+```
+
+Spawns a local MCP server over `stdin`/`stdout` (e.g. `npx -y @modelcontextprotocol/server-github` or `starness mcp child.star`). Subprocesses are torn down cleanly when the state exits.
+
+### `mcp_http_server` — Remote Streamable HTTP MCP Server
+
+```python
+mcp_http_server(
+    *,
+    id: str,
+    url: str,
+    headers: dict[str, str | Secret] = {},
+    timeout_ms: int = 30000,
+) -> McpServer
+```
+
+Connects to a remote Streamable HTTP MCP endpoint (such as `https://mcp.linear.app/mcp`). Supports either explicit `headers` (e.g. `{"Authorization": secret("TOKEN", prefix = "Bearer ")}`) or automatic **OAuth 2.1 PKCE** tokens stored via `starness auth login`.
+
+### `mcp_server` — Unified Constructor
+
+`mcp_server(*, id, command="", args=[], cwd=None, env={}, url="", headers={}, timeout_ms=30000)` dispatches to `mcp_stdio_server` when `command` is provided or `mcp_http_server` when `url` is provided (passing both fails statically).
+
+- `McpTransport = enum("STDIO", "HTTP")`
+
+---
+
+## Result Extraction: `mcp_result` & `McpResult`
+
+```python
+McpResult = record(
+    tool = str,
+    is_error = bool,
+    text = str,
+    data = typing.Any,
+)
+
+def mcp_result(event: dict) -> McpResult
+```
+
+Use `mcp_result(ev)` inside `on_done` guards and `assign` reducers to inspect the typed response:
+- `res.text`: Flattened text content returned by the MCP server.
+- `res.data`: Structured JSON payload if the server returned structured content (`None` otherwise).
+- `res.is_error`: Whether the MCP tool reported `isError: true` (relevant when `check_tool_error = False`).
+- `res.tool`: Name of the tool that ran.
+
+---
+
+## Example: Calling a Remote MCP Server
+
+```python
+load("@starness/mcp", "invoke_mcp", "mcp_http_server", "mcp_result")
+
+linear = mcp_http_server(
     id = "linear",
     url = "https://mcp.linear.app/mcp",
-    # Optional static header — or omit `headers` and use `starness auth login <url>` for OAuth 2.1 PKCE!
 )
-
-# Or local stdio MCP server:
-# gh = mcp_stdio_server(id = "gh", command = "npx", args = ["-y", "@modelcontextprotocol/server-github"])
 
 invoke_mcp(
-    server = tracker,
+    server = linear,
     tool = "list_issues",
-    arguments = lambda ctx: {"team": ctx.team},
-    check_tool_error = True,
-    on_done = outcome(target = S.next, assign = save_issues),
-    on_error = outcome(target = S.failed, assign = save_error),
+    arguments = lambda ctx: {"query": ctx.search_term},
+    on_done = outcome(
+        target = S.summarize,
+        assign = lambda ctx, ev: update(ctx, issues_text = mcp_result(ev).text),
+    ),
+    on_error = outcome(
+        target = S.failed,
+        assign = lambda ctx, ev: update(ctx, error = str(ev.get("error", ""))),
+    ),
 )
 ```
+
+---
 
 ## OAuth 2.1 PKCE for Remote MCP Servers
 
-Connect OAuth-protected remote MCP servers (like Linear) with zero tokens in your `.star` file:
+### What Is OAuth 2.1 PKCE, and Why Does It Matter?
 
-```bash
-starness auth login https://mcp.linear.app/mcp
-```
+Modern hosted MCP servers (like Linear, Notion, Sentry, and GitHub's hosted MCP endpoints) intentionally avoid asking you to paste long-lived personal API keys into config files. Instead, the MCP specification standardizes on **OAuth 2.1 with PKCE (Proof Key for Code Exchange)**:
 
-Credentials are persisted in the OS Keychain (`starness.mcp.oauth`) and refreshed automatically at runtime.
+- **No static client secrets on your machine**: A CLI tool running on a laptop cannot safely embed a secret OAuth client password. PKCE replaces that with a one-time cryptographic `code_verifier` / `code_challenge` pair generated fresh for every login. Even if something intercepts the browser redirect code, it cannot exchange it for a token without the in-memory `code_verifier`.
+- **Short-lived, refreshable tokens with scoped permissions**: You approve the exact workspace and permissions in your browser, and Starness receives a short-lived access token plus a refresh token — never your account password.
+- **Zero credentials in `.star` files**: Your workflow simply declares `mcp_http_server(id = "linear", url = "https://mcp.linear.app/mcp")` with no tokens or headers hardcoded anywhere, making the `.star` file completely safe to commit to Git and share.
+
+### How to Authenticate with `starness auth`
+
+1. **Log in once** for a remote MCP server URL:
+   ```bash
+   starness auth login https://mcp.linear.app/mcp
+   ```
+   Starness discovers the server's OAuth metadata (RFC 9728 / RFC 8414), performs Dynamic Client Registration if supported, opens your system browser for consent, receives the callback on a temporary `127.0.0.1` loopback port, exchanges the PKCE code for tokens, and stores them securely in your **OS Keychain** (`starness.mcp.oauth`).
+2. **Verify your login status**:
+   ```bash
+   starness auth status https://mcp.linear.app/mcp
+   ```
+3. **Run your workflow** — Starness automatically loads the stored token for matching `mcp_http_server(url = ...)` calls, refreshes expired access tokens transparently, and scrubs tokens from all logs and traces.
+4. **Revoke / clear local credentials anytime**:
+   ```bash
+   starness auth logout https://mcp.linear.app/mcp
+   ```
+
+### Troubleshooting Remote MCP Auth
+
+- **401 Unauthorized on first run**: Run `starness auth login <MCP_URL>` first, or pass an explicit `headers = {"Authorization": secret("MY_TOKEN", prefix = "Bearer ")}` if the server uses static bearer tokens instead of OAuth 2.1.
+- **Headless / CI environments**: Interactive browser login requires a local browser. In CI or servers without a browser/keychain, prefer a static bearer token via `@starness/secrets` (`headers = {"Authorization": secret("MCP_TOKEN", prefix = "Bearer ")}`).
+- **Exposing a Starness workflow as an MCP server**: You can also go the other direction with `starness mcp workflow.star [--ephemeral]` to serve any `.star` statechart as a stdio MCP server.

@@ -37,7 +37,12 @@ export default defineConfig({
     starlight({
       title: "Starness",
       description:
-        "Code-first, visual state machines for AI agents, harnesses, and workflows. Verified before they run. Visualized by default. Shared as a single file.",
+        "Statecharts for AI agents, harnesses, and workflows. Verified before they run. Built-in diagrams. Shared as a single file.",
+      favicon: "/favicon.svg",
+      logo: {
+        src: "./src/assets/starness-mark-dark.svg",
+        alt: "Starness",
+      },
       social: [
         {
           icon: "github",
@@ -46,18 +51,61 @@ export default defineConfig({
         },
       ],
       customCss: ["./src/styles/custom.css"],
+      components: {
+        SkipLink: "./src/components/StarlightSkipLink.astro",
+        ThemeSelect: "./src/components/StarlightThemeSelect.astro",
+        ThemeProvider: "./src/components/StarlightThemeProvider.astro",
+      },
       head: [
+        {
+          tag: "link",
+          attrs: { rel: "preconnect", href: "https://fonts.googleapis.com" },
+        },
+        {
+          tag: "link",
+          attrs: {
+            rel: "preconnect",
+            href: "https://fonts.gstatic.com",
+            crossorigin: "",
+          },
+        },
+        {
+          tag: "link",
+          attrs: {
+            rel: "stylesheet",
+            href: "https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Space+Grotesk:wght@500;600;700&display=swap",
+          },
+        },
         {
           tag: "script",
           attrs: { type: "module" },
           content: `
             import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
-            const theme = document.documentElement.dataset.theme === 'light' ? 'default' : 'dark';
             mermaid.initialize({
               startOnLoad: true,
-              theme,
+              theme: 'base',
               securityLevel: 'loose',
-              fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
+              fontFamily: '"Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif',
+              state: {
+                padding: 12,
+              },
+              themeVariables: {
+                background: 'transparent',
+                primaryColor: '#132238',
+                primaryTextColor: '#f8fafc',
+                primaryBorderColor: '#38bdf8',
+                lineColor: '#7dd3fc',
+                secondaryColor: '#1e293b',
+                tertiaryColor: '#0d1424',
+                edgeLabelBackground: '#0d1424',
+                clusterBkg: '#0f1b2e',
+                clusterBorder: '#38bdf8',
+                transitionColor: '#7dd3fc',
+                transitionLabelColor: '#f1f5f9',
+                stateLabelColor: '#f8fafc',
+                specialStateColor: '#fbbf24',
+                fontSize: '15px',
+              },
             });
           `,
         },
@@ -74,6 +122,7 @@ export default defineConfig({
         {
           label: "Core Language",
           items: [
+            { label: "Starlark Language", slug: "core/starlark" },
             { label: "Statechart DSL", slug: "core/statecharts" },
             { label: "Types, Context & Modules", slug: "core/types-and-modules" },
             { label: "Secrets & Hygiene", slug: "core/secrets" },
@@ -86,7 +135,8 @@ export default defineConfig({
             { label: "@starness/decide", slug: "modules/decide" },
             { label: "@starness/acp", slug: "modules/acp" },
             { label: "@starness/mcp", slug: "modules/mcp" },
-            { label: "@starness/http & @starness/exec", slug: "modules/http-and-exec" },
+            { label: "@starness/http", slug: "modules/http" },
+            { label: "@starness/exec", slug: "modules/exec" },
           ],
         },
         {
@@ -94,13 +144,14 @@ export default defineConfig({
           items: [
             { label: "External UI View-Sheets", slug: "operations/ui-view-sheets" },
             { label: "Durable Hosting (serve)", slug: "operations/serve" },
-            { label: "CLI Reference & Editor LSP", slug: "operations/cli-and-lsp" },
+            { label: "CLI Reference & Agent LSP", slug: "operations/cli-and-lsp" },
           ],
         },
         {
-          label: "Examples",
+          label: "Examples & Community",
           items: [
             { label: "Curated Examples Walkthrough", slug: "examples" },
+            { label: "Acknowledgements", slug: "acknowledgements" },
           ],
         },
       ],

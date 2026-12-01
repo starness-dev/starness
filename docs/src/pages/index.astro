@@ -1,0 +1,1479 @@
+---
+import { Code } from "astro:components";
+import SpaceBackdrop from "../components/SpaceBackdrop.astro";
+
+const heroExample = `load("@starness/llm", "invoke_llm", "llm_structured")
+
+# Typed enum & structured schema the LLM must return
+Category = enum("BUG", "FEATURE", "DOCS")
+Triage = record(category = Category, summary = str)
+
+# Immutable context — override model or issue at runtime via --context
+Ctx = record(
+    model = field(str, "claude-haiku-5-5"),  # Override via --context '{"model":"gpt-6-luna"}'
+    issue = field(str, ""),
+    summary = field(str, ""),
+)
+
+S = state_space("categorizing", "bug", "feature", "docs", "failed")
+
+def is_bug(_ctx: Ctx, ev: dict) -> bool:
+    return llm_structured(ev, Triage).category == Category.BUG
+
+def is_feature(_ctx: Ctx, ev: dict) -> bool:
+    return llm_structured(ev, Triage).category == Category.FEATURE
+
+def save_summary(ctx: Ctx, ev: dict) -> Ctx:
+    return update(ctx, summary = llm_structured(ev, Triage).summary)
+
+chart: StateChart = statechart(
+    id = "categorize_issue",
+    initial = S.categorizing,
+    context = Ctx(),
+    states = {
+        S.categorizing: state(
+            invoke = invoke_llm(
+                model = lambda ctx: ctx.model,
+                prompt = lambda ctx: "Categorize this GitHub issue:\\n" + ctx.issue,
+                schema = Triage,
+                on_done = [
+                    outcome(target = S.bug, guard = is_bug, assign = save_summary),
+                    outcome(target = S.feature, guard = is_feature, assign = save_summary),
+                    outcome(target = S.docs, assign = save_summary),
+                ],
+                on_error = S.failed,
+            ),
+        ),
+        S.bug: final_state(output = {"label": "bug"}),
+        S.feature: final_state(output = {"label": "enhancement"}),
+        S.docs: final_state(output = {"label": "documentation"}),
+        S.failed: final_state(output = {"label": "needs-triage"}),
+    },
+)`;
+
+const heroMermaid = `stateDiagram-v2
+    [*] --> categorizing
+    categorizing : invoke / llm
+
+    categorizing --> bug : done.invoke.llm [is_bug] / assign save_summary
+    categorizing --> feature : done.invoke.llm [is_feature] / assign save_summary
+    categorizing --> docs : done.invoke.llm / assign save_summary
+    categorizing --> failed : error.invoke.llm
+    bug --> [*]
+    feature --> [*]
+    docs --> [*]
+    failed --> [*]`;
+
+const basicExample = `load("@starness/decide", "invoke_decision", "is_yes", "jev", "noul", "prob")
+load("@starness/llm", "invoke_llm", "llm_text")
+
+# Typed events that humans or external callers can send to this statechart
+TicketEvent = enum("APPROVE", "REJECT")
+
+# Immutable, statically typed workflow context (override at runtime with --context)
+Ctx = record(
+    model = field(str, "claude-haiku-5-5"),  # Override via --context '{"model":"gpt-6-luna"}'
+    ticket = field(str, ""),
+    reply = field(str, ""),
+    feedback = field(str, ""),
+    error = field(str, ""),
+)
+
+# Closed set of state handles — typos or missing targets fail before anything runs
+S = state_space("triaging", "auto_replying", "awaiting_human", "resolved", "rejected", "failed")
+
+# Export the verified StateChart (any single exported StateChart is auto-discovered)
+chart: StateChart = statechart(
+    id = "ticket_triage",
+    initial = S.triaging,
+    context = Ctx(),
+    states = {
+        # Step 1: Fast decision model checks whether this ticket is routine enough to auto-answer.
+        S.triaging: state(
+            invoke = invoke_decision(
+                provider = jev(),  # Swap decision providers anytime (e.g., jev(), openai_decision(...))
+                evidence = lambda ctx: {"ticket": ctx.ticket},
+                questions = {"routine": noul("Can this be answered automatically?", threshold = 0.85)},
+                on_done = [
+                    outcome(
+                        target = S.auto_replying,
+                        guard = lambda _ctx, ev: is_yes(ev, "routine") and prob(ev, "routine") >= 0.85,
+                    ),
+                    outcome(target = S.awaiting_human),
+                ],
+                on_error = outcome(target = S.awaiting_human),
+            ),
+        ),
+        # Step 2a: High-confidence routine ticket -> draft a reply with the configured LLM.
+        S.auto_replying: state(
+            invoke = invoke_llm(
+                model = lambda ctx: ctx.model,
+                prompt = lambda ctx: "Draft a concise reply to:\\n" + ctx.ticket,
+                on_done = outcome(target = S.resolved, assign = lambda ctx, ev: update(ctx, reply = llm_text(ev))),
+                on_error = outcome(target = S.failed, assign = lambda ctx, ev: update(ctx, error = str(ev.get("error", "")))),
+            ),
+        ),
+        # Step 2b: Uncertain ticket -> pause until a human sends APPROVE or REJECT (with feedback).
+        S.awaiting_human: state(
+            on = [
+                transition(event = TicketEvent.APPROVE, target = S.auto_replying),
+                transition(
+                    event = TicketEvent.REJECT,
+                    target = S.rejected,
+                    assign = lambda ctx, ev: update(ctx, feedback = str(ev.get("feedback", ""))),
+                ),
+            ],
+        ),
+        S.resolved: final_state(),
+        S.rejected: final_state(),
+        S.failed: final_state(),
+    },
+)`;
+
+const acpExample = `load("@starness/acp", "agy_agent", "artifact", "artifact_tool", "claude_agent", "codex_agent", "invoke_agent")
+load("@starness/exec", "invoke_cmd")
+
+# Typed schema each coding harness must submit via turn-scoped MCP before its turn succeeds
+Verdict = record(low_risk = bool, reason = str)
+
+# Immutable workflow context (override pr_number at runtime with \`--context '{"pr_number":"42"}'\`)
+Ctx = record(
+    pr_number = field(str, "123"),  # GitHub PR number to review
+    approvals = field(int, 0),      # Count of harnesses that voted low_risk = True
+    reasons = field(list[str], []), # Dissenting reasons posted to the PR if quorum fails
+)
+
+# Only top-level domain states are needed — parallel_state(branches=...) synthesizes each branch lifecycle
+S = state_space("reviewing", "merging", "commenting", "merged", "needs_human", "failed")
+
+# \`required = True\` guarantees invoke_agent routes to \`on_error\` if a harness exits without calling
+# \`submit_verdict\`, so \`artifact(ev, ...)\` in \`on_done\` is always present and schema-validated.
+verdict_tool = artifact_tool(
+    "submit_verdict",
+    description = "Record low_risk boolean and reason",
+    schema = Verdict,
+    required = True,
+)
+
+# Build a reusable invoke spec for any ACP coding harness
+def reviewer(agent):
+    return invoke_agent(
+        agent = agent,
+        prompt = lambda ctx: "Review PR #" + ctx.pr_number + " and call submit_verdict.",
+        tools = [verdict_tool],
+        on_done = outcome(assign = record_verdict),
+        # Omitting \`on_error\` completes the branch without incrementing \`approvals\`
+    )
+
+# Extract the validated \`Verdict\` artifact and fold it into immutable workflow context
+def record_verdict(ctx: Ctx, ev: dict) -> Ctx:
+    v = artifact(ev, "submit_verdict", Verdict)
+    return update(
+        ctx,
+        approvals = ctx.approvals + (1 if v.low_risk else 0),
+        reasons = ctx.reasons + ([] if v.low_risk else [v.reason]),
+    )
+
+# Exported verified StateChart
+chart: StateChart = statechart(
+    id = "pr_auto_merge",
+    initial = S.reviewing,
+    context = Ctx(),
+    states = {
+        # Fan out all 3 coding harnesses concurrently; \`on_done\` fires once every branch finishes
+        S.reviewing: parallel_state(
+            branches = {
+                "claude": reviewer(claude_agent(id = "claude")),
+                "codex": reviewer(codex_agent(id = "codex")),
+                "agy": reviewer(agy_agent(id = "agy")),
+            },
+            on_done = [
+                # Merge automatically if at least 2 of 3 harnesses agreed the PR is low-risk
+                outcome(target = S.merging, guard = lambda ctx, _ev: ctx.approvals >= 2),
+                # Otherwise post the dissenting reasons as a PR comment for human review
+                outcome(target = S.commenting),
+            ],
+        ),
+        S.merging: state(
+            invoke = invoke_cmd(
+                cmd = lambda ctx: ["gh", "pr", "merge", ctx.pr_number, "--auto", "--squash"],
+                on_done = S.merged,
+                on_error = S.failed,
+            ),
+        ),
+        S.commenting: state(
+            invoke = invoke_cmd(
+                cmd = lambda ctx: [
+                    "gh", "pr", "comment", ctx.pr_number, "--body",
+                    "Auto-merge skipped:\\n- " + "\\n- ".join(ctx.reasons or ["Reviewers did not reach quorum."]),
+                ],
+                on_done = S.needs_human,
+                on_error = S.failed,
+            ),
+        ),
+        S.merged: final_state(output = {"status": "merged"}),
+        S.needs_human: final_state(output = {"status": "needs_human"}),
+        S.failed: final_state(output = {"status": "failed"}),
+    },
+)`;
+
+const uiSheetExample = `{
+  "views": {
+    "awaiting_human": {
+      "root": "panel",
+      "elements": {
+        "panel": { "type": "Stack", "children": ["ticket", "actions"] },
+        "ticket": { "type": "MarkdownReview", "props": { "content": { "$state": "/context/ticket" } } },
+        "actions": { "type": "ButtonRow", "props": { "buttons": [
+          { "label": "Approve & Auto-Reply", "event": "APPROVE" },
+          { "label": "Reject", "event": "REJECT" }
+        ]}}
+      }
+    }
+  }
+}`;
+
+const basicMermaid = `stateDiagram-v2
+    [*] --> triaging
+    triaging : invoke / decide typesafe (jev-1.14.0)
+    auto_replying : invoke / llm
+
+    triaging --> auto_replying : done.invoke.typesafe_decision [lambda]
+    triaging --> awaiting_human : done.invoke.typesafe_decision
+    triaging --> awaiting_human : error.invoke.typesafe_decision
+    auto_replying --> resolved : done.invoke.llm / assign lambda
+    auto_replying --> failed : error.invoke.llm / assign lambda
+    awaiting_human --> auto_replying : APPROVE
+    awaiting_human --> rejected : REJECT / assign lambda
+    resolved --> [*]
+    rejected --> [*]
+    failed --> [*]`;
+---
+<!doctype html>
+<html lang="en" class="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Starness — Statecharts for AI Agents, Harnesses, and Workflows</title>
+    <meta
+      name="description"
+      content="Statecharts for AI agents, harnesses, and workflows. Verified before they run. Built-in diagrams. Shared as a single file."
+    />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Space+Grotesk:wght@500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <style is:global>
+      :root {
+        --sn-bg: #030712;
+        --sn-surface: rgba(10, 17, 34, 0.74);
+        --sn-surface-strong: rgba(7, 13, 28, 0.9);
+        --sn-border: rgba(125, 211, 252, 0.16);
+        --sn-border-bright: rgba(125, 211, 252, 0.42);
+        --sn-text: #f8fafc;
+        --sn-muted: #94a3b8;
+        --sn-cyan: #38bdf8;
+        --sn-cyan-hi: #bae6fd;
+        --sn-gold: #fbbf24;
+        --sn-gold-hi: #fde68a;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        background: var(--sn-bg);
+        color: var(--sn-text);
+        font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+        overflow-x: hidden;
+        -webkit-font-smoothing: antialiased;
+      }
+
+      a {
+        color: var(--sn-cyan-hi);
+      }
+
+      .sn-content {
+        position: relative;
+        z-index: 1;
+      }
+
+      :not(pre) > code {
+        background: rgba(56, 189, 248, 0.14);
+        border: 1px solid rgba(56, 189, 248, 0.28);
+        color: var(--sn-cyan-hi);
+        padding: 0.12em 0.42em;
+        border-radius: 0.35rem;
+        font-family: "JetBrains Mono", ui-monospace, monospace;
+        font-size: 0.86em;
+        font-weight: 500;
+      }
+
+      /* Navbar */
+      .sn-nav {
+        position: sticky;
+        top: 0;
+        z-index: 30;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 0.85rem clamp(1.25rem, 4vw, 3rem);
+        background: rgba(3, 7, 18, 0.72);
+        backdrop-filter: blur(16px);
+        border-bottom: 1px solid var(--sn-border);
+      }
+
+      .sn-brand {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.6rem;
+        text-decoration: none;
+        color: var(--sn-text);
+        font-family: "Space Grotesk", sans-serif;
+        font-weight: 700;
+        font-size: 1.1rem;
+        letter-spacing: 0.05em;
+      }
+
+      .sn-nav-links {
+        display: flex;
+        align-items: center;
+        gap: clamp(0.9rem, 2.5vw, 1.75rem);
+        font-size: 0.92rem;
+      }
+
+      .sn-nav-links a {
+        color: var(--sn-muted);
+        text-decoration: none;
+        font-weight: 500;
+        display: inline-flex;
+        align-items: center;
+        transition: color 140ms ease;
+      }
+
+      .sn-nav-links a:hover {
+        color: var(--sn-text);
+      }
+
+      /* Hero */
+      .sn-hero {
+        max-width: 1120px;
+        margin: 0 auto;
+        padding: clamp(3rem, 7vw, 5.25rem) 1.5rem 3rem;
+        text-align: center;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+      }
+
+      .sn-wordmark {
+        width: min(760px, 94vw);
+        margin: 0 auto 1.6rem;
+        filter: drop-shadow(0 0 28px rgba(56, 189, 248, 0.28));
+      }
+
+      .sn-wordmark svg {
+        width: 100%;
+        height: auto;
+        display: block;
+      }
+
+      @keyframes snTwinkle {
+        0%, 100% { opacity: 0.78; transform: scale(1); }
+        50% { opacity: 1; transform: scale(1.16); }
+      }
+
+      .sn-flare {
+        transform-box: fill-box;
+        transform-origin: center;
+        animation: snTwinkle 3.8s ease-in-out infinite;
+      }
+      .sn-flare-2 { animation-delay: 1.2s; }
+      .sn-flare-3 { animation-delay: 2.4s; }
+
+      @media (prefers-reduced-motion: reduce) {
+        .sn-flare, .sn-btn-shimmer::after {
+          animation: none !important;
+        }
+      }
+
+      .sn-hero-sub {
+        max-width: 44rem;
+        font-size: clamp(1.12rem, 2.2vw, 1.42rem);
+        line-height: 1.55;
+        color: #cbd5e1;
+        margin: 0 0 2.1rem;
+      }
+
+      /* Accessible [?] Tooltip */
+      .sn-tip {
+        position: relative;
+        display: inline-flex;
+        align-items: baseline;
+        gap: 0.22em;
+        font-weight: 600;
+        color: #ffffff;
+      }
+
+      .sn-tip-btn {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 1.15em;
+        height: 1.15em;
+        padding: 0;
+        border-radius: 999px;
+        border: 1px solid rgba(56, 189, 248, 0.55);
+        background: rgba(56, 189, 248, 0.16);
+        color: var(--sn-cyan-hi);
+        font-family: "JetBrains Mono", monospace;
+        font-size: 0.7em;
+        font-weight: 700;
+        cursor: pointer;
+        vertical-align: 0.15em;
+      }
+
+      .sn-tip-btn:hover,
+      .sn-tip-btn:focus-visible {
+        background: var(--sn-cyan);
+        color: #030712;
+        outline: none;
+      }
+
+      .sn-tip-popup {
+        position: absolute;
+        left: 50%;
+        transform: translateX(-50%) translateY(-4px);
+        top: calc(100% + 0.6rem);
+        z-index: 40;
+        width: min(21rem, 86vw);
+        padding: 0.75rem 1rem;
+        border-radius: 0.75rem;
+        border: 1px solid var(--sn-border-bright);
+        background: rgba(7, 13, 28, 0.97);
+        color: #f1f5f9;
+        font-size: 0.88rem;
+        font-weight: 400;
+        line-height: 1.45;
+        text-align: left;
+        box-shadow: 0 18px 40px rgba(0, 0, 0, 0.65);
+        opacity: 0;
+        visibility: hidden;
+        transition: opacity 150ms ease, transform 150ms ease;
+        pointer-events: none;
+      }
+
+      .sn-tip:hover .sn-tip-popup,
+      .sn-tip:focus-within .sn-tip-popup {
+        opacity: 1;
+        visibility: visible;
+        transform: translateX(-50%) translateY(0);
+      }
+
+      /* CTAs */
+      .sn-cta-row {
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: center;
+        gap: 0.85rem;
+        margin-bottom: 2.15rem;
+      }
+
+      .sn-btn-shimmer {
+        position: relative;
+        overflow: hidden;
+        display: inline-flex;
+        align-items: center;
+        gap: 0.45rem;
+        padding: 0.82rem 1.65rem;
+        border-radius: 999px;
+        background: linear-gradient(135deg, #fbbf24 0%, #f59e0b 100%);
+        color: #030712;
+        font-weight: 700;
+        font-size: 0.96rem;
+        text-decoration: none;
+        box-shadow: 0 0 28px rgba(251, 191, 36, 0.32);
+        transition: transform 150ms ease, box-shadow 150ms ease;
+      }
+
+      .sn-btn-shimmer::after {
+        content: "";
+        position: absolute;
+        top: 0;
+        left: -120%;
+        width: 80%;
+        height: 100%;
+        background: linear-gradient(110deg, transparent 20%, rgba(255, 255, 255, 0.55) 50%, transparent 80%);
+        animation: snShimmer 3.2s infinite;
+      }
+
+      @keyframes snShimmer {
+        0% { left: -120%; }
+        45%, 100% { left: 160%; }
+      }
+
+      .sn-btn-shimmer:hover {
+        transform: translateY(-1px);
+        box-shadow: 0 0 38px rgba(251, 191, 36, 0.48);
+      }
+
+      .sn-btn-glass {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.45rem;
+        padding: 0.82rem 1.5rem;
+        border-radius: 999px;
+        border: 1px solid var(--sn-border);
+        background: rgba(10, 17, 34, 0.72);
+        backdrop-filter: blur(12px);
+        color: var(--sn-text);
+        font-weight: 600;
+        font-size: 0.95rem;
+        text-decoration: none;
+        transition: border-color 150ms ease, background 150ms ease;
+      }
+
+      .sn-btn-glass:hover {
+        border-color: var(--sn-border-bright);
+        background: rgba(15, 27, 52, 0.86);
+      }
+
+      /* Install Stack (CLI Tabs + separate Agent Skill row) */
+      .sn-install-stack {
+        width: min(640px, 100%);
+        display: flex;
+        flex-direction: column;
+        gap: 0.75rem;
+        margin-bottom: 3rem;
+        text-align: left;
+      }
+
+      .sn-install-card {
+        border-radius: 0.95rem;
+        border: 1px solid var(--sn-border);
+        background: rgba(6, 11, 24, 0.84);
+        backdrop-filter: blur(16px);
+        overflow: hidden;
+      }
+
+      .sn-install-tabs {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.25rem;
+        padding: 0.45rem 0.55rem;
+        border-bottom: 1px solid var(--sn-border);
+        background: rgba(10, 17, 34, 0.65);
+      }
+
+      .sn-install-tab {
+        background: transparent;
+        border: 1px solid transparent;
+        color: var(--sn-muted);
+        font-family: "Plus Jakarta Sans", sans-serif;
+        font-size: 0.82rem;
+        font-weight: 600;
+        padding: 0.35rem 0.75rem;
+        border-radius: 0.5rem;
+        cursor: pointer;
+        transition: color 140ms ease, background 140ms ease, border-color 140ms ease;
+      }
+
+      .sn-install-tab:hover {
+        color: var(--sn-text);
+      }
+
+      .sn-install-tab.is-active {
+        background: rgba(56, 189, 248, 0.14);
+        border-color: rgba(56, 189, 248, 0.35);
+        color: var(--sn-cyan-hi);
+      }
+
+      .sn-install-cmd {
+        display: flex;
+        align-items: center;
+        gap: 0.75rem;
+        padding: 0.85rem 1rem;
+        font-family: "JetBrains Mono", monospace;
+        font-size: 0.86rem;
+        overflow-x: auto;
+      }
+
+      .sn-install-cmd code,
+      .sn-skill-cmd code {
+        background: transparent;
+        border: none;
+        padding: 0;
+        color: var(--sn-text);
+        font-size: 0.84rem;
+        white-space: nowrap;
+        flex: 1;
+      }
+
+      .sn-prompt {
+        color: var(--sn-gold);
+        user-select: none;
+      }
+
+      .sn-skill-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        flex-wrap: wrap;
+        gap: 0.65rem;
+        padding: 0.6rem 0.9rem;
+        border-radius: 0.8rem;
+        border: 1px dashed rgba(125, 211, 252, 0.24);
+        background: rgba(6, 11, 24, 0.62);
+        backdrop-filter: blur(12px);
+      }
+
+      .sn-skill-label {
+        font-size: 0.82rem;
+        color: var(--sn-muted);
+      }
+
+      .sn-skill-cmd {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.6rem;
+      }
+
+      .sn-copy-btn {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.35rem;
+        background: rgba(56, 189, 248, 0.14);
+        border: 1px solid rgba(56, 189, 248, 0.32);
+        color: var(--sn-cyan-hi);
+        font-family: "JetBrains Mono", monospace;
+        font-size: 0.75rem;
+        padding: 0.3rem 0.65rem;
+        border-radius: 0.4rem;
+        cursor: pointer;
+        flex-shrink: 0;
+      }
+
+      .sn-copy-btn:hover {
+        background: rgba(56, 189, 248, 0.26);
+      }
+
+      /* BorderBeam Hero Showcase */
+      .sn-showcase-shell {
+        position: relative;
+        width: min(1060px, 100%);
+        border-radius: 1.25rem;
+        padding: 1.5px;
+        background: linear-gradient(
+          135deg,
+          rgba(56, 189, 248, 0.5),
+          rgba(251, 191, 36, 0.38),
+          rgba(56, 189, 248, 0.18)
+        );
+        box-shadow: 0 30px 90px rgba(0, 0, 0, 0.65);
+      }
+
+      .sn-showcase-inner {
+        border-radius: calc(1.25rem - 1.5px);
+        background: var(--sn-surface-strong);
+        backdrop-filter: blur(20px);
+        padding: 1.35rem 1.5rem 1.5rem;
+        text-align: left;
+      }
+
+      .sn-showcase-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 1rem;
+        padding-bottom: 0.9rem;
+        margin-bottom: 1.15rem;
+        border-bottom: 1px solid var(--sn-border);
+        font-family: "JetBrains Mono", monospace;
+        font-size: 0.82rem;
+      }
+
+      .sn-showcase-grid {
+        display: grid;
+        grid-template-columns: 1.25fr 1fr;
+        gap: 1.25rem;
+        align-items: stretch;
+      }
+
+      @media (max-width: 900px) {
+        .sn-showcase-grid {
+          grid-template-columns: 1fr;
+        }
+      }
+
+      /* Code blocks */
+      .sn-code-frame {
+        border-radius: 0.9rem;
+        border: 1px solid var(--sn-border);
+        background: rgba(4, 9, 22, 0.9);
+        overflow: hidden;
+        margin: 1.25rem 0;
+      }
+
+      .sn-code-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 1rem;
+        padding: 0.65rem 1.1rem;
+        border-bottom: 1px solid var(--sn-border);
+        background: rgba(10, 17, 34, 0.68);
+        font-family: "JetBrains Mono", monospace;
+        font-size: 0.8rem;
+        color: var(--sn-cyan-hi);
+      }
+
+      .sn-bottom-cta {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 1rem;
+        margin-top: 2.5rem;
+        padding: 1.5rem 1.75rem;
+        border-radius: 1rem;
+        border: 1px solid var(--sn-border);
+        background: var(--sn-surface);
+        backdrop-filter: blur(16px);
+      }
+
+      .sn-bottom-cta-actions {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 0.75rem;
+      }
+
+      .sn-code-frame pre.astro-code {
+        margin: 0 !important;
+        padding: 1.25rem 1.35rem !important;
+        background: transparent !important;
+        font-family: "JetBrains Mono", ui-monospace, monospace;
+        font-size: 0.83rem;
+        line-height: 1.6;
+        overflow-x: auto;
+      }
+
+      .sn-showcase-grid .sn-code-frame {
+        margin: 0;
+      }
+
+      .sn-showcase-grid .sn-code-frame pre.astro-code {
+        padding: 1rem 1.1rem !important;
+        font-size: 0.77rem;
+      }
+
+      /* Diagram pane inside hero showcase */
+      .sn-diagram-pane {
+        border-radius: 0.9rem;
+        border: 1px solid var(--sn-border);
+        background: rgba(7, 13, 28, 0.92);
+        display: flex;
+        flex-direction: column;
+        overflow: hidden;
+      }
+
+      .sn-diagram-pane-label {
+        padding: 0.55rem 0.95rem;
+        border-bottom: 1px solid var(--sn-border);
+        font-family: "JetBrains Mono", monospace;
+        font-size: 0.74rem;
+        color: var(--sn-muted);
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+      }
+
+      .sn-diagram-pane-body {
+        flex: 1;
+        padding: 1.25rem 1rem;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        overflow-x: auto;
+      }
+
+      .sn-diagram-pane-body pre.mermaid,
+      .sn-mermaid-card pre.mermaid {
+        margin: 0;
+        width: 100%;
+        display: flex;
+        justify-content: center;
+        background: transparent;
+      }
+
+      .sn-diagram-pane-body svg,
+      .sn-mermaid-card svg {
+        width: 100%;
+        max-width: 780px;
+        height: auto;
+      }
+
+      /* Sections */
+      .sn-section {
+        max-width: 1060px;
+        margin: 0 auto;
+        padding: 3.25rem 1.5rem;
+      }
+
+      .sn-section-kicker {
+        font-family: "JetBrains Mono", monospace;
+        font-size: 0.76rem;
+        letter-spacing: 0.1em;
+        text-transform: uppercase;
+        color: var(--sn-gold-hi);
+        margin: 0 0 0.5rem;
+      }
+
+      .sn-section h2 {
+        font-family: "Space Grotesk", sans-serif;
+        font-size: clamp(1.65rem, 3vw, 2.25rem);
+        letter-spacing: -0.02em;
+        margin: 0 0 0.75rem;
+      }
+
+      .sn-section h3 {
+        font-family: "Space Grotesk", sans-serif;
+        font-size: 1.25rem;
+        margin: 2rem 0 0.6rem;
+      }
+
+      .sn-lead {
+        color: #cbd5e1;
+        font-size: 1.02rem;
+        line-height: 1.65;
+        margin: 0 0 1.25rem;
+        max-width: 54rem;
+      }
+
+      .sn-caption {
+        color: var(--sn-muted);
+        font-size: 0.86rem;
+        margin: -0.5rem 0 0;
+      }
+
+      .sn-divider {
+        border: none;
+        border-top: 1px solid var(--sn-border);
+        max-width: 1060px;
+        margin: 0 auto;
+      }
+
+      /* MagicCard Bento Grid */
+      .sn-bento {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 1.1rem;
+        margin-top: 1.5rem;
+      }
+
+      .sn-bento-3 {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 1.1rem;
+        margin-top: 1.5rem;
+      }
+
+      @media (max-width: 920px) {
+        .sn-bento-3 {
+          grid-template-columns: repeat(2, minmax(0, 1fr));
+        }
+      }
+
+      @media (max-width: 680px) {
+        .sn-bento,
+        .sn-bento-3 {
+          grid-template-columns: 1fr;
+        }
+      }
+
+      .sn-magic-card {
+        position: relative;
+        border-radius: 1rem;
+        padding: 1.4rem 1.45rem;
+        background: var(--sn-surface);
+        backdrop-filter: blur(16px);
+        border: 1px solid var(--sn-border);
+        overflow: hidden;
+        transition: border-color 180ms ease, transform 180ms ease;
+      }
+
+      .sn-magic-card::before {
+        content: "";
+        position: absolute;
+        inset: 0;
+        background: radial-gradient(
+          320px circle at var(--mx, 50%) var(--my, 50%),
+          rgba(56, 189, 248, 0.16),
+          transparent 65%
+        );
+        opacity: 0;
+        transition: opacity 200ms ease;
+        pointer-events: none;
+      }
+
+      .sn-magic-card:hover {
+        border-color: var(--sn-border-bright);
+        transform: translateY(-2px);
+      }
+
+      .sn-magic-card:hover::before {
+        opacity: 1;
+      }
+
+      .sn-magic-card h3 {
+        margin: 0 0 0.5rem;
+        font-size: 1.08rem;
+        color: var(--sn-text);
+      }
+
+      .sn-magic-card p {
+        margin: 0;
+        color: var(--sn-muted);
+        font-size: 0.92rem;
+        line-height: 1.6;
+      }
+
+      /* Clean Mermaid Surface */
+      .sn-mermaid-card {
+        margin: 1.25rem 0;
+        padding: 1.75rem 1.5rem;
+        border-radius: 0.95rem;
+        border: 1px solid var(--sn-border);
+        background: rgba(7, 13, 28, 0.92);
+        backdrop-filter: blur(16px);
+        overflow-x: auto;
+        display: flex;
+        justify-content: center;
+      }
+
+      .sn-list {
+        margin: 1.25rem 0;
+        padding-left: 1.25rem;
+        color: #cbd5e1;
+        line-height: 1.7;
+      }
+
+      .sn-list li {
+        margin-bottom: 0.55rem;
+      }
+
+      .sn-link-arrow {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.35rem;
+        font-weight: 600;
+        color: var(--sn-cyan-hi);
+        text-decoration: none;
+        margin-top: 0.65rem;
+      }
+
+      .sn-link-arrow:hover {
+        text-decoration: underline;
+      }
+
+      /* Clean minimal footer */
+      .sn-footer {
+        max-width: 1060px;
+        margin: 0 auto;
+        padding: 2rem 1.5rem 3rem;
+        border-top: 1px solid var(--sn-border);
+        color: var(--sn-muted);
+        font-size: 0.88rem;
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 1rem;
+      }
+
+      .sn-footer-links {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 1.25rem;
+      }
+
+      .sn-footer a {
+        color: var(--sn-cyan-hi);
+        text-decoration: none;
+      }
+
+      .sn-footer a:hover {
+        text-decoration: underline;
+      }
+    </style>
+  </head>
+  <body id="top">
+    <SpaceBackdrop />
+
+    <div class="sn-content">
+      <nav class="sn-nav">
+        <a href="/" class="sn-brand">
+          <svg width="28" height="28" viewBox="0 0 40 40" fill="none" aria-hidden="true">
+            <path d="M28.5 10.5 L20 6 L11.5 10.5 L11.5 16 L28.5 24 L28.5 29.5 L20 34 L11.5 29.5" stroke="#7dd3fc" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" />
+            <circle cx="20" cy="6" r="2.2" fill="#f8fafc" />
+            <circle cx="11.5" cy="10.5" r="2.2" fill="#f8fafc" />
+            <circle cx="11.5" cy="16" r="2.2" fill="#f8fafc" />
+            <circle cx="28.5" cy="24" r="2.2" fill="#f8fafc" />
+            <circle cx="28.5" cy="29.5" r="2.2" fill="#f8fafc" />
+            <circle cx="20" cy="34" r="2.2" fill="#f8fafc" />
+            <circle cx="11.5" cy="29.5" r="2.2" fill="#f8fafc" />
+            <path d="M28.5 5.2 L29.7 9.3 L33.8 10.5 L29.7 11.7 L28.5 15.8 L27.3 11.7 L23.2 10.5 L27.3 9.3 Z" fill="#fbbf24" />
+          </svg>
+          <span>STARNESS</span>
+        </a>
+        <div class="sn-nav-links">
+          <a href="/getting-started/install/">Docs</a>
+          <a href="/core/statecharts/">Language</a>
+          <a href="/examples/">Examples</a>
+          <a
+            href="https://github.com/starness-dev/starness"
+            target="_blank"
+            rel="noopener noreferrer"
+            aria-label="Starness on GitHub"
+            title="GitHub"
+          >
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+              <path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0112 6.844c.85.004 1.705.115 2.504.337 1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0022 12.017C22 6.484 17.522 2 12 2z" />
+            </svg>
+          </a>
+        </div>
+      </nav>
+
+      <!-- HERO -->
+      <header class="sn-hero">
+        <h1 class="sn-wordmark" aria-label="Starness">
+          <svg viewBox="0 0 740 140" fill="none" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="STARNESS">
+            <defs>
+              <radialGradient id="wf-glow" cx="50%" cy="50%" r="50%">
+                <stop offset="0%" stop-color="#fbbf24" stop-opacity="0.75" />
+                <stop offset="100%" stop-color="#fbbf24" stop-opacity="0" />
+              </radialGradient>
+              <radialGradient id="wf-cyan" cx="50%" cy="50%" r="50%">
+                <stop offset="0%" stop-color="#7dd3fc" stop-opacity="0.55" />
+                <stop offset="100%" stop-color="#7dd3fc" stop-opacity="0" />
+              </radialGradient>
+            </defs>
+
+            <path d="M18 104 C172 144, 342 18, 525 26 C625 31, 695 72, 726 94" stroke="#7dd3fc" stroke-opacity="0.22" stroke-width="1.2" />
+            <path d="M10 96 C188 132, 358 8, 540 18 C640 24, 702 64, 732 84" stroke="#fbbf24" stroke-opacity="0.16" stroke-width="1" stroke-dasharray="3 5" />
+
+            <g stroke="#cbd5e1" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M88 40 L64 28 L40 40 L40 58 L88 82 L88 100 L64 112 L40 100" />
+              <path d="M116 32 L172 32 M144 32 L144 112" />
+              <path d="M196 112 L228 28 L260 112 M209 80 L247 80" />
+              <path d="M288 112 L288 32 L324 32 L338 48 L324 68 L288 68 M316 68 L342 112" />
+              <path d="M372 112 L372 32 L430 112 L430 32" />
+              <path d="M514 32 L464 32 L464 112 L514 112 M464 72 L504 72" />
+              <path d="M594 40 L570 28 L546 40 L546 58 L594 82 L594 100 L570 112 L546 100" />
+              <path d="M676 40 L652 28 L628 40 L628 58 L676 82 L676 100 L652 112 L628 100" />
+            </g>
+
+            <g fill="#f8fafc">
+              <circle cx="88" cy="40" r="3.4" /><circle cx="64" cy="28" r="3.4" /><circle cx="40" cy="40" r="3.4" /><circle cx="40" cy="58" r="3.4" />
+              <circle cx="88" cy="82" r="3.4" /><circle cx="88" cy="100" r="3.4" /><circle cx="64" cy="112" r="3.4" /><circle cx="40" cy="100" r="3.6" />
+              <circle cx="116" cy="32" r="3.4" /><circle cx="144" cy="32" r="3.4" /><circle cx="172" cy="32" r="3.4" /><circle cx="144" cy="112" r="3.4" />
+              <circle cx="196" cy="112" r="3.4" /><circle cx="228" cy="28" r="3.6" /><circle cx="260" cy="112" r="3.4" /><circle cx="209" cy="80" r="3" /><circle cx="247" cy="80" r="3" />
+              <circle cx="288" cy="112" r="3.4" /><circle cx="288" cy="32" r="3.4" /><circle cx="324" cy="32" r="3.4" /><circle cx="338" cy="48" r="3.4" />
+              <circle cx="324" cy="68" r="3.4" /><circle cx="288" cy="68" r="3.4" /><circle cx="342" cy="112" r="3.4" />
+              <circle cx="372" cy="112" r="3.4" /><circle cx="372" cy="32" r="3.4" /><circle cx="430" cy="112" r="3.4" /><circle cx="430" cy="32" r="3.4" />
+              <circle cx="514" cy="32" r="3.4" /><circle cx="464" cy="32" r="3.4" /><circle cx="464" cy="72" r="3.4" /><circle cx="504" cy="72" r="3.4" />
+              <circle cx="464" cy="112" r="3.4" /><circle cx="514" cy="112" r="3.4" />
+              <circle cx="594" cy="40" r="3.4" /><circle cx="570" cy="28" r="3.4" /><circle cx="546" cy="40" r="3.4" /><circle cx="546" cy="58" r="3.4" />
+              <circle cx="594" cy="82" r="3.4" /><circle cx="594" cy="100" r="3.4" /><circle cx="570" cy="112" r="3.4" /><circle cx="546" cy="100" r="3.4" />
+              <circle cx="676" cy="40" r="3.6" /><circle cx="652" cy="28" r="3.4" /><circle cx="628" cy="40" r="3.4" /><circle cx="628" cy="58" r="3.4" />
+              <circle cx="676" cy="82" r="3.4" /><circle cx="676" cy="100" r="3.4" /><circle cx="652" cy="112" r="3.4" /><circle cx="628" cy="100" r="3.4" />
+            </g>
+
+            <circle cx="228" cy="28" r="14" fill="url(#wf-cyan)" />
+            <path class="sn-flare" d="M228 14 L230.3 25.7 L242 28 L230.3 30.3 L228 42 L225.7 30.3 L214 28 L225.7 25.7 Z" fill="#e0f2fe" />
+
+            <circle cx="676" cy="40" r="16" fill="url(#wf-glow)" />
+            <path class="sn-flare sn-flare-2" d="M676 24 L678.8 37.2 L692 40 L678.8 42.8 L676 56 L673.2 42.8 L660 40 L673.2 37.2 Z" fill="#fbbf24" />
+
+            <circle cx="40" cy="100" r="12" fill="url(#wf-cyan)" />
+            <path class="sn-flare sn-flare-3" d="M40 89 L41.9 98.1 L51 100 L41.9 101.9 L40 111 L38.1 101.9 L29 100 L38.1 98.1 Z" fill="#bae6fd" />
+          </svg>
+        </h1>
+
+        <p class="sn-hero-sub">
+          <span class="sn-tip">
+            Statecharts<button type="button" class="sn-tip-btn" aria-label="What is a statechart?">?</button>
+            <span class="sn-tip-popup" role="tooltip">
+              State machines with superpowers: nested states, parallel branches, timers, and pause/resume history.
+            </span>
+          </span>
+          for AI agents, harnesses, and workflows. Verified before they run. Built-in diagrams. Shared as a single file.
+        </p>
+
+        <div class="sn-cta-row">
+          <a href="/getting-started/install/" class="sn-btn-shimmer">Get Started →</a>
+          <a href="/examples/" class="sn-btn-glass">Explore Examples</a>
+        </div>
+
+        <div class="sn-install-stack">
+          <div class="sn-install-card">
+            <div class="sn-install-tabs" role="tablist" aria-label="Install Starness CLI">
+              <button type="button" role="tab" aria-selected="true" class="sn-install-tab is-active" data-install-tab="shell">Shell (macOS / Linux)</button>
+              <button type="button" role="tab" aria-selected="false" class="sn-install-tab" data-install-tab="brew">Homebrew</button>
+              <button type="button" role="tab" aria-selected="false" class="sn-install-tab" data-install-tab="cargo">Cargo</button>
+            </div>
+            <div class="sn-install-cmd">
+              <span class="sn-prompt" aria-hidden="true">$</span>
+              <code id="sn-cli-cmd">curl -fsSL https://starness.dev/install.sh | sh</code>
+              <button type="button" class="sn-copy-btn" id="sn-copy-cli">Copy</button>
+            </div>
+          </div>
+
+          <div class="sn-skill-row">
+            <span class="sn-skill-label">Using a coding agent? Add the Agent Skill:</span>
+            <div class="sn-skill-cmd">
+              <code id="sn-skill-cmd">npx skills add starness-dev/starness</code>
+              <button type="button" class="sn-copy-btn" id="sn-copy-skill">Copy</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Hero Showcase: Complete GitHub Issue Categorizer + Labeled Statechart Diagram -->
+        <div class="sn-showcase-shell">
+          <div class="sn-showcase-inner">
+            <div class="sn-showcase-header">
+              <span style="color: #bae6fd;">✦ Example: categorize_issue.star</span>
+              <button type="button" class="sn-copy-btn" data-copy-target="hero" aria-label="Copy categorize_issue.star">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+                  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+                </svg>
+                <span>Copy</span>
+              </button>
+            </div>
+            <div class="sn-showcase-grid">
+              <div class="sn-code-frame">
+                <Code code={heroExample} lang="python" theme="github-dark" />
+              </div>
+
+              <div class="sn-diagram-pane">
+                <div class="sn-diagram-pane-label">
+                  <span>Statechart Diagram</span>
+                  <code>starness diagram categorize_issue.star</code>
+                </div>
+                <div class="sn-diagram-pane-body">
+                  <pre class="mermaid">{heroMermaid}</pre>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </header>
+
+      <!-- WHY STARNESS (6 focused cards) -->
+      <section class="sn-section">
+        <p class="sn-section-kicker">Why Starness</p>
+        <h2>Deterministic Control Flow Around Non-Deterministic AI</h2>
+        <div class="sn-bento-3">
+          <div class="sn-magic-card">
+            <h3>✦ Statecharts verified before they run</h3>
+            <p>
+              Every <code>run</code> and <code>serve</code> statically typechecks your Starlark <code>record</code> context, validates every <code>state_space</code> target, and verifies the graph — before any I/O executes.
+            </p>
+          </div>
+          <div class="sn-magic-card">
+            <h3>✦ Easy to understand &amp; diff</h3>
+            <p>
+              Written in <a href="/core/starlark/">Starlark</a>, a battle-tested, Python-like language from Google &amp; Meta. Git diffs stay small and readable, and <code>starness diagram</code> renders the verified Mermaid diagram directly from the same file.
+            </p>
+          </div>
+          <div class="sn-magic-card">
+            <h3>✦ Easily shareable &amp; remixable</h3>
+            <p>
+              An entire agent, harness, or workflow fits in a single <code>.star</code> file with zero compile step — fork a teammate's workflow, tweak a guard, or split shared modules with <code>load(...)</code>.
+            </p>
+          </div>
+          <div class="sn-magic-card">
+            <h3>✦ Workflows around coding agents (ACP)</h3>
+            <p>
+              Build multi-step or parallel workflows around Claude Code, Codex, Antigravity, OpenCode, or any ACP v1 harness with schema-enforced MCP handoffs.
+            </p>
+          </div>
+          <div class="sn-magic-card">
+            <h3>✦ Mix decision models, LLMs &amp; tools</h3>
+            <p>
+              Combine calibrated decision models (<code>@starness/decide</code>), provider-neutral LLMs (<code>@starness/llm</code>), MCP servers, HTTP APIs, and CLI commands in one statechart.
+            </p>
+          </div>
+          <div class="sn-magic-card">
+            <h3>✦ First-class secrets hygiene</h3>
+            <p>
+              Load API keys from env, files, or the OS Keychain via <code>@starness/secrets</code>. Static checks block secrets from persisted context, and runtime traces scrub them automatically.
+            </p>
+          </div>
+        </div>
+      </section>
+
+      <hr class="sn-divider" />
+
+      <!-- BASIC EXAMPLE + VISUALIZE THE FLOW -->
+      <section class="sn-section">
+        <p class="sn-section-kicker">Decision Models + LLMs + Human-in-the-Loop</p>
+        <h2>Another Example: Ticket Triage</h2>
+        <p class="sn-lead">
+          Combine a fast calibrated decision model (<code>@starness/decide</code>) with an LLM (<code>@starness/llm</code>) and human escalation: high-confidence routine tickets get auto-replied, while uncertain ones pause for a human to approve or reject with feedback.
+        </p>
+
+        <div class="sn-code-frame">
+          <div class="sn-code-header">
+            <span>✦ Example: ticket_triage.star</span>
+            <button type="button" class="sn-copy-btn" data-copy-target="triage" aria-label="Copy ticket_triage.star">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+                <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+              </svg>
+              <span>Copy</span>
+            </button>
+          </div>
+          <Code code={basicExample} lang="python" theme="github-dark" />
+        </div>
+
+        <h3>Visualize the Flow</h3>
+        <p class="sn-lead">
+          Run <code>starness diagram ticket_triage.star</code> to render the verified statechart directly from your code:
+        </p>
+        <div class="sn-mermaid-card">
+          <pre class="mermaid">{basicMermaid}</pre>
+        </div>
+      </section>
+
+      <hr class="sn-divider" />
+
+      <!-- STATECHARTS -->
+      <section class="sn-section">
+        <p class="sn-section-kicker">Control Flow Primitives</p>
+        <h2>Statecharts — State Machines with Superpowers</h2>
+        <p class="sn-lead">
+          Flat state machines get messy as soon as you add retries, cancellation, human pause/resume, or concurrent agents. Statecharts solve that cleanly with four structural primitives built into Starness:
+        </p>
+        <div class="sn-bento">
+          <div class="sn-magic-card">
+            <h3>Nested states · <code>compound_state</code></h3>
+            <p>
+              Group related steps under a parent state (e.g. <code>working &#123; thinking &lt;-&gt; acting &#125;</code>) so a single <code>CANCEL</code> or <code>TIMEOUT</code> transition handles every child cleanly.
+            </p>
+          </div>
+          <div class="sn-magic-card">
+            <h3>Parallel branches · <code>parallel_state</code></h3>
+            <p>
+              Run multiple independent regions concurrently (like multi-harness code reviews) and automatically fire <code>on_done</code> once every branch finishes.
+            </p>
+          </div>
+          <div class="sn-magic-card">
+            <h3>Timers &amp; backoff · <code>after</code></h3>
+            <p>
+              Schedule fixed or dynamic delays (<code>lambda ctx: ...</code>) for polling, timeouts, and retries; timers cancel automatically if another event transitions the state first.
+            </p>
+          </div>
+          <div class="sn-magic-card">
+            <h3>Pause &amp; resume · <code>history</code></h3>
+            <p>
+              Pause a multi-step flow for human approval or an incident, then jump back through <code>shallow_history</code> or <code>deep_history</code> to resume in the exact substate you left off.
+            </p>
+          </div>
+        </div>
+        <a href="/getting-started/why-statecharts/" class="sn-link-arrow">Read more in Why Statecharts? →</a>
+      </section>
+
+      <hr class="sn-divider" />
+
+      <!-- MULTI-HARNESS ACP -->
+      <section class="sn-section">
+        <p class="sn-section-kicker">Agent Client Protocol (ACP)</p>
+        <h2>Example: Seamless Coding Harness Collaboration</h2>
+        <p class="sn-lead">
+          No other
+          <span class="sn-tip">
+            meta-harness<button type="button" class="sn-tip-btn" aria-label="What is a meta-harness?">?</button>
+            <span class="sn-tip-popup" role="tooltip">
+              Meta-harnesses let you control and coordinate other coding harnesses (like Claude Code, Codex, Antigravity, or OpenCode) inside one workflow.
+            </span>
+          </span>
+          lets different coding agents collaborate this cleanly. Starness treats <strong>Claude Code, Codex, Antigravity, OpenCode, and any ACP v1 harness</strong> as first-class statechart nodes — and solves the hardest part of multi-agent workflows: <strong>enforced, structured handoffs</strong>.
+        </p>
+        <p class="sn-lead">
+          For every agent turn, Starness spins up an <strong>ephemeral, turn-scoped MCP server</strong> (<code>read_tool</code> for scoped context reads, <code>artifact_tool</code> backed by a Starlark <code>record</code> schema). Setting <code>required = True</code> makes the contract deterministic: if a harness exits without submitting a schema-valid artifact, Starness automatically routes to <code>on_error</code> — zero brittle stdout scraping. Any Starness workflow can also be exposed as an ACP agent itself via <code>starness acp</code>.
+        </p>
+
+        <div class="sn-code-frame">
+          <div class="sn-code-header">
+            <span>✦ Example: pr_auto_merge.star</span>
+            <button type="button" class="sn-copy-btn" data-copy-target="acp" aria-label="Copy pr_auto_merge.star">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+                <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+              </svg>
+              <span>Copy</span>
+            </button>
+          </div>
+          <Code code={acpExample} lang="python" theme="github-dark" />
+        </div>
+        <a href="/modules/acp/" class="sn-link-arrow">Explore @starness/acp →</a>
+      </section>
+
+      <hr class="sn-divider" />
+
+      <!-- INSTANT TUI & WEB UIs -->
+      <section class="sn-section">
+        <p class="sn-section-kicker">External View-Sheets</p>
+        <h2>Instant TUI &amp; Web UIs for Prototyping</h2>
+        <p class="sn-lead">
+          Your <code>.star</code> file stays <strong>100% headless</strong> — no UI imports, no framework lock-in — so the exact same workflow runs in CI, over HTTP/SSE, or as an ACP agent. When you want to prototype, test, or share a workflow interactively with humans, attach a lightweight <code>*.ui.json</code> view-sheet right next to your <code>.star</code> file:
+        </p>
+
+        <div class="sn-code-frame">
+          <Code code={uiSheetExample} lang="json" theme="github-dark" />
+        </div>
+
+        <ul class="sn-list">
+          <li><strong>Terminal TUI</strong> (<code>starness run -i workflow.star --ui workflow.ui.json</code>) — fast interactive terminal UI with live token streaming, Markdown rendering, and file drag-and-drop.</li>
+          <li><strong>Built-in Web UI</strong> (<code>starness serve workflow.star --ui workflow.ui.json</code>) — served locally at <code>http://127.0.0.1:8080/ui</code> with live statechart diagrams, file uploads, and redacted trace inspection.</li>
+          <li><strong>Bring your own frontend later</strong> — when you outgrow the built-in views, <code>starness serve</code> exposes the exact same statechart over a clean HTTP + SSE API so you can build custom web apps, custom TUIs, CLI tools, or desktop clients.</li>
+        </ul>
+        <a href="/operations/ui-view-sheets/" class="sn-link-arrow">Learn how External UI View-Sheets work →</a>
+
+        <div class="sn-bottom-cta">
+          <div>
+            <h3 style="margin: 0 0 0.25rem;">Ready to build your first Starness statechart?</h3>
+            <p style="margin: 0; color: var(--sn-muted); font-size: 0.94rem;">Dive into the full language guide, built-in module references, and runnable examples.</p>
+          </div>
+          <div class="sn-bottom-cta-actions">
+            <a href="/getting-started/install/" class="sn-btn-shimmer">Explore the Docs →</a>
+            <a href="#top" class="sn-btn-glass">↑ Back to top</a>
+          </div>
+        </div>
+      </section>
+
+      <!-- CLEAN MINIMAL FOOTER -->
+      <footer class="sn-footer">
+        <span>
+          Licensed under the <a href="https://github.com/starness-dev/starness/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">Apache License, Version 2.0</a>
+        </span>
+        <div class="sn-footer-links">
+          <a href="/getting-started/install/">Docs</a>
+          <a href="/examples/">Examples</a>
+          <a href="/llms.txt">llms.txt</a>
+          <a href="/llms-full.txt">llms-full.txt</a>
+          <a href="https://github.com/starness-dev/starness" target="_blank" rel="noopener noreferrer">GitHub</a>
+        </div>
+      </footer>
+    </div>
+
+    <script define:vars={{ heroExample, basicExample, acpExample }}>
+      // Install CLI tabs & copy buttons (zero-hydration, always visible)
+      const cliCommands = {
+        shell: "curl -fsSL https://starness.dev/install.sh | sh",
+        brew: "brew install starness-dev/tap/starness",
+        cargo: "cargo install --git https://github.com/starness-dev/starness starness-cli",
+      };
+      const cliCodeEl = document.getElementById("sn-cli-cmd");
+      const copyCliBtn = document.getElementById("sn-copy-cli");
+      const copySkillBtn = document.getElementById("sn-copy-skill");
+      const skillCmd = "npx skills add starness-dev/starness";
+      let activeCliCmd = cliCommands.shell;
+
+      document.querySelectorAll("[data-install-tab]").forEach((tab) => {
+        tab.addEventListener("click", () => {
+          const id = tab.getAttribute("data-install-tab");
+          if (!id || !cliCommands[id]) return;
+          activeCliCmd = cliCommands[id];
+          if (cliCodeEl) cliCodeEl.textContent = activeCliCmd;
+          document.querySelectorAll("[data-install-tab]").forEach((t) => {
+            const selected = t === tab;
+            t.classList.toggle("is-active", selected);
+            t.setAttribute("aria-selected", String(selected));
+          });
+        });
+      });
+
+      const wireSimpleCopy = (btn, getText) => {
+        btn?.addEventListener("click", async () => {
+          try {
+            await navigator.clipboard.writeText(getText());
+            btn.textContent = "Copied!";
+            setTimeout(() => (btn.textContent = "Copy"), 1600);
+          } catch {}
+        });
+      };
+      wireSimpleCopy(copyCliBtn, () => activeCliCmd);
+      wireSimpleCopy(copySkillBtn, () => skillCmd);
+
+      const copyMap = {
+        hero: heroExample,
+        triage: basicExample,
+        acp: acpExample,
+      };
+      document.querySelectorAll("[data-copy-target]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const key = btn.getAttribute("data-copy-target");
+          const text = key ? copyMap[key] : "";
+          if (!text) return;
+          try {
+            await navigator.clipboard.writeText(text);
+            const span = btn.querySelector("span");
+            if (span) {
+              span.textContent = "Copied!";
+              setTimeout(() => (span.textContent = "Copy"), 1600);
+            }
+          } catch {
+            // Clipboard API may be unavailable
+          }
+        });
+      });
+
+      // MagicCard cursor spotlight
+      document.querySelectorAll(".sn-magic-card").forEach((card) => {
+        card.addEventListener("pointermove", (e) => {
+          const rect = card.getBoundingClientRect();
+          card.style.setProperty("--mx", `${e.clientX - rect.left}px`);
+          card.style.setProperty("--my", `${e.clientY - rect.top}px`);
+        });
+      });
+    </script>
+
+    <script type="module">
+      import mermaid from "https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs";
+      mermaid.initialize({
+        startOnLoad: true,
+        theme: "base",
+        securityLevel: "loose",
+        fontFamily: '"Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif',
+        state: { padding: 12 },
+        themeVariables: {
+          background: "transparent",
+          primaryColor: "#132238",
+          primaryTextColor: "#f8fafc",
+          primaryBorderColor: "#38bdf8",
+          lineColor: "#7dd3fc",
+          secondaryColor: "#1e293b",
+          tertiaryColor: "#0d1424",
+          edgeLabelBackground: "#070d1c",
+          clusterBkg: "#0f1b2e",
+          clusterBorder: "#38bdf8",
+          transitionColor: "#7dd3fc",
+          transitionLabelColor: "#f1f5f9",
+          stateLabelColor: "#f8fafc",
+          specialStateColor: "#fbbf24",
+          fontSize: "15px",
+        },
+      });
+    </script>
+  </body>
+</html>

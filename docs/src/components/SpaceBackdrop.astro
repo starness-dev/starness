@@ -1,0 +1,141 @@
+---
+interface Props {
+  subtle?: boolean;
+}
+const { subtle = false } = Astro.props;
+---
+<div
+  class:list={["sn-space-backdrop", subtle && "is-subtle"]}
+  aria-hidden="true"
+>
+  <div id="sn-paper-shader" class="sn-space-layer"></div>
+  <div class="sn-space-vignette"></div>
+  <canvas id="sn-starfield" class="sn-space-layer"></canvas>
+</div>
+
+<style is:global>
+  .sn-space-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 0;
+    pointer-events: none;
+    overflow: hidden;
+  }
+
+  .sn-space-backdrop.is-subtle {
+    opacity: 0.72;
+  }
+
+  .sn-space-layer {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+  }
+
+  .sn-space-vignette {
+    position: absolute;
+    inset: 0;
+    background:
+      radial-gradient(ellipse 46% 32% at 74% 12%, rgba(251, 191, 36, 0.11), transparent 70%),
+      radial-gradient(ellipse 70% 55% at 50% 45%, transparent 35%, rgba(3, 7, 18, 0.72) 100%);
+  }
+</style>
+
+<script>
+  import {
+    ShaderMount,
+    ShaderFitOptions,
+    getShaderColorFromString,
+    meshGradientFragmentShader,
+  } from "@paper-design/shaders";
+
+  const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const shaderHost = document.getElementById("sn-paper-shader");
+  if (shaderHost && !shaderHost.dataset.mounted) {
+    shaderHost.dataset.mounted = "1";
+    new ShaderMount(
+      shaderHost,
+      meshGradientFragmentShader,
+      {
+        u_colors: ["#030712", "#07152e", "#0c2d52", "#163356", "#050a18"].map(getShaderColorFromString),
+        u_colorsCount: 5,
+        u_distortion: 0.78,
+        u_swirl: 0.38,
+        u_grainMixer: 0.1,
+        u_grainOverlay: 0.06,
+        u_fit: ShaderFitOptions.cover,
+        u_rotation: 0,
+        u_scale: 1,
+        u_offsetX: 0,
+        u_offsetY: 0,
+        u_originX: 0.5,
+        u_originY: 0.5,
+        u_worldWidth: 0,
+        u_worldHeight: 0,
+      },
+      undefined,
+      reducedMotion ? 0 : 0.16,
+    );
+  }
+
+  const canvas = document.getElementById("sn-starfield") as HTMLCanvasElement | null;
+  const ctx = canvas?.getContext("2d");
+  if (canvas && ctx && !canvas.dataset.mounted) {
+    canvas.dataset.mounted = "1";
+    let width = 0;
+    let height = 0;
+    let stars: Array<{ x: number; y: number; r: number; phase: number; speed: number; gold: boolean }> = [];
+
+    const seed = () => {
+      const count = Math.min(180, Math.max(70, Math.floor((width * height) / 11000)));
+      stars = Array.from({ length: count }, (_, i) => {
+        const s1 = Math.sin(i * 12.9898 + 78.233) * 43758.5453;
+        const s2 = Math.sin(i * 93.9898 + 67.345) * 24634.6345;
+        const s3 = Math.sin(i * 41.1234 + 19.876) * 15731.7431;
+        const r1 = s1 - Math.floor(s1);
+        const r2 = s2 - Math.floor(s2);
+        const r3 = s3 - Math.floor(s3);
+        return {
+          x: r1 * width,
+          y: r2 * height,
+          r: r3 > 0.88 ? 1.55 : r3 > 0.55 ? 1.05 : 0.7,
+          phase: r3 * Math.PI * 2,
+          speed: 0.6 + r1 * 1.4,
+          gold: r3 > 0.92,
+        };
+      });
+    };
+
+    const resize = () => {
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      width = window.innerWidth;
+      height = window.innerHeight;
+      canvas.width = Math.floor(width * dpr);
+      canvas.height = Math.floor(height * dpr);
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      seed();
+    };
+
+    resize();
+    window.addEventListener("resize", resize);
+
+    const draw = (now: number) => {
+      const t = now * 0.001;
+      ctx.clearRect(0, 0, width, height);
+      for (const s of stars) {
+        const alpha = reducedMotion
+          ? 0.55
+          : 0.28 + 0.52 * (0.5 + 0.5 * Math.sin(t * s.speed + s.phase));
+        ctx.fillStyle = s.gold
+          ? `rgba(253, 230, 138, ${alpha.toFixed(3)})`
+          : `rgba(224, 242, 254, ${alpha.toFixed(3)})`;
+        ctx.beginPath();
+        ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      if (!reducedMotion) requestAnimationFrame(draw);
+    };
+    requestAnimationFrame(draw);
+  }
+</script>

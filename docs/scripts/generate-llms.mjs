@@ -20,6 +20,7 @@ const SECTIONS = [
   {
     title: "Core Language",
     slugs: [
+      "core/starlark",
       "core/statecharts",
       "core/types-and-modules",
       "core/secrets",
@@ -32,7 +33,8 @@ const SECTIONS = [
       "modules/decide",
       "modules/acp",
       "modules/mcp",
-      "modules/http-and-exec",
+      "modules/http",
+      "modules/exec",
     ],
   },
   {
@@ -44,8 +46,8 @@ const SECTIONS = [
     ],
   },
   {
-    title: "Examples",
-    slugs: ["examples"],
+    title: "Examples & Community",
+    slugs: ["examples", "acknowledgements"],
   },
 ];
 
@@ -173,7 +175,7 @@ const indexLines = [
   "",
   "> Code-first, visual state machines for AI agents, harnesses, and workflows. Verified before they run. Visualized by default. Shared as a single file.",
   "",
-  "Starness is a Rust runtime and typed Starlark DSL for deterministic control flow around non-deterministic AI: Decision Models (`@starness/decide`), LLMs & native tool loops (`@starness/llm`), Agent Client Protocol coding harnesses (`@starness/acp`), MCP servers (`@starness/mcp`), HTTP (`@starness/http`), CLI commands (`@starness/exec`), OS Keychain secrets (`@starness/secrets`), and optional external UI view-sheets (`*.ui.json`) for Ratatui TUI and Web Studio.",
+  "Starness is a Rust runtime and typed Starlark DSL for deterministic control flow around non-deterministic AI: Decision Models (`@starness/decide`), LLMs & native tool loops (`@starness/llm`), Agent Client Protocol coding harnesses (`@starness/acp`), MCP servers (`@starness/mcp`), HTTP (`@starness/http`), CLI commands (`@starness/exec`), OS Keychain secrets (`@starness/secrets`), and optional external UI view-sheets (`*.ui.json`) for Terminal TUI and Web UI.",
   "",
   "## Quick Install",
   "",
