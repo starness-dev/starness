@@ -463,6 +463,114 @@ pub fn resolve_secrets_in_value(
     }
 }
 
+/// Result of checking whether a statically declared `@starness/secrets` requirement is available.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SecretAvailability {
+    /// Secret is available via `"env"`, `"keychain"`, or `"file"` (value is never exposed).
+    Present { via: &'static str },
+    /// Secret is missing, with a human-readable remediation hint.
+    Missing { hint: String },
+}
+
+/// A required secret that failed pre-flight availability checks before execution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissingSecret {
+    pub name: String,
+    pub source: String,
+    pub service: String,
+    pub hint: String,
+}
+
+/// Checks whether a secret is currently available without exposing its plaintext value.
+/// Mirrors [`resolve_secret_descriptor`] lookup semantics (`env` -> OS keychain fallback,
+/// `file`, or `keychain`).
+pub fn check_secret_available(
+    source: &str,
+    name: &str,
+    service: &str,
+    machine_id: Option<&str>,
+) -> SecretAvailability {
+    let trimmed_name = name.trim();
+    let effective_service = if service.trim().is_empty() {
+        DEFAULT_KEYCHAIN_SERVICE
+    } else {
+        service.trim()
+    };
+
+    match source.trim().to_ascii_lowercase().as_str() {
+        "env" => {
+            if let Ok(v) = std::env::var(trimmed_name)
+                && !v.is_empty()
+            {
+                return SecretAvailability::Present { via: "env" };
+            }
+            if let Ok(Some(_sec)) = keychain_get_scoped(effective_service, trimmed_name, machine_id)
+            {
+                return SecretAvailability::Present { via: "keychain" };
+            }
+            SecretAvailability::Missing {
+                hint: format!(
+                    "export {trimmed_name}=... or run `starness secrets set {trimmed_name}`"
+                ),
+            }
+        }
+        "file" => match std::fs::read_to_string(trimmed_name) {
+            Ok(contents) if !contents.trim_end_matches(['\r', '\n']).is_empty() => {
+                SecretAvailability::Present { via: "file" }
+            }
+            Ok(_) => SecretAvailability::Missing {
+                hint: format!("secret file `{trimmed_name}` exists but is empty"),
+            },
+            Err(_) => SecretAvailability::Missing {
+                hint: format!("create non-empty secret file `{trimmed_name}`"),
+            },
+        },
+        "keychain" | "keyring" => {
+            if let Ok(Some(_sec)) = keychain_get_scoped(effective_service, trimmed_name, machine_id)
+            {
+                SecretAvailability::Present { via: "keychain" }
+            } else if effective_service == DEFAULT_KEYCHAIN_SERVICE {
+                SecretAvailability::Missing {
+                    hint: format!("run `starness secrets set {trimmed_name}`"),
+                }
+            } else {
+                SecretAvailability::Missing {
+                    hint: format!(
+                        "run `starness secrets set --service {effective_service} {trimmed_name}`"
+                    ),
+                }
+            }
+        }
+        other => SecretAvailability::Missing {
+            hint: format!("unsupported secret source `{other}`"),
+        },
+    }
+}
+
+/// Checks every required (non-optional) secret in `requirements` and returns those that are missing.
+pub fn check_required_secrets(
+    requirements: &[starness_starlark::SecretRequirement],
+    machine_id: Option<&str>,
+) -> Vec<MissingSecret> {
+    let mut missing = Vec::new();
+    for req in requirements {
+        if req.optional {
+            continue;
+        }
+        if let SecretAvailability::Missing { hint } =
+            check_secret_available(&req.source, &req.name, &req.service, machine_id)
+        {
+            missing.push(MissingSecret {
+                name: req.name.clone(),
+                source: req.source.clone(),
+                service: req.service.clone(),
+                hint,
+            });
+        }
+    }
+    missing
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
