@@ -259,6 +259,8 @@ const basicMermaid = `stateDiagram-v2
       name="description"
       content="Statecharts for AI agents, harnesses, and workflows. Verified before they run. Built-in diagrams. Shared as a single file."
     />
+    <link rel="canonical" href="https://starness.dev/" />
+    <link rel="sitemap" href="/sitemap-index.xml" />
     <meta property="og:type" content="website" />
     <meta property="og:site_name" content="Starness" />
     <meta property="og:url" content="https://starness.dev/" />
@@ -278,6 +280,28 @@ const basicMermaid = `stateDiagram-v2
       content="Verified before they run. Built-in diagrams. Shared as a single file."
     />
     <meta name="twitter:image" content="https://starness.dev/og-image.png" />
+    <script
+      type="application/ld+json"
+      set:html={JSON.stringify({
+        "@context": "https://schema.org",
+        "@type": "SoftwareApplication",
+        name: "Starness",
+        applicationCategory: "DeveloperApplication",
+        operatingSystem: "macOS, Linux",
+        url: "https://starness.dev",
+        downloadUrl: "https://starness.dev/install.sh",
+        softwareVersion: "0.1.3",
+        license: "https://www.apache.org/licenses/LICENSE-2.0",
+        description:
+          "Statecharts for AI agents, harnesses, and workflows. Written in Starlark, verified before they run, diagrammed automatically, and shared as a single file.",
+        codeRepository: "https://github.com/starness-dev/starness",
+        offers: {
+          "@type": "Offer",
+          price: "0",
+          priceCurrency: "USD",
+        },
+      })}
+    />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
