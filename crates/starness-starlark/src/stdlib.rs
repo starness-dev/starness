@@ -1192,6 +1192,273 @@ def llm_tool_call(event: dict) -> ToolCall | None:
     return calls[0] if len(calls) > 0 else None
 "#;
 
+/// Virtual Starlark module source for `@starness/test`.
+pub const TEST_MODULE_ID: &str = "@starness/test.star";
+pub const TEST_MODULE_SOURCE: &str = r#"
+# ---------------------------------------------------------------------------
+# 1. Suite & Scenario Containers
+# ---------------------------------------------------------------------------
+
+def suite(
+    machine: StateChart,
+    stubs: list[dict] = [],
+    scenarios: list[dict] = [],
+):
+    return __starness_test_suite__(
+        machine = machine,
+        stubs = stubs,
+        scenarios = scenarios,
+    )
+
+def scenario(
+    name: str,
+    context = {},
+    stubs: list[dict] = [],
+    steps: list[dict] = [],
+    expect: list[dict] = [],
+    max_transitions: int = 256,
+) -> dict:
+    return {
+        "name": name,
+        "context": context,
+        "stubs": stubs,
+        "steps": steps,
+        "expect": expect,
+        "max_transitions": max_transitions,
+    }
+
+def stub_sequence(
+    target: StateId | str,
+    items: list[dict],
+    repeat_last: bool = False,
+) -> dict:
+    return {
+        "__kind": "sequence",
+        "target": target,
+        "items": items,
+        "repeat_last": repeat_last,
+    }
+
+# ---------------------------------------------------------------------------
+# 2. Domain Stubs (Pure Canned Inputs — Zero Matchers)
+# ---------------------------------------------------------------------------
+
+def decision_answer(
+    answer = None,
+    prob: float = 1.0,
+    rationale: str = "",
+    refused: bool = False,
+    confidence: float | None = None,
+) -> dict:
+    return {
+        "__decision_answer": True,
+        "answer": answer,
+        "prob": prob,
+        "rationale": rationale,
+        "refused": refused,
+        "confidence": confidence,
+    }
+
+def stub_decision(
+    target: StateId | str | None = None,
+    answers: dict = {},
+    respond = None,
+    error = None,
+) -> dict:
+    return {
+        "__kind": "decide",
+        "target": target,
+        "answers": answers,
+        "respond": respond,
+        "error": error,
+    }
+
+def stub_llm(
+    target: StateId | str | None = None,
+    text: str = "",
+    output = None,
+    tool_calls: list[dict] = [],
+    usage: dict = {"input_tokens": 0, "output_tokens": 0},
+    respond = None,
+    error = None,
+) -> dict:
+    return {
+        "__kind": "llm",
+        "target": target,
+        "text": text,
+        "output": output,
+        "tool_calls": tool_calls,
+        "usage": usage,
+        "respond": respond,
+        "error": error,
+    }
+
+def stub_agent(
+    target: StateId | str | None = None,
+    text: str = "",
+    artifacts: dict = {},
+    respond = None,
+    error = None,
+) -> dict:
+    return {
+        "__kind": "acp",
+        "target": target,
+        "text": text,
+        "artifacts": artifacts,
+        "respond": respond,
+        "error": error,
+    }
+
+def stub_cmd(
+    target: StateId | str | None = None,
+    exit_code: int = 0,
+    stdout: str = "",
+    stderr: str = "",
+    respond = None,
+    error = None,
+) -> dict:
+    return {
+        "__kind": "exec",
+        "target": target,
+        "exit_code": exit_code,
+        "stdout": stdout,
+        "stderr": stderr,
+        "respond": respond,
+        "error": error,
+    }
+
+def stub_mcp(
+    target: StateId | str | None = None,
+    tool: str | None = None,
+    result = {},
+    is_error: bool = False,
+    respond = None,
+    error = None,
+) -> dict:
+    return {
+        "__kind": "mcp",
+        "target": target,
+        "tool": tool,
+        "result": result,
+        "is_error": is_error,
+        "respond": respond,
+        "error": error,
+    }
+
+def stub_http(
+    target: StateId | str | None = None,
+    status: int = 200,
+    json = None,
+    body: str = "",
+    headers: dict[str, str] = {},
+    respond = None,
+    error = None,
+) -> dict:
+    return {
+        "__kind": "http",
+        "target": target,
+        "status": status,
+        "json": json,
+        "body": body,
+        "headers": headers,
+        "respond": respond,
+        "error": error,
+    }
+
+# ---------------------------------------------------------------------------
+# 3. Interactive Steps (Wait States & Virtual Clock)
+# ---------------------------------------------------------------------------
+
+def send_event(
+    event,
+    payload = {},
+) -> dict:
+    return {
+        "__step": "send_event",
+        "event": event,
+        "payload": payload,
+    }
+
+def advance_time(duration: str | int) -> dict:
+    return {
+        "__step": "advance_time",
+        "duration": duration,
+    }
+
+def assert_state(state: StateId | list[StateId]) -> dict:
+    return {
+        "__step": "assert_state",
+        "state": state,
+    }
+
+# ---------------------------------------------------------------------------
+# 4. Post-Run Expectations & Recorded Invocation Inspection
+# ---------------------------------------------------------------------------
+
+def assert_terminal(state: StateId) -> dict:
+    return {
+        "__expect": "terminal",
+        "state": state,
+    }
+
+def assert_quiescent(state: StateId) -> dict:
+    return {
+        "__expect": "quiescent",
+        "state": state,
+    }
+
+def assert_visited(
+    states: list[StateId],
+    exact: bool = False,
+) -> dict:
+    return {
+        "__expect": "visited",
+        "states": states,
+        "exact": exact,
+    }
+
+def assert_not_visited(states: list[StateId]) -> dict:
+    return {
+        "__expect": "not_visited",
+        "states": states,
+    }
+
+def assert_context(**expected_fields) -> dict:
+    return {
+        "__expect": "context",
+        "fields": expected_fields,
+    }
+
+def assert_context_where(pred, label: str = "") -> dict:
+    return {
+        "__expect": "context_where",
+        "pred": pred,
+        "label": label,
+    }
+
+def assert_output(expected) -> dict:
+    return {
+        "__expect": "output",
+        "expected": expected,
+    }
+
+def assert_invoked(
+    target: StateId | str,
+    tool: str | None = None,
+    times: int | None = None,
+    check = None,
+    label: str = "",
+) -> dict:
+    return {
+        "__expect": "invoked",
+        "target": target,
+        "tool": tool,
+        "times": times,
+        "check": check,
+        "label": label,
+    }
+"#;
+
 /// Resolves a `@starness/*` virtual module path to `(canonical_module_id, source_code)`.
 pub fn resolve_builtin_module(load_path: &str) -> Option<(&'static str, &'static str)> {
     match load_path {
@@ -1218,6 +1485,9 @@ pub fn resolve_builtin_module(load_path: &str) -> Option<(&'static str, &'static
         }
         "@starness/llm" | "@starness/llm.star" | "/@starness/llm.star" => {
             Some((LLM_MODULE_ID, LLM_MODULE_SOURCE))
+        }
+        "@starness/test" | "@starness/test.star" | "/@starness/test.star" => {
+            Some((TEST_MODULE_ID, TEST_MODULE_SOURCE))
         }
         _ => None,
     }

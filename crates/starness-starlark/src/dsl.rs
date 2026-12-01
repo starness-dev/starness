@@ -1096,6 +1096,15 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
         })
     }
 
+    /// Internal constructor exposed by `@starness/test` (`suite(machine, stubs = [], scenarios = [])`).
+    fn __starness_test_suite__<'v>(
+        #[starlark(require = named)] machine: Value<'v>,
+        #[starlark(require = named)] stubs: Value<'v>,
+        #[starlark(require = named)] scenarios: Value<'v>,
+    ) -> anyhow::Result<crate::testing::StarlarkTestSuite<'v>> {
+        crate::testing::build_and_validate_test_suite(machine, stubs, scenarios)
+    }
+
     /// Internal helper used by `@starness/llm` to derive a `{"name": str, "schema": dict}` descriptor
     /// from an optional Starlark `record(...)` type constructor or JSON Schema `dict`.
     fn __starness_derive_llm_schema__<'v>(

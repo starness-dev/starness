@@ -4,12 +4,15 @@ pub mod dsl;
 pub mod loader;
 pub mod schema;
 pub mod stdlib;
+pub mod testing;
 pub mod types;
 
 pub use dsl::{chart_dialect, chart_globals, register_dsl};
 pub use loader::{
-    ChartCompileError, CompiledAgentTool, CompiledChart, FsResolver, InMemoryResolver,
-    SourceResolver, compile_starlark_file, compile_starlark_str, compile_with_resolver,
+    ChartCompileError, CompiledAgentTool, CompiledArtifact, CompiledChart, FsResolver,
+    InMemoryResolver, SourceResolver, compile_starlark_artifact_file, compile_starlark_file,
+    compile_starlark_str, compile_test_suite_file, compile_test_suite_str,
+    compile_test_suite_with_resolver, compile_with_resolver,
 };
 pub use schema::{
     RecordFieldShape, TypeRegistry, TypeShape, alloc_plain_json, instantiate_record_with_registry,
@@ -19,7 +22,13 @@ pub use stdlib::{
     ACP_MODULE_ID, BUILTIN_ACP_SERVICE, BUILTIN_BATCH_SERVICE, BUILTIN_DECIDE_SERVICE,
     BUILTIN_EXEC_SERVICE, BUILTIN_HTTP_SERVICE, BUILTIN_LLM_SERVICE, BUILTIN_MCP_SERVICE,
     DECIDE_MODULE_ID, EXEC_MODULE_ID, HTTP_MODULE_ID, LLM_MODULE_ID, MCP_MODULE_ID,
-    SECRETS_MODULE_ID, is_builtin_service, resolve_builtin_module,
+    SECRETS_MODULE_ID, TEST_MODULE_ID, is_builtin_service, resolve_builtin_module,
+};
+pub use testing::{
+    AcpStubOutput, CompiledTestSuite, DecideStubOutput, DecisionAnswerVal, ExecStubOutput,
+    Expectation, FrozenStarlarkTestSuite, HttpStubOutput, InvokeKind, LlmStubOutput, McpStubOutput,
+    ScenarioSpec, ScenarioStep, StarlarkTestSuite, StubError, StubKey, StubPayload, StubPlan,
+    StubResult, StubSpec, TestSuiteSpecData, ToolCallVal,
 };
 pub use types::{
     ArtifactMode, FrozenStarlarkMachine, INVOKE_INPUT_SLOT_KEY, INVOKE_TOOL_SLOT_KEY,
