@@ -190,18 +190,23 @@ async fn execute_llm_inner(
     if let Some(api_key) = &model_spec.api_key {
         target.auth = AuthData::from_single(api_key.expose_secret());
     } else if let AuthData::FromEnv(env_name) = &target.auth {
-        match std::env::var(env_name) {
-            Ok(val) if !val.is_empty() => {
-                let secret = SecretString::from(val.clone());
-                scrubber.register(env_name, &secret);
-                target.auth = AuthData::from_single(val);
-            }
-            _ if model_spec.endpoint.is_some() => {
-                // Local/self-hosted OpenAI-compatible servers (Ollama, vLLM, llama.cpp, mock servers)
-                // frequently require no API key when `endpoint` is explicitly overridden.
-                target.auth = AuthData::from_single("");
-            }
-            _ => {}
+        let env_val = std::env::var(env_name).ok().filter(|v| !v.is_empty());
+        let active_machine = crate::trace::current_scope().map(|s| s.hub.machine_id().to_owned());
+        if let Some(val) = env_val {
+            let secret = SecretString::from(val.clone());
+            scrubber.register(env_name, &secret);
+            target.auth = AuthData::from_single(val);
+        } else if model_spec.endpoint.is_some() {
+            // Local/self-hosted OpenAI-compatible servers (Ollama, vLLM, llama.cpp, mock servers)
+            // frequently require no API key when `endpoint` is explicitly overridden.
+            target.auth = AuthData::from_single("");
+        } else if let Ok(Some(sec)) = crate::builtins::secrets::keychain_get_scoped(
+            crate::builtins::secrets::DEFAULT_KEYCHAIN_SERVICE,
+            env_name,
+            active_machine.as_deref(),
+        ) {
+            scrubber.register(env_name, &sec);
+            target.auth = AuthData::from_single(sec.expose_secret());
         }
     }
 
