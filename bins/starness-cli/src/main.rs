@@ -1480,7 +1480,7 @@ fn run_execute_async(
         }
     };
 
-    rt.block_on(async move {
+    let code = rt.block_on(async move {
         let mut callbacks = build_cli_callbacks(action_names, service_names, true);
         if let Some(budget) = cli_budget {
             callbacks = callbacks.with_budget(budget);
@@ -1531,7 +1531,9 @@ fn run_execute_async(
             }
         }
         code
-    })
+    });
+    rt.shutdown_timeout(Duration::from_millis(250));
+    code
 }
 
 /// Spawns a detached OS thread reading lines from `stdin` so an open TTY/pipe never blocks Tokio shutdown.
@@ -1715,6 +1717,10 @@ async fn drive_async(
             }
 
             tokio::select! {
+                _ = tokio::signal::ctrl_c() => {
+                    eprintln!("\nInterrupted (Ctrl-C); stopping `{}`...", compiled.ir.id);
+                    return ExitCode::from(130);
+                }
                 changed = rx.changed() => {
                     if changed.is_err() {
                         break;
