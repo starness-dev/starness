@@ -4,10 +4,12 @@
 pub mod builtins;
 pub mod mcp_auth;
 pub mod mcp_server;
+pub mod pricing;
 pub mod serve;
 pub mod store;
 pub mod testing;
 pub mod trace;
+pub mod usage;
 
 pub use testing::{
     InvocationRequest, RecordedInvocation, ScenarioAbort, ScenarioReport, StubInvoker,
@@ -24,6 +26,7 @@ pub use mcp_server::{
     build_stateless_http_mcp_service, serve_chart_as_mcp_io, serve_chart_as_mcp_stdio,
 };
 
+pub use pricing::{DriverFamily, PricingService, PricingStatus, ResolvedCost};
 pub use serve::{
     PersistedChartState, ServeDefinition, ServeOptions, apply_persisted_state_to_ir,
     bind_serve_listener, record_compound_history, serve_charts_http,
@@ -31,7 +34,12 @@ pub use serve::{
 pub use store::{InstanceSnapshot, InstanceStatus, SqliteStore};
 pub use trace::{
     ProgressKind, TraceEvent, TraceEventInfo, TraceHub, TraceReceiver, TraceRecord,
-    progress_enabled, report_progress,
+    check_budget_before_invoke, check_streaming_budget, progress_enabled, report_progress,
+    report_usage,
+};
+pub use usage::{
+    BudgetCheckOutcome, BudgetViolation, UsageRecord, UsageReport, UsageSample, UsageTracker,
+    format_count, format_usage_summary, format_usd,
 };
 
 use std::collections::{HashMap, HashSet};
@@ -127,6 +135,7 @@ pub struct HostCallbacks {
     async_services: HashMap<String, AsyncServiceHandler>,
     child_machines: HashMap<String, Machine>,
     strict_actions: bool,
+    budget_override: Option<starness_ir::BudgetDef>,
 }
 
 impl std::fmt::Debug for HostCallbacks {
@@ -162,6 +171,18 @@ impl std::fmt::Debug for HostCallbacks {
 impl HostCallbacks {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Attaches a host/CLI [`BudgetDef`](starness_ir::BudgetDef) override that merges strictly
+    /// with any `budget(...)` declared on the statechart.
+    pub fn with_budget(mut self, budget: starness_ir::BudgetDef) -> Self {
+        if budget.is_active() {
+            self.budget_override = Some(match &self.budget_override {
+                Some(existing) => existing.merge_stricter(&budget),
+                None => budget,
+            });
+        }
+        self
     }
 
     /// Creates a `HostCallbacks` preloaded with all built-in `@starness/*` runtime drivers
@@ -1808,6 +1829,7 @@ pub struct StarnessSyncRunner {
     final_outputs: HashMap<String, Value>,
     sim_clock: Option<SimulatedClock>,
     trace: Arc<TraceHub>,
+    pending_budget_events: Arc<std::sync::Mutex<std::collections::VecDeque<(String, Value)>>>,
     inner: SyncInterpreter<DynContext>,
 }
 
@@ -1840,17 +1862,56 @@ impl StarnessSyncRunner {
     ) -> Result<Self, ChartRuntimeError> {
         let machine = compile_ir_to_machine(&chart.ir)?;
         let hub = new_trace_hub(chart);
+        if let Some(budget) = &chart.ir.budget {
+            hub.apply_budget(budget);
+        }
+        if let Some(override_b) = &callbacks.budget_override {
+            hub.apply_budget(override_b);
+        }
+        let pending_budget_events: Arc<
+            std::sync::Mutex<std::collections::VecDeque<(String, Value)>>,
+        > = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+        let queue_ref = Arc::clone(&pending_budget_events);
+        hub.set_budget_event_sink(Arc::new(move |ev_type, payload| {
+            queue_ref
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push_back((ev_type, payload));
+        }));
         let logic = build_machine_logic_traced(chart, &callbacks, Some(Arc::clone(&hub)));
         let mut inner = SyncInterpreter::with_clock(machine, logic, clock);
         inner.observe(trace::TraceObserver::new(Arc::clone(&hub)));
         inner.start()?;
-        Ok(Self {
+        let mut runner = Self {
             machine_id: chart.ir.id.clone(),
             final_outputs: collect_top_level_final_outputs(&chart.ir),
             sim_clock,
             trace: hub,
+            pending_budget_events,
             inner,
-        })
+        };
+        runner.drain_budget_events()?;
+        Ok(runner)
+    }
+
+    fn drain_budget_events(&mut self) -> Result<(), ChartRuntimeError> {
+        loop {
+            let next = self
+                .pending_budget_events
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .pop_front();
+            let Some((ev_type, payload)) = next else {
+                break;
+            };
+            self.inner.send(Event::with_payload(ev_type, payload))?;
+        }
+        Ok(())
+    }
+
+    /// Returns the cumulative token and cost usage report for this run.
+    pub fn usage_report(&self) -> UsageReport {
+        self.trace.usage_report()
     }
 
     /// Subscribes to this run's lossless trace (history replayed first, then live records).
@@ -1868,19 +1929,18 @@ impl StarnessSyncRunner {
         match &self.sim_clock {
             Some(clock) => {
                 self.inner.advance(clock, ms)?;
-                Ok(())
             }
             None => {
                 self.inner.tick()?;
-                Ok(())
             }
         }
+        self.drain_budget_events()
     }
 
     /// Sends an event without payload.
     pub fn send(&mut self, event_type: &str) -> Result<(), ChartRuntimeError> {
         self.inner.send(Event::new(event_type))?;
-        Ok(())
+        self.drain_budget_events()
     }
 
     /// Sends an event with a JSON payload object.
@@ -1890,7 +1950,7 @@ impl StarnessSyncRunner {
         payload: Value,
     ) -> Result<(), ChartRuntimeError> {
         self.inner.send(Event::with_payload(event_type, payload))?;
-        Ok(())
+        self.drain_budget_events()
     }
 
     /// Returns the active leaf state IDs.
@@ -2018,17 +2078,39 @@ impl StarnessActor {
         callbacks: HostCallbacks,
         hub: Arc<TraceHub>,
     ) -> Result<Self, ChartRuntimeError> {
+        if let Some(budget) = &chart.ir.budget {
+            hub.apply_budget(budget);
+        }
+        if let Some(override_b) = &callbacks.budget_override {
+            hub.apply_budget(override_b);
+        }
         let machine = compile_ir_to_machine(&chart.ir)?;
         let logic = build_machine_logic_traced(chart, &callbacks, Some(Arc::clone(&hub)));
         let observer: Arc<dyn xstate_statemachine::core::Observer<DynContext>> =
             trace::TraceObserver::new(Arc::clone(&hub));
         let inner = spawn_with_observers(machine, logic, ActorOptions::default(), vec![observer])?;
+        let sink_actor = inner.clone();
+        hub.set_budget_event_sink(Arc::new(move |event_type, payload| {
+            let actor = sink_actor.clone();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let _ = actor
+                        .send_and_wait(Event::with_payload(event_type, payload))
+                        .await;
+                });
+            }
+        }));
         Ok(Self {
             machine_id: chart.ir.id.clone(),
             final_outputs: Arc::new(collect_top_level_final_outputs(&chart.ir)),
             trace: hub,
             inner,
         })
+    }
+
+    /// Returns the cumulative token and cost usage report for this run.
+    pub fn usage_report(&self) -> UsageReport {
+        self.trace.usage_report()
     }
 
     /// Subscribes to this run's lossless trace (history replayed first, then live records).

@@ -21,8 +21,16 @@ use tokio::process::{ChildStdin, ChildStdout, Command};
 use xstate_statemachine::core::Status;
 
 use crate::builtins::mcp::{BridgeLaunchSpec, TurnMcpServer};
-use crate::trace::{ProgressKind, progress_enabled, report_progress};
+use crate::pricing::{
+    DriverFamily, PricingService, parse_billing_mode_value, parse_model_pricing_value,
+};
+use crate::trace::{
+    ProgressKind, check_budget_before_invoke, check_streaming_budget, progress_enabled,
+    report_progress, report_usage,
+};
+use crate::usage::UsageSample;
 use crate::{HostCallbacks, StarnessActor};
+use starness_ir::{BillingMode, ModelPricing, TokenUsage};
 
 /// Formats an optional `invoke_agent(..., context = ...)` value into `<context>...</context>`.
 fn render_state_context_block(machine_ctx: &Value, explicit_ctx: Option<&Value>) -> Option<String> {
@@ -53,6 +61,8 @@ async fn execute_acp_turn_inner(
     let obj = input
         .as_object()
         .ok_or_else(|| anyhow::anyhow!("`@starness/acp` input must be an object"))?;
+
+    check_budget_before_invoke()?;
 
     let agent = obj
         .get("agent")
@@ -101,6 +111,18 @@ async fn execute_acp_turn_inner(
         agent.get("env").and_then(Value::as_object),
         scrubber,
     )?;
+    let billing = parse_billing_mode_value(agent.get("billing"));
+    let pricing_override = parse_model_pricing_value(agent.get("pricing"));
+    let has_explicit_api_key_env = resolved_envs.keys().any(|k| {
+        matches!(
+            k.as_str(),
+            "ANTHROPIC_API_KEY"
+                | "OPENAI_API_KEY"
+                | "OPENROUTER_API_KEY"
+                | "GEMINI_API_KEY"
+                | "GOOGLE_API_KEY"
+        )
+    });
     let config_map = agent.get("config").and_then(Value::as_object);
     let mcp_server = TurnMcpServer::start_if_configured(&input).await?;
     let bridge_spec = mcp_server.as_ref().map(|s| s.launch_spec().clone());
@@ -152,6 +174,15 @@ async fn execute_acp_turn_inner(
             if let Some(obj) = result.as_object_mut() {
                 obj.insert("artifacts".to_owned(), Value::Object(artifacts));
             }
+            extract_and_report_acp_usage(
+                protocol,
+                command_prog,
+                model,
+                billing,
+                pricing_override,
+                has_explicit_api_key_env,
+                &mut result,
+            )?;
             return Ok(result);
         }
         _ => {}
@@ -207,6 +238,15 @@ async fn execute_acp_turn_inner(
     if let Some(obj) = result.as_object_mut() {
         obj.insert("artifacts".to_owned(), Value::Object(artifacts));
     }
+    extract_and_report_acp_usage(
+        protocol,
+        command_prog,
+        model,
+        billing,
+        pricing_override,
+        has_explicit_api_key_env,
+        &mut result,
+    )?;
     Ok(result)
 }
 
@@ -713,6 +753,39 @@ async fn await_rpc_response<W: AsyncWrite + Unpin>(
             {
                 extract_chunk_text(update, accumulated_text);
                 report_acp_update(update);
+                if let Some(kind) = update
+                    .get("sessionUpdate")
+                    .or_else(|| update.get("type"))
+                    .and_then(Value::as_str)
+                    && kind == "usage_update"
+                {
+                    let used = update.get("used").and_then(Value::as_u64).unwrap_or(0);
+                    let usd = update
+                        .get("cost")
+                        .and_then(|c| {
+                            let cur = c.get("currency").and_then(Value::as_str).unwrap_or("");
+                            if cur.eq_ignore_ascii_case("USD") {
+                                c.get("amount").and_then(Value::as_f64)
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(0.0);
+                    if let Some(violation) = check_streaming_budget(used, usd) {
+                        if let Some(sid) = params.get("sessionId").and_then(Value::as_str) {
+                            let _ = send_jsonrpc(
+                                writer,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "session/cancel",
+                                    "params": { "sessionId": sid },
+                                }),
+                            )
+                            .await;
+                        }
+                        bail!("{}", violation.message);
+                    }
+                }
                 updates.push(update.clone());
             }
             continue;
@@ -736,6 +809,252 @@ async fn await_rpc_response<W: AsyncWrite + Unpin>(
     }
 
     bail!("ACP agent closed stdout before responding to request id {expected_id}")
+}
+
+/// Extracts normalized token & cost usage from ACP / Claude CLI / Codex CLI responses,
+/// resolves billing mode & pricing, records into the active [`UsageTracker`], and attaches
+/// a normalized `"usage"` object onto `result`.
+#[allow(clippy::too_many_arguments)]
+fn extract_and_report_acp_usage(
+    protocol: &str,
+    command_prog: &str,
+    configured_model: &str,
+    billing: BillingMode,
+    pricing_override: Option<ModelPricing>,
+    has_explicit_api_key_env: bool,
+    result: &mut Value,
+) -> anyhow::Result<()> {
+    let (provider, model, tokens, reported_cost_usd) = match protocol {
+        "CLAUDE_CLI" => extract_claude_cli_usage(result, configured_model),
+        "CODEX_CLI" => extract_codex_cli_usage(result, configured_model),
+        _ => extract_acp_protocol_usage(result, command_prog, configured_model),
+    };
+
+    if tokens.is_zero() && reported_cost_usd.is_none() {
+        return Ok(());
+    }
+
+    let resolved = PricingService::global().resolve_cost(
+        DriverFamily::Acp,
+        &provider,
+        &model,
+        None,
+        has_explicit_api_key_env,
+        billing,
+        pricing_override,
+        reported_cost_usd,
+        &tokens,
+    );
+    report_usage(UsageSample {
+        provider: provider.clone(),
+        model: model.clone(),
+        billing: resolved.effective_billing,
+        tokens,
+        metered_cost_usd: resolved.metered_cost_usd,
+        equivalent_cost_usd: resolved.equivalent_cost_usd,
+        cost_source: resolved.source,
+    })?;
+
+    if let Some(obj) = result.as_object_mut() {
+        obj.insert(
+            "usage".to_owned(),
+            json!({
+                "input_tokens": tokens.input_tokens,
+                "output_tokens": tokens.output_tokens,
+                "total_tokens": tokens.total_tokens,
+                "cached_tokens": tokens.cache_read_tokens,
+                "cache_write_tokens": tokens.cache_write_tokens,
+                "reasoning_tokens": tokens.reasoning_tokens,
+                "reported_cost_usd": reported_cost_usd,
+                "cost_usd": resolved.metered_cost_usd,
+                "equivalent_cost_usd": resolved.equivalent_cost_usd,
+                "cost_source": resolved.source,
+                "billing": resolved.effective_billing,
+            }),
+        );
+    }
+    Ok(())
+}
+
+fn extract_claude_cli_usage(
+    result: &Value,
+    configured_model: &str,
+) -> (String, String, TokenUsage, Option<f64>) {
+    let raw = result.get("result").unwrap_or(&Value::Null);
+    let usage_obj = raw.get("usage").and_then(Value::as_object);
+    let raw_in = usage_obj
+        .and_then(|u| u.get("input_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cache_read = usage_obj
+        .and_then(|u| u.get("cache_read_input_tokens"))
+        .and_then(Value::as_u64);
+    let cache_write = usage_obj
+        .and_then(|u| u.get("cache_creation_input_tokens"))
+        .and_then(Value::as_u64);
+    let out_tok = usage_obj
+        .and_then(|u| u.get("output_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    // Anthropic `input_tokens` excludes cache reads and cache creation; normalize to inclusive.
+    let inclusive_in = raw_in
+        .saturating_add(cache_read.unwrap_or(0))
+        .saturating_add(cache_write.unwrap_or(0));
+    let tokens = TokenUsage {
+        input_tokens: inclusive_in,
+        output_tokens: out_tok,
+        cache_read_tokens: cache_read,
+        cache_write_tokens: cache_write,
+        reasoning_tokens: None,
+        total_tokens: inclusive_in.saturating_add(out_tok),
+    }
+    .normalized();
+    let reported_cost = raw
+        .get("total_cost_usd")
+        .or_else(|| raw.get("cost_usd"))
+        .and_then(Value::as_f64);
+    let model = raw
+        .get("modelUsage")
+        .and_then(Value::as_object)
+        .and_then(|m| m.keys().next().cloned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if configured_model.is_empty() {
+                "claude".to_owned()
+            } else {
+                configured_model.to_owned()
+            }
+        });
+    ("anthropic".to_owned(), model, tokens, reported_cost)
+}
+
+fn extract_codex_cli_usage(
+    result: &Value,
+    configured_model: &str,
+) -> (String, String, TokenUsage, Option<f64>) {
+    let mut tokens = TokenUsage::default();
+    if let Some(stdout) = result
+        .get("result")
+        .and_then(|r| r.get("stdout"))
+        .and_then(Value::as_str)
+    {
+        for line in stdout.lines() {
+            let Ok(ev) = serde_json::from_str::<Value>(line.trim()) else {
+                continue;
+            };
+            if let Some(u) = ev.get("usage").and_then(Value::as_object) {
+                let inp = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+                let out = u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
+                let cached = u.get("cached_input_tokens").and_then(Value::as_u64);
+                let sample = TokenUsage {
+                    input_tokens: inp,
+                    output_tokens: out,
+                    cache_read_tokens: cached,
+                    cache_write_tokens: None,
+                    reasoning_tokens: None,
+                    total_tokens: inp.saturating_add(out),
+                }
+                .normalized();
+                tokens.add_assign(&sample);
+            }
+        }
+    }
+    let model = if configured_model.is_empty() {
+        "codex".to_owned()
+    } else {
+        configured_model.to_owned()
+    };
+    ("openai".to_owned(), model, tokens, None)
+}
+
+fn extract_acp_protocol_usage(
+    result: &Value,
+    command_prog: &str,
+    configured_model: &str,
+) -> (String, String, TokenUsage, Option<f64>) {
+    let mut tokens = TokenUsage::default();
+    let mut reported_cost_usd: Option<f64> = None;
+
+    // 1. Draft `PromptResponse.usage` (`inputTokens`, `outputTokens`, `thoughtTokens`, `cachedReadTokens`, `totalTokens`).
+    if let Some(u) = result
+        .get("result")
+        .and_then(|r| r.get("usage"))
+        .and_then(Value::as_object)
+    {
+        let inp = u
+            .get("inputTokens")
+            .or_else(|| u.get("input_tokens"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let out = u
+            .get("outputTokens")
+            .or_else(|| u.get("output_tokens"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let cached = u
+            .get("cachedReadTokens")
+            .or_else(|| u.get("cached_tokens"))
+            .and_then(Value::as_u64);
+        let reasoning = u
+            .get("thoughtTokens")
+            .or_else(|| u.get("reasoning_tokens"))
+            .and_then(Value::as_u64);
+        let total = u
+            .get("totalTokens")
+            .or_else(|| u.get("total_tokens"))
+            .and_then(Value::as_u64)
+            .unwrap_or(inp.saturating_add(out));
+        tokens = TokenUsage {
+            input_tokens: inp,
+            output_tokens: out,
+            cache_read_tokens: cached,
+            cache_write_tokens: None,
+            reasoning_tokens: reasoning,
+            total_tokens: total,
+        }
+        .normalized();
+    }
+
+    // 2. Stabilized `session/update` `usage_update` notifications (`used`, `size`, `cost`).
+    if let Some(updates) = result.get("updates").and_then(Value::as_array) {
+        let mut max_used: u64 = 0;
+        for upd in updates {
+            let kind = upd
+                .get("sessionUpdate")
+                .or_else(|| upd.get("type"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if kind != "usage_update" {
+                continue;
+            }
+            if let Some(used) = upd.get("used").and_then(Value::as_u64) {
+                max_used = max_used.max(used);
+            }
+            if let Some(cost) = upd.get("cost").and_then(Value::as_object) {
+                let currency = cost.get("currency").and_then(Value::as_str).unwrap_or("");
+                if currency.eq_ignore_ascii_case("USD")
+                    && let Some(amt) = cost.get("amount").and_then(Value::as_f64)
+                {
+                    reported_cost_usd = Some(amt);
+                }
+            }
+        }
+        if tokens.is_zero() && max_used > 0 {
+            tokens = TokenUsage {
+                input_tokens: max_used,
+                output_tokens: 0,
+                total_tokens: max_used,
+                ..TokenUsage::default()
+            };
+        }
+    }
+
+    let model = if configured_model.is_empty() {
+        command_prog.to_owned()
+    } else {
+        configured_model.to_owned()
+    };
+    ("acp".to_owned(), model, tokens, reported_cost_usd)
 }
 
 /// Forwards one ACP `session/update` as trace progress (agent text, thoughts, tool calls, plans).

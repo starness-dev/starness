@@ -20,7 +20,12 @@ use serde_json::{Map, Value, json};
 use crate::builtins::secrets::{
     SecretScrubber, parse_secret_descriptor, resolve_secret_descriptor, resolve_secrets_in_value,
 };
-use crate::trace::{ProgressKind, report_progress};
+use crate::pricing::{
+    DriverFamily, PricingService, parse_billing_mode_value, parse_model_pricing_value,
+};
+use crate::trace::{ProgressKind, check_budget_before_invoke, report_progress, report_usage};
+use crate::usage::UsageSample;
+use starness_ir::TokenUsage;
 
 fn shared_decision_http() -> anyhow::Result<&'static HttpClient> {
     static POOL: OnceLock<Result<HttpClient, String>> = OnceLock::new();
@@ -52,6 +57,8 @@ async fn execute_decision_inner(
         .as_object()
         .ok_or_else(|| anyhow::anyhow!("`@starness/decide` input must be an object"))?;
 
+    check_budget_before_invoke()?;
+
     let provider_obj = obj
         .get("provider")
         .and_then(Value::as_object)
@@ -75,6 +82,7 @@ async fn execute_decision_inner(
 
     let resolved_api_key =
         resolve_optional_secret_value(provider_obj.get("api_key"), "api_key", scrubber)?;
+    let has_api_key = resolved_api_key.is_some();
     let resolved_account_id =
         resolve_optional_secret_value(provider_obj.get("account_id"), "account_id", scrubber)?;
 
@@ -291,6 +299,43 @@ async fn execute_decision_inner(
     );
 
     let u = &response.meta.usage;
+    let billing = parse_billing_mode_value(provider_obj.get("billing"));
+    let pricing_override = parse_model_pricing_value(provider_obj.get("pricing"));
+    let token_usage = TokenUsage {
+        input_tokens: u.input_tokens,
+        output_tokens: u.output_tokens,
+        cache_read_tokens: u.cached_tokens,
+        cache_write_tokens: u.cache_write_tokens,
+        reasoning_tokens: u.reasoning_tokens,
+        total_tokens: u.total_tokens,
+    }
+    .normalized();
+    let effective_model = response
+        .meta
+        .returned_model
+        .as_deref()
+        .unwrap_or(model_str);
+    let resolved = PricingService::global().resolve_cost(
+        DriverFamily::Decide,
+        provider_str,
+        effective_model,
+        endpoint_opt,
+        has_api_key,
+        billing,
+        pricing_override,
+        u.reported_cost_usd,
+        &token_usage,
+    );
+    report_usage(UsageSample {
+        provider: provider_str.to_owned(),
+        model: effective_model.to_owned(),
+        billing: resolved.effective_billing,
+        tokens: token_usage,
+        metered_cost_usd: resolved.metered_cost_usd,
+        equivalent_cost_usd: resolved.equivalent_cost_usd,
+        cost_source: resolved.source,
+    })?;
+
     Ok(json!({
         "provider": provider_str,
         "model": model_str,
@@ -302,13 +347,17 @@ async fn execute_decision_inner(
         "latency_ms": u64::try_from(response.meta.latency.as_millis()).unwrap_or(u64::MAX),
         "answers": Value::Object(answers_json),
         "usage": {
-            "input_tokens": u.input_tokens,
-            "output_tokens": u.output_tokens,
-            "total_tokens": u.total_tokens,
-            "cached_tokens": u.cached_tokens,
-            "cache_write_tokens": u.cache_write_tokens,
-            "reasoning_tokens": u.reasoning_tokens,
+            "input_tokens": token_usage.input_tokens,
+            "output_tokens": token_usage.output_tokens,
+            "total_tokens": token_usage.total_tokens,
+            "cached_tokens": token_usage.cache_read_tokens,
+            "cache_write_tokens": token_usage.cache_write_tokens,
+            "reasoning_tokens": token_usage.reasoning_tokens,
             "reported_cost_usd": u.reported_cost_usd,
+            "cost_usd": resolved.metered_cost_usd,
+            "equivalent_cost_usd": resolved.equivalent_cost_usd,
+            "cost_source": resolved.source,
+            "billing": resolved.effective_billing,
         },
     }))
 }
@@ -1016,6 +1065,37 @@ async fn execute_openai_without_flatten(
         .and_then(Value::as_u64)
         .unwrap_or(in_tok + out_tok);
 
+    let reported_cost = usage_obj.and_then(|u| u.get("cost")).and_then(Value::as_f64);
+    let token_usage = TokenUsage {
+        input_tokens: in_tok,
+        output_tokens: out_tok,
+        cache_read_tokens: None,
+        cache_write_tokens: None,
+        reasoning_tokens: None,
+        total_tokens: total_tok,
+    }
+    .normalized();
+    let resolved = PricingService::global().resolve_cost(
+        DriverFamily::Decide,
+        "openai",
+        returned_model.as_deref().unwrap_or(model_str),
+        endpoint_opt,
+        true,
+        starness_ir::BillingMode::Auto,
+        None,
+        reported_cost,
+        &token_usage,
+    );
+    report_usage(UsageSample {
+        provider: "openai".to_owned(),
+        model: returned_model.clone().unwrap_or_else(|| model_str.to_owned()),
+        billing: resolved.effective_billing,
+        tokens: token_usage,
+        metered_cost_usd: resolved.metered_cost_usd,
+        equivalent_cost_usd: resolved.equivalent_cost_usd,
+        cost_source: resolved.source,
+    })?;
+
     Ok(json!({
         "provider": "openai",
         "model": model_str,
@@ -1027,13 +1107,17 @@ async fn execute_openai_without_flatten(
         "latency_ms": latency_ms,
         "answers": Value::Object(answers_json),
         "usage": {
-            "input_tokens": in_tok,
-            "output_tokens": out_tok,
-            "total_tokens": total_tok,
+            "input_tokens": token_usage.input_tokens,
+            "output_tokens": token_usage.output_tokens,
+            "total_tokens": token_usage.total_tokens,
             "cached_tokens": Value::Null,
             "cache_write_tokens": Value::Null,
             "reasoning_tokens": Value::Null,
-            "reported_cost_usd": usage_obj.and_then(|u| u.get("cost")).and_then(Value::as_f64),
+            "reported_cost_usd": reported_cost,
+            "cost_usd": resolved.metered_cost_usd,
+            "equivalent_cost_usd": resolved.equivalent_cost_usd,
+            "cost_source": resolved.source,
+            "billing": resolved.effective_billing,
         },
     }))
 }

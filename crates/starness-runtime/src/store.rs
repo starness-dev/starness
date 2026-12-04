@@ -459,6 +459,85 @@ impl SqliteStore {
         }
         Ok(out)
     }
+
+    /// Reconstructs an instance's [`UsageReport`](crate::UsageReport) from persisted
+    /// `usage_recorded` trace events (works across restarts and for completed instances).
+    pub fn load_instance_usage(
+        &self,
+        machine: &str,
+        instance_id: &str,
+    ) -> anyhow::Result<crate::UsageReport> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT payload_json FROM trace_events
+             WHERE machine = ?1 AND instance_id = ?2 AND kind = 'usage_recorded'
+             ORDER BY seq ASC",
+        )?;
+        let rows = stmt.query_map(params![machine, instance_id], |row| {
+            row.get::<_, String>(0)
+        })?;
+        let tracker = crate::UsageTracker::new(None);
+        for row in rows {
+            let json_str = row?;
+            let Ok(val) = serde_json::from_str::<Value>(&json_str) else {
+                continue;
+            };
+            let invoke_id = val
+                .get("invoke_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let state = val
+                .get("state")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let src = val
+                .get("src")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let provider = val
+                .get("provider")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let model = val
+                .get("model")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let billing = val
+                .get("billing")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or(starness_ir::BillingMode::Api);
+            let tokens = val
+                .get("tokens")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+            let metered_cost_usd = val.get("metered_cost_usd").and_then(Value::as_f64);
+            let equivalent_cost_usd = val.get("equivalent_cost_usd").and_then(Value::as_f64);
+            let cost_source = val
+                .get("cost_source")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or(starness_ir::CostSource::Unpriced);
+            let _ = tracker.record(
+                &invoke_id,
+                &state,
+                &src,
+                crate::UsageSample {
+                    provider,
+                    model,
+                    billing,
+                    tokens,
+                    metered_cost_usd,
+                    equivalent_cost_usd,
+                    cost_source,
+                },
+            );
+        }
+        Ok(tracker.report())
+    }
 }
 
 fn trace_event_kind(ev: &crate::TraceEvent) -> &'static str {
@@ -471,6 +550,7 @@ fn trace_event_kind(ev: &crate::TraceEvent) -> &'static str {
         crate::TraceEvent::ServiceStarted { .. } => "service_started",
         crate::TraceEvent::ServiceProgress { .. } => "service_progress",
         crate::TraceEvent::ServiceFinished { .. } => "service_finished",
+        crate::TraceEvent::UsageRecorded { .. } => "usage_recorded",
     }
 }
 

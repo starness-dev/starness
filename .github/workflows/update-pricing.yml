@@ -1,0 +1,30 @@
+name: Update model pricing
+
+on:
+  schedule:
+    - cron: "0 9 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  update-pricing:
+    name: Refresh vendored models.dev pricing snapshot
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch models.dev pricing snapshot
+        run: bash scripts/fetch-models-pricing.sh
+      - name: Create pull request
+        uses: peter-evans/create-pull-request@v7
+        with:
+          branch: automation/update-pricing
+          delete-branch: true
+          title: "chore(pricing): refresh vendored models.dev snapshot"
+          commit-message: "chore(pricing): refresh vendored models.dev snapshot"
+          body: |
+            Refreshes `crates/starness-runtime/data/models.dev.json` from `https://models.dev/api.json`.
+
+            Generated automatically by the weekly pricing refresh workflow.

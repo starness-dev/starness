@@ -24,7 +24,12 @@ use serde_json::{Value, json};
 use crate::builtins::secrets::{
     SecretScrubber, parse_secret_descriptor, resolve_secret_descriptor, resolve_secrets_in_value,
 };
-use crate::trace::{ProgressKind, report_progress};
+use crate::pricing::{
+    DriverFamily, PricingService, parse_billing_mode_value, parse_model_pricing_value,
+};
+use crate::trace::{ProgressKind, check_budget_before_invoke, report_progress, report_usage};
+use crate::usage::UsageSample;
+use starness_ir::{BillingMode, ModelPricing, TokenUsage};
 
 /// Wrapper key for lossless round-tripping of serialized `genai::chat::ChatMessage`s in Starlark context.
 const LLM_MSG_ENVELOPE_KEY: &str = "$starness_llm_msg";
@@ -46,6 +51,8 @@ struct ParsedModelSpec {
     max_tokens: Option<u32>,
     top_p: Option<f64>,
     reasoning_effort: Option<ReasoningEffort>,
+    billing: BillingMode,
+    pricing: Option<ModelPricing>,
 }
 
 /// Executes an `invoke_llm(...)` specification from `@starness/llm`.
@@ -63,6 +70,8 @@ async fn execute_llm_inner(
     let obj = input
         .as_object()
         .ok_or_else(|| anyhow::anyhow!("`@starness/llm` input must be an object"))?;
+
+    check_budget_before_invoke()?;
 
     let raw_model = obj
         .get("model")
@@ -276,15 +285,64 @@ async fn execute_llm_inner(
             .context("failed serializing assistant ChatMessage for round-tripping")?,
     });
 
-    let prompt_tokens = outcome.usage.prompt_tokens.unwrap_or(0);
-    let completion_tokens = outcome.usage.completion_tokens.unwrap_or(0);
-    let total_tokens = outcome
+    let prompt_tokens = u64::try_from(outcome.usage.prompt_tokens.unwrap_or(0).max(0)).unwrap_or(0);
+    let completion_tokens =
+        u64::try_from(outcome.usage.completion_tokens.unwrap_or(0).max(0)).unwrap_or(0);
+    let cached_tokens = outcome
         .usage
-        .total_tokens
-        .unwrap_or(prompt_tokens + completion_tokens);
+        .prompt_tokens_details
+        .as_ref()
+        .and_then(|d| d.cached_tokens)
+        .and_then(|n| u64::try_from(n.max(0)).ok());
+    let cache_write_tokens = outcome
+        .usage
+        .prompt_tokens_details
+        .as_ref()
+        .and_then(|d| d.cache_creation_tokens)
+        .and_then(|n| u64::try_from(n.max(0)).ok());
+    let reasoning_tokens = outcome
+        .usage
+        .completion_tokens_details
+        .as_ref()
+        .and_then(|d| d.reasoning_tokens)
+        .and_then(|n| u64::try_from(n.max(0)).ok());
+    let raw_total = u64::try_from(outcome.usage.total_tokens.unwrap_or(0).max(0)).unwrap_or(0);
+    let token_usage = TokenUsage {
+        input_tokens: prompt_tokens,
+        output_tokens: completion_tokens,
+        cache_read_tokens: cached_tokens,
+        cache_write_tokens,
+        reasoning_tokens,
+        total_tokens: raw_total,
+    }
+    .normalized();
+
+    let effective_model = outcome
+        .reported_model
+        .unwrap_or_else(|| requested_model_name.clone());
+    let resolved = PricingService::global().resolve_cost(
+        DriverFamily::Llm,
+        &provider_str,
+        &effective_model,
+        model_spec.endpoint.as_deref(),
+        model_spec.api_key.is_some(),
+        model_spec.billing,
+        model_spec.pricing,
+        None,
+        &token_usage,
+    );
+    report_usage(UsageSample {
+        provider: provider_str.clone(),
+        model: effective_model.clone(),
+        billing: resolved.effective_billing,
+        tokens: token_usage,
+        metered_cost_usd: resolved.metered_cost_usd,
+        equivalent_cost_usd: resolved.equivalent_cost_usd,
+        cost_source: resolved.source,
+    })?;
 
     Ok(json!({
-        "model": outcome.reported_model.unwrap_or(requested_model_name),
+        "model": effective_model,
         "provider": provider_str,
         "text": outcome.text,
         "structured": structured_val,
@@ -293,9 +351,18 @@ async fn execute_llm_inner(
         "tool_calls": tool_calls_json,
         "message": message_envelope,
         "usage": {
-            "prompt_tokens": prompt_tokens,
-            "completion_tokens": completion_tokens,
-            "total_tokens": total_tokens,
+            "prompt_tokens": token_usage.input_tokens,
+            "completion_tokens": token_usage.output_tokens,
+            "total_tokens": token_usage.total_tokens,
+            "input_tokens": token_usage.input_tokens,
+            "output_tokens": token_usage.output_tokens,
+            "cached_tokens": token_usage.cache_read_tokens,
+            "cache_write_tokens": token_usage.cache_write_tokens,
+            "reasoning_tokens": token_usage.reasoning_tokens,
+            "cost_usd": resolved.metered_cost_usd,
+            "equivalent_cost_usd": resolved.equivalent_cost_usd,
+            "cost_source": resolved.source,
+            "billing": resolved.effective_billing,
         },
     }))
 }
@@ -752,6 +819,8 @@ fn parse_model_spec(
             max_tokens: None,
             top_p: None,
             reasoning_effort: None,
+            billing: BillingMode::Auto,
+            pricing: None,
         });
     }
 
@@ -815,6 +884,9 @@ fn parse_model_spec(
         }
     };
 
+    let billing = parse_billing_mode_value(obj.get("billing"));
+    let pricing = parse_model_pricing_value(obj.get("pricing"));
+
     Ok(ParsedModelSpec {
         model,
         api_key,
@@ -823,6 +895,8 @@ fn parse_model_spec(
         max_tokens,
         top_p,
         reasoning_effort,
+        billing,
+        pricing,
     })
 }
 
