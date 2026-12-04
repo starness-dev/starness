@@ -1260,7 +1260,7 @@ fn extract_artifact_list<'v>(
     Ok(eval.heap().alloc(AllocList(items)))
 }
 
-/// Builds the pure Starlark globals with `EnumType`, `RecordType`, `Typing`, and the Starness DSL.
+/// Builds the pure Starlark globals with `EnumType`, `RecordType`, `Typing`, `Json`, and the Starness DSL.
 pub fn chart_globals() -> Globals {
     GlobalsBuilder::extended_by(&[
         LibraryExtension::EnumType,
@@ -1268,6 +1268,7 @@ pub fn chart_globals() -> Globals {
         LibraryExtension::Typing,
         LibraryExtension::StructType,
         LibraryExtension::NamespaceType,
+        LibraryExtension::Json,
     ])
     .with(register_dsl)
     .build()
