@@ -426,7 +426,7 @@ McpServer = record(
     env = field(dict[str, str | Secret], {}),
     url = field(str, ""),
     headers = field(dict[str, str | Secret], {}),
-    timeout_ms = field(int, 30000),
+    timeout_ms = field(int, 60000),
 )
 
 def mcp_stdio_server(
@@ -436,7 +436,7 @@ def mcp_stdio_server(
     args: list[str] = [],
     cwd: str | None = None,
     env: dict[str, str | Secret] = {},
-    timeout_ms: int = 30000,
+    timeout_ms: int = 60000,
 ) -> McpServer:
     if id == "":
         fail("mcp_stdio_server `id` must not be empty")
@@ -459,7 +459,7 @@ def mcp_http_server(
     id: str,
     url: str,
     headers: dict[str, str | Secret] = {},
-    timeout_ms: int = 30000,
+    timeout_ms: int = 60000,
 ) -> McpServer:
     if id == "":
         fail("mcp_http_server `id` must not be empty")

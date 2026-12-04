@@ -839,7 +839,7 @@ async fn execute_mcp_client_call_inner(
     let timeout_ms = server
         .get("timeout_ms")
         .and_then(Value::as_u64)
-        .unwrap_or(30_000);
+        .unwrap_or(60_000);
 
     let tool_name = obj
         .get("tool")
