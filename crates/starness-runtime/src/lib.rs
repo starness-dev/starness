@@ -2905,7 +2905,7 @@ chart = machine(
         let mock_codex = dir.join("mock_codex.sh");
         std::fs::write(
             &mock_codex,
-            "#!/bin/sh\nout_file=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"-o\" ]; then out_file=\"$2\"; shift 2; else shift; fi\ndone\nprompt=$(cat)\nprintf 'codex_saw:%s' \"$prompt\" > \"$out_file\"\n",
+            "#!/bin/sh\nout_file=\"\"\nsaw_json=0\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"-o\" ]; then out_file=\"$2\"; shift 2; elif [ \"$1\" = \"--json\" ]; then saw_json=1; shift; else shift; fi\ndone\nprompt=$(cat)\nprintf 'codex_saw:%s' \"$prompt\" > \"$out_file\"\nif [ \"$saw_json\" -eq 1 ]; then\n  printf '{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":1200,\"cached_input_tokens\":800,\"output_tokens\":150}}\\n'\nfi\n",
         )
         .expect("write mock codex");
 
@@ -2990,6 +2990,11 @@ chart = machine(
         let ctx = actor.context().await.expect("context");
         assert_eq!(ctx["claude_out"], json!("claude_saw:check-ergonomics"));
         assert_eq!(ctx["codex_out"], json!("codex_saw:check-edge-cases"));
+        let usage = actor.usage_report();
+        assert_eq!(usage.totals.tokens.input_tokens, 1200);
+        assert_eq!(usage.totals.tokens.output_tokens, 150);
+        assert_eq!(usage.totals.tokens.cache_read_tokens, Some(800));
+        assert_eq!(usage.totals.tokens.total_tokens, 1350);
     }
 
     // ---------------------------------------------------------------------------------------
