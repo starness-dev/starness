@@ -1174,6 +1174,32 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
         crate::testing::build_and_validate_test_suite(machine, stubs, scenarios)
     }
 
+    /// Internal constructor exposed by `@starness/eval` (`eval_suite(...)`).
+    #[allow(clippy::too_many_arguments)]
+    fn __starness_eval_suite__<'v>(
+        #[starlark(require = named)] machine: Value<'v>,
+        #[starlark(require = named)] dataset: Value<'v>,
+        #[starlark(require = named)] trials: i32,
+        #[starlark(require = named)] concurrency: i32,
+        #[starlark(require = named)] max_cost_usd: Value<'v>,
+        #[starlark(require = named)] trial_max_cost_usd: Value<'v>,
+        #[starlark(require = named)] max_transitions: i32,
+        #[starlark(require = named)] graders: Value<'v>,
+        #[starlark(require = named)] name: Value<'v>,
+    ) -> anyhow::Result<crate::eval::StarlarkEvalSuite<'v>> {
+        crate::eval::build_and_validate_eval_suite(crate::eval::EvalSuiteArgs {
+            machine,
+            dataset,
+            trials,
+            concurrency,
+            max_cost_usd,
+            trial_max_cost_usd,
+            max_transitions,
+            graders,
+            name,
+        })
+    }
+
     /// Internal helper used by `@starness/llm` to derive a `{"name": str, "schema": dict}` descriptor
     /// from an optional Starlark `record(...)` type constructor or JSON Schema `dict`.
     fn __starness_derive_llm_schema__<'v>(
