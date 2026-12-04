@@ -6,7 +6,7 @@
 - `crates/starness-ir` — Pure Rust statechart IR and static graph verifier (`MachineDef::validate`).
 - `crates/starness-starlark` — Starlark 0.14 DSL, static typechecker, multi-file `load()` compiler, JSON Schema derivation, and `@starness/*` virtual modules.
 - `crates/starness-runtime` — `xstate-statemachine` compiler, `StarnessSyncRunner` / `StarnessActor`, SQLite HTTP/SSE `serve` daemon, `TraceHub`, Mermaid exporter, and built-in drivers (`http`, `exec`, `mcp`, `acp`, `decide`, `llm`, `secrets`).
-- `bins/starness-cli` (`starness`) — CLI (`check`, `test`, `diagram`, `run`, `serve`, `secrets`, `auth`, `acp`, `mcp`, `lsp`) and E2E integration tests.
+- `bins/starness-cli` (`starness`) — CLI (`check`, `test`, `eval`, `diagram`, `run`, `serve`, `secrets`, `auth`, `acp`, `mcp`, `lsp`) and E2E integration tests.
 
 ## Verification Checklist
 Run before committing Rust or example changes:

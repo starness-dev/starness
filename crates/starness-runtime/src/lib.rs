@@ -1,7 +1,9 @@
 //! Compiles [`CompiledChart`] into `xstate-statemachine` (`xstate-core` + `xstate-tokio`),
 //! bridging pure frozen Starlark guards, delays & reducers with effectful Rust host callbacks.
 
+pub mod atif;
 pub mod builtins;
+pub mod eval;
 pub mod mcp_auth;
 pub mod mcp_server;
 pub mod pricing;
@@ -10,6 +12,16 @@ pub mod store;
 pub mod testing;
 pub mod trace;
 pub mod usage;
+
+pub use atif::{
+    ATIF_SCHEMA_VERSION, AtifAgent, AtifExportMeta, AtifFinalMetrics, AtifObservation,
+    AtifObservationResult, AtifStep, AtifStepMetrics, AtifToolCall, AtifTrajectory,
+    trace_records_to_atif,
+};
+pub use eval::{
+    EvalCaseSummary, EvalComparison, EvalRunOptions, EvalSuiteReport, EvalTrialReport,
+    GraderOutcome, compare_eval_reports, resolve_eval_cases, run_eval_suite,
+};
 
 pub use testing::{
     InvocationRequest, RecordedInvocation, ScenarioAbort, ScenarioReport, StubInvoker,

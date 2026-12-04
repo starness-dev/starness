@@ -13,6 +13,8 @@ use starlark::values::{FrozenValue, OwnedFrozenValue, ValueLike};
 use thiserror::Error;
 
 use crate::dsl::{chart_dialect, chart_globals};
+use crate::eval::{CompiledEvalSuite, FrozenStarlarkEvalSuite};
+use crate::inspect::{AstScan, scan_ast_module};
 use crate::schema::{TypeRegistry, TypeShape, with_active_type_registry};
 use crate::stdlib::resolve_builtin_module;
 use crate::testing::{CompiledTestSuite, FrozenStarlarkTestSuite};
@@ -76,6 +78,8 @@ pub struct CompiledChart {
     pub type_registry: TypeRegistry,
     /// Optional frozen `RecordType` constructor if `machine(context = ...)` used a Starlark `record(...)`.
     pub context_record_type: Option<OwnedFrozenValue>,
+    /// Static AST metadata (imported `@starness/*` modules, `secret(...)` sites, capability hints).
+    pub ast_scan: AstScan,
 }
 
 /// Errors produced when parsing, typechecking, or evaluating a `.star` statechart.
@@ -130,6 +134,15 @@ pub enum ChartCompileError {
         module: String,
         candidates: Vec<String>,
     },
+
+    #[error("module `{module}` does not export any `EvalSuite`")]
+    NoEvalSuiteExport { module: String },
+
+    #[error("module `{module}` exports multiple `EvalSuite` values ({}); pass `--export <name>` to choose one", .candidates.join(", "))]
+    AmbiguousEvalSuiteExport {
+        module: String,
+        candidates: Vec<String>,
+    },
 }
 
 /// Unified compiled artifact returned by [`compile_starlark_artifact_file`] for `starness check`.
@@ -137,6 +150,7 @@ pub enum ChartCompileError {
 pub enum CompiledArtifact {
     Chart(Box<CompiledChart>),
     TestSuite(Box<CompiledTestSuite>),
+    EvalSuite(Box<CompiledEvalSuite>),
 }
 
 /// Resolves Starlark module paths for `load(...)` statements.
@@ -231,6 +245,7 @@ impl FileLoader for MapFileLoader {
 struct CachedModule {
     interface: Interface,
     frozen: FrozenModule,
+    ast_scan: AstScan,
 }
 
 /// Compiles a `.star` file from disk, resolving any `load(...)` statements relative to the file.
@@ -328,10 +343,75 @@ pub fn compile_test_suite_with_resolver(
         export_symbol,
         &root.frozen,
         &all_loaded_modules.into_inner().unwrap(),
+        root.ast_scan,
     )
 }
 
-/// Compiles either a `StateChart` or a `TestSuite` from disk (used by `starness check`).
+/// Compiles a `@starness/eval` `.star` file from disk, resolving relative `load(...)` imports.
+pub fn compile_eval_suite_file(
+    path: impl AsRef<Path>,
+    export_symbol: Option<&str>,
+) -> Result<CompiledEvalSuite, ChartCompileError> {
+    let raw_path = path.as_ref();
+    let canonical: PathBuf =
+        std::fs::canonicalize(raw_path).unwrap_or_else(|_| raw_path.to_path_buf());
+    let base_dir = canonical.parent().map(Path::to_path_buf);
+    let module_id = canonical.to_string_lossy().into_owned();
+    let source = std::fs::read_to_string(&canonical).map_err(|source| ChartCompileError::Io {
+        path: module_id.clone(),
+        source,
+    })?;
+    let mut compiled =
+        compile_eval_suite_with_resolver(&module_id, &source, export_symbol, &FsResolver)?;
+    compiled.base_dir = base_dir;
+    Ok(compiled)
+}
+
+/// Compiles an inline `@starness/eval` Starlark string.
+pub fn compile_eval_suite_str(
+    filename: &str,
+    source: &str,
+    export_symbol: Option<&str>,
+) -> Result<CompiledEvalSuite, ChartCompileError> {
+    compile_eval_suite_with_resolver(
+        filename,
+        source,
+        export_symbol,
+        &InMemoryResolver::default(),
+    )
+}
+
+/// Compiles a `@starness/eval` module with a custom [`SourceResolver`].
+pub fn compile_eval_suite_with_resolver(
+    module_id: &str,
+    source: &str,
+    export_symbol: Option<&str>,
+    resolver: &dyn SourceResolver,
+) -> Result<CompiledEvalSuite, ChartCompileError> {
+    let cache: Mutex<HashMap<String, CachedModule>> = Mutex::new(HashMap::new());
+    let mut visiting: HashSet<String> = HashSet::new();
+    let all_loaded_modules: Mutex<Vec<FrozenModule>> = Mutex::new(Vec::new());
+
+    let root = compile_module_recursive(
+        module_id,
+        source,
+        resolver,
+        &cache,
+        &mut visiting,
+        &all_loaded_modules,
+    )?;
+
+    extract_compiled_eval_suite(
+        module_id,
+        export_symbol,
+        &root.frozen,
+        &all_loaded_modules.into_inner().unwrap(),
+        root.ast_scan,
+        None,
+    )
+}
+
+/// Compiles a `StateChart`, `TestSuite`, or `EvalSuite` from disk (used by `starness check`).
 pub fn compile_starlark_artifact_file(
     path: impl AsRef<Path>,
     export_symbol: Option<&str>,
@@ -339,6 +419,7 @@ pub fn compile_starlark_artifact_file(
     let raw_path = path.as_ref();
     let canonical: PathBuf =
         std::fs::canonicalize(raw_path).unwrap_or_else(|_| raw_path.to_path_buf());
+    let base_dir = canonical.parent().map(Path::to_path_buf);
     let module_id = canonical.to_string_lossy().into_owned();
     let source = std::fs::read_to_string(&canonical).map_err(|source| ChartCompileError::Io {
         path: module_id.clone(),
@@ -369,15 +450,57 @@ pub fn compile_starlark_artifact_file(
                 module: module_id.clone(),
                 symbol: symbol.to_owned(),
             })?;
-        if val.value().downcast_ref::<FrozenStarlarkTestSuite>().is_some() {
-            return extract_compiled_test_suite(&module_id, Some(symbol), &root.frozen, &loaded)
-                .map(|s| CompiledArtifact::TestSuite(Box::new(s)));
+        if val.value().downcast_ref::<FrozenStarlarkEvalSuite>().is_some() {
+            return extract_compiled_eval_suite(
+                &module_id,
+                Some(symbol),
+                &root.frozen,
+                &loaded,
+                root.ast_scan,
+                base_dir,
+            )
+            .map(|s| CompiledArtifact::EvalSuite(Box::new(s)));
         }
-        return extract_compiled_chart(&module_id, Some(symbol), &root.frozen, &loaded)
-            .map(|c| CompiledArtifact::Chart(Box::new(c)));
+        if val.value().downcast_ref::<FrozenStarlarkTestSuite>().is_some() {
+            return extract_compiled_test_suite(
+                &module_id,
+                Some(symbol),
+                &root.frozen,
+                &loaded,
+                root.ast_scan,
+            )
+            .map(|s| CompiledArtifact::TestSuite(Box::new(s)));
+        }
+        return extract_compiled_chart(
+            &module_id,
+            Some(symbol),
+            &root.frozen,
+            &loaded,
+            root.ast_scan,
+        )
+        .map(|c| CompiledArtifact::Chart(Box::new(c)));
     }
 
-    // Prefer TestSuite when the module exports a TestSuite (test files often also re-export `chart`).
+    // Prefer EvalSuite / TestSuite when present (eval & test files often re-export `chart`).
+    let has_eval_suite = root.frozen.names().any(|name| {
+        root.frozen
+            .get_option(name.as_str())
+            .ok()
+            .flatten()
+            .is_some_and(|v| v.value().downcast_ref::<FrozenStarlarkEvalSuite>().is_some())
+    });
+    if has_eval_suite {
+        return extract_compiled_eval_suite(
+            &module_id,
+            None,
+            &root.frozen,
+            &loaded,
+            root.ast_scan,
+            base_dir,
+        )
+        .map(|s| CompiledArtifact::EvalSuite(Box::new(s)));
+    }
+
     let has_test_suite = root.frozen.names().any(|name| {
         root.frozen
             .get_option(name.as_str())
@@ -386,11 +509,11 @@ pub fn compile_starlark_artifact_file(
             .is_some_and(|v| v.value().downcast_ref::<FrozenStarlarkTestSuite>().is_some())
     });
     if has_test_suite {
-        return extract_compiled_test_suite(&module_id, None, &root.frozen, &loaded)
+        return extract_compiled_test_suite(&module_id, None, &root.frozen, &loaded, root.ast_scan)
             .map(|s| CompiledArtifact::TestSuite(Box::new(s)));
     }
 
-    extract_compiled_chart(&module_id, None, &root.frozen, &loaded)
+    extract_compiled_chart(&module_id, None, &root.frozen, &loaded, root.ast_scan)
         .map(|c| CompiledArtifact::Chart(Box::new(c)))
 }
 
@@ -418,6 +541,7 @@ fn compile_with_resolver_opt(
         export_symbol,
         &root.frozen,
         &all_loaded_modules.into_inner().unwrap(),
+        root.ast_scan,
     )
 }
 
@@ -442,6 +566,13 @@ fn compile_module_recursive(
     let ast = AstModule::parse(module_id, source.to_owned(), &dialect)
         .map_err(|e| ChartCompileError::Parse(format!("{e:#}")))?;
 
+    let is_builtin_mod = module_id.starts_with("@starness/");
+    let mut ast_scan = if is_builtin_mod {
+        AstScan::default()
+    } else {
+        scan_ast_module(&ast)
+    };
+
     let mut load_interfaces: HashMap<String, Interface> = HashMap::new();
     let mut load_modules: HashMap<String, FrozenModule> = HashMap::new();
 
@@ -459,6 +590,9 @@ fn compile_module_recursive(
             visiting,
             all_loaded_modules,
         )?;
+        if !is_builtin_mod && !dep_id.starts_with("@starness/") {
+            ast_scan.merge(&dep_compiled.ast_scan);
+        }
         load_interfaces.insert(load_str.to_owned(), dep_compiled.interface);
         load_modules.insert(load_str.to_owned(), dep_compiled.frozen);
     }
@@ -527,6 +661,7 @@ fn compile_module_recursive(
     let compiled = CachedModule {
         interface,
         frozen: frozen.dupe(),
+        ast_scan,
     };
     all_loaded_modules.lock().unwrap().push(frozen);
     cache
@@ -547,6 +682,7 @@ fn extract_compiled_chart(
     export_symbol: Option<&str>,
     frozen_module: &FrozenModule,
     loaded_modules: &[FrozenModule],
+    ast_scan: AstScan,
 ) -> Result<CompiledChart, ChartCompileError> {
     let exported: OwnedFrozenValue = match export_symbol {
         Some(symbol) => {
@@ -610,6 +746,7 @@ fn extract_compiled_chart(
         machine,
         frozen_module.frozen_heap(),
         loaded_modules,
+        ast_scan,
     ))
 }
 
@@ -618,6 +755,7 @@ fn extract_compiled_test_suite(
     export_symbol: Option<&str>,
     frozen_module: &FrozenModule,
     loaded_modules: &[FrozenModule],
+    ast_scan: AstScan,
 ) -> Result<CompiledTestSuite, ChartCompileError> {
     let exported: OwnedFrozenValue = match export_symbol {
         Some(symbol) => {
@@ -685,7 +823,7 @@ fn extract_compiled_test_suite(
         .ok_or_else(|| ChartCompileError::Eval("TestSuite machine is not a FrozenStarlarkMachine".to_owned()))?;
 
     let heap = frozen_module.frozen_heap();
-    let chart = compile_frozen_machine(machine, heap, loaded_modules);
+    let chart = compile_frozen_machine(machine, heap, loaded_modules, ast_scan);
 
     let mut callbacks = Vec::with_capacity(suite.callbacks.len());
     for cb in &suite.callbacks {
@@ -702,10 +840,104 @@ fn extract_compiled_test_suite(
     })
 }
 
+fn extract_compiled_eval_suite(
+    module_id: &str,
+    export_symbol: Option<&str>,
+    frozen_module: &FrozenModule,
+    loaded_modules: &[FrozenModule],
+    ast_scan: AstScan,
+    base_dir: Option<PathBuf>,
+) -> Result<CompiledEvalSuite, ChartCompileError> {
+    let exported: OwnedFrozenValue = match export_symbol {
+        Some(symbol) => {
+            let val = frozen_module
+                .get_option(symbol)
+                .map_err(|e| ChartCompileError::Eval(format!("{e:#}")))?
+                .ok_or_else(|| ChartCompileError::MissingExport {
+                    module: module_id.to_owned(),
+                    symbol: symbol.to_owned(),
+                })?;
+            if val.value().downcast_ref::<FrozenStarlarkEvalSuite>().is_none() {
+                return Err(ChartCompileError::InvalidExportType {
+                    module: module_id.to_owned(),
+                    symbol: symbol.to_owned(),
+                    actual: val.value().get_type().to_owned(),
+                });
+            }
+            val
+        }
+        None => {
+            let mut candidates: Vec<(String, OwnedFrozenValue)> = Vec::new();
+            for name in frozen_module.names() {
+                if let Ok(Some(val)) = frozen_module.get_option(name.as_str())
+                    && val.value().downcast_ref::<FrozenStarlarkEvalSuite>().is_some()
+                {
+                    candidates.push((name.as_str().to_owned(), val));
+                }
+            }
+            match candidates.len() {
+                0 => {
+                    return Err(ChartCompileError::NoEvalSuiteExport {
+                        module: module_id.to_owned(),
+                    });
+                }
+                1 => candidates.into_iter().next().unwrap().1,
+                _ => {
+                    if let Some((_, suite_val)) = candidates
+                        .iter()
+                        .find(|(name, _)| name == "evals" || name == "eval_suite" || name == "suite")
+                    {
+                        suite_val.clone()
+                    } else {
+                        let mut names: Vec<String> =
+                            candidates.into_iter().map(|(n, _)| n).collect();
+                        names.sort();
+                        return Err(ChartCompileError::AmbiguousEvalSuiteExport {
+                            module: module_id.to_owned(),
+                            candidates: names,
+                        });
+                    }
+                }
+            }
+        }
+    };
+
+    let suite = exported
+        .value()
+        .downcast_ref::<FrozenStarlarkEvalSuite>()
+        .expect("verified FrozenStarlarkEvalSuite above");
+
+    let machine = suite
+        .machine
+        .to_value()
+        .downcast_ref::<FrozenStarlarkMachine>()
+        .ok_or_else(|| {
+            ChartCompileError::Eval("EvalSuite machine is not a FrozenStarlarkMachine".to_owned())
+        })?;
+
+    let heap = frozen_module.frozen_heap();
+    let chart = compile_frozen_machine(machine, heap, loaded_modules, ast_scan);
+
+    let mut callbacks = Vec::with_capacity(suite.callbacks.len());
+    for cb in &suite.callbacks {
+        // SAFETY: `cb` was frozen into `frozen_module`'s heap during `module.freeze()`.
+        let owned = unsafe { OwnedFrozenValue::new(heap.dupe(), *cb) };
+        callbacks.push(owned);
+    }
+
+    Ok(CompiledEvalSuite {
+        chart,
+        spec: suite.spec.0.clone(),
+        callbacks,
+        base_dir,
+    })
+}
+
 fn compile_frozen_machine(
     machine: &FrozenStarlarkMachine,
     heap: &starlark::values::FrozenHeapRef,
     loaded_modules: &[FrozenModule],
+    ast_scan: AstScan,
 ) -> CompiledChart {
     let mut guards = HashMap::with_capacity(machine.guard_slots.len());
     for (slot, frozen_fn) in machine.guard_slots.iter().copied().enumerate() {
@@ -810,6 +1042,7 @@ fn compile_frozen_machine(
         tools,
         type_registry,
         context_record_type,
+        ast_scan,
     }
 }
 

@@ -13,15 +13,22 @@ use indexmap::IndexMap;
 use serde_json::Value;
 use starness_ir::{ActionDef, StateId, StateKind, StateNodeDef, UiViewSheet};
 use starness_runtime::builtins::acp::serve_chart_as_acp_agent;
+use starness_runtime::builtins::secrets::{
+    SecretAvailability, check_required_secrets, check_secret_available,
+};
 use starness_runtime::{
-    HostCallbacks, McpServerOptions, ServeDefinition, ServeOptions, StarnessActor,
-    StarnessSyncRunner, TestSuiteReport, TraceReceiver, active_states_have_autonomous_work,
-    bind_serve_listener, render_mermaid, run_test_suite, serve_chart_as_mcp_stdio,
-    serve_charts_http,
+    AtifExportMeta, EvalComparison, EvalRunOptions, EvalSuiteReport, HostCallbacks,
+    McpServerOptions, ServeDefinition, ServeOptions, StarnessActor, StarnessSyncRunner,
+    TestSuiteReport, TraceEvent, TraceReceiver, TraceRecord, active_states_have_autonomous_work,
+    bind_serve_listener, compare_eval_reports, render_mermaid, run_eval_suite, run_test_suite,
+    serve_chart_as_mcp_stdio, serve_charts_http, trace_records_to_atif,
 };
 use starness_starlark::{
-    CompiledArtifact, CompiledChart, chart_dialect, chart_globals, compile_starlark_artifact_file,
-    compile_starlark_file, compile_test_suite_file, is_builtin_service, resolve_builtin_module,
+    BUILTIN_ACP_SERVICE, BUILTIN_BATCH_SERVICE, BUILTIN_DECIDE_SERVICE, BUILTIN_EXEC_SERVICE,
+    BUILTIN_HTTP_SERVICE, BUILTIN_LLM_SERVICE, BUILTIN_MCP_SERVICE, CompiledArtifact,
+    CompiledChart, chart_dialect, chart_globals, compile_eval_suite_file,
+    compile_starlark_artifact_file, compile_starlark_file, compile_test_suite_file,
+    inspect_compiled_chart, is_builtin_service, resolve_builtin_module,
 };
 use starlark::analysis::EvalMessage;
 use starlark::docs::DocModule;
@@ -47,19 +54,27 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Parse, statically typecheck, evaluate, and validate `.star` statechart and test files.
+    /// Parse, statically typecheck, evaluate, and validate `.star` statechart, test, and eval files.
     Check {
-        /// One or more `.star` statechart or `@starness/test` files to validate.
+        /// One or more `.star` statechart, `@starness/test`, or `@starness/eval` files to validate.
         #[arg(required = true)]
         files: Vec<PathBuf>,
 
-        /// Exported variable name holding the `StateChart` or `TestSuite` (auto-discovered when omitted).
+        /// Exported variable name holding the `StateChart`, `TestSuite`, or `EvalSuite` (auto-discovered when omitted).
         #[arg(long)]
         export: Option<String>,
 
         /// Optional external `*.ui.json` view-sheet file(s) or directory to validate against matching machines.
         #[arg(long = "ui", value_name = "PATH")]
         ui: Vec<PathBuf>,
+
+        /// Skip `*_test.star` files when checking globs or multiple files.
+        #[arg(long)]
+        no_tests: bool,
+
+        /// Skip `*_eval.star` files when checking globs or multiple files.
+        #[arg(long)]
+        no_evals: bool,
     },
 
     /// Run deterministic offline `@starness/test` suites.
@@ -81,6 +96,53 @@ enum Commands {
         json: bool,
     },
 
+    /// Run live, budgeted `@starness/eval` suites and emit Harbor-compatible `reward.json` + ATIF trajectories.
+    Eval {
+        /// One or more `*_eval.star` files (or directories searched recursively for `*_eval.star`).
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+
+        /// Exported variable name holding the `EvalSuite` (auto-discovered when omitted).
+        #[arg(long)]
+        export: Option<String>,
+
+        /// Only run cases whose name or tags contain this substring.
+        #[arg(long)]
+        filter: Option<String>,
+
+        /// Override number of attempts per case.
+        #[arg(long)]
+        trials: Option<u32>,
+
+        /// Override maximum concurrent trials.
+        #[arg(long)]
+        concurrency: Option<usize>,
+
+        /// Override hard USD cap for the entire eval suite.
+        #[arg(long, value_name = "USD")]
+        max_cost_usd: Option<f64>,
+
+        /// Override hard USD cap per individual trial.
+        #[arg(long, value_name = "USD")]
+        trial_max_cost_usd: Option<f64>,
+
+        /// Optional JSON object merged into every case's context (for model A/B tests and GEPA candidates).
+        #[arg(long)]
+        context: Option<String>,
+
+        /// Directory to write Harbor-compatible eval artifacts (`summary.json`, `reward.json`, ATIF `trajectory.json`).
+        #[arg(long, value_name = "DIR")]
+        out: Option<PathBuf>,
+
+        /// Compare results against a previous baseline `summary.json`.
+        #[arg(long, value_name = "PATH")]
+        compare: Option<PathBuf>,
+
+        /// Emit machine-readable JSON eval report.
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Render a Mermaid `stateDiagram-v2` graph from a `.star` statechart file.
     Diagram {
         /// Path to the `.star` statechart file.
@@ -89,6 +151,24 @@ enum Commands {
         /// Exported variable name holding the `StateChart` (auto-discovered when omitted).
         #[arg(long)]
         export: Option<String>,
+    },
+
+    /// Statically inspect a `.star` statechart's capabilities, secrets, context schema, and diagram (zero I/O).
+    Inspect {
+        /// Path to the `.star` statechart file.
+        file: PathBuf,
+
+        /// Exported variable name holding the `StateChart` (auto-discovered when omitted).
+        #[arg(long)]
+        export: Option<String>,
+
+        /// Emit machine-readable JSON metadata (includes Mermaid diagram unless `--no-diagram` is set).
+        #[arg(long)]
+        json: bool,
+
+        /// Omit the Mermaid `stateDiagram-v2` string from `--json` output.
+        #[arg(long)]
+        no_diagram: bool,
     },
 
     /// Execute a `.star` statechart with built-in HTTP, command, and ACP drivers.
@@ -132,6 +212,10 @@ enum Commands {
         #[arg(long, value_name = "PATH")]
         trace: Option<String>,
 
+        /// Write a Harbor-compatible ATIF trajectory (`trajectory.json`) to PATH when the run completes.
+        #[arg(long, value_name = "PATH")]
+        atif: Option<PathBuf>,
+
         /// Optional hard cap on total tokens (input + output) across all LLM, decision, and ACP calls.
         #[arg(long, value_name = "TOKENS")]
         max_tokens: Option<u64>,
@@ -147,6 +231,10 @@ enum Commands {
         /// Suppress the end-of-run token and cost usage summary.
         #[arg(long)]
         no_usage_summary: bool,
+
+        /// Skip static pre-flight check for required `@starness/secrets` before starting execution.
+        #[arg(long)]
+        skip_preflight: bool,
     },
 
     /// Run one or more `.star` statecharts as a multi-instance HTTP + SSE daemon backed by SQLite.
@@ -359,14 +447,51 @@ enum AuthCommand {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
-        Commands::Check { files, export, ui } => run_check(&files, export.as_deref(), &ui),
+        Commands::Check {
+            files,
+            export,
+            ui,
+            no_tests,
+            no_evals,
+        } => run_check(&files, export.as_deref(), &ui, no_tests, no_evals),
         Commands::Test {
             paths,
             export,
             filter,
             json,
         } => run_test(&paths, export.as_deref(), filter.as_deref(), json),
+        Commands::Eval {
+            paths,
+            export,
+            filter,
+            trials,
+            concurrency,
+            max_cost_usd,
+            trial_max_cost_usd,
+            context,
+            out,
+            compare,
+            json,
+        } => run_eval(
+            &paths,
+            export.as_deref(),
+            filter.as_deref(),
+            trials,
+            concurrency,
+            max_cost_usd,
+            trial_max_cost_usd,
+            context.as_deref(),
+            out.as_deref(),
+            compare.as_deref(),
+            json,
+        ),
         Commands::Diagram { file, export } => run_diagram(&file, export.as_deref()),
+        Commands::Inspect {
+            file,
+            export,
+            json,
+            no_diagram,
+        } => run_inspect(&file, export.as_deref(), json, no_diagram),
         Commands::Run {
             file,
             export,
@@ -377,10 +502,12 @@ fn main() -> ExitCode {
             interactive,
             ui,
             trace,
+            atif,
             max_tokens,
             max_cost_usd,
             require_pricing,
             no_usage_summary,
+            skip_preflight,
         } => {
             let cli_budget = match build_cli_budget(max_tokens, max_cost_usd, require_pricing) {
                 Ok(b) => b,
@@ -399,8 +526,10 @@ fn main() -> ExitCode {
                 interactive,
                 ui.as_deref(),
                 trace.as_deref(),
+                atif.as_deref(),
                 cli_budget,
                 no_usage_summary,
+                skip_preflight,
             )
         }
         Commands::Serve {
@@ -867,7 +996,13 @@ fn load_ui_view_sheets(paths: &[PathBuf]) -> Result<HashMap<String, (PathBuf, Ui
     Ok(map)
 }
 
-fn run_check(files: &[PathBuf], export: Option<&str>, ui_paths: &[PathBuf]) -> ExitCode {
+fn run_check(
+    files: &[PathBuf],
+    export: Option<&str>,
+    ui_paths: &[PathBuf],
+    no_tests: bool,
+    no_evals: bool,
+) -> ExitCode {
     let mut ui_sheets = match load_ui_view_sheets(ui_paths) {
         Ok(m) => m,
         Err(msg) => {
@@ -878,6 +1013,14 @@ fn run_check(files: &[PathBuf], export: Option<&str>, ui_paths: &[PathBuf]) -> E
 
     let mut had_error = false;
     for file in files {
+        if let Some(name) = file.file_name().and_then(|n| n.to_str()) {
+            if no_tests && name.ends_with("_test.star") {
+                continue;
+            }
+            if no_evals && name.ends_with("_eval.star") {
+                continue;
+            }
+        }
         match compile_starlark_artifact_file(file, export) {
             Ok(CompiledArtifact::Chart(compiled)) => {
                 if let Some((ui_path, sheet)) = ui_sheets.remove(&compiled.ir.id) {
@@ -913,11 +1056,26 @@ fn run_check(files: &[PathBuf], export: Option<&str>, ui_paths: &[PathBuf]) -> E
                 }
             }
             Ok(CompiledArtifact::TestSuite(suite)) => {
+                if no_tests {
+                    continue;
+                }
                 println!(
                     "OK {} (test suite for `{}`, {} scenario(s))",
                     file.display(),
                     suite.chart.ir.id,
                     suite.scenarios.len()
+                );
+            }
+            Ok(CompiledArtifact::EvalSuite(suite)) => {
+                if no_evals {
+                    continue;
+                }
+                println!(
+                    "OK {} (eval suite for `{}`, {} grader(s), {} trial(s)/case)",
+                    file.display(),
+                    suite.chart.ir.id,
+                    suite.spec.graders.len(),
+                    suite.spec.trials
                 );
             }
             Err(err) => {
@@ -933,6 +1091,226 @@ fn run_check(files: &[PathBuf], export: Option<&str>, ui_paths: &[PathBuf]) -> E
             ui_path.display()
         );
     }
+    if had_error {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+fn collect_eval_files(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+    fn walk_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
+            .map_err(|e| format!("failed to read directory `{}`: {e}", dir.display()))?
+            .filter_map(|e| e.ok().map(|de| de.path()))
+            .collect();
+        entries.sort();
+        for p in entries {
+            if p.is_dir() {
+                walk_dir(&p, out)?;
+            } else if p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with("_eval.star"))
+            {
+                out.push(p);
+            }
+        }
+        Ok(())
+    }
+
+    let mut out = Vec::new();
+    for p in paths {
+        if p.is_dir() {
+            walk_dir(p, &mut out)?;
+        } else if p.is_file() {
+            out.push(p.clone());
+        } else {
+            return Err(format!("eval path `{}` does not exist", p.display()));
+        }
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_eval(
+    paths: &[PathBuf],
+    export: Option<&str>,
+    filter: Option<&str>,
+    trials: Option<u32>,
+    concurrency: Option<usize>,
+    max_cost_usd: Option<f64>,
+    trial_max_cost_usd: Option<f64>,
+    context_override: Option<&str>,
+    out_dir: Option<&Path>,
+    compare_path: Option<&Path>,
+    json_output: bool,
+) -> ExitCode {
+    let files = match collect_eval_files(paths) {
+        Ok(f) => f,
+        Err(msg) => {
+            eprintln!("ERROR {msg}");
+            return ExitCode::from(1);
+        }
+    };
+    if files.is_empty() {
+        eprintln!("ERROR no `*_eval.star` files found");
+        return ExitCode::from(1);
+    }
+
+    let parsed_context = match context_override {
+        Some(raw) => match serde_json::from_str::<Value>(raw) {
+            Ok(v) if v.is_object() => Some(v),
+            Ok(_) => {
+                eprintln!("ERROR `--context` must be a JSON object");
+                return ExitCode::from(1);
+            }
+            Err(e) => {
+                eprintln!("ERROR parsing `--context` JSON: {e}");
+                return ExitCode::from(1);
+            }
+        },
+        None => None,
+    };
+
+    let baseline: Option<EvalSuiteReport> = match compare_path {
+        Some(p) => match std::fs::read_to_string(p)
+            .map_err(|e| e.to_string())
+            .and_then(|s| serde_json::from_str::<EvalSuiteReport>(&s).map_err(|e| e.to_string()))
+        {
+            Ok(b) => Some(b),
+            Err(e) => {
+                eprintln!("ERROR reading baseline `{}`: {e}", p.display());
+                return ExitCode::from(1);
+            }
+        },
+        None => None,
+    };
+
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!("ERROR building Tokio runtime: {err}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let mut had_error = false;
+    let mut reports: Vec<(String, EvalSuiteReport, Option<EvalComparison>)> = Vec::new();
+
+    for file in &files {
+        let suite = match compile_eval_suite_file(file, export) {
+            Ok(s) => s,
+            Err(err) => {
+                had_error = true;
+                eprintln!("ERROR {}:\n{err}", file.display());
+                continue;
+            }
+        };
+
+        let suite_out_dir = out_dir.map(|base| {
+            if files.len() > 1 {
+                let stem = file
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("suite");
+                base.join(stem)
+            } else {
+                base.to_path_buf()
+            }
+        });
+
+        let opts = EvalRunOptions {
+            filter: filter.map(ToOwned::to_owned),
+            trials_override: trials,
+            concurrency_override: concurrency,
+            max_cost_usd_override: max_cost_usd,
+            trial_max_cost_usd_override: trial_max_cost_usd,
+            context_override: parsed_context.clone(),
+            output_dir: suite_out_dir,
+            ..Default::default()
+        };
+
+        let report = match rt.block_on(run_eval_suite(&suite, &opts)) {
+            Ok(r) => r,
+            Err(err) => {
+                had_error = true;
+                eprintln!("ERROR running eval `{}`: {err:#}", file.display());
+                continue;
+            }
+        };
+
+        let cmp = baseline
+            .as_ref()
+            .map(|b| compare_eval_reports(b, &report));
+
+        if !json_output {
+            println!(
+                "EVAL {} (machine `{}`, {} case(s), {} trial(s), score={:.3}, pass_rate={:.1}%, cost=${:.4}, avg={}ms)",
+                file.display(),
+                report.machine_id,
+                report.total_cases,
+                report.completed_trials,
+                report.mean_score,
+                report.pass_rate * 100.0,
+                report.total_cost_usd,
+                report.mean_duration_ms
+            );
+            if report.skipped_budget_trials > 0 {
+                println!(
+                    "  NOTE {} trial(s) skipped due to suite max_cost_usd cap",
+                    report.skipped_budget_trials
+                );
+            }
+            for c in &report.cases {
+                let status = if c.pass_at_k { "PASS" } else { "FAIL" };
+                println!(
+                    "  {status} {} (score={:.3}, pass_rate={:.0}%, cost=${:.4}, {}ms)",
+                    c.case_name,
+                    c.mean_score,
+                    c.pass_rate * 100.0,
+                    c.mean_cost_usd,
+                    c.mean_duration_ms
+                );
+            }
+            if let Some(ref delta) = cmp {
+                println!(
+                    "  DIFF vs `{}`: score={:+.3}, pass_rate={:+.1}%, cost={:+.4} USD, latency={:+}ms",
+                    delta.baseline_suite,
+                    delta.mean_score_delta,
+                    delta.pass_rate_delta * 100.0,
+                    delta.total_cost_usd_delta,
+                    delta.mean_duration_ms_delta
+                );
+            }
+            if let Some(ref dir) = report.output_dir {
+                println!("  ARTIFACTS {dir}");
+            }
+        }
+
+        reports.push((file.display().to_string(), report, cmp));
+    }
+
+    if json_output {
+        let payload = serde_json::json!({
+            "suites": reports.iter().map(|(file, report, cmp)| {
+                serde_json::json!({
+                    "file": file,
+                    "report": report,
+                    "comparison": cmp,
+                })
+            }).collect::<Vec<_>>(),
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_owned())
+        );
+    }
+
+    rt.shutdown_timeout(Duration::from_millis(250));
     if had_error {
         ExitCode::from(1)
     } else {
@@ -1077,6 +1455,133 @@ fn run_diagram(file: &Path, export: Option<&str>) -> ExitCode {
     }
 }
 
+fn run_inspect(
+    file: &Path,
+    export: Option<&str>,
+    json_output: bool,
+    no_diagram: bool,
+) -> ExitCode {
+    let compiled = match compile_starlark_file(file, export) {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("ERROR {}:\n{err}", file.display());
+            return ExitCode::from(1);
+        }
+    };
+
+    let mut inspection = inspect_compiled_chart(&compiled);
+    if !no_diagram {
+        match render_mermaid(&compiled) {
+            Ok(mermaid) => inspection.mermaid = Some(mermaid),
+            Err(err) => {
+                eprintln!("ERROR rendering diagram for {}:\n{err}", file.display());
+                return ExitCode::from(1);
+            }
+        }
+    }
+
+    if json_output {
+        match serde_json::to_string_pretty(&inspection) {
+            Ok(rendered) => {
+                println!("{rendered}");
+                return ExitCode::SUCCESS;
+            }
+            Err(err) => {
+                eprintln!("ERROR serializing inspection JSON: {err}");
+                return ExitCode::from(1);
+            }
+        }
+    }
+
+    println!(
+        "Machine: {} (initial: {}, {} states, HITL: {})",
+        inspection.id,
+        inspection.initial,
+        inspection.states.total,
+        if inspection.has_human_in_the_loop {
+            "yes"
+        } else {
+            "no"
+        }
+    );
+    if !inspection.modules.is_empty() {
+        println!("Modules: {}", inspection.modules.join(", "));
+    }
+    if inspection.capabilities.is_empty() {
+        println!("Capabilities: none (pure statechart)");
+    } else {
+        println!("Capabilities:");
+        for cap in &inspection.capabilities {
+            let details = if cap.details.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", cap.details.join(", "))
+            };
+            let svc = if cap.kind == "custom" {
+                format!("custom:{}", cap.service)
+            } else {
+                cap.kind.clone()
+            };
+            println!("  - {svc}{details} [states: {}]", cap.states.join(", "));
+        }
+    }
+    if !inspection.secrets.is_empty() || inspection.has_dynamic_secrets {
+        println!("Secrets:");
+        for sec in &inspection.secrets {
+            let req_label = if sec.optional { "optional" } else { "required" };
+            let status = match sec.source.as_str() {
+                "env" => {
+                    if std::env::var(&sec.name).is_ok_and(|v| !v.is_empty()) {
+                        "OK (env)".to_owned()
+                    } else if sec.optional {
+                        "unset in env (optional)".to_owned()
+                    } else {
+                        format!(
+                            "not set in env (export {0}=... or `starness secrets set {0}`)",
+                            sec.name
+                        )
+                    }
+                }
+                "file" => match check_secret_available(
+                    &sec.source,
+                    &sec.name,
+                    &sec.service,
+                    Some(&inspection.id),
+                ) {
+                    SecretAvailability::Present { via } => format!("OK ({via})"),
+                    SecretAvailability::Missing { hint } => {
+                        if sec.optional {
+                            "missing (optional)".to_owned()
+                        } else {
+                            format!("MISSING ({hint})")
+                        }
+                    }
+                },
+                "keychain" => format!("keychain service `{}`", sec.service),
+                other => other.to_owned(),
+            };
+            println!(
+                "  - {} ({}, {}) — {status}",
+                sec.name, sec.source, req_label
+            );
+        }
+        if inspection.has_dynamic_secrets {
+            println!("  - <dynamic secret(...) name detected; resolved at runtime>");
+        }
+    }
+    if !inspection.events.is_empty() {
+        println!("Events: {}", inspection.events.join(", "));
+    }
+    if let Some(obj) = inspection.context_defaults.as_object()
+        && !obj.is_empty()
+    {
+        let keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+        println!("Context fields: {}", keys.join(", "));
+    }
+
+    ExitCode::SUCCESS
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_execute(
     file: &Path,
@@ -1088,8 +1593,10 @@ fn run_execute(
     interactive: bool,
     ui_path: Option<&Path>,
     trace_target: Option<&str>,
+    atif_path: Option<&Path>,
     cli_budget: Option<starness_ir::BudgetDef>,
     no_usage_summary: bool,
+    skip_preflight: bool,
 ) -> ExitCode {
     let trace_out = match trace_target.map(open_trace_sink).transpose() {
         Ok(sink) => sink,
@@ -1154,6 +1661,24 @@ fn run_execute(
         }
     }
 
+    if !skip_preflight {
+        let inspection = inspect_compiled_chart(&compiled);
+        let missing = check_required_secrets(&inspection.secrets, Some(&compiled.ir.id));
+        if !missing.is_empty() {
+            eprintln!(
+                "ERROR missing required secret(s) for machine `{}`:",
+                compiled.ir.id
+            );
+            for sec in &missing {
+                eprintln!("  - {} ({}): {}", sec.name, sec.source, sec.hint);
+            }
+            eprintln!(
+                "Pass `--skip-preflight` to bypass this check if the secret is only used in an untaken branch."
+            );
+            return ExitCode::from(1);
+        }
+    }
+
     let mut action_names = HashSet::new();
     let mut service_names = HashSet::new();
     collect_actions_and_services(&compiled.ir.states, &mut action_names, &mut service_names);
@@ -1173,6 +1698,7 @@ fn run_execute(
             interactive,
             ui_sheet,
             trace_out,
+            atif_path,
             cli_budget,
             no_usage_summary,
         );
@@ -1184,9 +1710,33 @@ fn run_execute(
         service_names,
         raw_events,
         trace_out,
+        atif_path,
         cli_budget,
         no_usage_summary,
     )
+}
+
+fn write_atif_file(
+    path: &Path,
+    records: &[TraceRecord],
+    usage_report: &starness_runtime::UsageReport,
+) {
+    let atif = trace_records_to_atif(records, Some(usage_report), &AtifExportMeta::default());
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    match serde_json::to_string_pretty(&atif) {
+        Ok(json) => {
+            if let Err(err) = std::fs::write(path, json) {
+                eprintln!("ERROR writing ATIF trajectory `{}`: {err}", path.display());
+            }
+        }
+        Err(err) => {
+            eprintln!("ERROR serializing ATIF trajectory: {err}");
+        }
+    }
 }
 
 /// When set, human-readable `run` output goes to stderr (stdout carries the JSONL trace).
@@ -1286,6 +1836,7 @@ fn run_execute_async(
     interactive: bool,
     ui_sheet: Option<UiViewSheet>,
     trace_out: Option<TraceSink>,
+    atif_path: Option<&Path>,
     cli_budget: Option<starness_ir::BudgetDef>,
     no_usage_summary: bool,
 ) -> ExitCode {
@@ -1300,7 +1851,7 @@ fn run_execute_async(
         }
     };
 
-    rt.block_on(async move {
+    let code = rt.block_on(async move {
         let mut callbacks = build_cli_callbacks(action_names, service_names, true);
         if let Some(budget) = cli_budget {
             callbacks = callbacks.with_budget(budget);
@@ -1340,7 +1891,12 @@ fn run_execute_async(
         };
         let usage_report = actor.usage_report();
         actor.stop().await;
-        actor.trace_hub().close();
+        let hub = actor.trace_hub();
+        hub.close();
+        if let Some(atif_out) = atif_path {
+            let records = hub.history();
+            write_atif_file(atif_out, &records, &usage_report);
+        }
         tokio::task::spawn_blocking(move || finish_trace_writer(trace_writer))
             .await
             .ok();
@@ -1351,7 +1907,9 @@ fn run_execute_async(
             }
         }
         code
-    })
+    });
+    rt.shutdown_timeout(Duration::from_millis(250));
+    code
 }
 
 /// Spawns a detached OS thread reading lines from `stdin` so an open TTY/pipe never blocks Tokio shutdown.
@@ -1368,6 +1926,207 @@ fn spawn_stdin_line_reader() -> tokio::sync::mpsc::UnboundedReceiver<std::io::Re
     rx
 }
 
+fn truncate_preview(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    let count = trimmed.chars().count();
+    if count <= max_chars {
+        trimmed.to_owned()
+    } else {
+        let prefix: String = trimmed.chars().take(max_chars).collect();
+        format!("{prefix}... ({count} chars)")
+    }
+}
+
+fn format_duration_ms(ms: u64) -> String {
+    if ms < 1000 {
+        format!("{ms}ms")
+    } else {
+        format!("{:.1}s", ms as f64 / 1000.0)
+    }
+}
+
+fn service_display_kind(src: &str) -> &str {
+    match src {
+        BUILTIN_LLM_SERVICE => "llm",
+        BUILTIN_DECIDE_SERVICE => "decide",
+        BUILTIN_ACP_SERVICE => "acp",
+        BUILTIN_EXEC_SERVICE => "exec",
+        BUILTIN_HTTP_SERVICE => "http",
+        BUILTIN_MCP_SERVICE => "mcp",
+        BUILTIN_BATCH_SERVICE => "batch",
+        other => other,
+    }
+}
+
+fn summarize_service_output(kind: &str, output: &Value) -> String {
+    let Some(obj) = output.as_object() else {
+        return truncate_preview(&output.to_string(), 200);
+    };
+    match kind {
+        "decide" => {
+            if let Some(answers) = obj.get("answers").and_then(Value::as_object) {
+                let mut parts = Vec::with_capacity(answers.len());
+                for (q, ans) in answers {
+                    let refused = ans.get("refused").and_then(Value::as_bool).unwrap_or(false);
+                    if refused {
+                        parts.push(format!("{q}=REFUSED"));
+                    } else {
+                        let val = ans
+                            .get("selected")
+                            .or_else(|| ans.get("level"))
+                            .or_else(|| ans.get("answer"))
+                            .map(|v| match v {
+                                Value::String(s) => s.clone(),
+                                other => other.to_string(),
+                            })
+                            .unwrap_or_else(|| "?".to_owned());
+                        if let Some(p) = ans.get("prob").and_then(Value::as_f64) {
+                            parts.push(format!("{q}={val} (p={p:.2})"));
+                        } else {
+                            parts.push(format!("{q}={val}"));
+                        }
+                    }
+                }
+                return parts.join(", ");
+            }
+            truncate_preview(&output.to_string(), 240)
+        }
+        "llm" => {
+            let mut parts = Vec::new();
+            if let Some(text) = obj
+                .get("text")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                parts.push(truncate_preview(text, 600));
+            } else if let Some(structured) = obj.get("structured").filter(|v| !v.is_null()) {
+                parts.push(truncate_preview(&structured.to_string(), 400));
+            }
+            if let Some(calls) = obj.get("tool_calls").and_then(Value::as_array)
+                && !calls.is_empty()
+            {
+                let names: Vec<&str> = calls
+                    .iter()
+                    .filter_map(|c| c.get("name").and_then(Value::as_str))
+                    .collect();
+                parts.push(format!("tool_calls=[{}]", names.join(", ")));
+            }
+            if parts.is_empty() {
+                "ok".to_owned()
+            } else {
+                parts.join(" | ")
+            }
+        }
+        "acp" => {
+            let mut parts = Vec::new();
+            if let Some(arts) = obj.get("artifacts").and_then(Value::as_object)
+                && !arts.is_empty()
+            {
+                let keys: Vec<&str> = arts.keys().map(String::as_str).collect();
+                parts.push(format!("artifacts=[{}]", keys.join(", ")));
+            }
+            if let Some(text) = obj
+                .get("text")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                parts.push(truncate_preview(text, 600));
+            }
+            if parts.is_empty() {
+                "ok".to_owned()
+            } else {
+                parts.join(" | ")
+            }
+        }
+        "exec" => {
+            let code = obj.get("code").and_then(Value::as_i64).unwrap_or(0);
+            let preview = obj
+                .get("stdout")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    obj.get("stderr")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                });
+            match preview {
+                Some(p) => format!("exit={code} | {}", truncate_preview(p, 200)),
+                None => format!("exit={code}"),
+            }
+        }
+        "http" => {
+            let status = obj.get("status").and_then(Value::as_u64).unwrap_or(0);
+            format!("status={status}")
+        }
+        "mcp" => {
+            let is_err = obj.get("is_error").and_then(Value::as_bool).unwrap_or(false);
+            if let Some(text) = obj
+                .get("text")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let prefix = if is_err { "is_error=true | " } else { "" };
+                format!("{prefix}{}", truncate_preview(text, 240))
+            } else if is_err {
+                "is_error=true".to_owned()
+            } else {
+                "ok".to_owned()
+            }
+        }
+        "batch" => {
+            let ok_count = obj.get("ok_count").and_then(Value::as_u64).unwrap_or(0);
+            let err_count = obj.get("error_count").and_then(Value::as_u64).unwrap_or(0);
+            let total = ok_count + err_count;
+            if err_count > 0 {
+                format!("ok={ok_count}/{total}, errors={err_count}")
+            } else {
+                format!("ok={ok_count}/{total}")
+            }
+        }
+        _ => truncate_preview(&output.to_string(), 200),
+    }
+}
+
+fn print_service_finished_record(rec: &TraceRecord) {
+    if let TraceEvent::ServiceFinished {
+        state,
+        src,
+        ok,
+        output,
+        error,
+        duration_ms,
+        ..
+    } = &rec.event
+    {
+        let kind = service_display_kind(src);
+        let dur = format_duration_ms(*duration_ms);
+        if *ok {
+            let summary = output
+                .as_ref()
+                .map(|o| summarize_service_output(kind, o))
+                .unwrap_or_else(|| "ok".to_owned());
+            say!("[{kind}] {state} ({dur}) -> {summary}");
+        } else {
+            let err_msg = error
+                .as_deref()
+                .map(|e| truncate_preview(e, 300))
+                .unwrap_or_else(|| "failed".to_owned());
+            say!("[{kind}] {state} ({dur}) ERROR -> {err_msg}");
+        }
+    }
+}
+
+fn drain_service_finished(trace_rx: &mut TraceReceiver) {
+    for rec in trace_rx.drain() {
+        print_service_finished_record(&rec);
+    }
+}
+
 async fn drive_async(
     compiled: &CompiledChart,
     actor: &StarnessActor,
@@ -1376,6 +2135,7 @@ async fn drive_async(
     interactive: bool,
     ui_sheet: Option<&UiViewSheet>,
 ) -> ExitCode {
+    let mut trace_rx = actor.subscribe_traces();
     let init_ctx = actor.context().await.unwrap_or(Value::Null);
     say!(
         "[init] machine=`{}` active={:?} context={}",
@@ -1383,6 +2143,7 @@ async fn drive_async(
         actor.active_states(),
         init_ctx
     );
+    drain_service_finished(&mut trace_rx);
 
     let mut step_num: usize = 0;
     for raw in raw_events {
@@ -1436,6 +2197,7 @@ async fn drive_async(
         let mut prev_states = actor.active_states();
 
         loop {
+            drain_service_finished(&mut trace_rx);
             let view = rx.borrow_and_update().clone();
             let current_states = actor.active_states();
             if current_states != prev_states {
@@ -1535,6 +2297,15 @@ async fn drive_async(
             }
 
             tokio::select! {
+                _ = tokio::signal::ctrl_c() => {
+                    eprintln!("\nInterrupted (Ctrl-C); stopping `{}`...", compiled.ir.id);
+                    return ExitCode::from(130);
+                }
+                maybe_trace = trace_rx.recv() => {
+                    if let Some(rec) = maybe_trace {
+                        print_service_finished_record(&rec);
+                    }
+                }
                 changed = rx.changed() => {
                     if changed.is_err() {
                         break;
@@ -1606,6 +2377,7 @@ async fn drive_async(
         }
     }
 
+    drain_service_finished(&mut trace_rx);
     let final_ctx = actor.context().await.unwrap_or(Value::Null);
     say!(
         "[done] machine=`{}` active={:?} done={} output={} context={}",
@@ -1618,12 +2390,14 @@ async fn drive_async(
     ExitCode::SUCCESS
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_execute_sync(
     compiled: CompiledChart,
     action_names: HashSet<String>,
     service_names: HashSet<String>,
     raw_events: &[String],
     trace_out: Option<TraceSink>,
+    atif_path: Option<&Path>,
     cli_budget: Option<starness_ir::BudgetDef>,
     no_usage_summary: bool,
 ) -> ExitCode {
@@ -1642,7 +2416,12 @@ fn run_execute_sync(
     let trace_writer = trace_out.map(|sink| spawn_trace_writer(runner.subscribe_traces(), sink));
     let code = drive_sync(&compiled, &mut runner, raw_events);
     let usage_report = runner.usage_report();
-    runner.trace_hub().close();
+    let hub = runner.trace_hub();
+    hub.close();
+    if let Some(atif_out) = atif_path {
+        let records = hub.history();
+        write_atif_file(atif_out, &records, &usage_report);
+    }
     drop(runner);
     finish_trace_writer(trace_writer);
     if !no_usage_summary {

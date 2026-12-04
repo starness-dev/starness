@@ -3055,6 +3055,9 @@ fn render_prompt_input_widget(
         Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
     )];
     if buffer.is_empty() {
+        if is_focused {
+            spans.push(Span::styled("█", Style::default().fg(ACCENT)));
+        }
         spans.push(Span::styled(
             placeholder.to_owned(),
             Style::default().fg(TEXT_MUTED),
@@ -3064,9 +3067,9 @@ fn render_prompt_input_widget(
             buffer.to_owned(),
             Style::default().fg(TEXT_PRIMARY),
         ));
-    }
-    if is_focused {
-        spans.push(Span::styled("█", Style::default().fg(ACCENT)));
+        if is_focused {
+            spans.push(Span::styled("█", Style::default().fg(ACCENT)));
+        }
     }
     spans.push(Span::styled(
         format!("   [Enter: {submit_label}]"),
@@ -3803,9 +3806,13 @@ fn collect_spec_nodes(
             let mut entries = Vec::new();
             if let Some(map) = items.as_object() {
                 for (k, v) in map {
+                    let resolved = resolve_val(Some(v), draft_state);
                     entries.push((
                         k.clone(),
-                        v.as_str().map(str::to_owned).unwrap_or_else(|| v.to_string()),
+                        resolved
+                            .as_str()
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| resolved.to_string()),
                     ));
                 }
             }

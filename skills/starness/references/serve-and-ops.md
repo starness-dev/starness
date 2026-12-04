@@ -111,6 +111,18 @@ curl -s -X DELETE "http://127.0.0.1:8080/machines/coding_session_llm/instances/$
   ```bash
   starness acp examples/04_coding_review_acp.star
   ```
+- **Export Harbor-compatible ATIF trajectories (`--atif`) & run budgeted evals**:
+  ```bash
+  # Export ATIF trajectory.json from any single run
+  starness run examples/05_budget_fallback.star --atif trajectory.json
+
+  # Run live budgeted evals and compare against a baseline summary.json
+  starness eval examples/ --out .starness/evals/run1 --max-cost-usd 1.00
+  starness eval examples/ --compare .starness/evals/run1/summary.json --json
+
+  # Skip test or eval files when statically checking globs
+  starness check examples/*.star --no-evals
+  ```
 - **Starness Editor LSP** (live static typechecking & autocomplete for the Starness DSL and `@starness/*` modules):
   ```bash
   starness lsp

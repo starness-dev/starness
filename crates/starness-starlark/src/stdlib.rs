@@ -1655,9 +1655,162 @@ pub fn resolve_builtin_module(load_path: &str) -> Option<(&'static str, &'static
         "@starness/test" | "@starness/test.star" | "/@starness/test.star" => {
             Some((TEST_MODULE_ID, TEST_MODULE_SOURCE))
         }
+        "@starness/eval" | "@starness/eval.star" | "/@starness/eval.star" => {
+            Some((EVAL_MODULE_ID, EVAL_MODULE_SOURCE))
+        }
         _ => None,
     }
 }
+
+/// Virtual Starlark module source for `@starness/eval`.
+pub const EVAL_MODULE_ID: &str = "@starness/eval.star";
+pub const EVAL_MODULE_SOURCE: &str = r#"
+# ---------------------------------------------------------------------------
+# 1. Eval Suite & Cases
+# ---------------------------------------------------------------------------
+
+def eval_suite(
+    machine: StateChart,
+    dataset = [],
+    trials: int = 1,
+    concurrency: int = 4,
+    max_cost_usd = None,
+    trial_max_cost_usd = None,
+    max_transitions: int = 256,
+    graders: list[dict] = [],
+    name: str | None = None,
+):
+    return __starness_eval_suite__(
+        machine = machine,
+        dataset = dataset,
+        trials = trials,
+        concurrency = concurrency,
+        max_cost_usd = max_cost_usd,
+        trial_max_cost_usd = trial_max_cost_usd,
+        max_transitions = max_transitions,
+        graders = graders,
+        name = name,
+    )
+
+def eval_case(
+    name: str,
+    context = {},
+    events: list[dict] = [],
+    expected = {},
+    tags: list[str] = [],
+) -> dict:
+    return {
+        "name": name,
+        "context": context,
+        "events": events,
+        "expected": expected,
+        "tags": tags,
+    }
+
+def send_event(event, payload = None) -> dict:
+    ev_name = event if type(event) == "string" else str(event)
+    return {
+        "event": ev_name,
+        "payload": payload,
+    }
+
+# ---------------------------------------------------------------------------
+# 2. Dataset Loaders
+# ---------------------------------------------------------------------------
+
+def jsonl_dataset(
+    path: str,
+    instruction_key: str | None = None,
+) -> dict:
+    return {
+        "__kind": "jsonl_dataset",
+        "path": path,
+        "instruction_key": instruction_key,
+    }
+
+def harbor_dataset(
+    path: str,
+    context_key: str = "instruction",
+    event = None,
+    event_field: str = "text",
+) -> dict:
+    ev_name = None if event == None else (event if type(event) == "string" else str(event))
+    return {
+        "__kind": "harbor_dataset",
+        "path": path,
+        "context_key": context_key,
+        "event": ev_name,
+        "event_field": event_field,
+    }
+
+# ---------------------------------------------------------------------------
+# 3. Graders
+# ---------------------------------------------------------------------------
+
+def grade_result(score, feedback: str = "") -> dict:
+    return {
+        "score": score,
+        "feedback": feedback,
+    }
+
+def grade_fn(
+    name: str,
+    fn,
+    weight = 1.0,
+) -> dict:
+    return {
+        "__kind": "grade_fn",
+        "name": name,
+        "fn": fn,
+        "weight": weight,
+    }
+
+def grade_final_state(
+    name: str = "final_state",
+    target = None,
+    weight = 1.0,
+) -> dict:
+    return {
+        "__kind": "grade_final_state",
+        "name": name,
+        "target": target,
+        "weight": weight,
+    }
+
+def grade_decide(
+    name: str,
+    question: str,
+    provider = None,
+    evidence = None,
+    threshold = 0.5,
+    weight = 1.0,
+) -> dict:
+    return {
+        "__kind": "grade_decide",
+        "name": name,
+        "question": question,
+        "provider": provider,
+        "evidence": evidence,
+        "threshold": threshold,
+        "weight": weight,
+    }
+
+def grade_llm(
+    name: str,
+    prompt,
+    model: str = "claude-haiku-5-5",
+    system: str | None = None,
+    weight = 1.0,
+) -> dict:
+    return {
+        "__kind": "grade_llm",
+        "name": name,
+        "prompt": prompt,
+        "model": model,
+        "system": system,
+        "weight": weight,
+    }
+"#;
 
 /// Returns `true` if `service_name` is one of the built-in `@starness/*` runtime services.
 pub fn is_builtin_service(service_name: &str) -> bool {

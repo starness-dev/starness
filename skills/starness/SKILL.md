@@ -46,6 +46,7 @@ Never use a heavyweight autonomous agent for work that belongs to a lighter, fas
 | Human-in-the-loop UI (Web & TUI) | `*.ui.json` (`--ui`) | Keep `.star` files 100% pure headless statecharts; attach optional external `json-render` view-sheets (20 widgets including shadcn AI Elements `Conversation`, `PromptInput`, `ToolCall`, `Reasoning`, `TaskList`, `Terminal`) with static event verification (`starness check --ui`), embedded Web Studio (`/ui`), and Ratatui TUI (`starness run -i --ui`) |
 | API keys & tokens | `@starness/secrets` | Late-bound `env` / `file` / OS `keychain` secrets scrubbed as `<secret:NAME>` from traces & errors |
 | Deterministic offline tests | `@starness/test` | Sealed, pure-data stubs for all 6 effect domains + `invoke_all`, virtual clock (`advance_time`), and static validation in `starness check` / `starness test` |
+| Live budgeted evals & ATIF | `@starness/eval` | Live multi-trial eval suites over inline, JSONL, or Harbor datasets with `grade_fn`/`grade_decide`/`grade_llm`, USD caps, `--compare`, and Harbor-compatible `reward.json` + ATIF `trajectory.json` |
 
 > Read [`references/modules.md`](references/modules.md) for when, why, and how to use each `@starness/*` module with full idioms and signatures.
 
@@ -91,10 +92,11 @@ chart: StateChart = statechart(
 
 ### Step 4: Run the Verification Loop (Zero I/O First)
 Always verify before executing any external calls:
-1. **`starness check <file.star>`** — Static typecheck, graph reachability, dangling `StateId`s, duplicate MCP tools, `secret(...)`-in-`context` check, and `@starness/test` stub/schema validation. Fix every error here first.
+1. **`starness check <file.star>`** — Static typecheck, graph reachability, dangling `StateId`s, duplicate MCP tools, `secret(...)`-in-`context` check, and `@starness/test` / `@starness/eval` validation (use `--no-tests` / `--no-evals` to skip when checking globs). Fix every error here first.
 2. **`starness test <file_test.star>`** — Run deterministic offline `@starness/test` scenarios (sealed stubs, `stub_sequence`, virtual clock `advance_time`, post-run `expect` assertions) with zero API spend.
 3. **`starness diagram <file.star>`** — Inspect the Mermaid `stateDiagram-v2` to confirm hierarchy, parallel regions, `on_done`/`on_error` branches, and terminal states match intent.
-4. **`starness run <file.star> --trace -`** (add `--context '{...}'` and `--events-stdin` for interactive workflows) — Inspect lossless JSONL trace records (`started`, `transition`, `service_started`, `service_progress`, `service_finished`).
+4. **`starness run <file.star> --trace -`** (add `--context '{...}'`, `--events-stdin`, or `--atif trajectory.json` for Harbor ATIF export) — Inspect lossless JSONL trace records (`started`, `transition`, `service_started`, `service_progress`, `service_finished`).
+5. **`starness eval <file_eval.star> --out <dir>`** *(optional, live)* — Run budgeted `@starness/eval` suites over inline, JSONL, or Harbor task datasets and compare regressions with `--compare baseline/summary.json`.
 
 > Read [`references/serve-and-ops.md`](references/serve-and-ops.md) when hosting durable multi-instance workflows with `starness serve --db`, wiring webhooks/human approvals over HTTP + SSE, or exposing a workflow via `starness acp`.
 
@@ -110,3 +112,6 @@ Always verify before executing any external calls:
 6. **Pass the full `ToolCall` to `tool_result(call, content)`** — Passing `call` (from `llm_tool_call(ev)` / `llm_tool_calls(ev)`) populates both `call_id` (OpenAI/Anthropic) and `fn_name` (required by Gemini).
 7. **Keep UI bindings explicit & declarative** — Read the exact event key configured by `PromptInput.field_name` (e.g. `ev.get("text", "")`, no guessing), opt into drag-and-drop uploads with `PromptInput.allow_attachments: true`, and bind hotkeys declaratively via `Button.shortcut` (e.g. `"Esc"`).
 8. **Always name guards/reducers for readability** — Named `def` functions show up cleanly in `starness diagram` (`[has_quorum] / assign tally`) instead of generic `[lambda]`.
+9. **Rely on built-in tracing for logging & auditing** — Every run automatically records transitions, service inputs/outputs (with secrets scrubbed), and errors in JSONL traces (`--trace`) and SQLite (`starness serve`). Do not add extra audit/logging states or Slack/DB audit webhooks just to record execution history.
+10. **Keep `@starness/llm` workflows provider-neutral** — Store `model = field(str, "gpt-6-luna")` in `Ctx` and pass `model = lambda ctx: ctx.model` (omitting hardcoded provider `api_key = secret("OPENAI_API_KEY")` so `@starness/llm` automatically resolves the matching provider's env/Keychain key when users override `--context '{"model": "..."}'`).
+11. **Prefer pure Starlark first; keep `@starness/exec` portable** — Do JSON parsing (`json.decode` / `json.encode`), filtering, and data shaping in pure Starlark first. Fall back to `@starness/exec` only for actual I/O or external CLIs, using portable POSIX commands or real project CLIs rather than non-portable inline `python3 -c` / `node -e` glue scripts.
