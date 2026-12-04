@@ -1,0 +1,1330 @@
+//! Live, budgeted evaluation runner for `@starness/eval` suites (`starness eval`).
+//!
+//! Runs real (or injected) [`StarnessActor`] trials across inline, JSONL, or Harbor task
+//! datasets, grades each trial with deterministic Starlark, `@starness/decide`, or `@starness/llm`
+//! judges, and emits Harbor-compatible `reward.json` + ATIF `trajectory.json` artifacts.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, bail};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use starlark::environment::Module;
+use starlark::eval::Evaluator;
+use starlark::values::{OwnedFrozenValue, Value as StarlarkVal};
+use starness_ir::BudgetDef;
+use starness_starlark::{
+    CompiledChart, CompiledEvalSuite, EvalCaseSpec, EvalDatasetSpec, EvalEventStep,
+    EvalGraderSpec, alloc_plain_json,
+};
+use tokio::sync::{Mutex, Semaphore};
+
+use crate::atif::{AtifExportMeta, AtifTrajectory, trace_records_to_atif};
+use crate::{HostCallbacks, StarnessActor, active_states_have_autonomous_work};
+
+/// Runtime options for executing a [`CompiledEvalSuite`].
+#[derive(Clone, Default)]
+pub struct EvalRunOptions {
+    /// Only run cases whose name or tags contain this substring.
+    pub filter: Option<String>,
+    /// Override `trials` declared in the suite.
+    pub trials_override: Option<u32>,
+    /// Override `concurrency` declared in the suite.
+    pub concurrency_override: Option<usize>,
+    /// Override suite-level USD cap.
+    pub max_cost_usd_override: Option<f64>,
+    /// Override per-trial USD cap.
+    pub trial_max_cost_usd_override: Option<f64>,
+    /// JSON object merged into every case's context (for model A/B tests and GEPA candidates).
+    pub context_override: Option<Value>,
+    /// Optional output directory for Harbor-compatible job artifacts (`summary.json`, ATIF, `reward.json`).
+    pub output_dir: Option<PathBuf>,
+    /// Optional per-trial timeout in seconds (defaults to 300s).
+    pub trial_timeout_secs: Option<u64>,
+    /// Optional custom callbacks factory (defaults to [`HostCallbacks::with_builtins`]).
+    pub callbacks_factory: Option<Arc<dyn Fn() -> HostCallbacks + Send + Sync>>,
+}
+
+/// Result of one grader on one trial.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GraderOutcome {
+    pub name: String,
+    pub score: f64,
+    pub weight: f64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub feedback: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Result of a single `(case, attempt)` trial.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EvalTrialReport {
+    pub case_name: String,
+    pub attempt: u32,
+    pub final_state: String,
+    pub final_states: Vec<String>,
+    pub status: String,
+    pub score: f64,
+    pub passed: bool,
+    pub duration_ms: u64,
+    pub cost_usd: f64,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub cached_tokens: u64,
+    pub rewards: BTreeMap<String, f64>,
+    pub graders: Vec<GraderOutcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub skipped_budget: bool,
+}
+
+/// Per-case aggregate across all `trials` attempts.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EvalCaseSummary {
+    pub case_name: String,
+    pub attempts: u32,
+    pub mean_score: f64,
+    pub pass_rate: f64,
+    pub pass_at_k: bool,
+    pub mean_cost_usd: f64,
+    pub mean_duration_ms: u64,
+    pub grader_means: BTreeMap<String, f64>,
+}
+
+/// Top-level machine-readable summary report (`summary.json`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EvalSuiteReport {
+    pub suite_name: String,
+    pub machine_id: String,
+    pub total_cases: usize,
+    pub trials_per_case: u32,
+    pub total_trials: usize,
+    pub completed_trials: usize,
+    pub skipped_budget_trials: usize,
+    pub mean_score: f64,
+    pub pass_rate: f64,
+    pub total_cost_usd: f64,
+    pub mean_cost_usd: f64,
+    pub total_prompt_tokens: u64,
+    pub total_completion_tokens: u64,
+    pub mean_duration_ms: u64,
+    pub grader_means: BTreeMap<String, f64>,
+    pub cases: Vec<EvalCaseSummary>,
+    pub trials: Vec<EvalTrialReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_dir: Option<String>,
+}
+
+/// Diff between a current [`EvalSuiteReport`] and a baseline `summary.json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EvalComparison {
+    pub baseline_suite: String,
+    pub current_suite: String,
+    pub mean_score_delta: f64,
+    pub pass_rate_delta: f64,
+    pub total_cost_usd_delta: f64,
+    pub mean_duration_ms_delta: i64,
+    pub case_deltas: BTreeMap<String, f64>,
+}
+
+/// Computes a structured comparison between a baseline and current [`EvalSuiteReport`].
+pub fn compare_eval_reports(
+    baseline: &EvalSuiteReport,
+    current: &EvalSuiteReport,
+) -> EvalComparison {
+    let base_cases: BTreeMap<&str, f64> = baseline
+        .cases
+        .iter()
+        .map(|c| (c.case_name.as_str(), c.mean_score))
+        .collect();
+    let mut case_deltas = BTreeMap::new();
+    for c in &current.cases {
+        if let Some(prev) = base_cases.get(c.case_name.as_str()) {
+            case_deltas.insert(c.case_name.clone(), c.mean_score - prev);
+        }
+    }
+    EvalComparison {
+        baseline_suite: baseline.suite_name.clone(),
+        current_suite: current.suite_name.clone(),
+        mean_score_delta: current.mean_score - baseline.mean_score,
+        pass_rate_delta: current.pass_rate - baseline.pass_rate,
+        total_cost_usd_delta: current.total_cost_usd - baseline.total_cost_usd,
+        mean_duration_ms_delta: current.mean_duration_ms as i64 - baseline.mean_duration_ms as i64,
+        case_deltas,
+    }
+}
+
+/// Resolves all [`EvalCaseSpec`]s from a compiled eval suite's dataset (inline, JSONL, or Harbor).
+pub fn resolve_eval_cases(suite: &CompiledEvalSuite) -> anyhow::Result<Vec<EvalCaseSpec>> {
+    match &suite.spec.dataset {
+        EvalDatasetSpec::Inline(cases) => Ok(cases.clone()),
+        EvalDatasetSpec::Jsonl {
+            path,
+            instruction_key,
+        } => {
+            let resolved = resolve_relative_path(suite.base_dir.as_deref(), path);
+            load_jsonl_cases(&resolved, instruction_key.as_deref())
+        }
+        EvalDatasetSpec::Harbor {
+            path,
+            context_key,
+            event,
+            event_field,
+        } => {
+            let resolved = resolve_relative_path(suite.base_dir.as_deref(), path);
+            load_harbor_cases(&resolved, context_key, event.as_deref(), event_field)
+        }
+    }
+}
+
+fn resolve_relative_path(base_dir: Option<&Path>, raw: &str) -> PathBuf {
+    let p = Path::new(raw);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else if let Some(base) = base_dir {
+        base.join(p)
+    } else {
+        p.to_path_buf()
+    }
+}
+
+fn load_jsonl_cases(path: &Path, instruction_key: Option<&str>) -> anyhow::Result<Vec<EvalCaseSpec>> {
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("failed to read JSONL dataset `{}`", path.display()))?;
+    let mut cases = Vec::new();
+    for (idx, line) in raw.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let val: Value = serde_json::from_str(trimmed).with_context(|| {
+            format!(
+                "invalid JSON on line {} of `{}`",
+                idx + 1,
+                path.display()
+            )
+        })?;
+        let obj = val.as_object().ok_or_else(|| {
+            anyhow::anyhow!(
+                "JSONL row {} in `{}` must be a JSON object",
+                idx + 1,
+                path.display()
+            )
+        })?;
+        let name = obj
+            .get("name")
+            .or_else(|| obj.get("id"))
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("case_{}", idx + 1));
+
+        let context = if let Some(ctx) = obj.get("context") {
+            ctx.clone()
+        } else if let Some(key) = instruction_key {
+            let mut m = Map::new();
+            if let Some(v) = obj.get(key) {
+                m.insert(key.to_owned(), v.clone());
+            }
+            Value::Object(m)
+        } else {
+            let mut m = obj.clone();
+            m.remove("name");
+            m.remove("id");
+            m.remove("expected");
+            m.remove("events");
+            m.remove("tags");
+            Value::Object(m)
+        };
+
+        let expected = obj
+            .get("expected")
+            .cloned()
+            .unwrap_or_else(|| Value::Object(Map::new()));
+
+        let mut events = Vec::new();
+        if let Some(arr) = obj.get("events").and_then(Value::as_array) {
+            for ev in arr {
+                if let Some(ev_name) = ev.get("event").and_then(Value::as_str) {
+                    events.push(EvalEventStep {
+                        event: ev_name.to_owned(),
+                        payload: ev.get("payload").cloned().unwrap_or(Value::Null),
+                    });
+                }
+            }
+        }
+
+        let tags = obj
+            .get("tags")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        cases.push(EvalCaseSpec {
+            name,
+            context,
+            events,
+            expected,
+            tags,
+        });
+    }
+    Ok(cases)
+}
+
+fn load_harbor_cases(
+    root: &Path,
+    context_key: &str,
+    event: Option<&str>,
+    event_field: &str,
+) -> anyhow::Result<Vec<EvalCaseSpec>> {
+    if !root.exists() {
+        bail!("Harbor dataset path `{}` does not exist", root.display());
+    }
+
+    let mut task_dirs = Vec::new();
+    if root.join("instruction.md").is_file() {
+        task_dirs.push(root.to_path_buf());
+    } else if root.is_dir() {
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(root)
+            .with_context(|| format!("failed to read Harbor dataset dir `{}`", root.display()))?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.is_dir() && p.join("instruction.md").is_file())
+            .collect();
+        entries.sort();
+        task_dirs.extend(entries);
+    }
+
+    let mut cases = Vec::with_capacity(task_dirs.len());
+    for dir in task_dirs {
+        let instruction = std::fs::read_to_string(dir.join("instruction.md")).with_context(|| {
+            format!(
+                "failed to read `{}`",
+                dir.join("instruction.md").display()
+            )
+        })?;
+        let dir_name = dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("task")
+            .to_owned();
+
+        let (task_name, tags) = parse_harbor_task_toml(&dir.join("task.toml"), &dir_name);
+
+        let mut ctx_map = Map::new();
+        let mut events = Vec::new();
+        if let Some(ev_name) = event {
+            let mut payload = Map::new();
+            payload.insert(event_field.to_owned(), Value::String(instruction));
+            events.push(EvalEventStep {
+                event: ev_name.to_owned(),
+                payload: Value::Object(payload),
+            });
+        } else {
+            ctx_map.insert(context_key.to_owned(), Value::String(instruction));
+        }
+
+        let mut expected = Map::new();
+        expected.insert(
+            "harbor_task_dir".to_owned(),
+            Value::String(dir.to_string_lossy().into_owned()),
+        );
+        let test_sh = dir.join("tests/test.sh");
+        if test_sh.is_file() {
+            expected.insert(
+                "harbor_verifier".to_owned(),
+                Value::String(test_sh.to_string_lossy().into_owned()),
+            );
+        }
+
+        cases.push(EvalCaseSpec {
+            name: task_name,
+            context: Value::Object(ctx_map),
+            events,
+            expected: Value::Object(expected),
+            tags,
+        });
+    }
+
+    Ok(cases)
+}
+
+/// Lightweight parser for `[task] name` and `[metadata] tags` in a Harbor `task.toml`
+/// without requiring an external TOML crate.
+fn parse_harbor_task_toml(path: &Path, fallback_name: &str) -> (String, Vec<String>) {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return (fallback_name.to_owned(), Vec::new());
+    };
+    let mut section = String::new();
+    let mut name = fallback_name.to_owned();
+    let mut tags = Vec::new();
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            section = trimmed[1..trimmed.len() - 1].trim().to_owned();
+            continue;
+        }
+        let Some((k, v)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.split('#').next().unwrap_or("").trim();
+        if section == "task" && key == "name" {
+            let unquoted = val.trim_matches('"').trim_matches('\'');
+            if !unquoted.is_empty() {
+                name = unquoted.to_owned();
+            }
+        } else if section == "metadata"
+            && key == "tags"
+            && val.starts_with('[')
+            && val.ends_with(']')
+        {
+            for item in val[1..val.len() - 1].split(',') {
+                let t = item.trim().trim_matches('"').trim_matches('\'');
+                if !t.is_empty() {
+                    tags.push(t.to_owned());
+                }
+            }
+        }
+    }
+
+    (name, tags)
+}
+
+/// Executes a compiled `@starness/eval` suite and returns the full [`EvalSuiteReport`].
+pub async fn run_eval_suite(
+    suite: &CompiledEvalSuite,
+    options: &EvalRunOptions,
+) -> anyhow::Result<EvalSuiteReport> {
+    let mut cases = resolve_eval_cases(suite)?;
+    if let Some(filter) = options.filter.as_deref() {
+        let needle = filter.to_ascii_lowercase();
+        cases.retain(|c| {
+            c.name.to_ascii_lowercase().contains(&needle)
+                || c.tags.iter().any(|t| t.to_ascii_lowercase().contains(&needle))
+        });
+    }
+
+    let trials_per_case = options.trials_override.unwrap_or(suite.spec.trials).max(1);
+    let concurrency = options
+        .concurrency_override
+        .unwrap_or(suite.spec.concurrency)
+        .max(1);
+    let suite_max_cost = options.max_cost_usd_override.or(suite.spec.max_cost_usd);
+    let trial_max_cost = options
+        .trial_max_cost_usd_override
+        .or(suite.spec.trial_max_cost_usd);
+    let timeout = Duration::from_secs(options.trial_timeout_secs.unwrap_or(300));
+
+    let suite_name = suite
+        .spec
+        .name
+        .clone()
+        .unwrap_or_else(|| suite.chart.ir.id.clone());
+
+    if let Some(out_dir) = &options.output_dir {
+        std::fs::create_dir_all(out_dir).with_context(|| {
+            format!("failed to create eval output dir `{}`", out_dir.display())
+        })?;
+    }
+
+    let sem = Arc::new(Semaphore::new(concurrency));
+    let spent_usd = Arc::new(Mutex::new(0.0_f64));
+    let budget_tripped = Arc::new(AtomicBool::new(false));
+    let suite_arc = Arc::new(suite.clone());
+    let options_arc = Arc::new(options.clone());
+
+    let mut handles = Vec::new();
+    for case in &cases {
+        for attempt in 1..=trials_per_case {
+            let sem = Arc::clone(&sem);
+            let spent_usd = Arc::clone(&spent_usd);
+            let budget_tripped = Arc::clone(&budget_tripped);
+            let suite_arc = Arc::clone(&suite_arc);
+            let options_arc = Arc::clone(&options_arc);
+            let case_clone = case.clone();
+
+            handles.push(tokio::spawn(async move {
+                let _permit = sem.acquire_owned().await.expect("semaphore open");
+                if budget_tripped.load(Ordering::SeqCst) {
+                    return EvalTrialReport {
+                        case_name: case_clone.name,
+                        attempt,
+                        final_state: String::new(),
+                        final_states: Vec::new(),
+                        status: "skipped_budget".to_owned(),
+                        score: 0.0,
+                        passed: false,
+                        duration_ms: 0,
+                        cost_usd: 0.0,
+                        prompt_tokens: 0,
+                        completion_tokens: 0,
+                        cached_tokens: 0,
+                        rewards: BTreeMap::new(),
+                        graders: Vec::new(),
+                        error: Some("skipped: suite max_cost_usd budget reached".to_owned()),
+                        skipped_budget: true,
+                    };
+                }
+
+                let report = run_single_trial(
+                    &suite_arc,
+                    &case_clone,
+                    attempt,
+                    trial_max_cost,
+                    timeout,
+                    &options_arc,
+                )
+                .await;
+
+                if let Some(cap) = suite_max_cost {
+                    let mut guard = spent_usd.lock().await;
+                    *guard += report.cost_usd;
+                    if *guard >= cap {
+                        budget_tripped.store(true, Ordering::SeqCst);
+                    }
+                }
+                report
+            }));
+        }
+    }
+
+    let mut trial_reports = Vec::with_capacity(handles.len());
+    for h in handles {
+        trial_reports.push(h.await.context("eval trial task panicked")?);
+    }
+
+    let report = aggregate_suite_report(
+        suite_name,
+        suite.chart.ir.id.clone(),
+        &cases,
+        trials_per_case,
+        trial_reports,
+        options.output_dir.as_deref(),
+    );
+
+    if let Some(out_dir) = &options.output_dir {
+        let summary_path = out_dir.join("summary.json");
+        let json_str = serde_json::to_string_pretty(&report)?;
+        std::fs::write(&summary_path, json_str)
+            .with_context(|| format!("failed to write `{}`", summary_path.display()))?;
+    }
+
+    Ok(report)
+}
+
+async fn run_single_trial(
+    suite: &CompiledEvalSuite,
+    case: &EvalCaseSpec,
+    attempt: u32,
+    trial_max_cost: Option<f64>,
+    timeout: Duration,
+    options: &EvalRunOptions,
+) -> EvalTrialReport {
+    let started = Instant::now();
+
+    let mut trial_chart: CompiledChart = suite.chart.clone();
+    trial_chart.ir.context = merge_context(
+        &trial_chart.ir.context,
+        &case.context,
+        options.context_override.as_ref(),
+    );
+
+    let mut callbacks = match &options.callbacks_factory {
+        Some(f) => f(),
+        None => HostCallbacks::with_builtins(),
+    };
+    if let Some(cap) = trial_max_cost {
+        callbacks = callbacks.with_budget(BudgetDef {
+            max_cost_usd: Some(cap),
+            ..BudgetDef::default()
+        });
+    }
+
+    let actor = match StarnessActor::spawn(&trial_chart, callbacks) {
+        Ok(a) => a,
+        Err(err) => {
+            return EvalTrialReport {
+                case_name: case.name.clone(),
+                attempt,
+                final_state: String::new(),
+                final_states: Vec::new(),
+                status: "error".to_owned(),
+                score: 0.0,
+                passed: false,
+                duration_ms: started.elapsed().as_millis() as u64,
+                cost_usd: 0.0,
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                cached_tokens: 0,
+                rewards: BTreeMap::new(),
+                graders: Vec::new(),
+                error: Some(format!("failed to spawn actor: {err}")),
+                skipped_budget: false,
+            };
+        }
+    };
+
+    let mut run_error: Option<String> = None;
+
+    // Drive scripted events if the case defines them (for interactive workflows).
+    for ev in &case.events {
+        if actor.is_done() {
+            break;
+        }
+        let send_res = if ev.payload.is_null() {
+            actor.send(&ev.event).await
+        } else {
+            actor.send_with_payload(&ev.event, ev.payload.clone()).await
+        };
+        if let Err(e) = send_res {
+            run_error = Some(format!("failed to send event `{}`: {e}", ev.event));
+            break;
+        }
+        // Let any autonomous invoked work settle before the next scripted event.
+        if wait_until_quiescent_or_done(&actor, &trial_chart, timeout)
+            .await
+            .is_err()
+        {
+            run_error = Some(format!("trial timed out after {}s", timeout.as_secs()));
+            break;
+        }
+    }
+
+    // If still running autonomous work, wait for completion up to timeout.
+    if run_error.is_none()
+        && !actor.is_done()
+        && active_states_have_autonomous_work(&trial_chart.ir, &actor.active_states())
+    {
+        match tokio::time::timeout(timeout, actor.wait_done()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => run_error = Some(e.to_string()),
+            Err(_) => run_error = Some(format!("trial timed out after {}s", timeout.as_secs())),
+        }
+    }
+
+    let duration_ms = started.elapsed().as_millis() as u64;
+    let final_states = actor.active_states();
+    let final_state = final_states.first().cloned().unwrap_or_default();
+    let status = if run_error.is_some() {
+        "error".to_owned()
+    } else if actor.is_done() {
+        "done".to_owned()
+    } else {
+        "quiescent".to_owned()
+    };
+    let final_context = actor.context().await.unwrap_or(Value::Null);
+    let final_output = actor.output();
+    let usage = actor.usage_report();
+    let hub = actor.trace_hub();
+    hub.close();
+    let trace_records = hub.history();
+
+    let atif = trace_records_to_atif(
+        &trace_records,
+        Some(&usage),
+        &AtifExportMeta {
+            session_id: Some(format!("{}_attempt_{}", case.name, attempt)),
+            ..Default::default()
+        },
+    );
+
+    let run_view = json!({
+        "case_name": case.name,
+        "attempt": attempt,
+        "final_state": final_state,
+        "final_states": final_states,
+        "status": status,
+        "context": final_context,
+        "output": final_output,
+        "error": run_error,
+        "expected": case.expected,
+        "duration_ms": duration_ms,
+        "cost_usd": usage.totals.metered_cost_usd,
+        "tokens": {
+            "input": usage.totals.tokens.input_tokens,
+            "output": usage.totals.tokens.output_tokens,
+            "cached": usage.totals.tokens.cache_read_tokens.unwrap_or(0),
+            "total": usage.totals.tokens.total_tokens,
+        }
+    });
+
+    let mut grader_outcomes = Vec::with_capacity(suite.spec.graders.len());
+    let mut rewards = BTreeMap::new();
+    let mut feedback_map = BTreeMap::new();
+
+    for grader in &suite.spec.graders {
+        let outcome = evaluate_grader(grader, &suite.callbacks, &run_view).await;
+        rewards.insert(outcome.name.clone(), outcome.score);
+        if !outcome.feedback.is_empty() {
+            feedback_map.insert(outcome.name.clone(), outcome.feedback.clone());
+        } else if let Some(err) = &outcome.error {
+            feedback_map.insert(outcome.name.clone(), format!("ERROR: {err}"));
+        }
+        grader_outcomes.push(outcome);
+    }
+
+    let composite_score = if grader_outcomes.is_empty() {
+        if run_error.is_none() && status == "done" {
+            1.0
+        } else {
+            0.0
+        }
+    } else {
+        let total_w: f64 = grader_outcomes.iter().map(|g| g.weight).sum();
+        let weighted: f64 = grader_outcomes.iter().map(|g| g.score * g.weight).sum();
+        if total_w > 0.0 { weighted / total_w } else { 0.0 }
+    };
+    let passed = run_error.is_none() && composite_score >= 0.5;
+
+    let report = EvalTrialReport {
+        case_name: case.name.clone(),
+        attempt,
+        final_state,
+        final_states,
+        status,
+        score: composite_score,
+        passed,
+        duration_ms,
+        cost_usd: usage.totals.metered_cost_usd,
+        prompt_tokens: usage.totals.tokens.input_tokens,
+        completion_tokens: usage.totals.tokens.output_tokens,
+        cached_tokens: usage.totals.tokens.cache_read_tokens.unwrap_or(0),
+        rewards: rewards.clone(),
+        graders: grader_outcomes,
+        error: run_error,
+        skipped_budget: false,
+    };
+
+    if let Some(out_dir) = &options.output_dir {
+        let _ = write_trial_artifacts(
+            out_dir,
+            &report,
+            &atif,
+            &trace_records,
+            &rewards,
+            &feedback_map,
+        );
+    }
+
+    report
+}
+
+async fn wait_until_quiescent_or_done(
+    actor: &StarnessActor,
+    chart: &CompiledChart,
+    timeout: Duration,
+) -> Result<(), ()> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut rx = actor.subscribe();
+    loop {
+        if actor.is_done() || !active_states_have_autonomous_work(&chart.ir, &actor.active_states())
+        {
+            return Ok(());
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Err(());
+        }
+        match tokio::time::timeout(deadline - now, rx.changed()).await {
+            Ok(Ok(())) => continue,
+            Ok(Err(_)) => return Ok(()),
+            Err(_) => return Err(()),
+        }
+    }
+}
+
+async fn evaluate_grader(
+    grader: &EvalGraderSpec,
+    callbacks: &[OwnedFrozenValue],
+    run_view: &Value,
+) -> GraderOutcome {
+    match grader {
+        EvalGraderSpec::FinalState {
+            name,
+            target,
+            weight,
+        } => {
+            let actual = run_view
+                .get("final_state")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let expected = target
+                .as_ref()
+                .map(|s| s.as_str().to_owned())
+                .or_else(|| {
+                    run_view
+                        .get("expected")
+                        .and_then(|e| e.get("state"))
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned)
+                });
+            match expected {
+                Some(exp) => {
+                    let ok = actual == exp;
+                    GraderOutcome {
+                        name: name.clone(),
+                        score: if ok { 1.0 } else { 0.0 },
+                        weight: *weight,
+                        feedback: if ok {
+                            String::new()
+                        } else {
+                            format!("expected final_state `{exp}`, got `{actual}`")
+                        },
+                        error: None,
+                    }
+                }
+                None => GraderOutcome {
+                    name: name.clone(),
+                    score: 0.0,
+                    weight: *weight,
+                    feedback: String::new(),
+                    error: Some(
+                        "grade_final_state has no `target` and case `expected.state` is missing"
+                            .to_owned(),
+                    ),
+                },
+            }
+        }
+        EvalGraderSpec::Fn {
+            name,
+            callback_idx,
+            weight,
+        } => {
+            let Some(cb) = callbacks.get(*callback_idx) else {
+                return GraderOutcome {
+                    name: name.clone(),
+                    score: 0.0,
+                    weight: *weight,
+                    feedback: String::new(),
+                    error: Some("internal error: missing grader callback".to_owned()),
+                };
+            };
+            match invoke_starlark_grader(cb, run_view) {
+                Ok((score, feedback)) => GraderOutcome {
+                    name: name.clone(),
+                    score: score.clamp(0.0, 1.0),
+                    weight: *weight,
+                    feedback,
+                    error: None,
+                },
+                Err(e) => GraderOutcome {
+                    name: name.clone(),
+                    score: 0.0,
+                    weight: *weight,
+                    feedback: String::new(),
+                    error: Some(e.to_string()),
+                },
+            }
+        }
+        EvalGraderSpec::Decide {
+            name,
+            question,
+            provider,
+            evidence_callback_idx,
+            threshold,
+            weight,
+        } => {
+            let evidence = match evidence_callback_idx {
+                Some(idx) => match callbacks
+                    .get(*idx)
+                    .ok_or_else(|| anyhow::anyhow!("missing evidence callback"))
+                    .and_then(|cb| invoke_starlark_json(cb, run_view))
+                {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return GraderOutcome {
+                            name: name.clone(),
+                            score: 0.0,
+                            weight: *weight,
+                            feedback: String::new(),
+                            error: Some(format!("evidence builder failed: {e}")),
+                        };
+                    }
+                },
+                None => json!({
+                    "context": run_view.get("context").cloned().unwrap_or(Value::Null),
+                    "output": run_view.get("output").cloned().unwrap_or(Value::Null),
+                }),
+            };
+            let provider_val = if provider.is_null() {
+                json!({"kind": "typesafe", "model": "jev-1.14.0"})
+            } else {
+                provider.clone()
+            };
+            let input = json!({
+                "provider": provider_val,
+                "evidence": evidence,
+                "questions": {
+                    "grade": {
+                        "kind": "noul",
+                        "question": question,
+                        "threshold": threshold,
+                    }
+                }
+            });
+            match crate::builtins::decide::execute_decision(Value::Null, input).await {
+                Ok(out) => {
+                    let ans = out.get("answers").and_then(|a| a.get("grade"));
+                    let prob = ans
+                        .and_then(|g| g.get("prob"))
+                        .and_then(Value::as_f64)
+                        .unwrap_or(0.0);
+                    let is_yes = ans
+                        .and_then(|g| g.get("answer"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let score = if is_yes { prob } else { 1.0 - prob }.clamp(0.0, 1.0);
+                    let rationale = ans
+                        .and_then(|g| g.get("rationale"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    GraderOutcome {
+                        name: name.clone(),
+                        score,
+                        weight: *weight,
+                        feedback: rationale,
+                        error: None,
+                    }
+                }
+                Err(e) => GraderOutcome {
+                    name: name.clone(),
+                    score: 0.0,
+                    weight: *weight,
+                    feedback: String::new(),
+                    error: Some(format!("grade_decide failed: {e}")),
+                },
+            }
+        }
+        EvalGraderSpec::Llm {
+            name,
+            model,
+            system,
+            prompt_callback_idx,
+            prompt_template,
+            weight,
+        } => {
+            let prompt = if let Some(idx) = prompt_callback_idx {
+                match callbacks
+                    .get(*idx)
+                    .ok_or_else(|| anyhow::anyhow!("missing prompt callback"))
+                    .and_then(|cb| invoke_starlark_string(cb, run_view))
+                {
+                    Ok(s) => s,
+                    Err(e) => {
+                        return GraderOutcome {
+                            name: name.clone(),
+                            score: 0.0,
+                            weight: *weight,
+                            feedback: String::new(),
+                            error: Some(format!("prompt builder failed: {e}")),
+                        };
+                    }
+                }
+            } else {
+                prompt_template.clone().unwrap_or_default()
+            };
+
+            let judge_schema = json!({
+                "name": "EvalJudgeScore",
+                "schema": {
+                    "type": "object",
+                    "properties": {
+                        "score": { "type": "number", "description": "Score between 0.0 and 1.0" },
+                        "feedback": { "type": "string", "description": "Concise diagnostic feedback" }
+                    },
+                    "required": ["score", "feedback"],
+                    "additionalProperties": false
+                }
+            });
+            let mut input = Map::new();
+            input.insert("model".to_owned(), json!(model));
+            input.insert("prompt".to_owned(), json!(prompt));
+            input.insert("schema".to_owned(), judge_schema);
+            if let Some(sys) = system {
+                input.insert("system".to_owned(), json!(sys));
+            }
+            match crate::builtins::llm::execute_llm(Value::Null, Value::Object(input)).await {
+                Ok(out) => {
+                    let structured = out.get("structured").unwrap_or(&Value::Null);
+                    let score = structured
+                        .get("score")
+                        .and_then(Value::as_f64)
+                        .unwrap_or(0.0)
+                        .clamp(0.0, 1.0);
+                    let feedback = structured
+                        .get("feedback")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    GraderOutcome {
+                        name: name.clone(),
+                        score,
+                        weight: *weight,
+                        feedback,
+                        error: None,
+                    }
+                }
+                Err(e) => GraderOutcome {
+                    name: name.clone(),
+                    score: 0.0,
+                    weight: *weight,
+                    feedback: String::new(),
+                    error: Some(format!("grade_llm failed: {e}")),
+                },
+            }
+        }
+    }
+}
+
+fn invoke_starlark_grader(cb: &OwnedFrozenValue, run_view: &Value) -> anyhow::Result<(f64, String)> {
+    let val = invoke_starlark_json(cb, run_view)?;
+    if let Some(b) = val.as_bool() {
+        return Ok((if b { 1.0 } else { 0.0 }, String::new()));
+    }
+    if let Some(f) = val.as_f64() {
+        return Ok((f, String::new()));
+    }
+    if let Some(obj) = val.as_object() {
+        let score = obj
+            .get("score")
+            .and_then(|s| s.as_f64().or_else(|| s.as_bool().map(|b| if b { 1.0 } else { 0.0 })))
+            .ok_or_else(|| anyhow::anyhow!("grade_fn dict result must contain numeric `score`"))?;
+        let feedback = obj
+            .get("feedback")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        return Ok((score, feedback));
+    }
+    bail!("grade_fn must return bool, float, or grade_result(score, feedback), got {val}")
+}
+
+fn invoke_starlark_string(cb: &OwnedFrozenValue, run_view: &Value) -> anyhow::Result<String> {
+    let val = invoke_starlark_json(cb, run_view)?;
+    val.as_str()
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| anyhow::anyhow!("expected string from Starlark callback, got {val}"))
+}
+
+fn invoke_starlark_json(cb: &OwnedFrozenValue, run_view: &Value) -> anyhow::Result<Value> {
+    Module::with_temp_heap(|module| {
+        // SAFETY: `module.frozen_heap()` retains a reference to `cb.owner()` for the lifetime of `module`.
+        let callable_val = unsafe { cb.owned_frozen_value(module.frozen_heap()) }.to_value();
+        let mut eval = Evaluator::new(&module);
+        let arg: StarlarkVal<'_> = alloc_plain_json(run_view, eval.heap());
+        let ret = eval
+            .eval_function(callable_val, &[arg], &[])
+            .map_err(|e| anyhow::anyhow!("{e:#}"))?;
+        ret.to_json_value()
+            .map_err(|e| anyhow::anyhow!("failed to serialize Starlark callback return: {e}"))
+    })
+}
+
+fn merge_context(base: &Value, case_ctx: &Value, cli_override: Option<&Value>) -> Value {
+    let mut merged = match base {
+        Value::Object(m) => m.clone(),
+        _ => Map::new(),
+    };
+    if let Value::Object(m) = case_ctx {
+        for (k, v) in m {
+            merged.insert(k.clone(), v.clone());
+        }
+    }
+    if let Some(Value::Object(m)) = cli_override {
+        for (k, v) in m {
+            merged.insert(k.clone(), v.clone());
+        }
+    }
+    Value::Object(merged)
+}
+
+fn aggregate_suite_report(
+    suite_name: String,
+    machine_id: String,
+    cases: &[EvalCaseSpec],
+    trials_per_case: u32,
+    trials: Vec<EvalTrialReport>,
+    output_dir: Option<&Path>,
+) -> EvalSuiteReport {
+    let total_trials = trials.len();
+    let skipped_budget_trials = trials.iter().filter(|t| t.skipped_budget).count();
+    let completed: Vec<&EvalTrialReport> = trials.iter().filter(|t| !t.skipped_budget).collect();
+    let completed_trials = completed.len();
+
+    let total_cost_usd: f64 = completed.iter().map(|t| t.cost_usd).sum();
+    let total_prompt_tokens: u64 = completed.iter().map(|t| t.prompt_tokens).sum();
+    let total_completion_tokens: u64 = completed.iter().map(|t| t.completion_tokens).sum();
+
+    let mean_score = if completed_trials > 0 {
+        completed.iter().map(|t| t.score).sum::<f64>() / completed_trials as f64
+    } else {
+        0.0
+    };
+    let pass_rate = if completed_trials > 0 {
+        completed.iter().filter(|t| t.passed).count() as f64 / completed_trials as f64
+    } else {
+        0.0
+    };
+    let mean_cost_usd = if completed_trials > 0 {
+        total_cost_usd / completed_trials as f64
+    } else {
+        0.0
+    };
+    let mean_duration_ms = if completed_trials > 0 {
+        completed.iter().map(|t| t.duration_ms).sum::<u64>() / completed_trials as u64
+    } else {
+        0
+    };
+
+    let mut grader_sums: BTreeMap<String, (f64, usize)> = BTreeMap::new();
+    for t in &completed {
+        for (k, v) in &t.rewards {
+            let entry = grader_sums.entry(k.clone()).or_insert((0.0, 0));
+            entry.0 += *v;
+            entry.1 += 1;
+        }
+    }
+    let grader_means = grader_sums
+        .into_iter()
+        .map(|(k, (sum, cnt))| (k, if cnt > 0 { sum / cnt as f64 } else { 0.0 }))
+        .collect();
+
+    let mut case_summaries = Vec::with_capacity(cases.len());
+    for c in cases {
+        let c_trials: Vec<&EvalTrialReport> = completed
+            .iter()
+            .copied()
+            .filter(|t| t.case_name == c.name)
+            .collect();
+        let n = c_trials.len();
+        let c_mean_score = if n > 0 {
+            c_trials.iter().map(|t| t.score).sum::<f64>() / n as f64
+        } else {
+            0.0
+        };
+        let c_pass_rate = if n > 0 {
+            c_trials.iter().filter(|t| t.passed).count() as f64 / n as f64
+        } else {
+            0.0
+        };
+        let c_pass_at_k = c_trials.iter().any(|t| t.passed);
+        let c_mean_cost = if n > 0 {
+            c_trials.iter().map(|t| t.cost_usd).sum::<f64>() / n as f64
+        } else {
+            0.0
+        };
+        let c_mean_dur = if n > 0 {
+            c_trials.iter().map(|t| t.duration_ms).sum::<u64>() / n as u64
+        } else {
+            0
+        };
+        let mut cg_sums: BTreeMap<String, (f64, usize)> = BTreeMap::new();
+        for t in &c_trials {
+            for (k, v) in &t.rewards {
+                let e = cg_sums.entry(k.clone()).or_insert((0.0, 0));
+                e.0 += *v;
+                e.1 += 1;
+            }
+        }
+        let c_grader_means = cg_sums
+            .into_iter()
+            .map(|(k, (sum, cnt))| (k, if cnt > 0 { sum / cnt as f64 } else { 0.0 }))
+            .collect();
+
+        case_summaries.push(EvalCaseSummary {
+            case_name: c.name.clone(),
+            attempts: n as u32,
+            mean_score: c_mean_score,
+            pass_rate: c_pass_rate,
+            pass_at_k: c_pass_at_k,
+            mean_cost_usd: c_mean_cost,
+            mean_duration_ms: c_mean_dur,
+            grader_means: c_grader_means,
+        });
+    }
+
+    EvalSuiteReport {
+        suite_name,
+        machine_id,
+        total_cases: cases.len(),
+        trials_per_case,
+        total_trials,
+        completed_trials,
+        skipped_budget_trials,
+        mean_score,
+        pass_rate,
+        total_cost_usd,
+        mean_cost_usd,
+        total_prompt_tokens,
+        total_completion_tokens,
+        mean_duration_ms,
+        grader_means,
+        cases: case_summaries,
+        trials,
+        output_dir: output_dir.map(|p| p.to_string_lossy().into_owned()),
+    }
+}
+
+fn sanitize_path_segment(raw: &str) -> String {
+    raw.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn write_trial_artifacts(
+    out_dir: &Path,
+    report: &EvalTrialReport,
+    atif: &AtifTrajectory,
+    trace_records: &[crate::TraceRecord],
+    rewards: &BTreeMap<String, f64>,
+    feedback: &BTreeMap<String, String>,
+) -> anyhow::Result<()> {
+    let trial_dir = out_dir
+        .join(sanitize_path_segment(&report.case_name))
+        .join(format!("attempt_{}", report.attempt));
+    let agent_dir = trial_dir.join("agent");
+    let verifier_dir = trial_dir.join("verifier");
+    std::fs::create_dir_all(&agent_dir)?;
+    std::fs::create_dir_all(&verifier_dir)?;
+
+    std::fs::write(
+        trial_dir.join("result.json"),
+        serde_json::to_string_pretty(report)?,
+    )?;
+    std::fs::write(
+        agent_dir.join("trajectory.json"),
+        serde_json::to_string_pretty(atif)?,
+    )?;
+    let trace_lines: String = trace_records
+        .iter()
+        .map(|r| format!("{}\n", r.to_json_line()))
+        .collect();
+    std::fs::write(agent_dir.join("trace.jsonl"), trace_lines)?;
+    std::fs::write(
+        verifier_dir.join("reward.json"),
+        serde_json::to_string_pretty(rewards)?,
+    )?;
+    std::fs::write(
+        verifier_dir.join("feedback.json"),
+        serde_json::to_string_pretty(feedback)?,
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use starness_starlark::compile_eval_suite_str;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn runs_inline_eval_suite_and_writes_harbor_compatible_artifacts() {
+        let src = r#"
+load("@starness/eval", "eval_case", "eval_suite", "grade_final_state", "grade_fn", "grade_result", "send_event")
+
+Ctx = record(prompt = field(str, ""), reply = field(str, ""))
+S = state_space("waiting", "done", "rejected")
+
+def save_reply(ctx: Ctx, ev: dict) -> Ctx:
+    return update(ctx, reply = "ack:" + str(ev.get("text", "")))
+
+chart: StateChart = statechart(
+    id = "echo_eval_demo",
+    initial = S.waiting,
+    context = Ctx(),
+    states = {
+        S.waiting: state(
+            on = [
+                transition(event = "ACCEPT", target = S.done, assign = save_reply),
+                transition(event = "REJECT", target = S.rejected),
+            ],
+        ),
+        S.done: final_state(output = {"ok": True}),
+        S.rejected: final_state(output = {"ok": False}),
+    },
+)
+
+evals = eval_suite(
+    machine = chart,
+    trials = 1,
+    concurrency = 2,
+    dataset = [
+        eval_case(
+            name = "accept_case",
+            events = [send_event("ACCEPT", {"text": "hello"})],
+            expected = {"state": "done", "reply": "ack:hello"},
+        ),
+        eval_case(
+            name = "reject_case",
+            events = [send_event("REJECT")],
+            expected = {"state": "rejected"},
+        ),
+    ],
+    graders = [
+        grade_final_state(),
+        grade_fn(
+            "reply_match",
+            lambda run: grade_result(
+                score = 1.0 if (not run["expected"].get("reply") or run["context"]["reply"] == run["expected"]["reply"]) else 0.0,
+                feedback = "reply=" + str(run["context"]["reply"]),
+            ),
+        ),
+    ],
+)
+"#;
+
+        let compiled = compile_eval_suite_str("echo_eval.star", src, None)
+            .expect("eval suite should compile");
+
+        let tmp = std::env::temp_dir().join(format!(
+            "starness_eval_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        let report = run_eval_suite(
+            &compiled,
+            &EvalRunOptions {
+                output_dir: Some(tmp.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("eval suite should execute");
+
+        assert_eq!(report.total_cases, 2);
+        assert_eq!(report.completed_trials, 2);
+        assert!((report.mean_score - 1.0).abs() < 1e-9);
+        assert!((report.pass_rate - 1.0).abs() < 1e-9);
+
+        assert!(tmp.join("summary.json").is_file());
+        assert!(tmp.join("accept_case/attempt_1/agent/trajectory.json").is_file());
+        assert!(tmp.join("accept_case/attempt_1/verifier/reward.json").is_file());
+
+        let cmp = compare_eval_reports(&report, &report);
+        assert!(cmp.mean_score_delta.abs() < 1e-9);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}
