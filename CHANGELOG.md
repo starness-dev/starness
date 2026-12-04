@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.1.4](https://github.com/starness-dev/starness/compare/v0.1.3...v0.1.4) (2026-12-04)
+
+
+### Features
+
+* **cli:** add starness test subcommand and TestSuite check support ([ecf7221](https://github.com/starness-dev/starness/commit/ecf7221fc1a55f94e8da2cc576dfe14bb64f40ef))
+* **runtime:** add deterministic StubInvoker and offline scenario runner ([69e2890](https://github.com/starness-dev/starness/commit/69e2890c9c390eb8df4f6c9c9e9d3b8fdc9f2ed7))
+* **starlark:** add @starness/test DSL, TestSuite IR, and static validator ([7b10a3e](https://github.com/starness-dev/starness/commit/7b10a3e67c51fb7eeb363d015190fef77f7c0fb9))
+* token & cost reporting, models.dev pricing catalog, and optional budgeting ([#6](https://github.com/starness-dev/starness/issues/6)) ([d5985a8](https://github.com/starness-dev/starness/commit/d5985a80b9e06b63ecab7ac4148bde61ac196608))
+
 ## [0.1.3](https://github.com/starness-dev/starness/compare/v0.1.2...v0.1.3) (2026-12-01)
 
 
