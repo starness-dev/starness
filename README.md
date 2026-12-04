@@ -252,9 +252,25 @@ Every example in [`examples/`](examples/) is pure Starlark, passes `starness che
 | [`02_coding_harness.star`](examples/02_coding_harness.star) + [`.ui.json`](examples/02_coding_harness.ui.json) | `llm`, `decide`, `exec`, `invoke_all`, `--ui` | Coding harness with `@starness/decide` probabilistic permission gate (`ALLOW` / `ASK_HUMAN` / `DENY`) and parallel tool calls |
 | [`03_coding_harness_mcp.star`](examples/03_coding_harness_mcp.star) + [`.ui.json`](examples/03_coding_harness_mcp.ui.json) | `llm`, `decide`, `exec`, `mcp`, `invoke_all`, `--ui` | Remote Streamable HTTP MCP server (with OAuth 2.1 PKCE keychain auth) alongside local `bash` tools in mixed `invoke_all` batches |
 | [`04_coding_review_acp.star`](examples/04_coding_review_acp.star) + [`.ui.json`](examples/04_coding_review_acp.ui.json) | `acp`, `exec`, `--ui` | Two-harness ACP pipeline: Harness #1 implements, `git diff` runs deterministically, Harness #2 reviews with typed artifacts, human signs off |
+| [`05_budget_fallback.star`](examples/05_budget_fallback.star) | `llm`, `budget` | Declarative `budget(max_cost_usd=..., on_exceeded="event")` gracefully transitioning to a cheaper summary model on `starness.budget.exceeded` |
 | [`ui_showcase.star`](examples/ui_showcase.star) + [`.ui.json`](examples/ui_showcase.ui.json) | `--ui` | 5-step catalog showcase of all 20 dual-target Web UI (shadcn AI Elements) & Ratatui TUI widgets |
 
 Walkthroughs and diagrams for every example are at **[starness.dev/examples](https://starness.dev/examples/)**.
+
+---
+
+## Cost Reporting & Budgeting
+
+Token and USD cost tracking is **always on** across `@starness/llm`, `@starness/decide`, `@starness/acp`, and nested subcharts — no budget is required to get end-of-run summaries, TUI tickers, `usage_recorded` trace events, or `starness serve` `/usage` reports. Budgets are strictly opt-in via CLI flags (`--max-tokens`, `--max-cost-usd`, `--require-pricing`) or declarative `budget(...)` on `statechart(...)`.
+
+```mermaid
+flowchart LR
+    Drivers["@starness/llm · @starness/decide · @starness/acp"] --> Tracker["UsageTracker + TraceHub"]
+    Pricing["BillingMode -> Provider Cost -> Overrides -> models.dev (24h cache)"] --> Tracker
+    Tracker --> Surfaces["CLI summary · TUI ticker · serve /usage · optional budget gate"]
+```
+
+Pricing uses a vendored [`models.dev`](https://models.dev) snapshot with automatic daily background cache refresh (`starness pricing status` / `starness pricing update`), explicit `billing = "api" | "subscription" | "local"` separation for ACP agents, and per-model or `~/.config/starness/pricing.json` overrides. See **[Costs, Usage & Budgeting](https://starness.dev/operations/costs-and-budgeting/)** for the full guide.
 
 ---
 
