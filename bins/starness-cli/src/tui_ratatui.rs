@@ -304,6 +304,7 @@ struct AppModel {
     status_flash: Option<String>,
     last_state_key: String,
     link_hotspot: RefCell<Option<(Rect, String)>>,
+    usage_totals: Option<starness_ir::UsageTotals>,
 }
 
 impl AppModel {
@@ -338,6 +339,7 @@ impl AppModel {
             status_flash: None,
             last_state_key: String::new(),
             link_hotspot: RefCell::new(None),
+            usage_totals: None,
         };
         model.sync_machine_state(active_states, context, Status::Running, Value::Null, None);
         model
@@ -497,6 +499,23 @@ impl AppModel {
             TraceEvent::Stopped { states, .. } => format!("#{} stopped {:?}", rec.seq, states),
             TraceEvent::EventDropped { event_type, reason } => {
                 format!("#{} dropped {event_type}: {reason}", rec.seq)
+            }
+            TraceEvent::UsageRecorded {
+                model,
+                tokens,
+                metered_cost_usd,
+                totals,
+                ..
+            } => {
+                self.usage_totals = Some(totals.clone());
+                let cost_str = metered_cost_usd
+                    .map(|c| format!("${c:.4}"))
+                    .unwrap_or_else(|| "unpriced".to_owned());
+                format!(
+                    "#{} usage {model} +{} tok ({cost_str})",
+                    rec.seq,
+                    starness_runtime::format_count(tokens.total_tokens),
+                )
             }
         };
         self.traces.push(line);
@@ -1745,7 +1764,7 @@ fn render_header(f: &mut Frame<'_>, area: Rect, model: &AppModel) {
         ("● waiting".to_owned(), WARNING)
     };
 
-    let left_line = Line::from(vec![
+    let mut left_spans = vec![
         Span::styled(
             " ◆ starness ",
             Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
@@ -1769,7 +1788,29 @@ fn render_header(f: &mut Frame<'_>, area: Rect, model: &AppModel) {
                 .fg(badge_color)
                 .add_modifier(Modifier::BOLD),
         ),
-    ]);
+    ];
+    if let Some(u) = &model.usage_totals
+        && u.calls > 0
+    {
+        let tok = starness_runtime::format_count(u.tokens.total_tokens);
+        let metered = starness_runtime::format_usd(u.metered_cost_usd);
+        let cost = if let Some(max_usd) = model.ir.budget.as_ref().and_then(|b| b.max_cost_usd) {
+            format!("{metered}/${max_usd:.2}")
+        } else {
+            metered
+        };
+        let sub = if u.equivalent_cost_usd > 0.0 {
+            format!(" (+{} sub)", starness_runtime::format_usd(u.equivalent_cost_usd))
+        } else {
+            String::new()
+        };
+        left_spans.push(Span::styled(" │ ", Style::default().fg(BORDER_MUTED)));
+        left_spans.push(Span::styled(
+            format!("{tok} tok · {cost}{sub}"),
+            Style::default().fg(TEXT_SECONDARY),
+        ));
+    }
+    let left_line = Line::from(left_spans);
 
     let view_pill = |key: &str, label: &str, active: bool| -> Vec<Span<'static>> {
         if active {
