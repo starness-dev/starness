@@ -1117,4 +1117,36 @@ second: StateChart = statechart(id = "second", initial = S.b, states = {S.b: fin
             .expect("explicit --export should select matching StateChart");
         assert_eq!(picked.ir.id, "second");
     }
+
+    #[test]
+    fn json_global_encode_and_decode_work() {
+        let src = r#"
+S = state_space("idle", "done")
+Ctx = record(slug = field(str, ""), encoded = field(str, ""))
+
+INITIAL = json.decode('{"slug":"demo","n":3}')
+ENCODED = json.encode({"ok": True, "n": INITIAL["n"]})
+
+def parse_and_encode(ctx: Ctx, ev: dict) -> Ctx:
+    parsed = json.decode(ev["raw"])
+    return update(ctx, slug = parsed["slug"], encoded = json.encode(parsed))
+
+chart: StateChart = statechart(
+    id = "json_test",
+    initial = S.idle,
+    context = Ctx(slug = INITIAL["slug"], encoded = ENCODED),
+    states = {
+        S.idle: state(on = [transition(event = "LOAD", target = S.done, assign = parse_and_encode)]),
+        S.done: final_state(),
+    },
+)
+"#;
+        let compiled = compile_starlark_str("json_test.star", src, None)
+            .expect("json.decode/encode should typecheck and compile");
+        assert_eq!(compiled.ir.context["slug"], "demo");
+        let encoded_val: serde_json::Value =
+            serde_json::from_str(compiled.ir.context["encoded"].as_str().unwrap()).unwrap();
+        assert_eq!(encoded_val, serde_json::json!({"ok": true, "n": 3}));
+        assert_eq!(compiled.reducers.len(), 1);
+    }
 }
