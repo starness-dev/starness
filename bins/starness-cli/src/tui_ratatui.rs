@@ -298,6 +298,7 @@ struct AppModel {
     saved_focused: usize,
     saved_table_row: usize,
     saved_conversation_scroll: usize,
+    last_conversation_max_scroll: std::cell::Cell<usize>,
     scroll_offset: u16,
     modal: Option<InputModal>,
     modal_focus: ModalFocus,
@@ -332,7 +333,8 @@ impl AppModel {
             focused: 0,
             saved_focused: 0,
             saved_table_row: 0,
-            saved_conversation_scroll: 0,
+            saved_conversation_scroll: usize::MAX,
+            last_conversation_max_scroll: std::cell::Cell::new(0),
             scroll_offset: 0,
             modal: None,
             modal_focus: ModalFocus::Input,
@@ -1106,27 +1108,40 @@ impl AppModel {
                 }
                 _ => {}
             },
-            FocusWidget::Conversation { scroll, .. } => match key.code {
-                KeyCode::Down | KeyCode::Char('j') => {
-                    *scroll = scroll.saturating_add(1);
+            FocusWidget::Conversation { scroll, .. } => {
+                let max_s = self.last_conversation_max_scroll.get();
+                match key.code {
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        let cur = (*scroll).min(max_s);
+                        *scroll = if cur.saturating_add(1) >= max_s {
+                            usize::MAX
+                        } else {
+                            cur.saturating_add(1)
+                        };
+                    }
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        *scroll = (*scroll).min(max_s).saturating_sub(1);
+                    }
+                    KeyCode::PageDown => {
+                        let cur = (*scroll).min(max_s);
+                        *scroll = if cur.saturating_add(10) >= max_s {
+                            usize::MAX
+                        } else {
+                            cur.saturating_add(10)
+                        };
+                    }
+                    KeyCode::PageUp => {
+                        *scroll = (*scroll).min(max_s).saturating_sub(10);
+                    }
+                    KeyCode::Home => {
+                        *scroll = 0;
+                    }
+                    KeyCode::End => {
+                        *scroll = usize::MAX;
+                    }
+                    _ => {}
                 }
-                KeyCode::Up | KeyCode::Char('k') => {
-                    *scroll = scroll.saturating_sub(1);
-                }
-                KeyCode::PageDown => {
-                    *scroll = scroll.saturating_add(10);
-                }
-                KeyCode::PageUp => {
-                    *scroll = scroll.saturating_sub(10);
-                }
-                KeyCode::Home => {
-                    *scroll = 0;
-                }
-                KeyCode::End => {
-                    *scroll = usize::MAX;
-                }
-                _ => {}
-            },
+            }
             FocusWidget::PromptInput {
                 submit_event,
                 field_name,
@@ -2295,7 +2310,7 @@ fn render_interactive_widgets(f: &mut Frame<'_>, area: Rect, model: &AppModel) {
                 empty_text,
                 scroll,
             } => {
-                render_conversation_widget(
+                let max_s = render_conversation_widget(
                     f,
                     rect,
                     title.as_deref(),
@@ -2309,6 +2324,7 @@ fn render_interactive_widgets(f: &mut Frame<'_>, area: Rect, model: &AppModel) {
                         &[]
                     },
                 );
+                model.last_conversation_max_scroll.set(max_s);
             }
             FocusWidget::PromptInput {
                 label,
@@ -2786,7 +2802,7 @@ fn render_conversation_widget(
     scroll: usize,
     border_style: Style,
     live_progress: &[(ProgressKind, String)],
-) {
+) -> usize {
     let header = match title {
         Some(t) => format!(" {t} ({}) ", messages.len()),
         None => format!(" Conversation ({}) ", messages.len()),
@@ -2972,8 +2988,14 @@ fn render_conversation_widget(
         }
     }
 
+    let inner_w = area.width.saturating_sub(2) as usize;
     let inner_h = area.height.saturating_sub(2) as usize;
-    let max_scroll = lines.len().saturating_sub(inner_h);
+    let total_visual_lines: usize = if inner_w > 0 {
+        lines.iter().map(|l| l.width().max(1).div_ceil(inner_w)).sum()
+    } else {
+        lines.len()
+    };
+    let max_scroll = total_visual_lines.saturating_sub(inner_h);
     let effective_scroll = scroll.min(max_scroll);
 
     let block = Block::bordered()
@@ -2987,6 +3009,7 @@ fn render_conversation_widget(
             .block(block),
         area,
     );
+    max_scroll
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3871,7 +3894,7 @@ fn collect_spec_nodes(
                     .and_then(Value::as_str)
                     .unwrap_or("No messages yet. Type a prompt below to begin.")
                     .to_owned(),
-                scroll: 0,
+                scroll: usize::MAX,
             });
         }
         "PromptInput" => {

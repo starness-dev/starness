@@ -141,7 +141,7 @@ impl BudgetDef {
 }
 
 /// Billing mode controlling how a model or agent's usage is attributed to metered USD spend.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BillingMode {
     /// Infer mode: `local` for localhost/Ollama endpoints, `api` for `@starness/llm` & `@starness/decide`,

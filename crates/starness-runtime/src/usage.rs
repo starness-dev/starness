@@ -534,7 +534,81 @@ pub fn format_usage_summary(report: &UsageReport) -> String {
         cost_parts.join(" | "),
     ));
 
-    if report.by_model.len() > 1 {
+    // Always break down by driver kind (`llm` / `decide` / `acp` / custom), provider:model, and billing.
+    let mut by_source: BTreeMap<(String, String, BillingMode), UsageTotals> = BTreeMap::new();
+    for call in &report.calls {
+        let kind = driver_display_label(&call.src);
+        let model_key = if call.provider.is_empty() {
+            call.model.clone()
+        } else {
+            format!("{}:{}", call.provider, call.model)
+        };
+        let unpriced = call.billing == BillingMode::Api
+            && call.cost_source == CostSource::Unpriced
+            && !call.tokens.is_zero();
+        by_source
+            .entry((kind, model_key, call.billing))
+            .or_default()
+            .add_sample(
+                &call.tokens,
+                call.metered_cost_usd,
+                call.equivalent_cost_usd,
+                unpriced,
+            );
+    }
+
+    if !by_source.is_empty() {
+        for ((kind, model_key, billing), s_tot) in &by_source {
+            let mut sub_tokens = vec![
+                format!("in={}", format_count(s_tot.tokens.input_tokens)),
+                format!("out={}", format_count(s_tot.tokens.output_tokens)),
+            ];
+            if let Some(cr) = s_tot.tokens.cache_read_tokens
+                && cr > 0
+            {
+                sub_tokens.push(format!("cache_read={}", format_count(cr)));
+            }
+            if let Some(cw) = s_tot.tokens.cache_write_tokens
+                && cw > 0
+            {
+                sub_tokens.push(format!("cache_write={}", format_count(cw)));
+            }
+            if let Some(r) = s_tot.tokens.reasoning_tokens
+                && r > 0
+            {
+                sub_tokens.push(format!("reasoning={}", format_count(r)));
+            }
+
+            let billing_tag = match billing {
+                BillingMode::Subscription => ", subscription",
+                BillingMode::Local => ", local",
+                _ => "",
+            };
+            let cost_str = if s_tot.unpriced_calls > 0 {
+                format!(
+                    "{}* ({} unpriced)",
+                    format_usd(s_tot.metered_cost_usd),
+                    s_tot.unpriced_calls
+                )
+            } else if *billing == BillingMode::Subscription && s_tot.equivalent_cost_usd > 0.0 {
+                format!(
+                    "{} (sub_equiv {})",
+                    format_usd(s_tot.metered_cost_usd),
+                    format_usd(s_tot.equivalent_cost_usd)
+                )
+            } else {
+                format_usd(s_tot.metered_cost_usd)
+            };
+
+            lines.push(format!(
+                "  [{kind}] {model_key} ({} call{}{billing_tag}): {} tok ({}) | {cost_str}",
+                s_tot.calls,
+                if s_tot.calls == 1 { "" } else { "s" },
+                format_count(s_tot.tokens.total_tokens),
+                sub_tokens.join(", "),
+            ));
+        }
+    } else if !report.by_model.is_empty() {
         for (model, m_tot) in &report.by_model {
             lines.push(format!(
                 "  model {model}: {} tok, {}{}",
@@ -558,6 +632,17 @@ pub fn format_usage_summary(report: &UsageReport) -> String {
         }
     }
     lines.join("\n")
+}
+
+fn driver_display_label(src: &str) -> String {
+    match src {
+        "__starness_builtin_llm__" => "llm".to_owned(),
+        "__starness_builtin_decide__" => "decide".to_owned(),
+        "__starness_builtin_acp__" => "acp".to_owned(),
+        "__starness_builtin_mcp__" => "mcp".to_owned(),
+        "" => "service".to_owned(),
+        other => other.to_owned(),
+    }
 }
 
 /// Formats a USD amount cleanly, showing 6 decimals for nonzero micro-costs (`< $0.0001`).
