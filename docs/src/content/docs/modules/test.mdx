@@ -5,6 +5,8 @@ description: Deterministic offline testing for Starness statecharts — structur
 
 `@starness/test` lets you write deterministic, sealed, offline test suites for any `.star` statechart. It maps each built-in effect domain (`decide`, `llm`, `acp`, `exec`, `mcp`, `http`) — plus `invoke_all` batches — to pure-data canned stubs and an append-only execution log, executing synchronously on `SimulatedClock` in milliseconds with zero network calls or token spend.
 
+> **Deterministic tests vs. live evals:** Use `@starness/test` (`*_test.star`, `starness test`) in CI to verify control flow, guards, reducers, retries, and error handling at \$0 cost. Use [`@starness/eval`](/modules/eval/) (`*_eval.star`, `starness eval`) when you want to measure live model/agent quality, `pass@k`, and Harbor-compatible ATIF trajectories across real datasets.
+
 ---
 
 ## Core Design
