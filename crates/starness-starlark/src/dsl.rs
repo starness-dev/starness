@@ -24,10 +24,10 @@ use crate::types::{
     BatchItemsInput, DelayInput, GuardExprGen, GuardInput, InvokeDataGen, InvokeInputGen,
     InvokeOutcomesInput,
     JsonHolder, NodeKindDataGen, OneOrManyAfter, OneOrManyInvoke, OutcomeDataGen, StarlarkAction,
-    StarlarkAfter, StarlarkAgentTool, StarlarkGuard, StarlarkInvoke, StarlarkMachine,
-    StarlarkOutcome, StarlarkSecret, StarlarkStateId, StarlarkStateNode, StarlarkStateSpace,
-    StarlarkTransition, StateNodeDataGen, SymbolOrEnum, TransitionDataGen, TypeShapeHolder,
-    build_and_validate_machine, clone_invoke_to_value, clone_node_to_value,
+    StarlarkAfter, StarlarkAgentTool, StarlarkBudget, StarlarkGuard, StarlarkInvoke,
+    StarlarkMachine, StarlarkOutcome, StarlarkSecret, StarlarkStateId, StarlarkStateNode,
+    StarlarkStateSpace, StarlarkTransition, StateNodeDataGen, SymbolOrEnum, TransitionDataGen,
+    TypeShapeHolder, build_and_validate_machine, clone_invoke_to_value, clone_node_to_value,
     clone_transition_to_value, unpack_invoke_input_value,
 };
 
@@ -131,6 +131,7 @@ fn unpack_optional_meta(val: Option<Value<'_>>) -> anyhow::Result<Option<JsonHol
     StarlarkOutcome as Outcome,
     StarlarkAfter as After,
     StarlarkAgentTool as AgentTool,
+    StarlarkBudget as Budget,
     StarlarkSecret as Secret,
     StarlarkInvoke as Invoke,
     StarlarkStateNode as StateNode,
@@ -915,6 +916,56 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
         })
     }
 
+    /// Declares an optional token and/or USD cost budget for a `statechart(...)`.
+    ///
+    /// Note: token and cost reporting is always enabled even without a `budget(...)`.
+    fn budget(
+        #[starlark(require = named, default = NoneOr::None)] max_tokens: NoneOr<i64>,
+        #[starlark(require = named, default = NoneOr::None)] max_input_tokens: NoneOr<i64>,
+        #[starlark(require = named, default = NoneOr::None)] max_output_tokens: NoneOr<i64>,
+        #[starlark(require = named, default = NoneOr::None)] max_cost_usd: NoneOr<Value<'_>>,
+        #[starlark(require = named, default = NoneOr::None)] warn_at_ratio: NoneOr<Value<'_>>,
+        #[starlark(require = named, default = "fail")] on_exceeded: &str,
+        #[starlark(require = named, default = false)] require_pricing: bool,
+    ) -> anyhow::Result<StarlarkBudget> {
+        let to_pos_u64 = |opt: NoneOr<i64>, label: &str| -> anyhow::Result<Option<u64>> {
+            match opt.into_option() {
+                None => Ok(None),
+                Some(v) if v > 0 => Ok(Some(u64::try_from(v).unwrap_or(0))),
+                Some(v) => bail!("budget `{label}` must be > 0, got {v}"),
+            }
+        };
+        let to_opt_f64 = |opt: NoneOr<Value<'_>>, label: &str| -> anyhow::Result<Option<f64>> {
+            match opt.into_option() {
+                None => Ok(None),
+                Some(v) if v.is_none() => Ok(None),
+                Some(v) => {
+                    let j = v.to_json_value()?;
+                    let Some(f) = j.as_f64() else {
+                        bail!("budget `{label}` must be a number, got `{}`", v.get_type());
+                    };
+                    Ok(Some(f))
+                }
+            }
+        };
+        let action = starness_ir::BudgetExceededAction::parse_str(on_exceeded).ok_or_else(|| {
+            anyhow::anyhow!(
+                "budget `on_exceeded` must be `fail` or `event`, got `{on_exceeded}`"
+            )
+        })?;
+        let def = starness_ir::BudgetDef {
+            max_tokens: to_pos_u64(max_tokens, "max_tokens")?,
+            max_input_tokens: to_pos_u64(max_input_tokens, "max_input_tokens")?,
+            max_output_tokens: to_pos_u64(max_output_tokens, "max_output_tokens")?,
+            max_cost_usd: to_opt_f64(max_cost_usd, "max_cost_usd")?,
+            warn_at_ratio: to_opt_f64(warn_at_ratio, "warn_at_ratio")?,
+            on_exceeded: action,
+            require_pricing,
+        };
+        def.validate().map_err(|e| anyhow::anyhow!("{e}"))?;
+        Ok(StarlarkBudget { inner: def })
+    }
+
     /// Constructs and validates a complete Harel statechart.
     fn statechart<'v>(
         #[starlark(require = named)] id: &str,
@@ -926,8 +977,17 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
         #[starlark(require = named)] context: Option<Value<'v>>,
         #[starlark(require = named)] output: Option<Value<'v>>,
         #[starlark(require = named)] description: Option<&str>,
+        #[starlark(require = named)] budget: Option<&StarlarkBudget>,
     ) -> anyhow::Result<StarlarkMachine<'v>> {
-        build_statechart_dsl(id, initial, states, context, output, description)
+        build_statechart_dsl(
+            id,
+            initial,
+            states,
+            context,
+            output,
+            description,
+            budget.map(|b| b.inner.clone()),
+        )
     }
 
     /// Backwards-compatible alias for `statechart(...)`.
@@ -941,8 +1001,17 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
         #[starlark(require = named)] context: Option<Value<'v>>,
         #[starlark(require = named)] output: Option<Value<'v>>,
         #[starlark(require = named)] description: Option<&str>,
+        #[starlark(require = named)] budget: Option<&StarlarkBudget>,
     ) -> anyhow::Result<StarlarkMachine<'v>> {
-        build_statechart_dsl(id, initial, states, context, output, description)
+        build_statechart_dsl(
+            id,
+            initial,
+            states,
+            context,
+            output,
+            description,
+            budget.map(|b| b.inner.clone()),
+        )
     }
 
     /// Declares a turn-scoped MCP artifact/write tool validated against a Starlark `record(...)`.
@@ -1219,6 +1288,7 @@ fn build_statechart_dsl<'v>(
     context: Option<Value<'v>>,
     output: Option<Value<'v>>,
     description: Option<&str>,
+    budget: Option<starness_ir::BudgetDef>,
 ) -> anyhow::Result<StarlarkMachine<'v>> {
     let (context_json, initial_record_context) = match context {
         Some(val) if !val.is_none() => {
@@ -1248,6 +1318,7 @@ fn build_statechart_dsl<'v>(
         initial_record_context,
         unpack_optional_json(output)?.map(|j| j.0),
         description.map(str::to_owned),
+        budget,
         entries,
     ) {
         Ok(machine) => Ok(machine),

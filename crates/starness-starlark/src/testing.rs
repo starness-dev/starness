@@ -155,6 +155,22 @@ pub struct ToolCallVal {
     pub args: JsonValue,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct StubUsage {
+    #[serde(default)]
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_cost_usd: Option<f64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LlmStubOutput {
     pub text: String,
@@ -162,6 +178,14 @@ pub struct LlmStubOutput {
     pub tool_calls: Vec<ToolCallVal>,
     pub input_tokens: u64,
     pub output_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_cost_usd: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -169,6 +193,8 @@ pub struct AcpStubOutput {
     pub text: String,
     /// Keyed by `artifact_tool` name; validated through production schema & `required` gate.
     pub artifacts: BTreeMap<String, JsonValue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<StubUsage>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -972,31 +998,20 @@ fn parse_stub_payload(
                     }
                 }
             }
-            let (input_tokens, output_tokens) = match dict_get(dict, "usage") {
-                Some(u) => {
-                    let uj = u.to_json_value().map_err(|e| {
-                        anyhow::anyhow!("{owner_label}: stub_llm `usage`: {e:#}")
-                    })?;
-                    let inp = uj
-                        .get("input_tokens")
-                        .or_else(|| uj.get("prompt_tokens"))
-                        .and_then(JsonValue::as_u64)
-                        .unwrap_or(0);
-                    let out = uj
-                        .get("output_tokens")
-                        .or_else(|| uj.get("completion_tokens"))
-                        .and_then(JsonValue::as_u64)
-                        .unwrap_or(0);
-                    (inp, out)
-                }
-                None => (0, 0),
+            let usage = match dict_get(dict, "usage") {
+                Some(u) if !u.is_none() => parse_stub_usage(u, &format!("{owner_label}: stub_llm"))?,
+                _ => StubUsage::default(),
             };
             Ok(StubPayload::Llm(LlmStubOutput {
                 text,
                 structured,
                 tool_calls,
-                input_tokens,
-                output_tokens,
+                input_tokens: usage.input_tokens,
+                output_tokens: usage.output_tokens,
+                cached_tokens: usage.cached_tokens,
+                cache_write_tokens: usage.cache_write_tokens,
+                reasoning_tokens: usage.reasoning_tokens,
+                reported_cost_usd: usage.reported_cost_usd,
             }))
         }
         InvokeKind::Acp => {
@@ -1021,7 +1036,17 @@ fn parse_stub_payload(
                     artifacts.insert(a_key.to_owned(), a_json);
                 }
             }
-            Ok(StubPayload::Acp(AcpStubOutput { text, artifacts }))
+            let usage = match dict_get(dict, "usage") {
+                Some(u) if !u.is_none() => {
+                    Some(parse_stub_usage(u, &format!("{owner_label}: stub_agent"))?)
+                }
+                _ => None,
+            };
+            Ok(StubPayload::Acp(AcpStubOutput {
+                text,
+                artifacts,
+                usage,
+            }))
         }
         InvokeKind::Exec => {
             let exit_code = dict_get(dict, "exit_code")
@@ -1093,6 +1118,44 @@ fn parse_stub_payload(
             }))
         }
     }
+}
+
+fn parse_stub_usage(u: Value<'_>, owner_label: &str) -> anyhow::Result<StubUsage> {
+    let uj = u
+        .to_json_value()
+        .map_err(|e| anyhow::anyhow!("{owner_label} `usage`: {e:#}"))?;
+    let input_tokens = uj
+        .get("input_tokens")
+        .or_else(|| uj.get("prompt_tokens"))
+        .and_then(JsonValue::as_u64)
+        .unwrap_or(0);
+    let output_tokens = uj
+        .get("output_tokens")
+        .or_else(|| uj.get("completion_tokens"))
+        .and_then(JsonValue::as_u64)
+        .unwrap_or(0);
+    let cached_tokens = uj
+        .get("cached_tokens")
+        .or_else(|| uj.get("cache_read_tokens"))
+        .and_then(JsonValue::as_u64);
+    let cache_write_tokens = uj
+        .get("cache_write_tokens")
+        .or_else(|| uj.get("cache_creation_tokens"))
+        .and_then(JsonValue::as_u64);
+    let reasoning_tokens = uj.get("reasoning_tokens").and_then(JsonValue::as_u64);
+    let reported_cost_usd = uj
+        .get("reported_cost_usd")
+        .or_else(|| uj.get("cost_usd"))
+        .or_else(|| uj.get("cost"))
+        .and_then(JsonValue::as_f64);
+    Ok(StubUsage {
+        input_tokens,
+        output_tokens,
+        cached_tokens,
+        cache_write_tokens,
+        reasoning_tokens,
+        reported_cost_usd,
+    })
 }
 
 fn parse_decision_answer_val(

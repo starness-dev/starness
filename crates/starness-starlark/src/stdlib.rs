@@ -171,11 +171,49 @@ pub const ACP_MODULE_ID: &str = "@starness/acp.star";
 pub const ACP_MODULE_SOURCE: &str = r#"
 AgentProtocol = enum("ACP", "CLAUDE_CLI", "CODEX_CLI")
 ArtifactMode = enum("replace", "append", "once")
+BillingMode = enum("auto", "api", "subscription", "local")
 
 artifact_tool = __starness_artifact_tool__
 read_tool = __starness_read_tool__
 artifact = __starness_artifact__
 artifact_list = __starness_artifact_list__
+
+ModelPricing = record(
+    input_per_million = float,
+    output_per_million = float,
+    cache_read_per_million = field(float | None, None),
+    cache_write_per_million = field(float | None, None),
+)
+
+def model_pricing(
+    *,
+    input_per_million: float | int,
+    output_per_million: float | int,
+    cache_read_per_million: float | int | None = None,
+    cache_write_per_million: float | int | None = None,
+) -> ModelPricing:
+    inp = float(input_per_million)
+    out = float(output_per_million)
+    if inp < 0.0 or out < 0.0:
+        fail("model_pricing rates must be >= 0.0")
+    cr = float(cache_read_per_million) if cache_read_per_million != None else None
+    cw = float(cache_write_per_million) if cache_write_per_million != None else None
+    if cr != None and cr < 0.0:
+        fail("model_pricing `cache_read_per_million` must be >= 0.0")
+    if cw != None and cw < 0.0:
+        fail("model_pricing `cache_write_per_million` must be >= 0.0")
+    return ModelPricing(
+        input_per_million = inp,
+        output_per_million = out,
+        cache_read_per_million = cr,
+        cache_write_per_million = cw,
+    )
+
+def _normalize_billing(billing: BillingMode | str) -> str:
+    raw = str(billing.value) if type(billing) == "enum" else str(billing).lower()
+    if raw not in ["auto", "api", "subscription", "local"]:
+        fail("`billing` must be one of `auto`, `api`, `subscription`, or `local`, got `" + raw + "`")
+    return raw
 
 AcpAgent = record(
     id = str,
@@ -187,6 +225,8 @@ AcpAgent = record(
     env = field(dict[str, str | Secret], {}),
     config = field(dict[str, str], {}),
     timeout_ms = field(int, 300000),
+    billing = field(str, "auto"),
+    pricing = field(ModelPricing | dict | None, None),
 )
 
 def acp_agent(
@@ -200,6 +240,8 @@ def acp_agent(
     env: dict[str, str | Secret] = {},
     config: dict[str, str] = {},
     timeout_ms: int = 300000,
+    billing: BillingMode | str = "auto",
+    pricing: ModelPricing | dict | None = None,
 ) -> AcpAgent:
     if id == "":
         fail("acp_agent `id` must not be empty")
@@ -218,6 +260,8 @@ def acp_agent(
         env = env,
         config = config,
         timeout_ms = timeout_ms,
+        billing = _normalize_billing(billing),
+        pricing = pricing,
     )
 
 def agy_agent(
@@ -230,6 +274,8 @@ def agy_agent(
     env: dict[str, str | Secret] = {},
     config: dict[str, str] = {},
     timeout_ms: int = 300000,
+    billing: BillingMode | str = "auto",
+    pricing: ModelPricing | dict | None = None,
 ) -> AcpAgent:
     return acp_agent(
         id = id,
@@ -241,6 +287,8 @@ def agy_agent(
         env = env,
         config = config,
         timeout_ms = timeout_ms,
+        billing = billing,
+        pricing = pricing,
     )
 
 def claude_agent(
@@ -255,6 +303,8 @@ def claude_agent(
     env: dict[str, str | Secret] = {},
     config: dict[str, str] = {},
     timeout_ms: int = 300000,
+    billing: BillingMode | str = "auto",
+    pricing: ModelPricing | dict | None = None,
 ) -> AcpAgent:
     merged_cfg = dict(config)
     if permission_mode != "":
@@ -270,6 +320,8 @@ def claude_agent(
             env = env,
             config = merged_cfg,
             timeout_ms = timeout_ms,
+            billing = billing,
+            pricing = pricing,
         )
     return acp_agent(
         id = id,
@@ -281,6 +333,8 @@ def claude_agent(
         env = env,
         config = merged_cfg,
         timeout_ms = timeout_ms,
+        billing = billing,
+        pricing = pricing,
     )
 
 def codex_agent(
@@ -295,6 +349,8 @@ def codex_agent(
     env: dict[str, str | Secret] = {},
     config: dict[str, str] = {},
     timeout_ms: int = 300000,
+    billing: BillingMode | str = "auto",
+    pricing: ModelPricing | dict | None = None,
 ) -> AcpAgent:
     merged_cfg = dict(config)
     if sandbox != "":
@@ -310,6 +366,8 @@ def codex_agent(
             env = env,
             config = merged_cfg,
             timeout_ms = timeout_ms,
+            billing = billing,
+            pricing = pricing,
         )
     return acp_agent(
         id = id,
@@ -321,6 +379,8 @@ def codex_agent(
         env = env,
         config = merged_cfg,
         timeout_ms = timeout_ms,
+        billing = billing,
+        pricing = pricing,
     )
 
 def invoke_agent(
@@ -493,6 +553,44 @@ pub const DECIDE_MODULE_ID: &str = "@starness/decide.star";
 pub const DECIDE_MODULE_SOURCE: &str = r#"
 DecisionProviderKind = enum("typesafe", "gemini", "openai", "openrouter", "cloudflare")
 ImageDetail = enum("auto", "low", "high")
+BillingMode = enum("auto", "api", "subscription", "local")
+
+ModelPricing = record(
+    input_per_million = float,
+    output_per_million = float,
+    cache_read_per_million = field(float | None, None),
+    cache_write_per_million = field(float | None, None),
+)
+
+def model_pricing(
+    *,
+    input_per_million: float | int,
+    output_per_million: float | int,
+    cache_read_per_million: float | int | None = None,
+    cache_write_per_million: float | int | None = None,
+) -> ModelPricing:
+    inp = float(input_per_million)
+    out = float(output_per_million)
+    if inp < 0.0 or out < 0.0:
+        fail("model_pricing rates must be >= 0.0")
+    cr = float(cache_read_per_million) if cache_read_per_million != None else None
+    cw = float(cache_write_per_million) if cache_write_per_million != None else None
+    if cr != None and cr < 0.0:
+        fail("model_pricing `cache_read_per_million` must be >= 0.0")
+    if cw != None and cw < 0.0:
+        fail("model_pricing `cache_write_per_million` must be >= 0.0")
+    return ModelPricing(
+        input_per_million = inp,
+        output_per_million = out,
+        cache_read_per_million = cr,
+        cache_write_per_million = cw,
+    )
+
+def _normalize_billing(billing: BillingMode | str) -> str:
+    raw = str(billing.value) if type(billing) == "enum" else str(billing).lower()
+    if raw not in ["auto", "api", "subscription", "local"]:
+        fail("`billing` must be one of `auto`, `api`, `subscription`, or `local`, got `" + raw + "`")
+    return raw
 
 DecisionProvider = record(
     provider = str,
@@ -500,6 +598,8 @@ DecisionProvider = record(
     api_key = field(str | Secret | None, None),
     account_id = field(str | Secret | None, None),
     endpoint = field(str | None, None),
+    billing = field(str, "auto"),
+    pricing = field(ModelPricing | dict | None, None),
 )
 
 DecisionQuestion = record(
@@ -644,6 +744,8 @@ def jev(
     *,
     api_key: str | Secret | None = None,
     endpoint: str | None = None,
+    billing: BillingMode | str = "auto",
+    pricing: ModelPricing | dict | None = None,
 ) -> DecisionProvider:
     if model == "":
         fail("jev `model` must not be empty")
@@ -655,6 +757,8 @@ def jev(
         model = model,
         api_key = resolved_key,
         endpoint = endpoint,
+        billing = _normalize_billing(billing),
+        pricing = pricing,
     )
 
 def gemini_decision(
@@ -662,6 +766,8 @@ def gemini_decision(
     *,
     api_key: str | Secret | None = None,
     endpoint: str | None = None,
+    billing: BillingMode | str = "auto",
+    pricing: ModelPricing | dict | None = None,
 ) -> DecisionProvider:
     if model == "":
         fail("gemini_decision `model` must not be empty")
@@ -673,6 +779,8 @@ def gemini_decision(
         model = model,
         api_key = resolved_key,
         endpoint = endpoint,
+        billing = _normalize_billing(billing),
+        pricing = pricing,
     )
 
 def openai_decision(
@@ -680,6 +788,8 @@ def openai_decision(
     *,
     api_key: str | Secret | None = None,
     endpoint: str | None = None,
+    billing: BillingMode | str = "auto",
+    pricing: ModelPricing | dict | None = None,
 ) -> DecisionProvider:
     if model == "":
         fail("openai_decision `model` must not be empty")
@@ -691,6 +801,8 @@ def openai_decision(
         model = model,
         api_key = resolved_key,
         endpoint = endpoint,
+        billing = _normalize_billing(billing),
+        pricing = pricing,
     )
 
 def openrouter_decision(
@@ -698,6 +810,8 @@ def openrouter_decision(
     *,
     api_key: str | Secret | None = None,
     endpoint: str | None = None,
+    billing: BillingMode | str = "auto",
+    pricing: ModelPricing | dict | None = None,
 ) -> DecisionProvider:
     if model == "":
         fail("openrouter_decision `model` must not be empty")
@@ -709,6 +823,8 @@ def openrouter_decision(
         model = model,
         api_key = resolved_key,
         endpoint = endpoint,
+        billing = _normalize_billing(billing),
+        pricing = pricing,
     )
 
 def cloudflare_decision(
@@ -717,6 +833,8 @@ def cloudflare_decision(
     account_id: str | Secret | None = None,
     api_key: str | Secret | None = None,
     endpoint: str | None = None,
+    billing: BillingMode | str = "auto",
+    pricing: ModelPricing | dict | None = None,
 ) -> DecisionProvider:
     if model == "":
         fail("cloudflare_decision `model` must not be empty")
@@ -733,6 +851,8 @@ def cloudflare_decision(
         api_key = resolved_key,
         account_id = resolved_acct,
         endpoint = endpoint,
+        billing = _normalize_billing(billing),
+        pricing = pricing,
     )
 
 def invoke_decision(
@@ -834,8 +954,46 @@ pub const LLM_MODULE_SOURCE: &str = r#"
 ReasoningEffort = enum("zero", "minimal", "low", "medium", "high", "xhigh", "max")
 CachePolicy = enum("ephemeral", "memory", "5m", "1h", "24h")
 ToolChoice = enum("auto", "none", "required")
+BillingMode = enum("auto", "api", "subscription", "local")
 
 llm_structured = __starness_llm_structured__
+
+ModelPricing = record(
+    input_per_million = float,
+    output_per_million = float,
+    cache_read_per_million = field(float | None, None),
+    cache_write_per_million = field(float | None, None),
+)
+
+def model_pricing(
+    *,
+    input_per_million: float | int,
+    output_per_million: float | int,
+    cache_read_per_million: float | int | None = None,
+    cache_write_per_million: float | int | None = None,
+) -> ModelPricing:
+    inp = float(input_per_million)
+    out = float(output_per_million)
+    if inp < 0.0 or out < 0.0:
+        fail("model_pricing rates must be >= 0.0")
+    cr = float(cache_read_per_million) if cache_read_per_million != None else None
+    cw = float(cache_write_per_million) if cache_write_per_million != None else None
+    if cr != None and cr < 0.0:
+        fail("model_pricing `cache_read_per_million` must be >= 0.0")
+    if cw != None and cw < 0.0:
+        fail("model_pricing `cache_write_per_million` must be >= 0.0")
+    return ModelPricing(
+        input_per_million = inp,
+        output_per_million = out,
+        cache_read_per_million = cr,
+        cache_write_per_million = cw,
+    )
+
+def _normalize_billing(billing: BillingMode | str) -> str:
+    raw = str(billing.value) if type(billing) == "enum" else str(billing).lower()
+    if raw not in ["auto", "api", "subscription", "local"]:
+        fail("`billing` must be one of `auto`, `api`, `subscription`, or `local`, got `" + raw + "`")
+    return raw
 
 LlmModel = record(
     model = str,
@@ -845,6 +1003,8 @@ LlmModel = record(
     max_tokens = field(int | None, None),
     top_p = field(float | None, None),
     reasoning_effort = field(str | None, None),
+    billing = field(str, "auto"),
+    pricing = field(ModelPricing | dict | None, None),
 )
 
 LlmAttachment = record(
@@ -884,6 +1044,8 @@ def llm_model(
     max_tokens: int | None = None,
     top_p: float | int | None = None,
     reasoning_effort: ReasoningEffort | str | None = None,
+    billing: BillingMode | str = "auto",
+    pricing: ModelPricing | dict | None = None,
 ) -> LlmModel:
     if model == "":
         fail("llm_model `model` must not be empty")
@@ -911,6 +1073,8 @@ def llm_model(
         max_tokens = max_tokens,
         top_p = top_p_f,
         reasoning_effort = effort_str,
+        billing = _normalize_billing(billing),
+        pricing = pricing,
     )
 
 def attachment(
@@ -1297,6 +1461,7 @@ def stub_agent(
     target: StateId | str | None = None,
     text: str = "",
     artifacts: dict = {},
+    usage: dict | None = None,
     respond = None,
     error = None,
 ) -> dict:
@@ -1305,6 +1470,7 @@ def stub_agent(
         "target": target,
         "text": text,
         "artifacts": artifacts,
+        "usage": usage,
         "respond": respond,
         "error": error,
     }
