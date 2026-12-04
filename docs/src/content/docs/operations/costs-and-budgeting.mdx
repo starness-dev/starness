@@ -145,7 +145,7 @@ starness serve --max-cost-usd 5.00 --db ./starness.db examples/
 
 ### Graceful Degradation in `.star`
 
-Declare `budget(...)` on `statechart(...)` with `on_exceeded = "event"` to handle `starness.budget.exceeded` (and optional `starness.budget.warning`) as ordinary statechart transitions:
+Declare `budget(...)` on `statechart(...)` with `warn_at_ratio` and `on_exceeded = "event"` so your statechart can wrap up with a cheaper model at the 80% warning threshold and stop all paid calls immediately if 100% is exceeded:
 
 ```python
 workflow = statechart(
@@ -160,7 +160,10 @@ workflow = statechart(
         S.researching: state(
             invoke = ...,
             on = [
-                transition(event = "starness.budget.exceeded", target = S.summarizing),
+                # Still 20% headroom: wrap up with a cheaper model
+                transition(event = "starness.budget.warning", target = S.summarizing),
+                # Cap reached: stop paid calls immediately with a deterministic partial summary
+                transition(event = "starness.budget.exceeded", target = S.completed, assign = _stop_on_exceeded),
             ],
         ),
         S.summarizing: state(...),

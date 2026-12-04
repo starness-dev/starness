@@ -8,10 +8,11 @@ Ctx = record(
     max_steps = field(int, 3),
     notes = field(list[str], []),
     summary = field(str, ""),
-    budget_hit = field(bool, False),
+    budget_warning = field(bool, False),
+    budget_exceeded = field(bool, False),
 )
 
-PRIMARY_MODEL = llm_model(model = "claude-sonnet-4-5")
+PRIMARY_MODEL = llm_model(model = "claude-sonnet-4-6")
 FALLBACK_MODEL = llm_model(model = "claude-haiku-4-5")
 
 def _record_note(ctx: Ctx, ev: dict) -> Ctx:
@@ -21,8 +22,16 @@ def _record_note(ctx: Ctx, ev: dict) -> Ctx:
         notes = ctx.notes + [llm_text(ev)],
     )
 
-def _mark_budget_hit(ctx: Ctx, _ev: dict) -> Ctx:
-    return update(ctx, budget_hit = True)
+def _mark_warning(ctx: Ctx, _ev: dict) -> Ctx:
+    return update(ctx, budget_warning = True)
+
+def _stop_on_exceeded(ctx: Ctx, _ev: dict) -> Ctx:
+    joined = "; ".join(ctx.notes) if len(ctx.notes) > 0 else "no notes collected yet"
+    return update(
+        ctx,
+        budget_exceeded = True,
+        summary = "Stopped at budget cap (" + str(len(ctx.notes)) + " notes): " + joined,
+    )
 
 def _save_summary(ctx: Ctx, ev: dict) -> Ctx:
     return update(ctx, summary = llm_text(ev))
@@ -32,7 +41,7 @@ def _has_more_steps(ctx: Ctx, _ev: dict) -> bool:
 
 budget_fallback = statechart(
     id = "budget_fallback",
-    description = "Gracefully falls back to a cheaper summary model when a USD cost budget is exceeded.",
+    description = "Wraps up with a cheaper model at 80% budget warning and stops with zero further LLM calls if the cap is exceeded.",
     initial = S.researching,
     context = Ctx(),
     budget = budget(
@@ -57,15 +66,17 @@ budget_fallback = statechart(
                         assign = _record_note,
                     ),
                 ],
-                on_error = outcome(target = S.summarizing),
+                on_error = outcome(target = S.completed, assign = _stop_on_exceeded),
             ),
             on = [
-                transition(event = "starness.budget.exceeded", target = S.summarizing, assign = _mark_budget_hit),
+                transition(event = "starness.budget.warning", target = S.summarizing, assign = _mark_warning),
+                transition(event = "starness.budget.exceeded", target = S.completed, assign = _stop_on_exceeded),
             ],
         ),
         S.step_gate: state(
             on = [
-                transition(event = "starness.budget.exceeded", target = S.summarizing, assign = _mark_budget_hit),
+                transition(event = "starness.budget.warning", target = S.summarizing, assign = _mark_warning),
+                transition(event = "starness.budget.exceeded", target = S.completed, assign = _stop_on_exceeded),
             ],
             after = [
                 after(delay = 10, target = S.researching),
@@ -77,8 +88,11 @@ budget_fallback = statechart(
                 model = FALLBACK_MODEL,
                 prompt = lambda ctx: "Summarize notes (" + str(len(ctx.notes)) + " items) on " + ctx.topic,
                 on_done = outcome(target = S.completed, assign = _save_summary),
-                on_error = outcome(target = S.completed),
+                on_error = outcome(target = S.completed, assign = _stop_on_exceeded),
             ),
+            on = [
+                transition(event = "starness.budget.exceeded", target = S.completed, assign = _stop_on_exceeded),
+            ],
         ),
         S.completed: final_state(),
     },
