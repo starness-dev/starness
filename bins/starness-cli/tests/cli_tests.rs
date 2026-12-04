@@ -3435,8 +3435,8 @@ fn test_examples_suites_pass_with_json_report_and_filter() {
 
     let report: serde_json::Value = serde_json::from_str(&stdout).expect("valid JSON report");
     assert_eq!(report["failed"], 0, "expected 0 failures:\n{stdout}");
-    assert_eq!(report["passed"], 14, "expected 14 passing scenarios:\n{stdout}");
-    assert_eq!(report["suites"].as_array().unwrap().len(), 5);
+    assert_eq!(report["passed"], 17, "expected 17 passing scenarios:\n{stdout}");
+    assert_eq!(report["suites"].as_array().unwrap().len(), 6);
 
     // Also verify `--filter` narrows execution cleanly
     let filtered = Command::new(bin_path())

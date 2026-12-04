@@ -131,6 +131,22 @@ enum Commands {
         /// `service_started`, `service_progress`, `service_finished`, `error`, `stopped`, ...
         #[arg(long, value_name = "PATH")]
         trace: Option<String>,
+
+        /// Optional hard cap on total tokens (input + output) across all LLM, decision, and ACP calls.
+        #[arg(long, value_name = "TOKENS")]
+        max_tokens: Option<u64>,
+
+        /// Optional hard cap on metered USD spend across all API-billed calls.
+        #[arg(long, value_name = "USD")]
+        max_cost_usd: Option<f64>,
+
+        /// Fail immediately if a metered model has no known pricing instead of warning.
+        #[arg(long)]
+        require_pricing: bool,
+
+        /// Suppress the end-of-run token and cost usage summary.
+        #[arg(long)]
+        no_usage_summary: bool,
     },
 
     /// Run one or more `.star` statecharts as a multi-instance HTTP + SSE daemon backed by SQLite.
@@ -154,6 +170,18 @@ enum Commands {
         /// SQLite database target (`:memory:` by default, or a file path like `./starness.db`).
         #[arg(long, default_value = ":memory:", value_name = "PATH")]
         db: String,
+
+        /// Optional default hard cap on total tokens per instance.
+        #[arg(long, value_name = "TOKENS")]
+        max_tokens: Option<u64>,
+
+        /// Optional default hard cap on metered USD spend per instance.
+        #[arg(long, value_name = "USD")]
+        max_cost_usd: Option<f64>,
+
+        /// Fail immediately if a metered model has no known pricing instead of warning.
+        #[arg(long)]
+        require_pricing: bool,
     },
 
     /// Expose a `.star` statechart workflow over `stdio` as an Agent Client Protocol (ACP v1) agent.
@@ -195,6 +223,12 @@ enum Commands {
         action: AuthCommand,
     },
 
+    /// Inspect or refresh the local `models.dev` model pricing catalog.
+    Pricing {
+        #[command(subcommand)]
+        action: PricingCommand,
+    },
+
     /// Internal stdio <-> localhost TCP bridge for turn-scoped MCP tools.
     #[command(name = "mcp-bridge", hide = true)]
     McpBridge {
@@ -203,6 +237,32 @@ enum Commands {
 
         #[arg(long)]
         token: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum PricingCommand {
+    /// Fetch the latest `https://models.dev/api.json` catalog into the local cache.
+    Update {
+        /// Emit machine-readable JSON status.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show the active pricing catalog source, cache age, and overrides path.
+    Status {
+        /// Emit machine-readable JSON status.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Look up per-million-token pricing for a `(provider, model)` pair.
+    Lookup {
+        /// Provider id (e.g. `anthropic`, `openai`, `google`, `openrouter`, `fireworks-ai`).
+        provider: String,
+        /// Model id (e.g. `claude-sonnet-4-5`, `gpt-4o`).
+        model: String,
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -317,24 +377,51 @@ fn main() -> ExitCode {
             interactive,
             ui,
             trace,
-        } => run_execute(
-            &file,
-            export.as_deref(),
-            context.as_deref(),
-            force_async,
-            &events,
-            events_stdin,
-            interactive,
-            ui.as_deref(),
-            trace.as_deref(),
-        ),
+            max_tokens,
+            max_cost_usd,
+            require_pricing,
+            no_usage_summary,
+        } => {
+            let cli_budget = match build_cli_budget(max_tokens, max_cost_usd, require_pricing) {
+                Ok(b) => b,
+                Err(msg) => {
+                    eprintln!("ERROR {msg}");
+                    return ExitCode::from(1);
+                }
+            };
+            run_execute(
+                &file,
+                export.as_deref(),
+                context.as_deref(),
+                force_async,
+                &events,
+                events_stdin,
+                interactive,
+                ui.as_deref(),
+                trace.as_deref(),
+                cli_budget,
+                no_usage_summary,
+            )
+        }
         Commands::Serve {
             paths,
             export,
             ui,
             bind,
             db,
-        } => run_serve(&paths, export.as_deref(), &ui, &bind, &db),
+            max_tokens,
+            max_cost_usd,
+            require_pricing,
+        } => {
+            let cli_budget = match build_cli_budget(max_tokens, max_cost_usd, require_pricing) {
+                Ok(b) => b,
+                Err(msg) => {
+                    eprintln!("ERROR {msg}");
+                    return ExitCode::from(1);
+                }
+            };
+            run_serve(&paths, export.as_deref(), &ui, &bind, &db, cli_budget)
+        }
         Commands::Acp { file, export } => run_acp_server(&file, export.as_deref()),
         Commands::Mcp {
             file,
@@ -344,7 +431,132 @@ fn main() -> ExitCode {
         Commands::Lsp => run_lsp(),
         Commands::Secrets { action } => run_secrets(action),
         Commands::Auth { action } => run_auth(action),
+        Commands::Pricing { action } => run_pricing(action),
         Commands::McpBridge { addr, token } => run_mcp_bridge(&addr, &token),
+    }
+}
+
+fn build_cli_budget(
+    max_tokens: Option<u64>,
+    max_cost_usd: Option<f64>,
+    require_pricing: bool,
+) -> Result<Option<starness_ir::BudgetDef>, String> {
+    if max_tokens.is_none() && max_cost_usd.is_none() && !require_pricing {
+        return Ok(None);
+    }
+    let def = starness_ir::BudgetDef {
+        max_tokens,
+        max_cost_usd,
+        require_pricing,
+        ..starness_ir::BudgetDef::default()
+    };
+    def.validate()?;
+    Ok(Some(def))
+}
+
+fn run_pricing(action: PricingCommand) -> ExitCode {
+    use starness_runtime::PricingService;
+
+    match action {
+        PricingCommand::Status { json } => {
+            let status = PricingService::global().status();
+            if json {
+                match serde_json::to_string_pretty(&status) {
+                    Ok(s) => println!("{s}"),
+                    Err(e) => {
+                        eprintln!("ERROR serializing pricing status: {e}");
+                        return ExitCode::from(1);
+                    }
+                }
+            } else {
+                println!("Pricing catalog source : {}", status.source);
+                println!("Providers / models     : {} / {}", status.provider_count, status.model_count);
+                println!("Local cache path       : {} (exists={})", status.cache_path.display(), status.cache_exists);
+                if let Some(age) = status.cache_age_secs {
+                    println!("Cache age              : {}s", age);
+                }
+                println!(
+                    "User overrides path    : {} ({} entries)",
+                    status.overrides_path.display(),
+                    status.overrides_count
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        PricingCommand::Update { json } => {
+            let rt = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(r) => r,
+                Err(err) => {
+                    eprintln!("ERROR building Tokio runtime: {err}");
+                    return ExitCode::from(1);
+                }
+            };
+            match rt.block_on(PricingService::global().refresh_now()) {
+                Ok(status) => {
+                    if json {
+                        if let Ok(s) = serde_json::to_string_pretty(&status) {
+                            println!("{s}");
+                        }
+                    } else {
+                        println!(
+                            "Updated pricing cache at {} ({} providers, {} models)",
+                            status.cache_path.display(),
+                            status.provider_count,
+                            status.model_count
+                        );
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("ERROR updating pricing catalog: {err:#}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        PricingCommand::Lookup {
+            provider,
+            model,
+            json,
+        } => {
+            match PricingService::global().lookup(&provider, &model) {
+                Some((pricing, source)) => {
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "provider": provider,
+                                "model": model,
+                                "source": source,
+                                "pricing": pricing,
+                            }))
+                            .unwrap_or_default()
+                        );
+                    } else {
+                        println!(
+                            "{provider}:{model} ({source:?}): input=${}/M, output=${}/M, cache_read={}, cache_write={}",
+                            pricing.input_per_million,
+                            pricing.output_per_million,
+                            pricing
+                                .cache_read_per_million
+                                .map(|v| format!("${v}/M"))
+                                .unwrap_or_else(|| "-".to_owned()),
+                            pricing
+                                .cache_write_per_million
+                                .map(|v| format!("${v}/M"))
+                                .unwrap_or_else(|| "-".to_owned()),
+                        );
+                    }
+                    ExitCode::SUCCESS
+                }
+                None => {
+                    eprintln!("No pricing found for `{provider}:{model}`");
+                    ExitCode::from(1)
+                }
+            }
+        }
     }
 }
 
@@ -876,6 +1088,8 @@ fn run_execute(
     interactive: bool,
     ui_path: Option<&Path>,
     trace_target: Option<&str>,
+    cli_budget: Option<starness_ir::BudgetDef>,
+    no_usage_summary: bool,
 ) -> ExitCode {
     let trace_out = match trace_target.map(open_trace_sink).transpose() {
         Ok(sink) => sink,
@@ -959,10 +1173,20 @@ fn run_execute(
             interactive,
             ui_sheet,
             trace_out,
+            cli_budget,
+            no_usage_summary,
         );
     }
 
-    run_execute_sync(compiled, action_names, service_names, raw_events, trace_out)
+    run_execute_sync(
+        compiled,
+        action_names,
+        service_names,
+        raw_events,
+        trace_out,
+        cli_budget,
+        no_usage_summary,
+    )
 }
 
 /// When set, human-readable `run` output goes to stderr (stdout carries the JSONL trace).
@@ -1062,6 +1286,8 @@ fn run_execute_async(
     interactive: bool,
     ui_sheet: Option<UiViewSheet>,
     trace_out: Option<TraceSink>,
+    cli_budget: Option<starness_ir::BudgetDef>,
+    no_usage_summary: bool,
 ) -> ExitCode {
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -1075,7 +1301,10 @@ fn run_execute_async(
     };
 
     rt.block_on(async move {
-        let callbacks = build_cli_callbacks(action_names, service_names, true);
+        let mut callbacks = build_cli_callbacks(action_names, service_names, true);
+        if let Some(budget) = cli_budget {
+            callbacks = callbacks.with_budget(budget);
+        }
         let actor = match StarnessActor::spawn(&compiled, callbacks) {
             Ok(a) => a,
             Err(err) => {
@@ -1109,11 +1338,18 @@ fn run_execute_async(
             )
             .await
         };
+        let usage_report = actor.usage_report();
         actor.stop().await;
         actor.trace_hub().close();
         tokio::task::spawn_blocking(move || finish_trace_writer(trace_writer))
             .await
             .ok();
+        if !no_usage_summary {
+            let summary = starness_runtime::format_usage_summary(&usage_report);
+            if !summary.is_empty() {
+                say!("\n{summary}");
+            }
+        }
         code
     })
 }
@@ -1388,8 +1624,13 @@ fn run_execute_sync(
     service_names: HashSet<String>,
     raw_events: &[String],
     trace_out: Option<TraceSink>,
+    cli_budget: Option<starness_ir::BudgetDef>,
+    no_usage_summary: bool,
 ) -> ExitCode {
-    let callbacks = build_cli_callbacks(action_names, service_names, false);
+    let mut callbacks = build_cli_callbacks(action_names, service_names, false);
+    if let Some(budget) = cli_budget {
+        callbacks = callbacks.with_budget(budget);
+    }
 
     let mut runner = match StarnessSyncRunner::start(&compiled, callbacks) {
         Ok(r) => r,
@@ -1400,9 +1641,16 @@ fn run_execute_sync(
     };
     let trace_writer = trace_out.map(|sink| spawn_trace_writer(runner.subscribe_traces(), sink));
     let code = drive_sync(&compiled, &mut runner, raw_events);
+    let usage_report = runner.usage_report();
     runner.trace_hub().close();
     drop(runner);
     finish_trace_writer(trace_writer);
+    if !no_usage_summary {
+        let summary = starness_runtime::format_usage_summary(&usage_report);
+        if !summary.is_empty() {
+            say!("\n{summary}");
+        }
+    }
     code
 }
 
@@ -1513,6 +1761,7 @@ fn run_serve(
     ui_paths: &[PathBuf],
     bind: &str,
     db: &str,
+    default_budget: Option<starness_ir::BudgetDef>,
 ) -> ExitCode {
     let star_files = match collect_star_files(paths) {
         Ok(list) => list,
@@ -1577,6 +1826,7 @@ fn run_serve(
         bind_addr: bind.to_owned(),
         db: db.to_owned(),
         shutdown: None,
+        default_budget,
     };
 
     rt.block_on(async move {

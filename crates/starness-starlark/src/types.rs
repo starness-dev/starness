@@ -197,6 +197,35 @@ impl<'v> StarlarkValue<'v> for StarlarkStateId {
 }
 
 /// Late-bound secret handle constructed via `@starness/secrets` (`secret("API_KEY", ...)`).
+/// Budget specification constructed by `budget(...)` and attached to `statechart(..., budget = ...)`.
+#[derive(Debug, Clone, PartialEq, ProvidesStaticType)]
+pub struct StarlarkBudget {
+    pub inner: starness_ir::BudgetDef,
+}
+
+impl Allocative for StarlarkBudget {
+    fn visit<'a, 'b: 'a>(&self, visitor: &'a mut allocative::Visitor<'b>) {
+        let _ = visitor;
+    }
+}
+
+starlark_simple_value!(StarlarkBudget);
+
+impl Display for StarlarkBudget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Budget({:?})", self.inner)
+    }
+}
+
+impl serde::Serialize for StarlarkBudget {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.inner.serialize(serializer)
+    }
+}
+
+#[starlark_value(type = "Budget")]
+impl<'v> StarlarkValue<'v> for StarlarkBudget {}
+
 /// Never resolves environment variables, files, or OS keychains during Starlark evaluation;
 /// serializes to an opaque `$starness_secret` descriptor resolved inside outbound Rust drivers.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Allocative, ProvidesStaticType)]
@@ -1363,6 +1392,7 @@ starlark_complex_value!(pub StarlarkMachine);
 
 /// Lowers Starlark state node data into [`MachineDef`], assigning callable slots
 /// and running [`MachineDef::validate`].
+#[allow(clippy::too_many_arguments)]
 pub fn build_and_validate_machine<'v>(
     id: String,
     initial: StateId,
@@ -1370,6 +1400,7 @@ pub fn build_and_validate_machine<'v>(
     initial_record_context: Option<Value<'v>>,
     output: Option<serde_json::Value>,
     description: Option<String>,
+    budget: Option<starness_ir::BudgetDef>,
     entries: Vec<(StateId, StateNodeDataGen<Value<'v>>)>,
 ) -> Result<StarlarkMachine<'v>, Vec<IrValidationError>> {
     let mut guard_slots: Vec<Value<'v>> = Vec::new();
@@ -1398,6 +1429,7 @@ pub fn build_and_validate_machine<'v>(
         states,
         output,
         description,
+        budget,
     };
 
     machine_def.validate()?;

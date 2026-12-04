@@ -1,3 +1,9 @@
+pub mod usage;
+pub use usage::{
+    BUDGET_EXCEEDED_EVENT, BUDGET_WARNING_EVENT, BillingMode, BudgetDef, BudgetExceededAction,
+    CostSource, ModelPricing, TokenUsage, UsageCost, UsageTotals,
+};
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 
@@ -337,6 +343,8 @@ pub struct MachineDef {
     pub output: Option<serde_json::Value>,
     #[serde(default)]
     pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget: Option<BudgetDef>,
 }
 
 /// Graph and structural integrity errors reported by [`MachineDef::validate`].
@@ -397,6 +405,9 @@ pub enum IrValidationError {
         event: String,
         allowed: String,
     },
+
+    #[error("invalid machine budget: {reason}")]
+    InvalidBudget { reason: String },
 }
 
 /// JSON object key marking a late-bound `@starness/secrets` descriptor (`{"$starness_secret": {...}}`).
@@ -466,6 +477,11 @@ impl MachineDef {
 
         if let Some(path) = find_secret_marker_path(&self.context) {
             errors.push(IrValidationError::SecretInContext { path });
+        }
+        if let Some(budget) = &self.budget
+            && let Err(reason) = budget.validate()
+        {
+            errors.push(IrValidationError::InvalidBudget { reason });
         }
 
         Self::collect_states(
@@ -1247,6 +1263,7 @@ mod tests {
             states,
             output: None,
             description: None,
+            budget: None,
         }
     }
 
@@ -1399,6 +1416,7 @@ mod tests {
             states: root_states,
             output: None,
             description: None,
+            budget: None,
         };
 
         assert_eq!(machine.validate(), Ok(()));
@@ -1445,6 +1463,7 @@ mod tests {
             states,
             output: None,
             description: None,
+            budget: None,
         };
         assert_eq!(machine.validate(), Ok(()));
 
@@ -1532,6 +1551,7 @@ mod tests {
             states: root_states,
             output: None,
             description: None,
+            budget: None,
         };
         assert_eq!(machine.validate(), Ok(()));
 
@@ -1590,6 +1610,7 @@ mod tests {
             states,
             output: None,
             description: None,
+            budget: None,
         };
 
         // Valid view-sheet (direct state view + tag_view + dynamic $state pointer)

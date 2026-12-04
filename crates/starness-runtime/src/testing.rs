@@ -593,6 +593,8 @@ impl StubInvoker {
             })
             .unwrap_or_default();
 
+        crate::trace::check_budget_before_invoke()?;
+
         let req = InvocationRequest::Llm {
             model: model.clone(),
             system,
@@ -633,6 +635,48 @@ impl StubInvoker {
             String::new()
         };
 
+        let model_obj = input.get("model");
+        let billing = crate::pricing::parse_billing_mode_value(
+            model_obj.and_then(|m| m.get("billing")),
+        );
+        let pricing_override = crate::pricing::parse_model_pricing_value(
+            model_obj.and_then(|m| m.get("pricing")),
+        );
+        let endpoint = model_obj
+            .and_then(|m| m.get("endpoint"))
+            .and_then(JsonValue::as_str);
+        let token_usage = starness_ir::TokenUsage {
+            input_tokens: llm.input_tokens,
+            output_tokens: llm.output_tokens,
+            cache_read_tokens: llm.cached_tokens,
+            cache_write_tokens: llm.cache_write_tokens,
+            reasoning_tokens: llm.reasoning_tokens,
+            total_tokens: llm.input_tokens.saturating_add(llm.output_tokens),
+        }
+        .normalized();
+        let resolved = crate::pricing::PricingService::global().resolve_cost(
+            crate::pricing::DriverFamily::Llm,
+            "stub",
+            &model,
+            endpoint,
+            false,
+            billing,
+            pricing_override,
+            llm.reported_cost_usd,
+            &token_usage,
+        );
+        if !token_usage.is_zero() || llm.reported_cost_usd.is_some() {
+            crate::trace::report_usage(crate::usage::UsageSample {
+                provider: "stub".to_owned(),
+                model: model.clone(),
+                billing: resolved.effective_billing,
+                tokens: token_usage,
+                metered_cost_usd: resolved.metered_cost_usd,
+                equivalent_cost_usd: resolved.equivalent_cost_usd,
+                cost_source: resolved.source,
+            })?;
+        }
+
         Ok(json!({
             "model": model,
             "provider": "stub",
@@ -648,9 +692,18 @@ impl StubInvoker {
                 }
             },
             "usage": {
-                "prompt_tokens": llm.input_tokens,
-                "completion_tokens": llm.output_tokens,
-                "total_tokens": llm.input_tokens + llm.output_tokens,
+                "prompt_tokens": token_usage.input_tokens,
+                "completion_tokens": token_usage.output_tokens,
+                "total_tokens": token_usage.total_tokens,
+                "input_tokens": token_usage.input_tokens,
+                "output_tokens": token_usage.output_tokens,
+                "cached_tokens": token_usage.cache_read_tokens,
+                "cache_write_tokens": token_usage.cache_write_tokens,
+                "reasoning_tokens": token_usage.reasoning_tokens,
+                "cost_usd": resolved.metered_cost_usd,
+                "equivalent_cost_usd": resolved.equivalent_cost_usd,
+                "cost_source": resolved.source,
+                "billing": resolved.effective_billing,
             },
         }))
     }
@@ -1324,6 +1377,10 @@ fn parse_dynamic_stub_return(kind: InvokeKind, json: JsonValue) -> anyhow::Resul
                     tool_calls: Vec::new(),
                     input_tokens: 0,
                     output_tokens: 0,
+                    cached_tokens: None,
+                    cache_write_tokens: None,
+                    reasoning_tokens: None,
+                    reported_cost_usd: None,
                 })
             } else if let Some(obj) = json.as_object()
                 && (obj.contains_key("text")
@@ -1367,6 +1424,10 @@ fn parse_dynamic_stub_return(kind: InvokeKind, json: JsonValue) -> anyhow::Resul
                     tool_calls,
                     input_tokens: 0,
                     output_tokens: 0,
+                    cached_tokens: None,
+                    cache_write_tokens: None,
+                    reasoning_tokens: None,
+                    reported_cost_usd: None,
                 })
             } else {
                 StubPayload::Llm(LlmStubOutput {
@@ -1375,6 +1436,10 @@ fn parse_dynamic_stub_return(kind: InvokeKind, json: JsonValue) -> anyhow::Resul
                     tool_calls: Vec::new(),
                     input_tokens: 0,
                     output_tokens: 0,
+                    cached_tokens: None,
+                    cache_write_tokens: None,
+                    reasoning_tokens: None,
+                    reported_cost_usd: None,
                 })
             }
         }
@@ -1389,7 +1454,11 @@ fn parse_dynamic_stub_return(kind: InvokeKind, json: JsonValue) -> anyhow::Resul
                 .and_then(JsonValue::as_object)
                 .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
                 .unwrap_or_default();
-            StubPayload::Acp(AcpStubOutput { text, artifacts })
+            StubPayload::Acp(AcpStubOutput {
+                text,
+                artifacts,
+                usage: None,
+            })
         }
         InvokeKind::Exec => {
             let exit_code = json

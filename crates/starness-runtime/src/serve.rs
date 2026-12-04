@@ -193,6 +193,8 @@ pub struct ServeOptions {
     pub db: String,
     /// Optional shutdown notifier enabling callers/tests to stop the HTTP loop cleanly.
     pub shutdown: Option<Arc<Notify>>,
+    /// Optional server-wide default budget merged strictly with each machine's declared `budget(...)`.
+    pub default_budget: Option<starness_ir::BudgetDef>,
 }
 
 impl Default for ServeOptions {
@@ -201,6 +203,7 @@ impl Default for ServeOptions {
             bind_addr: "127.0.0.1:8080".to_owned(),
             db: ":memory:".to_owned(),
             shutdown: None,
+            default_budget: None,
         }
     }
 }
@@ -376,11 +379,15 @@ pub async fn serve_charts_http(
         let diagram = render_mermaid(&def.chart)
             .with_context(|| format!("failed rendering Mermaid diagram for `{id}`"))?;
         let completable = machine_is_completable(&def.chart.ir);
+        let callbacks = match &options.default_budget {
+            Some(b) => def.callbacks.with_budget(b.clone()),
+            None => def.callbacks,
+        };
         machines.insert(
             id,
             Arc::new(RegisteredMachine {
                 chart: def.chart,
-                callbacks: def.callbacks,
+                callbacks,
                 ui_sheet: def.ui_sheet,
                 diagram,
                 completable,
@@ -1361,6 +1368,39 @@ async fn handle_http_connection(
                 after_seq,
                 wants_jsonl,
                 follow,
+            )
+            .await?;
+        }
+
+        // GET /machines/:machine/instances/:id/usage — token & cost usage report
+        ("GET", ["machines", machine_id, "instances", instance_id, "usage"]) => {
+            if !state.machines.contains_key(*machine_id) {
+                return write_not_found(
+                    &mut write_half,
+                    format!("machine `{machine_id}` is not registered"),
+                )
+                .await;
+            }
+            if state
+                .store
+                .get_instance(machine_id, instance_id)?
+                .is_none()
+            {
+                return write_not_found(
+                    &mut write_half,
+                    format!("instance `{instance_id}` not found for machine `{machine_id}`"),
+                )
+                .await;
+            }
+            let report = if let Some(live) = state.get_live(machine_id, instance_id) {
+                live.actor.usage_report()
+            } else {
+                state.store.load_instance_usage(machine_id, instance_id)?
+            };
+            write_json_response(
+                &mut write_half,
+                "200 OK",
+                &serde_json::to_value(&report)?,
             )
             .await?;
         }

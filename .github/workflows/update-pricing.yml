@@ -1,0 +1,45 @@
+name: Update model pricing
+
+on:
+  schedule:
+    - cron: "0 9 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  update-pricing:
+    name: Refresh vendored models.dev pricing snapshot
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch models.dev pricing snapshot
+        run: bash scripts/fetch-models-pricing.sh
+      - name: Create or update pull request
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if git diff --quiet crates/starness-runtime/data/models.dev.json; then
+            echo "Pricing snapshot is already up to date."
+            exit 0
+          fi
+
+          BRANCH="automation/update-pricing"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$BRANCH"
+          git add crates/starness-runtime/data/models.dev.json
+          git commit -m "chore(pricing): refresh vendored models.dev snapshot"
+          git push --force-with-lease origin "$BRANCH"
+
+          if ! gh pr list --head "$BRANCH" --state open --json number --jq 'length' | grep -qx '[1-9][0-9]*'; then
+            gh pr create \
+              --base main \
+              --head "$BRANCH" \
+              --title "chore(pricing): refresh vendored models.dev snapshot" \
+              --body "Refreshes \`crates/starness-runtime/data/models.dev.json\` from \`https://models.dev/api.json\`.
+
+          Generated automatically by the weekly pricing refresh workflow."
+          fi

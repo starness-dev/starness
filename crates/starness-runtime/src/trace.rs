@@ -25,9 +25,18 @@ use std::time::Instant;
 use secrecy::{ExposeSecret, SecretString};
 use serde::Serialize;
 use serde_json::Value;
+use starness_ir::{
+    BUDGET_EXCEEDED_EVENT, BUDGET_WARNING_EVENT, BillingMode, BudgetDef, CostSource, TokenUsage,
+    UsageTotals,
+};
 use tokio::sync::mpsc;
 use xstate_statemachine::core::engine::{ActiveState, StepReport};
 use xstate_statemachine::core::{DynContext, Error as XStateError, Event, Machine, Observer};
+
+use crate::usage::{BudgetCheckOutcome, BudgetViolation, UsageReport, UsageSample, UsageTracker};
+
+/// Callback invoked by [`TraceHub`] to raise built-in budget events into the running statechart.
+pub type BudgetEventSink = Arc<dyn Fn(String, Value) + Send + Sync>;
 
 /// Number of records a [`TraceHub`] keeps for replay to late subscribers.
 pub const DEFAULT_HISTORY_CAPACITY: usize = 10_000;
@@ -135,6 +144,22 @@ pub enum TraceEvent {
         error: Option<String>,
         duration_ms: u64,
     },
+    /// Normalized token and cost usage recorded for one LLM, decision, or ACP call.
+    UsageRecorded {
+        invoke_id: String,
+        state: String,
+        src: String,
+        provider: String,
+        model: String,
+        billing: BillingMode,
+        tokens: TokenUsage,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        metered_cost_usd: Option<f64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        equivalent_cost_usd: Option<f64>,
+        cost_source: CostSource,
+        totals: UsageTotals,
+    },
 }
 
 /// A sequenced, timestamped [`TraceEvent`].
@@ -177,6 +202,8 @@ pub struct TraceHub {
     started: Instant,
     action_labels: HashMap<String, String>,
     final_outputs: HashMap<String, Value>,
+    usage_tracker: Arc<UsageTracker>,
+    budget_event_sink: Mutex<Option<BudgetEventSink>>,
     inner: Mutex<HubInner>,
 }
 
@@ -237,6 +264,8 @@ impl TraceHub {
             started: Instant::now(),
             action_labels,
             final_outputs,
+            usage_tracker: Arc::new(UsageTracker::with_parent(None, current_usage_tracker())),
+            budget_event_sink: Mutex::new(None),
             inner: Mutex::new(HubInner {
                 seq: base_seq,
                 history: VecDeque::new(),
@@ -245,6 +274,41 @@ impl TraceHub {
                 closed: false,
             }),
         })
+    }
+
+    /// Returns the run-level [`UsageTracker`] owned by this hub.
+    pub fn usage_tracker(&self) -> &Arc<UsageTracker> {
+        &self.usage_tracker
+    }
+
+    /// Returns a snapshot of the cumulative usage report for this run.
+    pub fn usage_report(&self) -> UsageReport {
+        self.usage_tracker.report()
+    }
+
+    /// Applies (or merges stricter) budget limits onto this run's [`UsageTracker`].
+    pub fn apply_budget(&self, budget: &BudgetDef) {
+        self.usage_tracker.apply_budget_override(budget);
+    }
+
+    /// Registers a sink used to raise `starness.budget.warning` / `starness.budget.exceeded` events.
+    pub fn set_budget_event_sink(&self, sink: BudgetEventSink) {
+        let mut guard = self
+            .budget_event_sink
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(sink);
+    }
+
+    fn raise_budget_event(&self, event_type: &str, payload: Value) {
+        let sink = self
+            .budget_event_sink
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(cb) = sink {
+            cb(event_type.to_owned(), payload);
+        }
     }
 
     /// Machine id this hub traces.
@@ -643,5 +707,95 @@ pub fn progress_enabled() -> bool {
 pub fn report_progress(stream: ProgressKind, chunk: impl Into<String>) {
     if let Some(scope) = current_scope() {
         scope.progress(stream, chunk.into());
+    }
+}
+
+/// Returns the parent [`UsageTracker`] if currently executing inside a traced service scope.
+pub(crate) fn current_usage_tracker() -> Option<Arc<UsageTracker>> {
+    current_scope().map(|scope| Arc::clone(scope.hub.usage_tracker()))
+}
+
+/// Pre-call budget gate checked by `@starness/llm`, `@starness/decide`, and `@starness/acp`.
+///
+/// Always returns `Ok(())` when no hard budget cap has been exceeded (including reporting-only mode).
+pub fn check_budget_before_invoke() -> anyhow::Result<()> {
+    if let Some(scope) = current_scope() {
+        scope.hub.usage_tracker().check_before_invoke()?;
+    }
+    Ok(())
+}
+
+/// Checks whether an in-flight incremental usage update (e.g. ACP `usage_update`) crosses a hard cap.
+pub fn check_streaming_budget(
+    incremental_tokens: u64,
+    incremental_metered_usd: f64,
+) -> Option<BudgetViolation> {
+    current_scope().and_then(|scope| {
+        scope
+            .hub
+            .usage_tracker()
+            .check_streaming_cap(incremental_tokens, incremental_metered_usd)
+    })
+}
+
+/// Records one call's normalized token & cost usage into the active run's [`UsageTracker`] and
+/// [`TraceHub`], raising budget warning/exceeded events or failing if a hard budget is crossed.
+pub fn report_usage(sample: UsageSample) -> anyhow::Result<()> {
+    let Some(scope) = current_scope() else {
+        return Ok(());
+    };
+    let (totals, outcome, unpriced_warn) = scope.hub.usage_tracker().record(
+        &scope.meta.invoke_id,
+        &scope.meta.state,
+        &scope.meta.src,
+        sample.clone(),
+    );
+    scope.hub.emit(TraceEvent::UsageRecorded {
+        invoke_id: scope.meta.invoke_id.clone(),
+        state: scope.meta.state.clone(),
+        src: scope.meta.src.clone(),
+        provider: sample.provider,
+        model: sample.model,
+        billing: sample.billing,
+        tokens: sample.tokens,
+        metered_cost_usd: sample.metered_cost_usd,
+        equivalent_cost_usd: sample.equivalent_cost_usd,
+        cost_source: sample.cost_source,
+        totals: totals.clone(),
+    });
+    if let Some(warn_msg) = unpriced_warn {
+        scope.progress(ProgressKind::Log, warn_msg);
+    }
+    match outcome {
+        BudgetCheckOutcome::Ok => Ok(()),
+        BudgetCheckOutcome::Warning(v) => {
+            scope.progress(ProgressKind::Log, v.message.clone());
+            scope.hub.raise_budget_event(
+                BUDGET_WARNING_EVENT,
+                serde_json::json!({
+                    "metric": v.metric,
+                    "limit": v.limit,
+                    "actual": v.actual,
+                    "message": v.message,
+                    "totals": totals,
+                }),
+            );
+            Ok(())
+        }
+        BudgetCheckOutcome::ExceededEvent(v) => {
+            scope.progress(ProgressKind::Log, v.message.clone());
+            scope.hub.raise_budget_event(
+                BUDGET_EXCEEDED_EVENT,
+                serde_json::json!({
+                    "metric": v.metric,
+                    "limit": v.limit,
+                    "actual": v.actual,
+                    "message": v.message,
+                    "totals": totals,
+                }),
+            );
+            Ok(())
+        }
+        BudgetCheckOutcome::ExceededFail(v) => Err(anyhow::anyhow!("{}", v.message)),
     }
 }

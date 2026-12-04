@@ -1,0 +1,175 @@
+---
+title: Costs, Usage & Budgeting
+description: Always-on token & USD cost reporting, models.dev pricing catalog with daily auto-cache, ACP subscription handling, and optional token/cost budgets.
+---
+
+Starness tracks token and USD cost usage automatically on every run across `@starness/llm`, `@starness/decide`, `@starness/acp`, and nested subcharts.
+
+**Reporting is always on; budgets are strictly optional.** If you only want visibility into what your workflows cost, you never need to configure a budget or risk stopping a run. When you do want guardrails, you can enforce them from the CLI, in `starness serve`, or declaratively inside your `.star` statechart.
+
+---
+
+## Architecture Overview
+
+```mermaid
+flowchart LR
+    subgraph Drivers["Built-in Drivers & Subcharts"]
+        LLM["@starness/llm (genai)"]
+        DEC["@starness/decide (decision-rs)"]
+        ACP["@starness/acp (ACP / Claude / Codex)"]
+        SUB["Nested Subchart"]
+    end
+
+    subgraph Pricing["Pricing Waterfall"]
+        MODE["1. BillingMode (local / sub)"]
+        PROV["2. Provider-reported cost"]
+        OVR["3. Model / User overrides"]
+        CAT["4. models.dev (24h cache -> vendored)"]
+    end
+
+    subgraph Runtime["ServiceScope + UsageTracker"]
+        GATE["Pre-call Budget Gate"]
+        REC["report_usage() + Rollup"]
+        HUB["TraceHub (UsageRecorded)"]
+        ENF["Optional Budget Enforcer"]
+    end
+
+    subgraph Surfaces["Reporting & Persistence"]
+        CLI["starness run summary"]
+        TUI["Ratatui live ticker"]
+        SRV["starness serve /usage"]
+    end
+
+    GATE --> Drivers
+    Drivers --> REC
+    Pricing --> REC
+    REC --> HUB
+    REC --> ENF
+    HUB --> Surfaces
+```
+
+---
+
+## Always-On Reporting (No Budget Required)
+
+Every `starness run` prints a compact end-of-run summary whenever at least one LLM, decision, or ACP call occurred (suppress with `--no-usage-summary`):
+
+```text
+Usage (3 calls): 14.2k total tokens (in=11.8k, out=2.4k, cache_read=6.0k) | cost=$0.0412
+  model anthropic:claude-sonnet-4-5: 13.4k tok, $0.0405
+  model anthropic:claude-haiku-4-5: 800 tok, $0.0007
+```
+
+- **Streaming traces (`--trace`)**: Every call emits a `usage_recorded` JSONL record with token pools (`input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens`, `reasoning_tokens`), cost provenance (`cost_source`), and running `totals`.
+- **Interactive TUI (`-i`)**: The Ratatui header displays a live token and cost ticker (`14.2k tok · $0.0412`).
+- **Durable hosting (`starness serve`)**: Usage events persist automatically in SQLite and are queryable at `GET /machines/:machine/instances/:id/usage` (even after completion or server restart).
+
+---
+
+## Pricing Catalog & Daily Auto-Cache
+
+Starness resolves per-call costs using a strict waterfall:
+
+1. **`BillingMode`**: `local` models record `$0.00` (`local_zero`) and are never flagged as unpriced; `subscription` agents record tokens and `equivalent_cost_usd` separately without adding to metered spend.
+2. **Provider-reported cost**: Direct cost fields from providers (e.g. OpenRouter `usage.cost`, `decision-rs` `reported_cost_usd`, Claude CLI `total_cost_usd`, ACP `usage_update.cost`).
+3. **Per-model override**: `pricing = model_pricing(...)` on `llm_model(...)`, `acp_agent(...)`, or `@starness/decide` providers.
+4. **User overrides file**: `~/.config/starness/pricing.json` (or `STARNESS_PRICING_OVERRIDES`) for org-wide custom rates (Crusoe, Fireworks, enterprise discounts, BYO hardware).
+5. **`models.dev` catalog**: Starness ships with a compact vendored snapshot of [`models.dev/api.json`](https://models.dev) for instant offline lookups, and automatically refreshes a local cache every 24 hours in the background (with ETag conditional requests and graceful offline fallback).
+
+### Managing the Pricing Cache
+
+```bash
+# Inspect active catalog source, cache age, and overrides path
+starness pricing status
+
+# Force an immediate refresh from https://models.dev/api.json
+starness pricing update
+
+# Look up resolved rates for any provider & model
+starness pricing lookup anthropic claude-sonnet-4-5
+```
+
+Set `STARNESS_PRICING_OFFLINE=1` to disable automatic background refreshes in air-gapped environments, or `STARNESS_PRICING_TTL_SECS` to tune the refresh interval.
+
+### Custom Rates & BYO Hardware
+
+Override pricing per model in Starlark:
+
+```python
+load("@starness/llm", "llm_model", "model_pricing")
+
+CUSTOM_MODEL = llm_model(
+    model = "deepseek-v4",
+    endpoint = "https://api.crusoe.ai/v1",
+    pricing = model_pricing(
+        input_per_million = 0.50,
+        output_per_million = 1.50,
+        cache_read_per_million = 0.10,
+    ),
+)
+
+LOCAL_OLLAMA = llm_model(
+    model = "llama3.3:70b",
+    endpoint = "http://localhost:11434/v1",
+    billing = "local",  # inferred automatically for localhost / ollama
+)
+```
+
+---
+
+## ACP & Subscriptions vs. API Spend
+
+Because ACP does not currently expose whether an agent is backed by a flat-rate subscription (Claude Max, ChatGPT Plus) or a pay-per-token API key, Starness supports a `billing` mode (`"auto"`, `"api"`, `"subscription"`, `"local"`):
+
+- **`@starness/llm` & `@starness/decide`**: `"auto"` resolves to `"local"` for localhost/Ollama endpoints, otherwise **`"api"`**.
+- **`@starness/acp` (`acp_agent`, `claude_agent`, `codex_agent`, `agy_agent`)**: `"auto"` resolves to **`"api"`** if an API key env var (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, etc.) is explicitly passed in `agent.env`, otherwise **`"subscription"`**.
+- Subscription calls count toward **token budgets** and report `equivalent_cost_usd` separately, but do **not** trip `max_cost_usd` budgets unless you explicitly set `billing = "api"`.
+
+---
+
+## Optional Budgets (CLI, `serve`, and Statechart DSL)
+
+### Operator Guardrails (CLI & `serve`)
+
+Apply hard caps to any `.star` workflow without editing it:
+
+```bash
+starness run --max-cost-usd 1.50 --max-tokens 250000 workflow.star
+
+# Fail immediately if a metered model has no known pricing
+starness run --max-cost-usd 1.50 --require-pricing workflow.star
+
+# Server-wide default per-instance caps
+starness serve --max-cost-usd 5.00 --db ./starness.db examples/
+```
+
+### Graceful Degradation in `.star`
+
+Declare `budget(...)` on `statechart(...)` with `warn_at_ratio` and `on_exceeded = "event"` so your statechart can wrap up with a cheaper model at the 80% warning threshold and stop all paid calls immediately if 100% is exceeded:
+
+```python
+workflow = statechart(
+    id = "research_agent",
+    initial = S.researching,
+    budget = budget(
+        max_cost_usd = 0.50,
+        warn_at_ratio = 0.8,
+        on_exceeded = "event",
+    ),
+    states = {
+        S.researching: state(
+            invoke = ...,
+            on = [
+                # Still 20% headroom: wrap up with a cheaper model
+                transition(event = "starness.budget.warning", target = S.summarizing),
+                # Cap reached: stop paid calls immediately with a deterministic partial summary
+                transition(event = "starness.budget.exceeded", target = S.completed, assign = _stop_on_exceeded),
+            ],
+        ),
+        S.summarizing: state(...),
+        S.completed: final_state(),
+    },
+)
+```
+
+See [`examples/05_budget_fallback.star`](https://github.com/starness-dev/starness/blob/main/examples/05_budget_fallback.star) for a complete runnable example with offline `@starness/test` coverage.

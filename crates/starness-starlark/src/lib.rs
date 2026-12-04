@@ -27,6 +27,7 @@ pub use stdlib::{
 pub use testing::{
     AcpStubOutput, CompiledTestSuite, DecideStubOutput, DecisionAnswerVal, ExecStubOutput,
     Expectation, FrozenStarlarkTestSuite, HttpStubOutput, InvokeKind, LlmStubOutput, McpStubOutput,
+    StubUsage,
     ScenarioSpec, ScenarioStep, StarlarkTestSuite, StubError, StubKey, StubPayload, StubPlan,
     StubResult, StubSpec, TestSuiteSpecData, ToolCallVal,
 };
