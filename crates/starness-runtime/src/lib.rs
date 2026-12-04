@@ -2898,7 +2898,7 @@ chart = machine(
         let mock_claude = dir.join("mock_claude.sh");
         std::fs::write(
             &mock_claude,
-            "#!/bin/sh\nprompt=$(cat)\nprintf '{\"result\":\"claude_saw:%s\",\"session_id\":\"sess_c1\",\"is_error\":false}\\n' \"$prompt\"\n",
+            "#!/bin/sh\nprompt=$(cat)\nprintf '{\"result\":\"claude_saw:%s\",\"session_id\":\"sess_c1\",\"is_error\":false,\"total_cost_usd\":0.042,\"modelUsage\":{\"claude-opus-5-5[1m]\":{}},\"usage\":{\"input_tokens\":100,\"cache_read_input_tokens\":500,\"cache_creation_input_tokens\":50,\"output_tokens\":75}}\\n' \"$prompt\"\n",
         )
         .expect("write mock claude");
 
@@ -2991,10 +2991,14 @@ chart = machine(
         assert_eq!(ctx["claude_out"], json!("claude_saw:check-ergonomics"));
         assert_eq!(ctx["codex_out"], json!("codex_saw:check-edge-cases"));
         let usage = actor.usage_report();
-        assert_eq!(usage.totals.tokens.input_tokens, 1200);
-        assert_eq!(usage.totals.tokens.output_tokens, 150);
-        assert_eq!(usage.totals.tokens.cache_read_tokens, Some(800));
-        assert_eq!(usage.totals.tokens.total_tokens, 1350);
+        assert_eq!(usage.totals.calls, 2);
+        // Claude (inclusive_in=100+500+50=650, out=75, cache_read=500, cache_write=50)
+        // + Codex (in=1200, out=150, cache_read=800)
+        assert_eq!(usage.totals.tokens.input_tokens, 1850);
+        assert_eq!(usage.totals.tokens.output_tokens, 225);
+        assert_eq!(usage.totals.tokens.cache_read_tokens, Some(1300));
+        assert_eq!(usage.totals.tokens.cache_write_tokens, Some(50));
+        assert_eq!(usage.totals.tokens.total_tokens, 2075);
     }
 
     // ---------------------------------------------------------------------------------------
@@ -3409,7 +3413,20 @@ for raw in sys.stdin:
             "method": "session/update",
             "params": {"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Plan submitted."}}}
         })
-        send_acp({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+        send_acp({
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {
+                "stopReason": "end_turn",
+                "usage": {
+                    "inputTokens": 900,
+                    "outputTokens": 120,
+                    "cachedReadTokens": 400,
+                    "thoughtTokens": 30,
+                    "totalTokens": 1050
+                }
+            }
+        })
         break
 "#;
 
@@ -3560,6 +3577,14 @@ chart = machine(
         assert_eq!(final_ctx["finding_count"], json!(2));
         assert_eq!(final_ctx["seal_sig"], json!("sig-first"));
 
+        let usage = actor.usage_report();
+        assert_eq!(usage.totals.calls, 1);
+        assert_eq!(usage.totals.tokens.input_tokens, 900);
+        assert_eq!(usage.totals.tokens.output_tokens, 120);
+        assert_eq!(usage.totals.tokens.cache_read_tokens, Some(400));
+        assert_eq!(usage.totals.tokens.reasoning_tokens, Some(30));
+        assert_eq!(usage.totals.tokens.total_tokens, 1050);
+
         actor.stop().await;
         let records = actor.trace_hub().history();
         let artifact_chunks: Vec<Value> = records
@@ -3593,7 +3618,20 @@ for raw in sys.stdin:
         send_acp({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": "sess-2"}})
     elif m == "session/prompt":
         # Finishes turn WITHOUT calling required `submit_plan`!
-        send_acp({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+        send_acp({
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {
+                "stopReason": "end_turn",
+                "usage": {
+                    "inputTokens": 900,
+                    "outputTokens": 120,
+                    "cachedReadTokens": 400,
+                    "thoughtTokens": 30,
+                    "totalTokens": 1050
+                }
+            }
+        })
         break
 "#;
 
@@ -3787,7 +3825,20 @@ for raw in sys.stdin:
         assert f_res["result"]["isError"] is False, f_res
         mcp_proc.stdin.close()
         mcp_proc.wait(timeout=5)
-        send_acp({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+        send_acp({
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {
+                "stopReason": "end_turn",
+                "usage": {
+                    "inputTokens": 900,
+                    "outputTokens": 120,
+                    "cachedReadTokens": 400,
+                    "thoughtTokens": 30,
+                    "totalTokens": 1050
+                }
+            }
+        })
         break
 "#;
 
