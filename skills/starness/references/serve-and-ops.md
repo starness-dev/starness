@@ -123,6 +123,9 @@ curl -s -X DELETE "http://127.0.0.1:8080/machines/coding_session_llm/instances/$
   # Skip test or eval files when statically checking globs
   starness check examples/*.star --no-evals
   ```
+- **Harbor benchmarks & GEPA optimization**:
+  - Run `.star` coding harnesses inside Harbor / Terminal-Bench with `integrations/harbor` (`StarnessInstalledAgent`, `--agent-kwarg chart=... --agent-kwarg max_cost_usd=...`).
+  - Optimize prompts, thresholds, or `.star` graphs with `integrations/gepa` (`StarnessGepaAdapter`, gated by `starness check` + `starness test`).
 - **Starness Editor LSP** (live static typechecking & autocomplete for the Starness DSL and `@starness/*` modules):
   ```bash
   starness lsp
