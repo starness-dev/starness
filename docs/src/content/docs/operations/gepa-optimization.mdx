@@ -1,0 +1,61 @@
+---
+title: Reflective Optimization (GEPA)
+description: Automatically improve Starness prompts, decision thresholds, and statechart graphs using GEPA, ATIF trajectories, and $0 static/test safety gates.
+---
+
+Once you have a [`@starness/eval`](/modules/eval/) suite emitting `reward.json`, `feedback.json`, and ATIF `trajectory.json`, you can close the optimization loop with **standalone [GEPA](https://github.com/gepa-ai/gepa)** (Genetic-Pareto reflective evolution) via `integrations/gepa`.
+
+Unlike RL methods that only see scalar pass/fail scores, GEPA reads Starness's **state-attributed ATIF trajectories** and grader diagnostics to propose targeted edits along a **Pareto frontier** (balancing task accuracy and USD cost).
+
+---
+
+## Install
+
+```bash
+pip install -e integrations/gepa
+```
+
+---
+
+## Two Optimization Modes
+
+| Mode | What GEPA Evolves | \$0 Safety Gate | Best For |
+| :--- | :--- | :--- | :--- |
+| **`mode="params"`** *(default)* | `Ctx` parameters (system prompts, `@starness/decide` questions, numeric thresholds) via `starness eval --context` | JSON/type validation | Fast, safe prompt & threshold tuning without changing control flow |
+| **`mode="chart"`** | Full `.star` statechart source code | **`starness check` + `starness test`** | Structural improvements (adding verification states, retries, or budget wrap-up branches) |
+
+In `mode="chart"`, any mutated `.star` file that fails static typechecking, graph reachability, secrets hygiene, or your deterministic `*_test.star` suite is rejected in milliseconds with **\$0 spent on live LLM calls**, and the exact compiler/test diagnostic is fed back to GEPA's reflection LLM.
+
+---
+
+## Example: Optimizing Prompts with Cost Awareness
+
+```python
+import gepa
+from starness_gepa import StarnessEvalTask, StarnessGepaAdapter
+
+adapter = StarnessGepaAdapter(
+    eval_file="examples/05_budget_fallback_eval.star",
+    mode="params",
+    trials=1,
+    max_cost_usd=0.50,
+    cost_penalty_weight=0.25,  # Rewards high score at lower USD cost
+)
+
+result = gepa.optimize(
+    seed_candidate={"system_prompt": "Be concise and accurate."},
+    trainset=[StarnessEvalTask("statechart_verification")],
+    valset=[StarnessEvalTask("harbor_atif_format")],
+    adapter=adapter,
+    reflection_lm="openai/gpt-5",
+    max_metric_calls=40,
+)
+print(result.best_candidate)
+```
+
+---
+
+## Evaluation Hygiene
+
+- **Keep a held-out test split:** Optimize on `trainset` / `valset` and report final numbers on untouched cases so prompts do not overfit specific graders.
+- **Bound rollout spend:** Pass `max_cost_usd` / `trial_max_cost_usd` on `StarnessGepaAdapter`, and use a fast model for rollouts while reserving a stronger model for `reflection_lm`.
