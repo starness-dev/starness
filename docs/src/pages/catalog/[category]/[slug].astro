@@ -269,7 +269,7 @@ const roleLabel: Record<string, string> = {
         background: rgba(3, 7, 18, 0.78);
         border: 1px solid rgba(125, 211, 252, 0.14);
         border-radius: 0.75rem;
-        height: 460px;
+        height: 520px;
         overflow: hidden;
         cursor: grab;
         user-select: none;
@@ -279,19 +279,18 @@ const roleLabel: Record<string, string> = {
       .wf-mermaid-stage {
         width: 100%;
         height: 100%;
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        transform-origin: 0 0;
-        will-change: transform;
       }
       .wf-mermaid-stage pre.mermaid {
         margin: 0;
+        width: 100%;
+        height: 100%;
         background: transparent;
       }
       .wf-mermaid-stage svg {
+        display: block;
+        width: 100% !important;
+        height: 100% !important;
         max-width: none !important;
-        height: auto;
       }
       .wf-zoom-controls {
         display: inline-flex; align-items: center; gap: 0.35rem; flex-wrap: wrap;
@@ -412,8 +411,17 @@ const roleLabel: Record<string, string> = {
         <div class="sn-nav-links">
           <a href="/catalog/" class="active">Catalog</a>
           <a href="/getting-started/install/">Docs</a>
-          <a href="/llms.txt">llms.txt</a>
-          <a href="https://github.com/starness-dev/starness" target="_blank" rel="noopener">GitHub</a>
+          <a
+            href="https://github.com/starness-dev/starness"
+            target="_blank"
+            rel="noopener noreferrer"
+            aria-label="Starness on GitHub"
+            title="GitHub"
+          >
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+              <path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0112 6.844c.85.004 1.705.115 2.504.337 1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0022 12.017C22 6.484 17.522 2 12 2z" />
+            </svg>
+          </a>
         </div>
       </nav>
 
@@ -688,52 +696,61 @@ const roleLabel: Record<string, string> = {
 
       await mermaid.run();
 
-      // Interactive pan + zoom for the rendered Mermaid SVG
+      // True vector pan + zoom via SVG viewBox (stays razor-sharp at any zoom level)
       const viewport = document.getElementById("mz-viewport");
       const stage = document.getElementById("mz-stage");
       const levelEl = document.getElementById("mz-level");
       const svg = stage?.querySelector("svg");
 
       if (viewport && stage && svg) {
-        let scale = 1;
-        let tx = 0;
-        let ty = 0;
+        svg.removeAttribute("width");
+        svg.removeAttribute("height");
+        svg.style.removeProperty("max-width");
+        svg.setAttribute("preserveAspectRatio", "xMidYMid meet");
+
+        const rawVb = (svg.getAttribute("viewBox") || "").trim().split(/[\s,]+/).map(Number);
+        const bbox = svg.getBBox();
+        const baseX = rawVb.length === 4 && !Number.isNaN(rawVb[0]) ? rawVb[0] : bbox.x;
+        const baseY = rawVb.length === 4 && !Number.isNaN(rawVb[1]) ? rawVb[1] : bbox.y;
+        const baseW = rawVb.length === 4 && rawVb[2] > 0 ? rawVb[2] : Math.max(bbox.width, 400);
+        const baseH = rawVb.length === 4 && rawVb[3] > 0 ? rawVb[3] : Math.max(bbox.height, 300);
+
+        const padX = baseW * 0.04;
+        const padY = baseH * 0.04;
+        const initX = baseX - padX;
+        const initY = baseY - padY;
+        const initW = baseW + padX * 2;
+        const initH = baseH + padY * 2;
+
+        let vx = initX;
+        let vy = initY;
+        let vw = initW;
+        let vh = initH;
         let dragging = false;
-        let startX = 0;
-        let startY = 0;
+        let lastClientX = 0;
+        let lastClientY = 0;
 
         const apply = () => {
-          stage.style.transform = `translate(${tx}px, ${ty}px) scale(${scale})`;
-          if (levelEl) levelEl.textContent = `${Math.round(scale * 100)}%`;
+          svg.setAttribute("viewBox", `${vx} ${vy} ${vw} ${vh}`);
+          if (levelEl) levelEl.textContent = `${Math.round((initW / vw) * 100)}%`;
         };
 
         const fitToView = () => {
-          scale = 1;
-          tx = 0;
-          ty = 0;
+          vx = initX;
+          vy = initY;
+          vw = initW;
+          vh = initH;
           apply();
-          const vRect = viewport.getBoundingClientRect();
-          const sRect = svg.getBoundingClientRect();
-          if (sRect.width > 0 && sRect.height > 0) {
-            const pad = 28;
-            const fit = Math.min(
-              (vRect.width - pad * 2) / sRect.width,
-              (vRect.height - pad * 2) / sRect.height,
-              1.15,
-            );
-            scale = Math.max(0.25, fit);
-            tx = (vRect.width - sRect.width * scale) / 2 - (sRect.left - vRect.left) * scale;
-            ty = (vRect.height - sRect.height * scale) / 2 - (sRect.top - vRect.top) * scale;
-            apply();
-          }
         };
 
-        const zoomAt = (factor, cx, cy) => {
-          const next = Math.min(4, Math.max(0.2, scale * factor));
-          const ratio = next / scale;
-          tx = cx - (cx - tx) * ratio;
-          ty = cy - (cy - ty) * ratio;
-          scale = next;
+        const zoomAt = (factor, fracX, fracY) => {
+          const nextZoom = Math.min(12, Math.max(0.4, (initW / vw) * factor));
+          const nextW = initW / nextZoom;
+          const nextH = initH / nextZoom;
+          vx += (vw - nextW) * fracX;
+          vy += (vh - nextH) * fracY;
+          vw = nextW;
+          vh = nextH;
           apply();
         };
 
@@ -742,22 +759,30 @@ const roleLabel: Record<string, string> = {
         viewport.addEventListener("wheel", (e) => {
           e.preventDefault();
           const rect = viewport.getBoundingClientRect();
-          const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
-          zoomAt(factor, e.clientX - rect.left, e.clientY - rect.top);
+          const fracX = (e.clientX - rect.left) / rect.width;
+          const fracY = (e.clientY - rect.top) / rect.height;
+          const factor = e.deltaY < 0 ? 1.18 : 1 / 1.18;
+          zoomAt(factor, fracX, fracY);
         }, { passive: false });
 
         viewport.addEventListener("pointerdown", (e) => {
           dragging = true;
-          startX = e.clientX - tx;
-          startY = e.clientY - ty;
+          lastClientX = e.clientX;
+          lastClientY = e.clientY;
           viewport.classList.add("dragging");
           viewport.setPointerCapture(e.pointerId);
         });
 
         viewport.addEventListener("pointermove", (e) => {
           if (!dragging) return;
-          tx = e.clientX - startX;
-          ty = e.clientY - startY;
+          const rect = viewport.getBoundingClientRect();
+          const dx = e.clientX - lastClientX;
+          const dy = e.clientY - lastClientY;
+          lastClientX = e.clientX;
+          lastClientY = e.clientY;
+          const scalePerPx = Math.max(vw / rect.width, vh / rect.height);
+          vx -= dx * scalePerPx;
+          vy -= dy * scalePerPx;
           apply();
         });
 
@@ -768,14 +793,8 @@ const roleLabel: Record<string, string> = {
         viewport.addEventListener("pointerup", endDrag);
         viewport.addEventListener("pointercancel", endDrag);
 
-        document.getElementById("mz-in")?.addEventListener("click", () => {
-          const r = viewport.getBoundingClientRect();
-          zoomAt(1.25, r.width / 2, r.height / 2);
-        });
-        document.getElementById("mz-out")?.addEventListener("click", () => {
-          const r = viewport.getBoundingClientRect();
-          zoomAt(1 / 1.25, r.width / 2, r.height / 2);
-        });
+        document.getElementById("mz-in")?.addEventListener("click", () => zoomAt(1.3, 0.5, 0.5));
+        document.getElementById("mz-out")?.addEventListener("click", () => zoomAt(1 / 1.3, 0.5, 0.5));
         document.getElementById("mz-reset")?.addEventListener("click", fitToView);
       }
     </script>
