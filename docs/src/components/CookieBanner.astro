@@ -1,0 +1,173 @@
+---
+// Privacy-first cookie consent banner paired with PostHog's `cookieless_mode: "on_reject"`.
+// - Hidden by default until PostHog reports `get_explicit_consent_status() === "pending"`.
+// - Accept -> `posthog.opt_in_capturing()` (full cookie-backed analytics).
+// - Decline -> `posthog.opt_out_capturing()` (falls back to cookieless server-hash analytics).
+---
+
+<aside
+  id="sn-cookie-banner"
+  class="sn-cookie-banner"
+  role="region"
+  aria-label="Analytics preferences"
+  hidden
+>
+  <p class="sn-cookie-copy">
+    We use privacy-friendly analytics to understand how Starness is used.
+    Accept cookies for full analytics, or decline to stay cookieless.
+  </p>
+  <div class="sn-cookie-actions">
+    <button
+      type="button"
+      class="sn-cookie-btn sn-cookie-btn--decline"
+      data-cookie-action="decline"
+    >
+      Decline
+    </button>
+    <button
+      type="button"
+      class="sn-cookie-btn sn-cookie-btn--accept"
+      data-cookie-action="accept"
+    >
+      Accept
+    </button>
+  </div>
+</aside>
+
+<style>
+  .sn-cookie-banner {
+    position: fixed;
+    inset-block-end: 1.25rem;
+    inset-inline-end: 1.25rem;
+    z-index: 60;
+    width: min(26rem, calc(100vw - 2rem));
+    padding: 1rem 1.15rem;
+    border-radius: 0.9rem;
+    border: 1px solid rgba(125, 211, 252, 0.24);
+    background: rgba(7, 13, 28, 0.94);
+    backdrop-filter: blur(16px);
+    -webkit-backdrop-filter: blur(16px);
+    box-shadow: 0 18px 44px rgba(2, 6, 23, 0.72);
+    color: #e2e8f0;
+    font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+    display: flex;
+    flex-direction: column;
+    gap: 0.85rem;
+  }
+
+  .sn-cookie-banner[hidden] {
+    display: none;
+  }
+
+  .sn-cookie-copy {
+    margin: 0;
+    font-size: 0.86rem;
+    line-height: 1.5;
+    color: #cbd5e1;
+  }
+
+  .sn-cookie-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 0.6rem;
+  }
+
+  .sn-cookie-btn {
+    font: inherit;
+    font-size: 0.85rem;
+    font-weight: 600;
+    min-height: 40px;
+    padding: 0.45rem 1rem;
+    border-radius: 999px;
+    cursor: pointer;
+    transition:
+      border-color 140ms ease,
+      background 140ms ease,
+      color 140ms ease,
+      filter 140ms ease;
+  }
+
+  .sn-cookie-btn:focus-visible {
+    outline: 2px solid #38bdf8;
+    outline-offset: 2px;
+  }
+
+  .sn-cookie-btn--decline {
+    border: 1px solid rgba(125, 211, 252, 0.28);
+    background: rgba(15, 23, 42, 0.78);
+    color: #e2e8f0;
+  }
+
+  .sn-cookie-btn--decline:hover {
+    border-color: rgba(125, 211, 252, 0.55);
+    background: rgba(30, 41, 59, 0.9);
+  }
+
+  .sn-cookie-btn--accept {
+    border: 1px solid rgba(56, 189, 248, 0.45);
+    background: rgba(56, 189, 248, 0.16);
+    color: #bae6fd;
+  }
+
+  .sn-cookie-btn--accept:hover {
+    border-color: rgba(56, 189, 248, 0.75);
+    background: rgba(56, 189, 248, 0.26);
+    color: #f8fafc;
+  }
+
+  @media (max-width: 540px) {
+    .sn-cookie-banner {
+      inset-inline: 1rem;
+      inset-block-end: 1rem;
+      width: auto;
+    }
+
+    .sn-cookie-actions {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+    }
+
+    .sn-cookie-btn {
+      min-height: 48px;
+    }
+  }
+</style>
+
+<script is:inline>
+  (function () {
+    const banner = document.getElementById("sn-cookie-banner");
+    if (!banner) return;
+
+    const showIfPending = (ph) => {
+      if (!ph || typeof ph.get_explicit_consent_status !== "function") return;
+      try {
+        if (ph.get_explicit_consent_status() === "pending") {
+          banner.hidden = false;
+        }
+      } catch {}
+    };
+
+    if (window.posthog && window.posthog.__loaded) {
+      showIfPending(window.posthog);
+    } else {
+      window.addEventListener(
+        "starness:posthog-loaded",
+        (ev) => showIfPending(ev.detail?.posthog || window.posthog),
+        { once: true },
+      );
+    }
+
+    banner.addEventListener("click", (ev) => {
+      const btn = ev.target?.closest?.("[data-cookie-action]");
+      if (!btn) return;
+      const action = btn.getAttribute("data-cookie-action");
+      banner.hidden = true;
+      if (!window.posthog) return;
+      if (action === "accept") {
+        window.posthog.opt_in_capturing();
+      } else if (action === "decline") {
+        window.posthog.opt_out_capturing();
+      }
+    });
+  })();
+</script>

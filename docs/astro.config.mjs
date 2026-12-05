@@ -52,6 +52,7 @@ export default defineConfig({
       ],
       customCss: ["./src/styles/custom.css"],
       components: {
+        Head: "./src/components/StarlightHead.astro",
         SkipLink: "./src/components/StarlightSkipLink.astro",
         ThemeSelect: "./src/components/StarlightThemeSelect.astro",
         ThemeProvider: "./src/components/StarlightThemeProvider.astro",

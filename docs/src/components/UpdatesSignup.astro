@@ -1,0 +1,428 @@
+---
+interface Props {
+  source?: string;
+  heading?: string;
+  description?: string;
+  buttonLabel?: string;
+  compact?: boolean;
+}
+
+const {
+  source = "website",
+  heading = "Get Starness updates",
+  description = "Occasional release notes, new statechart patterns, and major Starness milestones.",
+  buttonLabel = "Subscribe",
+  compact = false,
+} = Astro.props;
+
+const uid = `sn-signup-${Math.random().toString(36).slice(2, 8)}`;
+const headingId = `${uid}-heading`;
+const inputId = `${uid}-email`;
+const errorId = `${uid}-error`;
+const noteId = `${uid}-note`;
+const honeypotId = `${uid}-company`;
+---
+
+<section
+  class:list={["sn-signup", compact && "sn-signup--compact"]}
+  aria-labelledby={headingId}
+>
+  <div class="sn-signup-copy">
+    <h3 id={headingId} class="sn-signup-heading">{heading}</h3>
+    {description && <p class="sn-signup-desc">{description}</p>}
+  </div>
+
+  <form
+    class="sn-signup-form"
+    method="POST"
+    aria-labelledby={headingId}
+    data-updates-signup
+    data-source={source}
+  >
+    <div class="sn-signup-hp" aria-hidden="true">
+      <label for={honeypotId}>Company</label>
+      <input
+        id={honeypotId}
+        name="company"
+        type="text"
+        tabindex="-1"
+        autocomplete="off"
+      />
+    </div>
+
+    <div class="sn-signup-field">
+      <label for={inputId} class="sn-signup-label">Email address</label>
+      <div class="sn-signup-row">
+        <input
+          id={inputId}
+          name="email"
+          type="email"
+          required
+          autocomplete="email"
+          autocorrect="off"
+          autocapitalize="none"
+          spellcheck="false"
+          enterkeyhint="done"
+          placeholder="you@example.com"
+          aria-invalid="false"
+          aria-describedby={noteId}
+          data-error={errorId}
+          class="sn-signup-input"
+        />
+        <button type="submit" class="sn-signup-btn">
+          {buttonLabel}
+        </button>
+      </div>
+      <p id={errorId} class="sn-signup-error">
+        <span role="img" aria-label="Error">!</span> Enter a valid email address
+        in the format you@example.com.
+      </p>
+      <p id={noteId} class="sn-signup-note">
+        Product updates only. No spam, unsubscribe anytime.
+      </p>
+    </div>
+
+    <p class="sn-signup-status" role="status" aria-live="polite"></p>
+  </form>
+</section>
+
+<style>
+  .sn-signup {
+    border-radius: 1.1rem;
+    border: 1px solid rgba(125, 211, 252, 0.2);
+    background: linear-gradient(
+      135deg,
+      rgba(14, 29, 58, 0.72),
+      rgba(7, 13, 28, 0.88)
+    );
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+    padding: 1.75rem 2rem;
+    display: flex;
+    flex-direction: column;
+    gap: 1.15rem;
+    color: #f8fafc;
+    font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+  }
+
+  .sn-signup--compact {
+    padding: 1.25rem 1.35rem;
+    gap: 0.9rem;
+  }
+
+  .sn-signup-heading {
+    margin: 0 0 0.25rem;
+    font-family: "Space Grotesk", "Plus Jakarta Sans", sans-serif;
+    font-size: 1.2rem;
+    font-weight: 600;
+    letter-spacing: -0.02em;
+    color: #f8fafc;
+  }
+
+  .sn-signup--compact .sn-signup-heading {
+    font-size: 1.05rem;
+  }
+
+  .sn-signup-desc {
+    margin: 0;
+    color: #94a3b8;
+    font-size: 0.94rem;
+    line-height: 1.5;
+  }
+
+  .sn-signup-form {
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+  }
+
+  .sn-signup-hp {
+    position: absolute;
+    clip-path: inset(50%);
+    overflow: hidden;
+    width: 1px;
+    height: 1px;
+    margin: -1px;
+    padding: 0;
+    border: 0;
+    white-space: nowrap;
+  }
+
+  .sn-signup-field {
+    display: flex;
+    flex-direction: column;
+    gap: 0.4rem;
+  }
+
+  .sn-signup-label {
+    font-size: 0.85rem;
+    font-weight: 600;
+    color: #cbd5e1;
+  }
+
+  .sn-signup-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.65rem;
+    align-items: stretch;
+  }
+
+  .sn-signup-input {
+    flex: 1 1 15rem;
+    min-width: 0;
+    min-height: 48px;
+    font: inherit;
+    font-size: max(1rem, 1em);
+    padding: 0.65rem 0.95rem;
+    border-radius: 0.7rem;
+    border: 1px solid rgba(125, 211, 252, 0.28);
+    background: rgba(3, 7, 18, 0.85);
+    color: #f8fafc;
+    box-sizing: border-box;
+    transition:
+      border-color 140ms ease,
+      box-shadow 140ms ease;
+  }
+
+  .sn-signup-input::placeholder {
+    color: #64748b;
+  }
+
+  .sn-signup-input:focus-visible {
+    outline: 2px solid #38bdf8;
+    outline-offset: 2px;
+    border-color: #38bdf8;
+  }
+
+  .sn-signup-input:user-invalid,
+  .sn-signup-input[aria-invalid="true"] {
+    border-color: #f87171;
+    background: rgba(127, 29, 29, 0.22);
+  }
+
+  .sn-signup-input:user-valid {
+    border-color: rgba(52, 211, 153, 0.65);
+  }
+
+  .sn-signup-btn {
+    flex: 0 0 auto;
+    min-height: 48px;
+    padding: 0.65rem 1.4rem;
+    border-radius: 0.7rem;
+    border: none;
+    background: linear-gradient(135deg, #fbbf24 0%, #f59e0b 100%);
+    color: #030712;
+    font: inherit;
+    font-size: max(1rem, 0.95rem);
+    font-weight: 700;
+    cursor: pointer;
+    box-shadow: 0 0 22px rgba(251, 191, 36, 0.24);
+    transition:
+      transform 140ms ease,
+      box-shadow 140ms ease,
+      opacity 140ms ease;
+  }
+
+  .sn-signup-btn:hover:not(:disabled) {
+    transform: translateY(-1px);
+    box-shadow: 0 0 30px rgba(251, 191, 36, 0.4);
+  }
+
+  .sn-signup-btn:focus-visible {
+    outline: 2px solid #fbbf24;
+    outline-offset: 2px;
+  }
+
+  .sn-signup-btn:disabled {
+    opacity: 0.65;
+    cursor: wait;
+  }
+
+  .sn-signup-error {
+    display: none;
+    margin: 0;
+    font-size: 0.84rem;
+    color: #fca5a5;
+  }
+
+  .sn-signup-field:has(.sn-signup-input:user-invalid) .sn-signup-error,
+  .sn-signup-field:has(.sn-signup-input[aria-invalid="true"]) .sn-signup-error {
+    display: block;
+  }
+
+  .sn-signup-note {
+    margin: 0;
+    font-size: 0.8rem;
+    color: #94a3b8;
+  }
+
+  .sn-signup-status {
+    margin: 0;
+    min-height: 1.25rem;
+    font-size: 0.88rem;
+    font-weight: 500;
+  }
+
+  .sn-signup-status:empty {
+    display: none;
+  }
+
+  .sn-signup-status[data-tone="success"] {
+    color: #6ee7b7;
+  }
+
+  .sn-signup-status[data-tone="error"] {
+    color: #fca5a5;
+  }
+
+  @media (max-width: 540px) {
+    .sn-signup {
+      padding: 1.35rem 1.2rem;
+    }
+
+    .sn-signup-btn {
+      width: 100%;
+    }
+  }
+</style>
+
+<script is:inline>
+  (function () {
+    if (window.__STARNESS_SIGNUP_WIRED__) return;
+    window.__STARNESS_SIGNUP_WIRED__ = true;
+
+    const linkError = (input, shown) => {
+      const errorId = input.dataset.error;
+      if (!errorId) return;
+      const ids = (input.getAttribute("aria-describedby") || "")
+        .split(/\s+/)
+        .filter((id) => id && id !== errorId);
+      if (shown) ids.push(errorId);
+      if (ids.length) input.setAttribute("aria-describedby", ids.join(" "));
+      else input.removeAttribute("aria-describedby");
+    };
+
+    const syncValidity = (input) => {
+      const isValid = input.validity.valid;
+      input.setAttribute("aria-invalid", isValid ? "false" : "true");
+      linkError(input, !isValid);
+    };
+
+    const sendDirectCapture = async (email, source) => {
+      const cfg = window.__STARNESS_POSTHOG__ || {
+        key: "phc_uCjVxF6uL3nKd5KTmsZ3YCfzFrYgb4LZNjPtp3XCSeow",
+        host: "https://e.starness.dev",
+      };
+      const endpoint = cfg.host.replace(/\/$/, "") + "/capture/";
+      const res = await fetch(endpoint, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          api_key: cfg.key,
+          event: "updates_subscribed",
+          distinct_id: email,
+          properties: {
+            email,
+            source,
+            page: window.location.pathname,
+            $set: {
+              email,
+              updates_subscribed: true,
+              updates_source: source,
+            },
+          },
+        }),
+      });
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+    };
+
+    document.addEventListener("blur", (ev) => {
+      const input = ev.target;
+      if (!input?.matches?.("[data-updates-signup] input[type='email']")) return;
+      if (input.value.trim() !== "") {
+        syncValidity(input);
+      }
+    }, true);
+
+    document.addEventListener("input", (ev) => {
+      const input = ev.target;
+      if (!input?.matches?.("[data-updates-signup] input[type='email']")) return;
+      if (input.getAttribute("aria-invalid") === "true" && input.validity.valid) {
+        syncValidity(input);
+      }
+    });
+
+    document.addEventListener("submit", async (ev) => {
+      const form = ev.target?.closest?.("form[data-updates-signup]");
+      if (!form) return;
+      ev.preventDefault();
+
+      const hp = form.querySelector("input[name='company']");
+      const input = form.querySelector("input[type='email']");
+      const btn = form.querySelector("button[type='submit']");
+      const status = form.querySelector(".sn-signup-status");
+      if (!input || !btn || !status) return;
+
+      // Silently accept honeypot-filled bot submissions
+      if (hp && hp.value.trim() !== "") {
+        status.dataset.tone = "success";
+        status.textContent = "You're subscribed! Thanks for following Starness.";
+        form.reset();
+        return;
+      }
+
+      if (!input.validity.valid) {
+        syncValidity(input);
+        input.focus();
+        return;
+      }
+
+      const email = input.value.trim().toLowerCase();
+      const source = form.getAttribute("data-source") || "website";
+      const originalLabel = btn.textContent;
+
+      btn.disabled = true;
+      btn.textContent = "Subscribing...";
+      status.textContent = "";
+      delete status.dataset.tone;
+
+      try {
+        const ph = window.posthog;
+        const consent =
+          ph && typeof ph.get_explicit_consent_status === "function"
+            ? ph.get_explicit_consent_status()
+            : "pending";
+
+        if (ph && ph.__loaded && consent === "granted") {
+          ph.identify(email, {
+            email,
+            updates_subscribed: true,
+            updates_source: source,
+          });
+          ph.capture("updates_subscribed", {
+            email,
+            source,
+            page: window.location.pathname,
+          });
+        } else {
+          await sendDirectCapture(email, source);
+        }
+
+        status.dataset.tone = "success";
+        status.textContent = "You're subscribed! Thanks for following Starness.";
+        form.reset();
+        input.setAttribute("aria-invalid", "false");
+        linkError(input, false);
+      } catch {
+        status.dataset.tone = "error";
+        status.textContent =
+          "Could not subscribe right now. Please try again in a moment.";
+      } finally {
+        btn.disabled = false;
+        btn.textContent = originalLabel;
+      }
+    });
+  })();
+</script>

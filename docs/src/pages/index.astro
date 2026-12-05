@@ -1,6 +1,8 @@
 ---
 import { Code } from "astro:components";
+import BaseLayout from "../layouts/BaseLayout.astro";
 import SpaceBackdrop from "../components/SpaceBackdrop.astro";
+import UpdatesSignup from "../components/UpdatesSignup.astro";
 
 const heroExample = `load("@starness/llm", "invoke_llm", "llm_structured")
 
@@ -248,68 +250,35 @@ const basicMermaid = `stateDiagram-v2
     resolved --> [*]
     rejected --> [*]
     failed --> [*]`;
+const softwareJsonLd = {
+  "@context": "https://schema.org",
+  "@type": "SoftwareApplication",
+  name: "Starness",
+  applicationCategory: "DeveloperApplication",
+  operatingSystem: "macOS, Linux",
+  url: "https://starness.dev",
+  downloadUrl: "https://starness.dev/install.sh",
+  softwareVersion: "0.1.3",
+  license: "https://www.apache.org/licenses/LICENSE-2.0",
+  description:
+    "Statecharts for AI agents, harnesses, and workflows. Written in Starlark, verified before they run, diagrammed automatically, and shared as a single file.",
+  codeRepository: "https://github.com/starness-dev/starness",
+  offers: {
+    "@type": "Offer",
+    price: "0",
+    priceCurrency: "USD",
+  },
+};
 ---
-<!doctype html>
-<html lang="en" class="dark">
-  <head>
-    <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Starness — Statecharts for AI Agents, Harnesses, and Workflows</title>
-    <meta
-      name="description"
-      content="Statecharts for AI agents, harnesses, and workflows. Verified before they run. Built-in diagrams. Shared as a single file."
-    />
-    <link rel="canonical" href="https://starness.dev/" />
-    <link rel="sitemap" href="/sitemap-index.xml" />
-    <meta property="og:type" content="website" />
-    <meta property="og:site_name" content="Starness" />
-    <meta property="og:url" content="https://starness.dev/" />
-    <meta property="og:title" content="Starness — Statecharts for AI Agents, Harnesses, and Workflows" />
-    <meta
-      property="og:description"
-      content="Verified before they run. Built-in diagrams. Shared as a single file."
-    />
-    <meta property="og:image" content="https://starness.dev/og-image.png" />
-    <meta property="og:image:width" content="1200" />
-    <meta property="og:image:height" content="630" />
-    <meta property="og:image:alt" content="Starness — Statecharts for AI agents, harnesses, and workflows" />
-    <meta name="twitter:card" content="summary_large_image" />
-    <meta name="twitter:title" content="Starness — Statecharts for AI Agents, Harnesses, and Workflows" />
-    <meta
-      name="twitter:description"
-      content="Verified before they run. Built-in diagrams. Shared as a single file."
-    />
-    <meta name="twitter:image" content="https://starness.dev/og-image.png" />
-    <script
-      type="application/ld+json"
-      set:html={JSON.stringify({
-        "@context": "https://schema.org",
-        "@type": "SoftwareApplication",
-        name: "Starness",
-        applicationCategory: "DeveloperApplication",
-        operatingSystem: "macOS, Linux",
-        url: "https://starness.dev",
-        downloadUrl: "https://starness.dev/install.sh",
-        softwareVersion: "0.1.3",
-        license: "https://www.apache.org/licenses/LICENSE-2.0",
-        description:
-          "Statecharts for AI agents, harnesses, and workflows. Written in Starlark, verified before they run, diagrammed automatically, and shared as a single file.",
-        codeRepository: "https://github.com/starness-dev/starness",
-        offers: {
-          "@type": "Offer",
-          price: "0",
-          priceCurrency: "USD",
-        },
-      })}
-    />
-    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
-    <link rel="preconnect" href="https://fonts.googleapis.com" />
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link
-      href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Space+Grotesk:wght@500;600;700&display=swap"
-      rel="stylesheet"
-    />
-    <style is:global>
+<BaseLayout
+  title="Starness — Statecharts for AI Agents, Harnesses, and Workflows"
+  description="Statecharts for AI agents, harnesses, and workflows. Verified before they run. Built-in diagrams. Shared as a single file."
+  canonical="https://starness.dev/"
+  ogDescription="Verified before they run. Built-in diagrams. Shared as a single file."
+  jsonLd={softwareJsonLd}
+  bodyId="top"
+>
+    <style slot="head" is:global>
       :root {
         --sn-bg: #030712;
         --sn-surface: rgba(10, 17, 34, 0.74);
@@ -1056,8 +1025,7 @@ const basicMermaid = `stateDiagram-v2
         text-decoration: underline;
       }
     </style>
-  </head>
-  <body id="top">
+
     <SpaceBackdrop />
 
     <div class="sn-content">
@@ -1402,6 +1370,10 @@ const basicMermaid = `stateDiagram-v2
             <a href="#top" class="sn-btn-glass">↑ Back to top</a>
           </div>
         </div>
+
+        <div style="margin-top: 1.5rem;">
+          <UpdatesSignup source="landing_page" />
+        </div>
       </section>
 
       <!-- CLEAN MINIMAL FOOTER -->
@@ -1430,12 +1402,14 @@ const basicMermaid = `stateDiagram-v2
       const copyCliBtn = document.getElementById("sn-copy-cli");
       const copySkillBtn = document.getElementById("sn-copy-skill");
       const skillCmd = "npx skills add starness-dev/starness";
+      let activeCliMethod = "shell";
       let activeCliCmd = cliCommands.shell;
 
       document.querySelectorAll("[data-install-tab]").forEach((tab) => {
         tab.addEventListener("click", () => {
           const id = tab.getAttribute("data-install-tab");
           if (!id || !cliCommands[id]) return;
+          activeCliMethod = id;
           activeCliCmd = cliCommands[id];
           if (cliCodeEl) cliCodeEl.textContent = activeCliCmd;
           document.querySelectorAll("[data-install-tab]").forEach((t) => {
@@ -1446,17 +1420,21 @@ const basicMermaid = `stateDiagram-v2
         });
       });
 
-      const wireSimpleCopy = (btn, getText) => {
+      const wireSimpleCopy = (btn, getText, getMethod) => {
         btn?.addEventListener("click", async () => {
           try {
             await navigator.clipboard.writeText(getText());
             btn.textContent = "Copied!";
             setTimeout(() => (btn.textContent = "Copy"), 1600);
+            window.posthog?.capture?.("install_command_copied", {
+              method: getMethod(),
+              source: "landing_page",
+            });
           } catch {}
         });
       };
-      wireSimpleCopy(copyCliBtn, () => activeCliCmd);
-      wireSimpleCopy(copySkillBtn, () => skillCmd);
+      wireSimpleCopy(copyCliBtn, () => activeCliCmd, () => activeCliMethod);
+      wireSimpleCopy(copySkillBtn, () => skillCmd, () => "skill");
 
       const copyMap = {
         hero: heroExample,
@@ -1518,5 +1496,4 @@ const basicMermaid = `stateDiagram-v2
         },
       });
     </script>
-  </body>
-</html>
+</BaseLayout>
