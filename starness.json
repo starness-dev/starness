@@ -20,7 +20,8 @@
         "git-worktrees-eval-cli",
         "human-in-the-loop",
         "llm",
-        "multi-agent"
+        "multi-agent",
+        "parallel"
       ],
       "test_scenarios": 6,
       "files": [
@@ -41,6 +42,8 @@
         }
       ],
       "inspection": {
+        "machine_id": "best_of_n_eval",
+        "initial": "creating_worktrees",
         "modules": [
           "@starness/acp",
           "@starness/exec",
@@ -190,10 +193,49 @@
           "cleanup_errors": [],
           "error": ""
         },
-        "external_events": [],
+        "external_events": [
+          "APPROVE",
+          "REJECT",
+          "SELECT_CANDIDATE"
+        ],
         "has_human_in_the_loop": true,
-        "state_stats": {},
-        "diagram": ""
+        "state_stats": {
+          "total": 19,
+          "atomic": 10,
+          "compound": 3,
+          "parallel": 1,
+          "final_states": 5,
+          "history": 0,
+          "ids": [
+            "creating_worktrees",
+            "generating_candidates",
+            "claude",
+            "claude_run",
+            "claude_done",
+            "codex",
+            "codex_run",
+            "codex_done",
+            "agy",
+            "agy_run",
+            "agy_done",
+            "collecting_patches",
+            "evaluating",
+            "ranking",
+            "awaiting_human",
+            "applying_patch",
+            "cleaning_up",
+            "done",
+            "failed"
+          ],
+          "final_ids": [
+            "claude_done",
+            "codex_done",
+            "agy_done",
+            "done",
+            "failed"
+          ]
+        },
+        "diagram": "stateDiagram-v2\n    [*] --> creating_worktrees\n    creating_worktrees : invoke / exec sh\n    state generating_candidates {\n        [*] --> claude\n        state claude {\n            [*] --> claude_run\n            claude_run : invoke / acp agent ()\n        }\n        --\n        [*] --> codex\n        state codex {\n            [*] --> codex_run\n            codex_run : invoke / acp agent ()\n        }\n        --\n        [*] --> agy\n        state agy {\n            [*] --> agy_run\n            agy_run : invoke / acp agent ()\n        }\n    }\n    collecting_patches : invoke / __starness_builtin_batch__\n    evaluating : invoke / __starness_builtin_batch__\n    ranking : invoke / llm\n    awaiting_human : internal SELECT_CANDIDATE [lambda] / assign lambda\n    awaiting_human : internal SELECT_CANDIDATE / assign lambda\n    applying_patch : invoke / exec\n    cleaning_up : invoke / __starness_builtin_batch__\n\n    creating_worktrees --> generating_candidates : done.invoke.exec / assign lambda\n    creating_worktrees --> failed : error.invoke.exec / assign lambda\n    claude_run --> claude_done : done.invoke.claude / assign lambda\n    claude_run --> claude_done : error.invoke.claude / assign lambda\n    claude_done --> [*]\n    codex_run --> codex_done : done.invoke.codex / assign lambda\n    codex_run --> codex_done : error.invoke.codex / assign lambda\n    codex_done --> [*]\n    agy_run --> agy_done : done.invoke.agy / assign lambda\n    agy_run --> agy_done : error.invoke.agy / assign lambda\n    agy_done --> [*]\n    generating_candidates --> collecting_patches : onDone [lambda]\n    generating_candidates --> cleaning_up : onDone / assign lambda\n    collecting_patches --> evaluating : done.invoke.collect_patches [lambda] / assign save_patches\n    collecting_patches --> cleaning_up : done.invoke.collect_patches / assign lambda\n    collecting_patches --> cleaning_up : error.invoke.collect_patches / assign lambda\n    evaluating --> ranking : done.invoke.run_evals [lambda] / assign save_evals\n    evaluating --> awaiting_human : done.invoke.run_evals [lambda] / assign lambda\n    evaluating --> cleaning_up : done.invoke.run_evals / assign lambda\n    evaluating --> cleaning_up : error.invoke.run_evals / assign lambda\n    ranking --> awaiting_human : done.invoke.llm / assign judge_pick\n    ranking --> awaiting_human : error.invoke.llm / assign lambda\n    awaiting_human --> applying_patch : APPROVE [lambda]\n    awaiting_human --> cleaning_up : REJECT / assign lambda\n    applying_patch --> cleaning_up : done.invoke.exec [lambda] / assign lambda\n    applying_patch --> cleaning_up : done.invoke.exec / assign apply_failed\n    applying_patch --> cleaning_up : error.invoke.exec / assign lambda\n    cleaning_up --> done : done.invoke.cleanup [lambda] / assign lambda\n    cleaning_up --> failed : done.invoke.cleanup / assign lambda\n    cleaning_up --> done : error.invoke.cleanup [lambda] / assign lambda\n    cleaning_up --> failed : error.invoke.cleanup / assign lambda\n    done --> [*]\n    failed --> [*]"
       }
     },
     {
@@ -232,6 +274,8 @@
         }
       ],
       "inspection": {
+        "machine_id": "builder_verifier_loop",
+        "initial": "loop",
         "modules": [
           "@starness/acp",
           "@starness/exec"
@@ -330,10 +374,37 @@
           "escalation_reason": "",
           "error": ""
         },
-        "external_events": [],
+        "external_events": [
+          "ABORT",
+          "APPROVE",
+          "RETRY"
+        ],
         "has_human_in_the_loop": true,
-        "state_stats": {},
-        "diagram": ""
+        "state_stats": {
+          "total": 9,
+          "atomic": 5,
+          "compound": 1,
+          "parallel": 0,
+          "final_states": 3,
+          "history": 0,
+          "ids": [
+            "loop",
+            "building",
+            "capturing_diff",
+            "running_checks",
+            "verifying",
+            "awaiting_human",
+            "verified",
+            "aborted",
+            "failed"
+          ],
+          "final_ids": [
+            "verified",
+            "aborted",
+            "failed"
+          ]
+        },
+        "diagram": "stateDiagram-v2\n    [*] --> loop\n    state loop {\n        [*] --> building\n        building : invoke / acp agent ()\n        capturing_diff : invoke / exec sh\n        running_checks : invoke / exec\n        verifying : invoke / acp agent ()\n    }\n\n    building --> capturing_diff : done.invoke.builder\n    building --> failed : error.invoke.builder / assign capture_error\n    capturing_diff --> running_checks : done.invoke.exec / assign lambda\n    capturing_diff --> failed : error.invoke.exec / assign capture_error\n    running_checks --> verifying : done.invoke.exec [tests_passed] / assign save_tests\n    running_checks --> building : done.invoke.exec [can_retry] / assign retry_tests\n    running_checks --> awaiting_human : done.invoke.exec / assign escalate_tests\n    running_checks --> failed : error.invoke.exec / assign capture_error\n    verifying --> verified : done.invoke.verifier [approved] / assign save_report\n    verifying --> building : done.invoke.verifier [can_retry] / assign retry_report\n    verifying --> awaiting_human : done.invoke.verifier / assign escalate_report\n    verifying --> failed : error.invoke.verifier / assign capture_error\n    loop --> aborted : ABORT\n    awaiting_human --> verified : APPROVE\n    awaiting_human --> loop : RETRY / assign retry_with_feedback\n    awaiting_human --> aborted : ABORT\n    verified --> [*]\n    aborted --> [*]\n    failed --> [*]"
       }
     },
     {
@@ -350,7 +421,8 @@
         "claude-code",
         "codex-cli",
         "human-in-the-loop",
-        "multi-agent"
+        "multi-agent",
+        "parallel"
       ],
       "test_scenarios": 8,
       "files": [
@@ -371,6 +443,8 @@
         }
       ],
       "inspection": {
+        "machine_id": "council_of_models",
+        "initial": "gather_problem",
         "modules": [
           "@starness/acp",
           "@starness/secrets"
@@ -484,10 +558,47 @@
           "chosen_position": "",
           "error": ""
         },
-        "external_events": [],
+        "external_events": [
+          "ABORT",
+          "SELECT_OPTION",
+          "SUBMIT_PROBLEM"
+        ],
         "has_human_in_the_loop": true,
-        "state_stats": {},
-        "diagram": ""
+        "state_stats": {
+          "total": 16,
+          "atomic": 6,
+          "compound": 3,
+          "parallel": 1,
+          "final_states": 6,
+          "history": 0,
+          "ids": [
+            "gather_problem",
+            "deliberating",
+            "claude",
+            "claude_run",
+            "claude_done",
+            "codex",
+            "codex_run",
+            "codex_done",
+            "agy",
+            "agy_run",
+            "agy_done",
+            "synthesizing",
+            "awaiting_human",
+            "decided",
+            "aborted",
+            "failed"
+          ],
+          "final_ids": [
+            "claude_done",
+            "codex_done",
+            "agy_done",
+            "decided",
+            "aborted",
+            "failed"
+          ]
+        },
+        "diagram": "stateDiagram-v2\n    [*] --> gather_problem\n    state deliberating {\n        [*] --> claude\n        state claude {\n            [*] --> claude_run\n            claude_run : invoke / acp agent ()\n        }\n        --\n        [*] --> codex\n        state codex {\n            [*] --> codex_run\n            codex_run : invoke / acp agent ()\n        }\n        --\n        [*] --> agy\n        state agy {\n            [*] --> agy_run\n            agy_run : invoke / acp agent ()\n        }\n    }\n    synthesizing : invoke / acp agent ()\n\n    gather_problem --> deliberating : always [lambda]\n    gather_problem --> deliberating : SUBMIT_PROBLEM [submitted_problem] / assign lambda\n    gather_problem --> aborted : ABORT\n    claude_run --> claude_done : done.invoke.claude / assign lambda\n    claude_run --> claude_done : error.invoke.claude / assign lambda\n    claude_done --> [*]\n    codex_run --> codex_done : done.invoke.codex / assign lambda\n    codex_run --> codex_done : error.invoke.codex / assign lambda\n    codex_done --> [*]\n    agy_run --> agy_done : done.invoke.agy / assign lambda\n    agy_run --> agy_done : error.invoke.agy / assign lambda\n    agy_done --> [*]\n    deliberating --> synthesizing : onDone [has_quorum]\n    deliberating --> failed : onDone / assign lambda\n    synthesizing --> decided : done.invoke.chair [is_consensus] / assign lambda\n    synthesizing --> awaiting_human : done.invoke.chair / assign save_synthesis\n    synthesizing --> failed : error.invoke.chair / assign lambda\n    awaiting_human --> decided : SELECT_OPTION [valid_choice] / assign take_choice\n    awaiting_human --> aborted : ABORT\n    decided --> [*]\n    aborted --> [*]\n    failed --> [*]"
       }
     },
     {
@@ -505,6 +616,7 @@
         "codex-cli",
         "exec",
         "multi-agent",
+        "parallel",
         "project-test-build-cli"
       ],
       "test_scenarios": 14,
@@ -521,6 +633,8 @@
         }
       ],
       "inspection": {
+        "machine_id": "parallel_work_lanes",
+        "initial": "planning",
         "modules": [
           "@starness/acp",
           "@starness/exec"
@@ -704,8 +818,41 @@
         },
         "external_events": [],
         "has_human_in_the_loop": false,
-        "state_stats": {},
-        "diagram": ""
+        "state_stats": {
+          "total": 16,
+          "atomic": 6,
+          "compound": 3,
+          "parallel": 1,
+          "final_states": 6,
+          "history": 0,
+          "ids": [
+            "planning",
+            "executing_lanes",
+            "lane_1",
+            "lane_1_run",
+            "lane_1_done",
+            "lane_2",
+            "lane_2_run",
+            "lane_2_done",
+            "lane_3",
+            "lane_3_run",
+            "lane_3_done",
+            "verifying_tests",
+            "integrating",
+            "completed",
+            "needs_rework",
+            "failed"
+          ],
+          "final_ids": [
+            "lane_1_done",
+            "lane_2_done",
+            "lane_3_done",
+            "completed",
+            "needs_rework",
+            "failed"
+          ]
+        },
+        "diagram": "stateDiagram-v2\n    [*] --> planning\n    planning : invoke / acp agent ()\n    state executing_lanes {\n        [*] --> lane_1\n        state lane_1 {\n            [*] --> lane_1_run\n            lane_1_run : invoke / acp agent ()\n        }\n        --\n        [*] --> lane_2\n        state lane_2 {\n            [*] --> lane_2_run\n            lane_2_run : invoke / acp agent ()\n        }\n        --\n        [*] --> lane_3\n        state lane_3 {\n            [*] --> lane_3_run\n            lane_3_run : invoke / acp agent ()\n        }\n    }\n    verifying_tests : invoke / exec\n    integrating : invoke / acp agent ()\n\n    planning --> executing_lanes : done.invoke.architect / assign save_plan\n    planning --> failed : error.invoke.architect / assign capture_error\n    lane_1_run --> lane_1_done : done.invoke.lane_1 / assign save_result\n    lane_1_run --> lane_1_done : error.invoke.lane_1 / assign save_crash\n    lane_1_done --> [*]\n    lane_2_run --> lane_2_done : done.invoke.lane_2 / assign save_result\n    lane_2_run --> lane_2_done : error.invoke.lane_2 / assign save_crash\n    lane_2_done --> [*]\n    lane_3_run --> lane_3_done : done.invoke.lane_3 / assign save_result\n    lane_3_run --> lane_3_done : error.invoke.lane_3 / assign save_crash\n    lane_3_done --> [*]\n    executing_lanes --> verifying_tests : onDone [all_lanes_succeeded]\n    executing_lanes --> failed : onDone / assign collect_blockers\n    verifying_tests --> integrating : done.invoke.exec [tests_passed] / assign save_tests\n    verifying_tests --> failed : done.invoke.exec / assign fail_tests\n    verifying_tests --> failed : error.invoke.exec / assign capture_error\n    integrating --> completed : done.invoke.integrator [approved] / assign save_verdict\n    integrating --> needs_rework : done.invoke.integrator / assign save_verdict\n    integrating --> failed : error.invoke.integrator / assign capture_error\n    completed --> [*]\n    needs_rework --> [*]\n    failed --> [*]"
       }
     },
     {
@@ -725,7 +872,8 @@
         "git-github-cli",
         "human-in-the-loop",
         "llm",
-        "multi-agent"
+        "multi-agent",
+        "parallel"
       ],
       "test_scenarios": 9,
       "files": [
@@ -746,6 +894,8 @@
         }
       ],
       "inspection": {
+        "machine_id": "pr_specialist_review",
+        "initial": "loading_diff",
         "modules": [
           "@starness/acp",
           "@starness/exec",
@@ -911,10 +1061,49 @@
           "action": "",
           "error": ""
         },
-        "external_events": [],
+        "external_events": [
+          "APPROVE",
+          "CANCEL",
+          "COMMENT",
+          "REQUEST_CHANGES"
+        ],
         "has_human_in_the_loop": true,
-        "state_stats": {},
-        "diagram": ""
+        "state_stats": {
+          "total": 17,
+          "atomic": 7,
+          "compound": 3,
+          "parallel": 1,
+          "final_states": 6,
+          "history": 0,
+          "ids": [
+            "loading_diff",
+            "reviewing",
+            "security",
+            "security_run",
+            "security_done",
+            "correctness",
+            "correctness_run",
+            "correctness_done",
+            "maintainability",
+            "maintainability_run",
+            "maintainability_done",
+            "synthesizing",
+            "awaiting_human",
+            "posting_review",
+            "posted",
+            "cancelled",
+            "failed"
+          ],
+          "final_ids": [
+            "security_done",
+            "correctness_done",
+            "maintainability_done",
+            "posted",
+            "cancelled",
+            "failed"
+          ]
+        },
+        "diagram": "stateDiagram-v2\n    [*] --> loading_diff\n    loading_diff : invoke / exec\n    state reviewing {\n        [*] --> security\n        state security {\n            [*] --> security_run\n            security_run : invoke / acp agent ()\n        }\n        --\n        [*] --> correctness\n        state correctness {\n            [*] --> correctness_run\n            correctness_run : invoke / acp agent ()\n        }\n        --\n        [*] --> maintainability\n        state maintainability {\n            [*] --> maintainability_run\n            maintainability_run : invoke / acp agent ()\n        }\n    }\n    synthesizing : invoke / llm\n    posting_review : invoke / exec\n\n    loading_diff --> reviewing : done.invoke.exec [has_diff] / assign lambda\n    loading_diff --> failed : done.invoke.exec / assign lambda\n    loading_diff --> failed : error.invoke.exec / assign capture_error\n    security_run --> security_done : done.invoke.security / assign save\n    security_run --> security_done : error.invoke.security / assign failed\n    security_done --> [*]\n    correctness_run --> correctness_done : done.invoke.correctness / assign save\n    correctness_run --> correctness_done : error.invoke.correctness / assign failed\n    correctness_done --> [*]\n    maintainability_run --> maintainability_done : done.invoke.maintainability / assign save\n    maintainability_run --> maintainability_done : error.invoke.maintainability / assign failed\n    maintainability_done --> [*]\n    reviewing --> failed : onDone [all_reviewers_failed] / assign lambda\n    reviewing --> synthesizing : onDone\n    synthesizing --> awaiting_human : done.invoke.llm / assign save_synthesis\n    synthesizing --> failed : error.invoke.llm / assign capture_error\n    awaiting_human --> posting_review : APPROVE / assign lambda\n    awaiting_human --> posting_review : REQUEST_CHANGES / assign lambda\n    awaiting_human --> posting_review : COMMENT / assign lambda\n    awaiting_human --> cancelled : CANCEL\n    posting_review --> posted : done.invoke.exec\n    posting_review --> failed : error.invoke.exec / assign capture_error\n    posted --> [*]\n    cancelled --> [*]\n    failed --> [*]"
       }
     },
     {
@@ -933,6 +1122,7 @@
         "exec",
         "human-in-the-loop",
         "multi-agent",
+        "parallel",
         "project-test-lint-cli"
       ],
       "test_scenarios": 9,
@@ -954,6 +1144,8 @@
         }
       ],
       "inspection": {
+        "machine_id": "super_team_loop",
+        "initial": "planning",
         "modules": [
           "@starness/acp",
           "@starness/exec"
@@ -1073,10 +1265,44 @@
           "review_findings": [],
           "error": ""
         },
-        "external_events": [],
+        "external_events": [
+          "ABORT",
+          "APPROVE",
+          "REQUEST_REVISIONS"
+        ],
         "has_human_in_the_loop": true,
-        "state_stats": {},
-        "diagram": ""
+        "state_stats": {
+          "total": 14,
+          "atomic": 6,
+          "compound": 2,
+          "parallel": 1,
+          "final_states": 5,
+          "history": 0,
+          "ids": [
+            "planning",
+            "awaiting_plan_approval",
+            "building",
+            "verifying",
+            "reviewing",
+            "security",
+            "security_run",
+            "security_done",
+            "correctness",
+            "correctness_run",
+            "correctness_done",
+            "done",
+            "aborted",
+            "failed"
+          ],
+          "final_ids": [
+            "security_done",
+            "correctness_done",
+            "done",
+            "aborted",
+            "failed"
+          ]
+        },
+        "diagram": "stateDiagram-v2\n    [*] --> planning\n    planning : invoke / acp agent ()\n    building : invoke / acp agent ()\n    verifying : invoke / exec\n    state reviewing {\n        [*] --> security\n        state security {\n            [*] --> security_run\n            security_run : invoke / acp agent ()\n        }\n        --\n        [*] --> correctness\n        state correctness {\n            [*] --> correctness_run\n            correctness_run : invoke / acp agent ()\n        }\n    }\n\n    planning --> awaiting_plan_approval : done.invoke.architect / assign save_plan\n    planning --> failed : error.invoke.architect / assign capture_error\n    awaiting_plan_approval --> building : APPROVE / assign lambda\n    awaiting_plan_approval --> planning : REQUEST_REVISIONS / assign save_feedback\n    awaiting_plan_approval --> aborted : ABORT\n    building --> verifying : done.invoke.builder / assign save_build\n    building --> failed : error.invoke.builder / assign capture_error\n    verifying --> reviewing : done.invoke.exec [tests_passed] / assign save_tests\n    verifying --> building : done.invoke.exec [can_retry] / assign lambda\n    verifying --> failed : done.invoke.exec / assign tests_exhausted\n    verifying --> failed : error.invoke.exec / assign capture_error\n    security_run --> security_done : done.invoke.security_reviewer / assign save\n    security_run --> failed : error.invoke.security_reviewer / assign capture_error\n    security_done --> [*]\n    correctness_run --> correctness_done : done.invoke.correctness_reviewer / assign save\n    correctness_run --> failed : error.invoke.correctness_reviewer / assign capture_error\n    correctness_done --> [*]\n    reviewing --> done : onDone [both_approved]\n    reviewing --> building : onDone [can_retry] / assign lambda\n    reviewing --> failed : onDone / assign reviews_exhausted\n    done --> [*]\n    aborted --> [*]\n    failed --> [*]"
       }
     },
     {
@@ -1114,6 +1340,8 @@
         }
       ],
       "inspection": {
+        "machine_id": "webpage_digest",
+        "initial": "working",
         "modules": [
           "@starness/decide",
           "@starness/http",
@@ -1346,10 +1574,34 @@
           "digest": null,
           "error": ""
         },
-        "external_events": [],
+        "external_events": [
+          "CANCEL"
+        ],
         "has_human_in_the_loop": false,
-        "state_stats": {},
-        "diagram": ""
+        "state_stats": {
+          "total": 9,
+          "atomic": 6,
+          "compound": 1,
+          "parallel": 0,
+          "final_states": 2,
+          "history": 0,
+          "ids": [
+            "working",
+            "fetch_source",
+            "retry_fetch",
+            "screen_source",
+            "extract_source",
+            "fetch_links",
+            "compose_digest",
+            "done",
+            "failed"
+          ],
+          "final_ids": [
+            "done",
+            "failed"
+          ]
+        },
+        "diagram": "stateDiagram-v2\n    [*] --> working\n    state working {\n        [*] --> fetch_source\n        fetch_source : invoke / http\n        screen_source : invoke / decide decide\n        extract_source : invoke / llm\n        fetch_links : invoke / __starness_builtin_batch__\n        compose_digest : invoke / llm\n    }\n\n    fetch_source --> screen_source : done.invoke.http [fetched_ok] / assign save_source\n    fetch_source --> retry_fetch : done.invoke.http [can_retry] / assign fetch_problem\n    fetch_source --> failed : done.invoke.http / assign fetch_problem\n    fetch_source --> retry_fetch : error.invoke.http [can_retry] / assign capture_error\n    fetch_source --> failed : error.invoke.http / assign capture_error\n    retry_fetch --> fetch_source : after backoff_ms / assign next_attempt\n    screen_source --> failed : done.invoke.decide [injection_detected] / assign flag_injection\n    screen_source --> extract_source : done.invoke.decide\n    screen_source --> failed : error.invoke.decide / assign capture_error\n    extract_source --> fetch_links : done.invoke.llm [has_links] / assign save_extraction\n    extract_source --> compose_digest : done.invoke.llm / assign save_extraction\n    extract_source --> failed : error.invoke.llm / assign capture_error\n    fetch_links --> compose_digest : done.invoke.fetch_links / assign partition_links\n    fetch_links --> compose_digest : error.invoke.fetch_links / assign batch_failed\n    compose_digest --> done : done.invoke.llm / assign save_digest\n    compose_digest --> failed : error.invoke.llm / assign capture_error\n    working --> failed : CANCEL / assign cancelled\n    done --> [*]\n    failed --> [*]"
       }
     },
     {
@@ -1393,6 +1645,8 @@
         }
       ],
       "inspection": {
+        "machine_id": "postgres_natural_language_analyst",
+        "initial": "query_schema",
         "modules": [
           "@starness/decide",
           "@starness/exec",
@@ -1518,10 +1772,36 @@
           "reply": "",
           "error": ""
         },
-        "external_events": [],
+        "external_events": [
+          "CANCEL",
+          "END",
+          "QUESTION"
+        ],
         "has_human_in_the_loop": true,
-        "state_stats": {},
-        "diagram": ""
+        "state_stats": {
+          "total": 9,
+          "atomic": 6,
+          "compound": 1,
+          "parallel": 0,
+          "final_states": 2,
+          "history": 0,
+          "ids": [
+            "query_schema",
+            "receive_request",
+            "analyzing",
+            "draft_query",
+            "safety_decision",
+            "execute_read_only",
+            "explain_results",
+            "closed",
+            "failed"
+          ],
+          "final_ids": [
+            "closed",
+            "failed"
+          ]
+        },
+        "diagram": "stateDiagram-v2\n    [*] --> query_schema\n    query_schema : invoke / exec\n    state analyzing {\n        [*] --> draft_query\n        draft_query : invoke / llm\n        safety_decision : invoke / decide decide\n        execute_read_only : invoke / exec\n        explain_results : invoke / llm\n    }\n\n    query_schema --> receive_request : done.invoke.exec / assign save_schema\n    query_schema --> failed : error.invoke.exec / assign record_fatal_error\n    receive_request --> analyzing : QUESTION [has_text] / assign take_question\n    receive_request --> closed : END\n    draft_query --> safety_decision : done.invoke.llm / assign lambda\n    draft_query --> receive_request : error.invoke.llm / assign not_run\n    safety_decision --> execute_read_only : done.invoke.decide [approved] / assign bound_sql\n    safety_decision --> receive_request : done.invoke.decide [needs_clarification] / assign ask_clarification\n    safety_decision --> receive_request : done.invoke.decide / assign reject\n    safety_decision --> receive_request : error.invoke.decide / assign not_run\n    execute_read_only --> explain_results : done.invoke.exec / assign save_rows\n    execute_read_only --> receive_request : error.invoke.exec / assign not_run\n    explain_results --> receive_request : done.invoke.llm / assign lambda\n    explain_results --> receive_request : error.invoke.llm / assign lambda\n    analyzing --> receive_request : CANCEL / assign lambda\n    closed --> [*]\n    failed --> [*]"
       }
     },
     {
@@ -1540,6 +1820,7 @@
         "http",
         "llm",
         "openai",
+        "parallel",
         "public-rss-news-feeds",
         "stooq-public-market-data"
       ],
@@ -1557,6 +1838,8 @@
         }
       ],
       "inspection": {
+        "machine_id": "market_stock_brief",
+        "initial": "validate",
         "modules": [
           "@starness/decide",
           "@starness/exec",
@@ -1888,10 +2171,42 @@
           "email_id": "",
           "error": ""
         },
-        "external_events": [],
+        "external_events": [
+          "CANCEL"
+        ],
         "has_human_in_the_loop": false,
-        "state_stats": {},
-        "diagram": ""
+        "state_stats": {
+          "total": 15,
+          "atomic": 7,
+          "compound": 3,
+          "parallel": 1,
+          "final_states": 4,
+          "history": 0,
+          "ids": [
+            "validate",
+            "gather",
+            "market",
+            "market_run",
+            "market_done",
+            "news",
+            "news_run",
+            "news_done",
+            "analyze",
+            "compute_technicals",
+            "synthesize_sentiment",
+            "confidence_gate",
+            "deliver_email",
+            "sent",
+            "failed"
+          ],
+          "final_ids": [
+            "market_done",
+            "news_done",
+            "sent",
+            "failed"
+          ]
+        },
+        "diagram": "stateDiagram-v2\n    [*] --> validate\n    state gather {\n        [*] --> market\n        state market {\n            [*] --> market_run\n            market_run : invoke / __starness_builtin_batch__\n        }\n        --\n        [*] --> news\n        state news {\n            [*] --> news_run\n            news_run : invoke / __starness_builtin_batch__\n        }\n    }\n    state analyze {\n        [*] --> compute_technicals\n        synthesize_sentiment : invoke / llm\n    }\n    confidence_gate : invoke / decide decide\n    deliver_email : invoke / http\n\n    validate --> gather : always [valid_request] / assign normalize_request\n    validate --> failed : always / assign lambda\n    market_run --> market_done : done.invoke.fetch_market / assign save_series\n    market_run --> market_done : error.invoke.fetch_market / assign capture_error\n    market_done --> [*]\n    news_run --> news_done : done.invoke.fetch_news / assign save_news\n    news_run --> news_done : error.invoke.fetch_news / assign capture_error\n    news_done --> [*]\n    gather --> analyze : onDone [has_usable_data]\n    gather --> failed : onDone / assign lambda\n    compute_technicals --> synthesize_sentiment : always / assign compute_technicals\n    synthesize_sentiment --> confidence_gate : done.invoke.llm / assign lambda\n    synthesize_sentiment --> failed : error.invoke.llm / assign capture_error\n    analyze --> failed : CANCEL / assign lambda\n    confidence_gate --> deliver_email : done.invoke.decide [grounded] / assign lambda\n    confidence_gate --> deliver_email : done.invoke.decide / assign lambda\n    confidence_gate --> failed : error.invoke.decide / assign capture_error\n    deliver_email --> sent : done.invoke.http [lambda] / assign lambda\n    deliver_email --> failed : done.invoke.http / assign lambda\n    deliver_email --> failed : error.invoke.http / assign capture_error\n    sent --> [*]\n    failed --> [*]"
       }
     },
     {
@@ -1936,6 +2251,8 @@
         }
       ],
       "inspection": {
+        "machine_id": "drive_docs_rag",
+        "initial": "ready",
         "modules": [
           "@starness/decide",
           "@starness/http",
@@ -2110,10 +2427,35 @@
           "status": "idle",
           "error": ""
         },
-        "external_events": [],
+        "external_events": [
+          "ASK_QUESTION",
+          "CANCEL",
+          "DRIVE_FILE_CHANGED"
+        ],
         "has_human_in_the_loop": true,
-        "state_stats": {},
-        "diagram": ""
+        "state_stats": {
+          "total": 11,
+          "atomic": 9,
+          "compound": 2,
+          "parallel": 0,
+          "final_states": 0,
+          "history": 0,
+          "ids": [
+            "ready",
+            "ingesting",
+            "fetch_document",
+            "embed_chunks",
+            "delete_stale",
+            "upsert_vectors",
+            "answering",
+            "embed_query",
+            "retrieve_passages",
+            "verify_evidence",
+            "generate_answer"
+          ],
+          "final_ids": []
+        },
+        "diagram": "stateDiagram-v2\n    [*] --> ready\n    state ingesting {\n        [*] --> fetch_document\n        fetch_document : invoke / http\n        embed_chunks : invoke / http\n        delete_stale : invoke / http\n        upsert_vectors : invoke / http\n    }\n    state answering {\n        [*] --> embed_query\n        embed_query : invoke / http\n        retrieve_passages : invoke / http\n        verify_evidence : invoke / decide decide\n        generate_answer : invoke / llm\n    }\n\n    ready --> ingesting : DRIVE_FILE_CHANGED [has_file] / assign begin_ingest\n    ready --> answering : ASK_QUESTION [has_question] / assign begin_question\n    fetch_document --> embed_chunks : done.invoke.http [has_chunks] / assign save_chunks\n    fetch_document --> delete_stale : done.invoke.http [is_blank]\n    fetch_document --> ready : done.invoke.http / assign reject_document\n    fetch_document --> ready : error.invoke.http / assign capture_error\n    embed_chunks --> delete_stale : done.invoke.http [embeddings_match] / assign save_vectors\n    embed_chunks --> ready : done.invoke.http [http_ok] / assign embedding_mismatch\n    embed_chunks --> ready : done.invoke.http / assign http_failed\n    embed_chunks --> ready : error.invoke.http / assign capture_error\n    delete_stale --> upsert_vectors : done.invoke.http [deleted_and_has_vectors]\n    delete_stale --> ready : done.invoke.http [http_ok] / assign purged\n    delete_stale --> ready : done.invoke.http / assign http_failed\n    delete_stale --> ready : error.invoke.http / assign capture_error\n    upsert_vectors --> ready : done.invoke.http [http_ok] / assign indexed\n    upsert_vectors --> ready : done.invoke.http / assign http_failed\n    upsert_vectors --> ready : error.invoke.http / assign capture_error\n    ingesting --> ready : CANCEL / assign cancelled\n    embed_query --> retrieve_passages : done.invoke.http [http_ok] / assign save_query_vector\n    embed_query --> ready : done.invoke.http / assign http_failed\n    embed_query --> ready : error.invoke.http / assign capture_error\n    retrieve_passages --> verify_evidence : done.invoke.http [has_passages] / assign save_passages\n    retrieve_passages --> ready : done.invoke.http [http_ok] / assign decline\n    retrieve_passages --> ready : done.invoke.http / assign http_failed\n    retrieve_passages --> ready : error.invoke.http / assign capture_error\n    verify_evidence --> generate_answer : done.invoke.decide [supported]\n    verify_evidence --> ready : done.invoke.decide / assign decline\n    verify_evidence --> ready : error.invoke.decide / assign capture_error\n    generate_answer --> ready : done.invoke.llm [citations_verified] / assign save_answer\n    generate_answer --> ready : done.invoke.llm / assign reject_citations\n    generate_answer --> ready : error.invoke.llm / assign capture_error\n    answering --> ready : CANCEL / assign cancelled"
       }
     },
     {
@@ -2129,7 +2471,8 @@
         "human-in-the-loop",
         "llm",
         "marketing",
-        "openai"
+        "openai",
+        "parallel"
       ],
       "test_scenarios": 10,
       "files": [
@@ -2150,6 +2493,8 @@
         }
       ],
       "inspection": {
+        "machine_id": "landing_page_conversion_audit",
+        "initial": "intake_url",
         "modules": [
           "@starness/http",
           "@starness/llm"
@@ -2329,10 +2674,46 @@
           "limitations": [],
           "error": ""
         },
-        "external_events": [],
+        "external_events": [
+          "SUBMIT_URL"
+        ],
         "has_human_in_the_loop": true,
-        "state_stats": {},
-        "diagram": ""
+        "state_stats": {
+          "total": 17,
+          "atomic": 7,
+          "compound": 3,
+          "parallel": 1,
+          "final_states": 6,
+          "history": 0,
+          "ids": [
+            "intake_url",
+            "validate_url",
+            "fetch_page",
+            "parallel_analyze",
+            "analyze_messaging",
+            "analyze_messaging_run",
+            "analyze_messaging_done",
+            "analyze_ctas",
+            "analyze_ctas_run",
+            "analyze_ctas_done",
+            "analyze_trust_and_friction",
+            "analyze_trust_and_friction_run",
+            "analyze_trust_and_friction_done",
+            "consolidate_findings",
+            "return_audit",
+            "page_inaccessible",
+            "failed"
+          ],
+          "final_ids": [
+            "analyze_messaging_done",
+            "analyze_ctas_done",
+            "analyze_trust_and_friction_done",
+            "return_audit",
+            "page_inaccessible",
+            "failed"
+          ]
+        },
+        "diagram": "stateDiagram-v2\n    [*] --> intake_url\n    fetch_page : invoke / http\n    state parallel_analyze {\n        [*] --> analyze_messaging\n        state analyze_messaging {\n            [*] --> analyze_messaging_run\n            analyze_messaging_run : invoke / llm\n        }\n        --\n        [*] --> analyze_ctas\n        state analyze_ctas {\n            [*] --> analyze_ctas_run\n            analyze_ctas_run : invoke / llm\n        }\n        --\n        [*] --> analyze_trust_and_friction\n        state analyze_trust_and_friction {\n            [*] --> analyze_trust_and_friction_run\n            analyze_trust_and_friction_run : invoke / llm\n        }\n    }\n    consolidate_findings : invoke / llm\n\n    intake_url --> validate_url : SUBMIT_URL / assign take_url\n    validate_url --> fetch_page : always [is_http_url]\n    validate_url --> intake_url : always / assign reject_url\n    fetch_page --> parallel_analyze : done.invoke.http [is_html_page] / assign save_page\n    fetch_page --> page_inaccessible : done.invoke.http / assign not_a_page\n    fetch_page --> page_inaccessible : error.invoke.http / assign lambda\n    analyze_messaging_run --> analyze_messaging_done : done.invoke.llm / assign save\n    analyze_messaging_run --> analyze_messaging_done : error.invoke.llm / assign unassessed\n    analyze_messaging_done --> [*]\n    analyze_ctas_run --> analyze_ctas_done : done.invoke.llm / assign save\n    analyze_ctas_run --> analyze_ctas_done : error.invoke.llm / assign unassessed\n    analyze_ctas_done --> [*]\n    analyze_trust_and_friction_run --> analyze_trust_and_friction_done : done.invoke.llm / assign save\n    analyze_trust_and_friction_run --> analyze_trust_and_friction_done : error.invoke.llm / assign unassessed\n    analyze_trust_and_friction_done --> [*]\n    parallel_analyze --> consolidate_findings : onDone [lambda]\n    parallel_analyze --> failed : onDone\n    consolidate_findings --> return_audit : done.invoke.llm / assign lambda\n    consolidate_findings --> failed : error.invoke.llm / assign capture_error\n    return_audit --> [*]\n    page_inaccessible --> [*]\n    failed --> [*]"
       }
     },
     {
@@ -2375,6 +2756,8 @@
         }
       ],
       "inspection": {
+        "machine_id": "gmail_label_triage",
+        "initial": "load_labels",
         "modules": [
           "@starness/decide",
           "@starness/http",
@@ -2480,10 +2863,37 @@
           "labeled": {},
           "error": ""
         },
-        "external_events": [],
+        "external_events": [
+          "APPROVE_LABEL",
+          "CANCEL",
+          "SKIP_MESSAGE"
+        ],
         "has_human_in_the_loop": true,
-        "state_stats": {},
-        "diagram": ""
+        "state_stats": {
+          "total": 10,
+          "atomic": 8,
+          "compound": 0,
+          "parallel": 0,
+          "final_states": 2,
+          "history": 0,
+          "ids": [
+            "load_labels",
+            "list_messages",
+            "next_message",
+            "fetch_message",
+            "classify_message",
+            "awaiting_human",
+            "create_label",
+            "apply_label",
+            "done",
+            "failed"
+          ],
+          "final_ids": [
+            "done",
+            "failed"
+          ]
+        },
+        "diagram": "stateDiagram-v2\n    [*] --> load_labels\n    load_labels : invoke / http\n    list_messages : invoke / http\n    fetch_message : invoke / http\n    classify_message : invoke / decide decide\n    create_label : invoke / http\n    apply_label : invoke / http\n\n    load_labels --> list_messages : done.invoke.http [http_ok] / assign save_labels\n    load_labels --> failed : done.invoke.http / assign capture_error\n    load_labels --> failed : error.invoke.http / assign capture_error\n    list_messages --> next_message : done.invoke.http [http_ok] / assign save_queue\n    list_messages --> failed : done.invoke.http / assign capture_error\n    list_messages --> failed : error.invoke.http / assign capture_error\n    next_message --> done : always [queue_empty]\n    next_message --> fetch_message : always / assign take_next\n    fetch_message --> next_message : done.invoke.http [already_triaged]\n    fetch_message --> classify_message : done.invoke.http [http_ok] / assign save_message\n    fetch_message --> failed : done.invoke.http / assign capture_error\n    fetch_message --> failed : error.invoke.http / assign capture_error\n    classify_message --> apply_label : done.invoke.decide [confident_existing] / assign save_suggestion\n    classify_message --> create_label : done.invoke.decide [confident] / assign save_suggestion\n    classify_message --> awaiting_human : done.invoke.decide / assign save_suggestion\n    classify_message --> failed : error.invoke.decide / assign capture_error\n    awaiting_human --> apply_label : APPROVE_LABEL [existing_choice] / assign take_choice\n    awaiting_human --> create_label : APPROVE_LABEL [valid_choice] / assign take_choice\n    awaiting_human --> next_message : SKIP_MESSAGE\n    awaiting_human --> done : CANCEL\n    create_label --> apply_label : done.invoke.http [http_ok] / assign save_created_label\n    create_label --> failed : done.invoke.http / assign capture_error\n    create_label --> failed : error.invoke.http / assign capture_error\n    apply_label --> next_message : done.invoke.http [http_ok] / assign record_label\n    apply_label --> failed : done.invoke.http / assign capture_error\n    apply_label --> failed : error.invoke.http / assign capture_error\n    done --> [*]\n    failed --> [*]"
       }
     },
     {
@@ -2524,6 +2934,8 @@
         }
       ],
       "inspection": {
+        "machine_id": "telegram_personal_assistant",
+        "initial": "listening",
         "modules": [
           "@starness/exec",
           "@starness/llm",
@@ -2805,10 +3217,38 @@
           "reply_text": "",
           "error": ""
         },
-        "external_events": [],
+        "external_events": [
+          "APPROVE",
+          "CANCEL",
+          "MESSAGE",
+          "REJECT"
+        ],
         "has_human_in_the_loop": true,
-        "state_stats": {},
-        "diagram": ""
+        "state_stats": {
+          "total": 11,
+          "atomic": 9,
+          "compound": 1,
+          "parallel": 0,
+          "final_states": 1,
+          "history": 0,
+          "ids": [
+            "listening",
+            "polling",
+            "handling",
+            "stamping",
+            "fetch_voice_path",
+            "transcribe_voice",
+            "planning",
+            "calling_mcp",
+            "awaiting_approval",
+            "replying",
+            "failed"
+          ],
+          "final_ids": [
+            "failed"
+          ]
+        },
+        "diagram": "stateDiagram-v2\n    [*] --> listening\n    polling : invoke / exec\n    state handling {\n        [*] --> stamping\n        stamping : invoke / exec\n        fetch_voice_path : invoke / exec\n        transcribe_voice : invoke / exec\n        planning : invoke / llm\n        calling_mcp : invoke / mcp mcp.call\n        replying : invoke / exec\n    }\n\n    listening --> polling : after 1000ms [should_poll]\n    listening --> handling : MESSAGE [is_owner_request] / assign begin_turn\n    polling --> handling : done.invoke.exec [is_owner_request] / assign begin_turn\n    polling --> listening : done.invoke.exec / assign lambda\n    polling --> failed : error.invoke.exec / assign lambda\n    stamping --> fetch_voice_path : done.invoke.exec [lambda] / assign save_now\n    stamping --> planning : done.invoke.exec / assign save_now\n    stamping --> failed : error.invoke.exec / assign lambda\n    fetch_voice_path --> transcribe_voice : done.invoke.exec [lambda] / assign lambda\n    fetch_voice_path --> failed : done.invoke.exec / assign lambda\n    fetch_voice_path --> failed : error.invoke.exec / assign lambda\n    transcribe_voice --> planning : done.invoke.exec [lambda] / assign lambda\n    transcribe_voice --> replying : done.invoke.exec / assign lambda\n    transcribe_voice --> failed : error.invoke.exec / assign lambda\n    planning --> awaiting_approval : done.invoke.llm [lambda] / assign save_pending\n    planning --> calling_mcp : done.invoke.llm [needs_lookup] / assign lambda\n    planning --> replying : done.invoke.llm / assign lambda\n    planning --> failed : error.invoke.llm / assign lambda\n    calling_mcp --> replying : done.invoke.mcp [lambda] / assign lambda\n    calling_mcp --> planning : done.invoke.mcp / assign lambda\n    calling_mcp --> failed : error.invoke.mcp / assign lambda\n    awaiting_approval --> calling_mcp : APPROVE / assign lambda\n    awaiting_approval --> listening : REJECT / assign reset_turn\n    replying --> listening : done.invoke.exec / assign commit_turn\n    replying --> failed : error.invoke.exec / assign lambda\n    handling --> listening : CANCEL / assign reset_turn\n    failed --> [*]"
       }
     },
     {
@@ -2847,6 +3287,8 @@
         }
       ],
       "inspection": {
+        "machine_id": "web_research_chat",
+        "initial": "idle",
         "modules": [
           "@starness/decide",
           "@starness/llm",
@@ -3140,10 +3582,34 @@
           "retry_note": "",
           "error": ""
         },
-        "external_events": [],
+        "external_events": [
+          "INTERRUPT",
+          "PROMPT"
+        ],
         "has_human_in_the_loop": true,
-        "state_stats": {},
-        "diagram": ""
+        "state_stats": {
+          "total": 8,
+          "atomic": 5,
+          "compound": 1,
+          "parallel": 0,
+          "final_states": 2,
+          "history": 0,
+          "ids": [
+            "idle",
+            "turn",
+            "responding",
+            "searching",
+            "verifying",
+            "clarifying",
+            "done",
+            "failed"
+          ],
+          "final_ids": [
+            "done",
+            "failed"
+          ]
+        },
+        "diagram": "stateDiagram-v2\n    [*] --> idle\n    state turn {\n        [*] --> responding\n        responding : invoke / llm\n        searching : invoke / mcp serpapi.search\n        verifying : invoke / decide decide\n        clarifying : invoke / llm\n    }\n\n    idle --> done : PROMPT [is_exit]\n    idle --> turn : PROMPT [has_text] / assign begin_turn\n    responding --> searching : done.invoke.llm [can_search] / assign request_search\n    responding --> clarifying : done.invoke.llm [lambda]\n    responding --> verifying : done.invoke.llm / assign lambda\n    responding --> failed : error.invoke.llm / assign record_error\n    searching --> responding : done.invoke.serpapi_search / assign save_results\n    searching --> failed : error.invoke.serpapi_search / assign record_error\n    verifying --> idle : done.invoke.decide [lambda] / assign commit_reply\n    verifying --> responding : done.invoke.decide [should_search_more] / assign set_retry_note\n    verifying --> clarifying : done.invoke.decide\n    verifying --> failed : error.invoke.decide / assign record_error\n    clarifying --> idle : done.invoke.llm / assign lambda\n    clarifying --> failed : error.invoke.llm / assign record_error\n    turn --> idle : INTERRUPT / assign cancel_turn\n    done --> [*]\n    failed --> [*]"
       }
     },
     {
@@ -3189,6 +3655,8 @@
         }
       ],
       "inspection": {
+        "machine_id": "meeting_slot_proposals",
+        "initial": "classify_request",
         "modules": [
           "@starness/decide",
           "@starness/http",
@@ -3437,10 +3905,38 @@
           "send_receipt": "",
           "error": ""
         },
-        "external_events": [],
+        "external_events": [
+          "APPROVE",
+          "CANCEL",
+          "REJECT",
+          "REVISE"
+        ],
         "has_human_in_the_loop": true,
-        "state_stats": {},
-        "diagram": ""
+        "state_stats": {
+          "total": 10,
+          "atomic": 7,
+          "compound": 1,
+          "parallel": 0,
+          "final_states": 2,
+          "history": 0,
+          "ids": [
+            "classify_request",
+            "prepare_proposal",
+            "extract_constraints",
+            "check_availability",
+            "draft_proposal",
+            "awaiting_approval",
+            "recheck_availability",
+            "send_reply",
+            "done",
+            "failed"
+          ],
+          "final_ids": [
+            "done",
+            "failed"
+          ]
+        },
+        "diagram": "stateDiagram-v2\n    [*] --> classify_request\n    classify_request : invoke / decide decide\n    state prepare_proposal {\n        [*] --> extract_constraints\n        extract_constraints : invoke / llm\n        check_availability : invoke / http\n        draft_proposal : invoke / llm\n    }\n    recheck_availability : invoke / http\n    send_reply : invoke / mcp gmail.send_gmail_message\n\n    classify_request --> done : done.invoke.decide [confident_not_meeting] / assign lambda\n    classify_request --> prepare_proposal : done.invoke.decide / assign save_classification\n    classify_request --> failed : error.invoke.decide / assign capture_error\n    extract_constraints --> check_availability : done.invoke.llm [valid_constraints] / assign save_constraints\n    extract_constraints --> failed : done.invoke.llm / assign lambda\n    extract_constraints --> failed : error.invoke.llm / assign capture_error\n    check_availability --> failed : done.invoke.http [freebusy_bad] / assign freebusy_failed\n    check_availability --> draft_proposal : done.invoke.http / assign save_busy\n    check_availability --> failed : error.invoke.http / assign capture_error\n    draft_proposal --> awaiting_approval : done.invoke.llm [valid_draft] / assign save_draft\n    draft_proposal --> draft_proposal : done.invoke.llm [can_retry] / assign note_invalid_draft\n    draft_proposal --> failed : done.invoke.llm / assign draft_failed\n    draft_proposal --> failed : error.invoke.llm / assign capture_error\n    prepare_proposal --> done : CANCEL / assign lambda\n    awaiting_approval --> recheck_availability : APPROVE\n    awaiting_approval --> draft_proposal : REVISE / assign save_feedback\n    awaiting_approval --> done : REJECT / assign lambda\n    recheck_availability --> failed : done.invoke.http [freebusy_bad] / assign freebusy_failed\n    recheck_availability --> send_reply : done.invoke.http [still_free] / assign save_busy\n    recheck_availability --> draft_proposal : done.invoke.http [can_redraft] / assign save_conflict\n    recheck_availability --> failed : done.invoke.http / assign lambda\n    recheck_availability --> failed : error.invoke.http / assign capture_error\n    send_reply --> done : done.invoke.gmail_send_gmail_message / assign save_sent\n    send_reply --> failed : error.invoke.gmail_send_gmail_message / assign capture_error\n    done --> [*]\n    failed --> [*]"
       }
     },
     {
@@ -3480,6 +3976,8 @@
         }
       ],
       "inspection": {
+        "machine_id": "whatsapp_docs_support",
+        "initial": "preparing",
         "modules": [
           "@starness/decide",
           "@starness/exec",
@@ -3622,10 +4120,36 @@
           "escalation_reason": "",
           "error": ""
         },
-        "external_events": [],
+        "external_events": [
+          "CANCEL"
+        ],
         "has_human_in_the_loop": false,
-        "state_stats": {},
-        "diagram": ""
+        "state_stats": {
+          "total": 11,
+          "atomic": 8,
+          "compound": 1,
+          "parallel": 0,
+          "final_states": 2,
+          "history": 0,
+          "ids": [
+            "preparing",
+            "routing_input",
+            "resolving_media",
+            "downloading_media",
+            "extracting_media",
+            "fetching_docs",
+            "drafting_reply",
+            "verifying_reply",
+            "sending_reply",
+            "resolved",
+            "failed"
+          ],
+          "final_ids": [
+            "resolved",
+            "failed"
+          ]
+        },
+        "diagram": "stateDiagram-v2\n    [*] --> preparing\n    state preparing {\n        [*] --> routing_input\n        resolving_media : invoke / http\n        downloading_media : invoke / exec\n        extracting_media : invoke / llm\n        fetching_docs : invoke / http\n        drafting_reply : invoke / llm\n    }\n    verifying_reply : invoke / decide decide\n    sending_reply : invoke / http\n\n    routing_input --> fetching_docs : always [is_text] / assign take_text\n    routing_input --> resolving_media : always [is_supported_media] / assign take_media\n    routing_input --> sending_reply : always / assign lambda\n    resolving_media --> downloading_media : done.invoke.http [media_resolved] / assign save_media_url\n    resolving_media --> failed : done.invoke.http / assign http_problem\n    resolving_media --> failed : error.invoke.http / assign capture_error\n    downloading_media --> extracting_media : done.invoke.exec [downloaded] / assign lambda\n    downloading_media --> failed : done.invoke.exec / assign download_failed\n    downloading_media --> failed : error.invoke.exec / assign capture_error\n    extracting_media --> fetching_docs : done.invoke.llm [extraction_clear] / assign lambda\n    extracting_media --> sending_reply : done.invoke.llm / assign lambda\n    extracting_media --> failed : error.invoke.llm / assign lambda\n    fetching_docs --> drafting_reply : done.invoke.http [doc_usable] / assign lambda\n    fetching_docs --> failed : done.invoke.http [http_ok] / assign lambda\n    fetching_docs --> failed : done.invoke.http / assign http_problem\n    fetching_docs --> failed : error.invoke.http / assign capture_error\n    drafting_reply --> sending_reply : done.invoke.llm [not_answerable] / assign lambda\n    drafting_reply --> verifying_reply : done.invoke.llm [cites_real_section] / assign save_draft\n    drafting_reply --> sending_reply : done.invoke.llm / assign lambda\n    drafting_reply --> failed : error.invoke.llm / assign capture_error\n    preparing --> failed : CANCEL / assign lambda\n    verifying_reply --> sending_reply : done.invoke.decide [verified] / assign answer\n    verifying_reply --> sending_reply : done.invoke.decide / assign lambda\n    verifying_reply --> failed : error.invoke.decide / assign capture_error\n    sending_reply --> resolved : done.invoke.http [http_ok]\n    sending_reply --> failed : done.invoke.http / assign http_problem\n    sending_reply --> failed : error.invoke.http / assign capture_error\n    resolved --> [*]\n    failed --> [*]"
       }
     }
   ]

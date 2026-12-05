@@ -80,7 +80,7 @@ function deriveTags(category, inspection, hasUi, planEntry) {
   }
   if (hasUi || inspection.has_human_in_the_loop) tags.add("human-in-the-loop");
   if (category === "acp") tags.add("multi-agent");
-  if ((inspection.state_stats?.parallel_states ?? 0) > 0) tags.add("parallel");
+  if ((inspection.states?.parallel ?? 0) > 0) tags.add("parallel");
   for (const integ of planEntry?.real_integrations ?? []) {
     const token = String(integ)
       .split("(")[0]
@@ -189,16 +189,17 @@ function main() {
       test_scenarios: testScenarios,
       files,
       inspection: {
-        machine_id: inspection.machine_id,
+        machine_id: inspection.id ?? slug.replace(/-/g, "_"),
+        initial: inspection.initial ?? "",
         modules: inspection.modules ?? [],
         capabilities: inspection.capabilities ?? [],
         secrets: inspection.secrets ?? [],
         context_schema: inspection.context_schema ?? {},
         context_defaults: inspection.context_defaults ?? {},
-        external_events: inspection.external_events ?? [],
+        external_events: inspection.events ?? [],
         has_human_in_the_loop: Boolean(inspection.has_human_in_the_loop),
-        state_stats: inspection.state_stats ?? {},
-        diagram: inspection.diagram ?? "",
+        state_stats: inspection.states ?? {},
+        diagram: inspection.mermaid ?? "",
       },
     });
   }
