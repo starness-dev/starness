@@ -1,0 +1,211 @@
+{
+  "workflows": [
+    {
+      "slug": "web-research-chat",
+      "category": "research",
+      "title": "Conversational Web Research Assistant",
+      "n8n_id": "1954",
+      "n8n_name": "AI agent chat",
+      "n8n_views": 1854676,
+      "problem": "Answer user questions conversationally, searching the live web when current facts are needed and retaining context across turns.",
+      "real_integrations": [
+        "OpenAI",
+        "SerpAPI"
+      ],
+      "starness_pattern": "compound_state routes each turn between direct response and web lookup; a confidence decision sends weakly supported answers back for another search or asks the user to clarify.",
+      "needs_ui_sheet": false,
+      "key_scenarios": [
+        "Answer a question from conversation context without an unnecessary search.",
+        "Search the web for current information and summarize relevant results.",
+        "Ask a clarifying question when the request or evidence is ambiguous."
+      ]
+    },
+    {
+      "slug": "webpage-digest",
+      "category": "content",
+      "title": "Summarize a Webpage and Its Linked Reading",
+      "n8n_id": "1951",
+      "n8n_name": "Scrape and summarize webpages with AI",
+      "n8n_views": 291546,
+      "problem": "Turn a submitted public webpage into a concise, source-linked digest, optionally fetching relevant linked articles discovered on that page.",
+      "real_integrations": [
+        "Public web pages via HTTP",
+        "OpenAI"
+      ],
+      "starness_pattern": "A durable retry state fetches and parses the submitted URL; a bounded fan-out fetches selected same-topic links, then a compound state summarizes the source and related pages separately before producing one digest.",
+      "needs_ui_sheet": false,
+      "key_scenarios": [
+        "Extract the main article text from a submitted URL.",
+        "Summarize linked articles discovered from the source page.",
+        "Return a digest with source URLs and report fetch failures rather than silently omitting them."
+      ]
+    },
+    {
+      "slug": "drive-docs-rag",
+      "category": "knowledge",
+      "title": "Grounded Answers from Company Drive Documents",
+      "n8n_id": "2753",
+      "n8n_name": "RAG chatbot for company documents using Google Drive and Gemini",
+      "n8n_views": 353358,
+      "problem": "Index company documents from Google Drive and answer employee questions using retrieved passages rather than unsupported model knowledge.",
+      "real_integrations": [
+        "Google Drive",
+        "Google Gemini",
+        "Pinecone"
+      ],
+      "starness_pattern": "compound_state separates document-change ingestion from question answering; ingestion chunks and upserts changed files, while an evidence-confidence decision returns citations only when retrieved passages support the answer.",
+      "needs_ui_sheet": false,
+      "key_scenarios": [
+        "Index newly added or modified Drive documents.",
+        "Answer an employee question with citations to retrieved document passages.",
+        "Decline or request a narrower question when retrieval returns insufficient evidence."
+      ]
+    },
+    {
+      "slug": "gmail-label-triage",
+      "category": "ops",
+      "title": "Confidence-Gated Gmail Inbox Labeling",
+      "n8n_id": "2740",
+      "n8n_name": "Basic automatic Gmail email labelling with OpenAI and Gmail API",
+      "n8n_views": 177566,
+      "problem": "Classify new Gmail messages and apply useful labels while preventing uncertain model classifications from changing the inbox automatically.",
+      "real_integrations": [
+        "Gmail",
+        "OpenAI"
+      ],
+      "starness_pattern": "Process the live new-message queue; an @starness/decide confidence gate applies a label only above threshold and routes uncertain classifications to a *.ui.json approval before any label mutation.",
+      "needs_ui_sheet": true,
+      "key_scenarios": [
+        "Label a clearly classifiable new message and preserve its existing message content.",
+        "Send low-confidence or ambiguous cases to a human for label selection.",
+        "Skip already-processed messages to make polling and retries idempotent."
+      ]
+    },
+    {
+      "slug": "meeting-slot-proposals",
+      "category": "scheduling",
+      "title": "Email-Based Meeting Slot Proposals",
+      "n8n_id": "1953",
+      "n8n_name": "Suggest meeting slots using AI",
+      "n8n_views": 109152,
+      "problem": "Detect meeting requests in incoming Gmail, identify the requested constraints, check calendar availability, and propose suitable slots without booking unapproved meetings.",
+      "real_integrations": [
+        "Gmail",
+        "Google Calendar",
+        "OpenAI"
+      ],
+      "starness_pattern": "compound_state extracts request constraints, checks calendar availability, and drafts proposals; a *.ui.json approval is required before sending a proposed time, with a re-check before any later booking action.",
+      "needs_ui_sheet": true,
+      "key_scenarios": [
+        "Ignore messages that are not meeting requests.",
+        "Find available candidate slots consistent with the sender's stated constraints.",
+        "Get approval for a proposed reply and avoid booking a time before the recipient confirms."
+      ]
+    },
+    {
+      "slug": "whatsapp-docs-support",
+      "category": "support",
+      "title": "WhatsApp Support Answers from Product Docs",
+      "n8n_id": "4827",
+      "n8n_name": "AI-powered WhatsApp chatbot for text, voice, images, and PDF with RAG",
+      "n8n_views": 262921,
+      "problem": "Respond to customer questions arriving through WhatsApp using relevant product information from Google Docs, including supported voice, image, and PDF inputs.",
+      "real_integrations": [
+        "WhatsApp Business Cloud",
+        "Google Docs",
+        "OpenAI"
+      ],
+      "starness_pattern": "A compound state normalizes incoming message types, extracts usable text, retrieves relevant document material, and drafts a grounded reply; an @starness/decide gate escalates unsupported or low-confidence cases instead of inventing policy.",
+      "needs_ui_sheet": false,
+      "key_scenarios": [
+        "Answer a text question from relevant product documentation.",
+        "Extract or interpret supported voice, image, or PDF content before answering.",
+        "Escalate an unsupported question or unclear attachment rather than returning an ungrounded answer."
+      ]
+    },
+    {
+      "slug": "postgres-natural-language-analyst",
+      "category": "data",
+      "title": "Read-Only Natural-Language Database Analyst",
+      "n8n_id": "2090",
+      "n8n_name": "Chat with a database using AI",
+      "n8n_views": 356051,
+      "problem": "Let users ask questions about live database data in natural language, translate requests into safe read-only queries, and explain results.",
+      "real_integrations": [
+        "PostgreSQL",
+        "OpenAI"
+      ],
+      "starness_pattern": "compound_state turns a request into a candidate query, validates it against a read-only allowlist and limits, executes it, then explains the result; a decision gate rejects unsafe or underspecified requests before database access.",
+      "needs_ui_sheet": false,
+      "key_scenarios": [
+        "Answer an aggregate or lookup question using current database rows.",
+        "Ask for clarification when the schema or requested measure is ambiguous.",
+        "Reject writes, destructive statements, and queries that exceed configured safety limits."
+      ]
+    },
+    {
+      "slug": "landing-page-conversion-audit",
+      "category": "marketing",
+      "title": "Landing Page Conversion and Usability Audit",
+      "n8n_id": "3100",
+      "n8n_name": "Analyze Landing Page with OpenAI and Get Optimization Tips",
+      "n8n_views": 261661,
+      "problem": "Review a submitted public landing page and produce practical optimization recommendations grounded in the page's actual copy and structure.",
+      "real_integrations": [
+        "Public web pages via HTTP",
+        "OpenAI"
+      ],
+      "starness_pattern": "parallel_state evaluates page messaging, calls to action, and visible trust or friction cues from one fetched page; a compound state consolidates findings, deduplicates suggestions, and flags checks that could not be assessed from the fetched content.",
+      "needs_ui_sheet": false,
+      "key_scenarios": [
+        "Fetch and analyze a submitted landing page.",
+        "Prioritize actionable improvements to messaging, calls to action, and trust cues.",
+        "Report inaccessible pages or missing evidence instead of presenting guessed findings."
+      ]
+    },
+    {
+      "slug": "market-stock-brief",
+      "category": "finance",
+      "title": "Stock Snapshot and News-Sentiment Brief",
+      "n8n_id": "3790",
+      "n8n_name": "Automated stock analysis reports with technical & news sentiment using GPT-4o",
+      "n8n_views": 85002,
+      "problem": "Create a periodic stock analysis brief from live market data and related news, clearly separating computed indicators from model-generated interpretation.",
+      "real_integrations": [
+        "Stooq public market data",
+        "Public RSS news feeds",
+        "OpenAI",
+        "Email"
+      ],
+      "starness_pattern": "parallel_state retrieves market history and matching news for each requested symbol; a compound state computes technical summaries and sentiment separately, then a confidence gate omits unsupported conclusions before emailing the report.",
+      "needs_ui_sheet": false,
+      "key_scenarios": [
+        "Build a report for symbols from the configured watchlist rather than a hardcoded one-off symbol.",
+        "Summarize available price history and relevant news with source links.",
+        "Mark missing or stale data clearly and avoid presenting the report as a guaranteed investment recommendation."
+      ]
+    },
+    {
+      "slug": "telegram-personal-assistant",
+      "category": "personal",
+      "title": "Telegram Voice and Text Personal Assistant",
+      "n8n_id": "2462",
+      "n8n_name": "Angie, personal AI assistant with Telegram voice and text",
+      "n8n_views": 326067,
+      "problem": "Handle a user's Telegram text and voice requests for practical personal assistance, including email summaries, calendar lookups, and reminders.",
+      "real_integrations": [
+        "Telegram",
+        "OpenAI",
+        "Gmail",
+        "Google Calendar"
+      ],
+      "starness_pattern": "compound_state normalizes text and voice input and routes requests to answer, email-summary, calendar-lookup, or reminder actions; an approval gate precedes external side effects such as sending a message or creating a reminder.",
+      "needs_ui_sheet": true,
+      "key_scenarios": [
+        "Respond to a conversational text request in Telegram.",
+        "Transcribe and handle a supported voice request.",
+        "Summarize unread email or check calendar entries when asked, and require approval before creating or sending anything."
+      ]
+    }
+  ]
+}

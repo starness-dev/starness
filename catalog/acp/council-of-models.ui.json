@@ -1,0 +1,258 @@
+{
+  "machine": "council_of_models",
+  "views": {
+    "gather_problem": {
+      "root": "prompt",
+      "elements": {
+        "prompt": {
+          "type": "PromptInput",
+          "props": {
+            "label": "Problem for the council",
+            "placeholder": "Describe the architecture decision or production bug, with any constraints…",
+            "submit_event": "SUBMIT_PROBLEM",
+            "submit_label": "Convene council",
+            "field_name": "text"
+          }
+        }
+      }
+    },
+    "deliberating": {
+      "root": "status",
+      "elements": {
+        "status": {
+          "type": "Badge",
+          "props": {
+            "label": "Claude Code, Codex, and Antigravity deliberating independently (read-only)…",
+            "variant": "info"
+          }
+        }
+      }
+    },
+    "synthesizing": {
+      "root": "status",
+      "elements": {
+        "status": {
+          "type": "Badge",
+          "props": {
+            "label": "Chair synthesizing consensus vs. dissent…",
+            "variant": "info"
+          }
+        }
+      }
+    },
+    "awaiting_human": {
+      "root": "root",
+      "elements": {
+        "root": {
+          "type": "Stack",
+          "props": {
+            "direction": "vertical",
+            "gap": "md"
+          },
+          "children": [
+            "split",
+            "member_errors",
+            "claude",
+            "codex",
+            "agy",
+            "dissent",
+            "brief",
+            "actions"
+          ]
+        },
+        "split": {
+          "type": "Alert",
+          "props": {
+            "variant": "warning",
+            "title": "The council is split",
+            "message": "No automatic decision: members disagree, someone is unsure, or a member failed. Pick the position to adopt."
+          }
+        },
+        "member_errors": {
+          "type": "KeyValue",
+          "props": {
+            "title": "Failed members (excluded from the vote)",
+            "items": {
+              "$state": "/member_errors"
+            }
+          }
+        },
+        "dissent": {
+          "type": "Markdown",
+          "props": {
+            "title": "Chair: where the council disagrees",
+            "content": {
+              "$state": "/dissent"
+            }
+          }
+        },
+        "brief": {
+          "type": "Markdown",
+          "props": {
+            "title": "Chair's draft decision brief",
+            "content": {
+              "$state": "/decision_brief"
+            }
+          }
+        },
+        "actions": {
+          "type": "Stack",
+          "props": {
+            "direction": "horizontal",
+            "gap": "sm"
+          },
+          "children": [
+            "pick_chair",
+            "pick_claude",
+            "pick_codex",
+            "pick_agy",
+            "abort"
+          ]
+        },
+        "pick_chair": {
+          "type": "Button",
+          "props": {
+            "label": "Adopt Chair's recommendation",
+            "event": "SELECT_OPTION",
+            "payload": {
+              "member": "chair"
+            },
+            "variant": "primary"
+          }
+        },
+        "pick_claude": {
+          "type": "Button",
+          "props": {
+            "label": "Adopt Claude's position",
+            "event": "SELECT_OPTION",
+            "payload": {
+              "member": "claude"
+            },
+            "variant": "secondary"
+          }
+        },
+        "pick_codex": {
+          "type": "Button",
+          "props": {
+            "label": "Adopt Codex's position",
+            "event": "SELECT_OPTION",
+            "payload": {
+              "member": "codex"
+            },
+            "variant": "secondary"
+          }
+        },
+        "pick_agy": {
+          "type": "Button",
+          "props": {
+            "label": "Adopt Antigravity's position",
+            "event": "SELECT_OPTION",
+            "payload": {
+              "member": "agy"
+            },
+            "variant": "secondary"
+          }
+        },
+        "abort": {
+          "type": "Button",
+          "props": {
+            "label": "Abort",
+            "event": "ABORT",
+            "variant": "danger",
+            "shortcut": "Esc"
+          }
+        },
+        "claude": {
+          "type": "KeyValue",
+          "props": {
+            "title": "Claude Code",
+            "items": {
+              "$state": "/opinions/claude"
+            }
+          }
+        },
+        "codex": {
+          "type": "KeyValue",
+          "props": {
+            "title": "Codex",
+            "items": {
+              "$state": "/opinions/codex"
+            }
+          }
+        },
+        "agy": {
+          "type": "KeyValue",
+          "props": {
+            "title": "Antigravity",
+            "items": {
+              "$state": "/opinions/agy"
+            }
+          }
+        }
+      }
+    },
+    "decided": {
+      "root": "root",
+      "elements": {
+        "root": {
+          "type": "Stack",
+          "props": {
+            "direction": "vertical",
+            "gap": "md"
+          },
+          "children": [
+            "done",
+            "brief"
+          ]
+        },
+        "done": {
+          "type": "Alert",
+          "props": {
+            "variant": "success",
+            "title": "Decision",
+            "message": {
+              "$state": "/chosen_position"
+            }
+          }
+        },
+        "brief": {
+          "type": "Markdown",
+          "props": {
+            "title": "Decision brief",
+            "content": {
+              "$state": "/decision_brief"
+            }
+          }
+        }
+      }
+    },
+    "aborted": {
+      "root": "done",
+      "elements": {
+        "done": {
+          "type": "Alert",
+          "props": {
+            "variant": "info",
+            "title": "Aborted",
+            "message": "The council was dismissed without a decision."
+          }
+        }
+      }
+    },
+    "failed": {
+      "root": "error_alert",
+      "elements": {
+        "error_alert": {
+          "type": "Alert",
+          "props": {
+            "variant": "danger",
+            "title": "Council failed",
+            "message": {
+              "$state": "/error"
+            }
+          }
+        }
+      }
+    }
+  }
+}

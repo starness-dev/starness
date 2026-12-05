@@ -1,0 +1,103 @@
+{
+  "machine": "pr_specialist_review",
+  "views": {
+    "loading_diff": {
+      "root": "status",
+      "elements": {
+        "status": { "type": "Badge", "props": { "label": "Loading PR diff…", "variant": "info" } }
+      }
+    },
+    "reviewing": {
+      "root": "status",
+      "elements": {
+        "status": { "type": "Badge", "props": { "label": "Security, correctness, and maintainability reviewers working…", "variant": "info" } }
+      }
+    },
+    "synthesizing": {
+      "root": "status",
+      "elements": {
+        "status": { "type": "Badge", "props": { "label": "Deduplicating findings and drafting review…", "variant": "info" } }
+      }
+    },
+    "awaiting_human": {
+      "root": "root",
+      "elements": {
+        "root": {
+          "type": "Stack",
+          "props": { "direction": "vertical", "gap": "md" },
+          "children": ["summary", "findings", "body", "diff", "actions"]
+        },
+        "summary": {
+          "type": "KeyValue",
+          "props": {
+            "items": {
+              "pr": { "$state": "/pr_number" },
+              "repo": { "$state": "/repo" },
+              "recommended": { "$state": "/recommended" }
+            }
+          }
+        },
+        "findings": {
+          "type": "Table",
+          "props": {
+            "title": "Deduplicated findings",
+            "columns": ["Severity", "Location", "Finding", "Raised by"],
+            "rows": { "$state": "/finding_rows" }
+          }
+        },
+        "body": {
+          "type": "Markdown",
+          "props": { "title": "Draft review", "content": { "$state": "/body" } }
+        },
+        "diff": {
+          "type": "DiffReview",
+          "props": {
+            "title": "PR diff",
+            "diff": { "$state": "/diff" },
+            "approve_event": "APPROVE",
+            "revise_event": "REQUEST_CHANGES",
+            "approve_label": "Post approval",
+            "revise_label": "Post request changes"
+          }
+        },
+        "actions": {
+          "type": "Stack",
+          "props": { "direction": "horizontal", "gap": "sm" },
+          "children": ["btn_comment", "btn_cancel"]
+        },
+        "btn_comment": {
+          "type": "Button",
+          "props": { "label": "Post as comment", "event": "COMMENT", "variant": "secondary" }
+        },
+        "btn_cancel": {
+          "type": "Button",
+          "props": { "label": "Cancel (post nothing)", "event": "CANCEL", "variant": "danger", "shortcut": "Esc" }
+        }
+      }
+    },
+    "posting_review": {
+      "root": "status",
+      "elements": {
+        "status": { "type": "Badge", "props": { "label": "Posting review with gh…", "variant": "info" } }
+      }
+    },
+    "posted": {
+      "root": "done",
+      "elements": {
+        "done": { "type": "Alert", "props": { "variant": "success", "title": "Review posted", "message": { "$state": "/action" } } }
+      }
+    },
+    "cancelled": {
+      "root": "done",
+      "elements": {
+        "done": { "type": "Alert", "props": { "variant": "info", "title": "Cancelled", "message": "Nothing was posted to GitHub." } }
+      }
+    },
+    "failed": {
+      "root": "error_alert",
+      "elements": {
+        "error_alert": { "type": "Alert", "props": { "variant": "danger", "title": "PR review failed", "message": { "$state": "/error" } } }
+      }
+    }
+  }
+}

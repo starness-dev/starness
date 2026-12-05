@@ -1,0 +1,55 @@
+{
+  "machine": "super_team_loop",
+  "views": {
+    "planning": {
+      "root": "status",
+      "elements": {
+        "status": { "type": "Badge", "props": { "label": "Architect (Antigravity) drafting the plan…", "variant": "info" } }
+      }
+    },
+    "awaiting_plan_approval": {
+      "root": "root",
+      "elements": {
+        "root": { "type": "Stack", "props": { "direction": "vertical", "gap": "md" }, "children": ["review", "abort"] },
+        "review": {
+          "type": "MarkdownReview",
+          "props": {
+            "title": "Engineering plan",
+            "markdown": { "$state": "/plan_markdown" },
+            "agent_notes": { "$state": "/plan_summary" },
+            "comments_path": "/plan_comments",
+            "approve_event": "APPROVE",
+            "revise_event": "REQUEST_REVISIONS",
+            "approve_label": "Approve & build",
+            "revise_label": "Request revisions"
+          }
+        },
+        "abort": { "type": "Button", "props": { "label": "Abort", "event": "ABORT", "variant": "danger", "shortcut": "Esc" } }
+      }
+    },
+    "building": {
+      "root": "status",
+      "elements": {
+        "status": { "type": "Badge", "props": { "label": "Builder (Claude Code) implementing…", "variant": "info" } }
+      }
+    },
+    "verifying": {
+      "root": "status",
+      "elements": {
+        "status": { "type": "Badge", "props": { "label": "Running tests and lints…", "variant": "info" } }
+      }
+    },
+    "reviewing": {
+      "root": "status",
+      "elements": {
+        "status": { "type": "Badge", "props": { "label": "Security (Codex) and correctness (Antigravity) reviewing…", "variant": "info" } }
+      }
+    },
+    "failed": {
+      "root": "error_alert",
+      "elements": {
+        "error_alert": { "type": "Alert", "props": { "variant": "danger", "title": "Super team loop failed", "message": { "$state": "/error" } } }
+      }
+    }
+  }
+}

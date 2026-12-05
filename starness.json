@@ -1,0 +1,3632 @@
+{
+  "schema_version": 1,
+  "repo": "github.com/starness-dev/starness",
+  "ref": "main",
+  "workflows": [
+    {
+      "id": "acp/best-of-n-eval",
+      "slug": "best-of-n-eval",
+      "category": "acp",
+      "title": "Best of N Candidates with Automated Evals",
+      "description": "Improve pass rates on hard coding tasks by generating N independent candidate implementations across different harnesses in isolated git worktrees, running automated evals on each, and selecting the best passing patch.",
+      "pull": "github.com/starness-dev/starness/catalog/acp/best-of-n-eval",
+      "lines": 222,
+      "tags": [
+        "acp",
+        "antigravity",
+        "claude-code",
+        "codex-cli",
+        "exec",
+        "git-worktrees-eval-cli",
+        "human-in-the-loop",
+        "llm",
+        "multi-agent"
+      ],
+      "test_scenarios": 6,
+      "files": [
+        {
+          "path": "catalog/acp/best-of-n-eval.star",
+          "role": "chart",
+          "sha256": "adf883eb1ce3ac3367fd161140f81220cfefffc3dd9716d7ffcf124e18e19fae"
+        },
+        {
+          "path": "catalog/acp/best-of-n-eval.ui.json",
+          "role": "ui",
+          "sha256": "26f475aa5f0ccf8b0ad2764acb7c15417d84a82124cdc71d0ff9dd796a6f1600"
+        },
+        {
+          "path": "catalog/acp/best-of-n-eval_test.star",
+          "role": "test",
+          "sha256": "427a4e6116ed605617f1280f2dc40003e16d3a546a5b921f5ff10161aa4adcf2"
+        }
+      ],
+      "inspection": {
+        "modules": [
+          "@starness/acp",
+          "@starness/exec",
+          "@starness/llm"
+        ],
+        "capabilities": [
+          {
+            "kind": "acp",
+            "service": "__starness_builtin_acp__",
+            "states": [
+              "agy_run",
+              "claude_run",
+              "codex_run"
+            ],
+            "details": []
+          },
+          {
+            "kind": "batch",
+            "service": "__starness_builtin_batch__",
+            "states": [
+              "cleaning_up",
+              "collecting_patches",
+              "evaluating"
+            ],
+            "details": [
+              "exec:git",
+              "exec:rmdir",
+              "exec:sh"
+            ]
+          },
+          {
+            "kind": "exec",
+            "service": "__starness_builtin_exec__",
+            "states": [
+              "applying_patch",
+              "creating_worktrees"
+            ],
+            "details": [
+              "git",
+              "rmdir",
+              "sh"
+            ]
+          },
+          {
+            "kind": "llm",
+            "service": "__starness_builtin_llm__",
+            "states": [
+              "ranking"
+            ],
+            "details": []
+          }
+        ],
+        "secrets": [],
+        "context_schema": {
+          "type": "object",
+          "properties": {
+            "task": {
+              "type": "string"
+            },
+            "eval_cmd": {
+              "type": "string"
+            },
+            "model": {
+              "type": "string"
+            },
+            "candidate_1": {
+              "type": "string"
+            },
+            "candidate_2": {
+              "type": "string"
+            },
+            "candidate_3": {
+              "type": "string"
+            },
+            "base_commit": {
+              "type": "string"
+            },
+            "status": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            },
+            "patches": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            },
+            "logs": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            },
+            "passing_ids": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "judge_rationale": {
+              "type": "string"
+            },
+            "selected_id": {
+              "type": "string"
+            },
+            "selected_patch": {
+              "type": "string"
+            },
+            "selection_error": {
+              "type": "string"
+            },
+            "outcome": {
+              "type": "string"
+            },
+            "cleanup_errors": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "error": {
+              "type": "string"
+            }
+          },
+          "required": [],
+          "additionalProperties": false
+        },
+        "context_defaults": {
+          "task": "",
+          "eval_cmd": "cargo test --workspace",
+          "model": "gpt-6-luna",
+          "candidate_1": "claude",
+          "candidate_2": "codex",
+          "candidate_3": "agy",
+          "base_commit": "",
+          "status": {},
+          "patches": {},
+          "logs": {},
+          "passing_ids": [],
+          "judge_rationale": "",
+          "selected_id": "",
+          "selected_patch": "",
+          "selection_error": "",
+          "outcome": "",
+          "cleanup_errors": [],
+          "error": ""
+        },
+        "external_events": [],
+        "has_human_in_the_loop": true,
+        "state_stats": {},
+        "diagram": ""
+      }
+    },
+    {
+      "id": "acp/builder-verifier-loop",
+      "slug": "builder-verifier-loop",
+      "category": "acp",
+      "title": "Separate Builder and Adversarial Verifier Loop",
+      "description": "Prevent a single coding agent from grading its own homework by separating implementation (Builder) from deterministic test verification and independent adversarial code review (Verifier).",
+      "pull": "github.com/starness-dev/starness/catalog/acp/builder-verifier-loop",
+      "lines": 177,
+      "tags": [
+        "acp",
+        "claude-code",
+        "codex-cli",
+        "exec",
+        "human-in-the-loop",
+        "multi-agent",
+        "project-test-lint-cli"
+      ],
+      "test_scenarios": 11,
+      "files": [
+        {
+          "path": "catalog/acp/builder-verifier-loop.star",
+          "role": "chart",
+          "sha256": "e2d0060ce1b4b412ad8e846028e89b33a1fed8fd5d42271554e9c55bb5d375f8"
+        },
+        {
+          "path": "catalog/acp/builder-verifier-loop.ui.json",
+          "role": "ui",
+          "sha256": "0938f0e531f5c7f27851144de261f5dacc43afaf16ba17999c14876b4bcba5d8"
+        },
+        {
+          "path": "catalog/acp/builder-verifier-loop_test.star",
+          "role": "test",
+          "sha256": "2b66a3de0278d9c73c5e85aa423ac97feb8e55bd3bf10c391c806d77cc9f57a7"
+        }
+      ],
+      "inspection": {
+        "modules": [
+          "@starness/acp",
+          "@starness/exec"
+        ],
+        "capabilities": [
+          {
+            "kind": "acp",
+            "service": "__starness_builtin_acp__",
+            "states": [
+              "building",
+              "verifying"
+            ],
+            "details": []
+          },
+          {
+            "kind": "exec",
+            "service": "__starness_builtin_exec__",
+            "states": [
+              "capturing_diff",
+              "running_checks"
+            ],
+            "details": [
+              "sh"
+            ]
+          }
+        ],
+        "secrets": [],
+        "context_schema": {
+          "type": "object",
+          "properties": {
+            "task": {
+              "type": "string"
+            },
+            "verify_cmd": {
+              "type": "string"
+            },
+            "builder": {
+              "type": "string"
+            },
+            "verifier": {
+              "type": "string"
+            },
+            "round": {
+              "type": "integer"
+            },
+            "max_rounds": {
+              "type": "integer"
+            },
+            "diff": {
+              "type": "string"
+            },
+            "test_exit_code": {
+              "type": "integer"
+            },
+            "test_output": {
+              "type": "string"
+            },
+            "verdict_summary": {
+              "type": "string"
+            },
+            "defect_rows": {
+              "type": "array",
+              "items": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            },
+            "human_feedback": {
+              "type": "string"
+            },
+            "escalation_reason": {
+              "type": "string"
+            },
+            "error": {
+              "type": "string"
+            }
+          },
+          "required": [],
+          "additionalProperties": false
+        },
+        "context_defaults": {
+          "task": "",
+          "verify_cmd": "cargo test",
+          "builder": "claude",
+          "verifier": "codex",
+          "round": 1,
+          "max_rounds": 3,
+          "diff": "",
+          "test_exit_code": 0,
+          "test_output": "",
+          "verdict_summary": "",
+          "defect_rows": [],
+          "human_feedback": "",
+          "escalation_reason": "",
+          "error": ""
+        },
+        "external_events": [],
+        "has_human_in_the_loop": true,
+        "state_stats": {},
+        "diagram": ""
+      }
+    },
+    {
+      "id": "acp/council-of-models",
+      "slug": "council-of-models",
+      "category": "acp",
+      "title": "Council of Models Architecture and Debug Consensus",
+      "description": "Reduce single-model blind spots on high-stakes architecture decisions or tricky production bugs by consulting 3 independent coding harnesses in parallel and synthesizing consensus vs. dissent.",
+      "pull": "github.com/starness-dev/starness/catalog/acp/council-of-models",
+      "lines": 154,
+      "tags": [
+        "acp",
+        "antigravity",
+        "claude-code",
+        "codex-cli",
+        "human-in-the-loop",
+        "multi-agent"
+      ],
+      "test_scenarios": 8,
+      "files": [
+        {
+          "path": "catalog/acp/council-of-models.star",
+          "role": "chart",
+          "sha256": "5fe3bdb0e7956e6e6920a3700d23925e5cface811a20ea5037c9ca3407554ba7"
+        },
+        {
+          "path": "catalog/acp/council-of-models.ui.json",
+          "role": "ui",
+          "sha256": "026f3b2d0f647ef0de016dc8ef2046aab85418cc3cdfbf8ecd3014eaad52e670"
+        },
+        {
+          "path": "catalog/acp/council-of-models_test.star",
+          "role": "test",
+          "sha256": "817fc68710dde3f07a47d05885d23fcab34ef9e94e29d50c3b9933df056e0c2a"
+        }
+      ],
+      "inspection": {
+        "modules": [
+          "@starness/acp",
+          "@starness/secrets"
+        ],
+        "capabilities": [
+          {
+            "kind": "acp",
+            "service": "__starness_builtin_acp__",
+            "states": [
+              "agy_run",
+              "claude_run",
+              "codex_run",
+              "synthesizing"
+            ],
+            "details": []
+          }
+        ],
+        "secrets": [],
+        "context_schema": {
+          "type": "object",
+          "properties": {
+            "problem": {
+              "type": "string"
+            },
+            "member_1": {
+              "type": "string"
+            },
+            "member_2": {
+              "type": "string"
+            },
+            "member_3": {
+              "type": "string"
+            },
+            "chair": {
+              "type": "string"
+            },
+            "opinions": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "object",
+                "properties": {
+                  "position": {
+                    "type": "string"
+                  },
+                  "confidence": {
+                    "type": "number"
+                  },
+                  "rationale": {
+                    "type": "string"
+                  },
+                  "risks": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "required": [
+                  "position",
+                  "confidence",
+                  "rationale",
+                  "risks"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "member_errors": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            },
+            "consensus": {
+              "type": "boolean"
+            },
+            "recommended_position": {
+              "type": "string"
+            },
+            "decision_brief": {
+              "type": "string"
+            },
+            "dissent": {
+              "type": "string"
+            },
+            "chosen_by": {
+              "type": "string"
+            },
+            "chosen_position": {
+              "type": "string"
+            },
+            "error": {
+              "type": "string"
+            }
+          },
+          "required": [],
+          "additionalProperties": false
+        },
+        "context_defaults": {
+          "problem": "",
+          "member_1": "claude",
+          "member_2": "codex",
+          "member_3": "agy",
+          "chair": "codex",
+          "opinions": {},
+          "member_errors": {},
+          "consensus": false,
+          "recommended_position": "",
+          "decision_brief": "",
+          "dissent": "",
+          "chosen_by": "",
+          "chosen_position": "",
+          "error": ""
+        },
+        "external_events": [],
+        "has_human_in_the_loop": true,
+        "state_stats": {},
+        "diagram": ""
+      }
+    },
+    {
+      "id": "acp/parallel-work-lanes",
+      "slug": "parallel-work-lanes",
+      "category": "acp",
+      "title": "Split Coding Work into Parallel Lanes",
+      "description": "Accelerate multi-module coding tasks by decomposing work into non-overlapping file lanes, executing independent ACP workers concurrently, and running a unified verification and integration audit.",
+      "pull": "github.com/starness-dev/starness/catalog/acp/parallel-work-lanes",
+      "lines": 207,
+      "tags": [
+        "acp",
+        "antigravity",
+        "claude-code",
+        "codex-cli",
+        "exec",
+        "multi-agent",
+        "project-test-build-cli"
+      ],
+      "test_scenarios": 14,
+      "files": [
+        {
+          "path": "catalog/acp/parallel-work-lanes.star",
+          "role": "chart",
+          "sha256": "44e9b801d113b07d7be0ac571d2c23ae752b047d81815677353715f09e43e134"
+        },
+        {
+          "path": "catalog/acp/parallel-work-lanes_test.star",
+          "role": "test",
+          "sha256": "efa9c8f9118c1f2cd037c2e43183b43487a29d81cc2b1e10c907db87df611f39"
+        }
+      ],
+      "inspection": {
+        "modules": [
+          "@starness/acp",
+          "@starness/exec"
+        ],
+        "capabilities": [
+          {
+            "kind": "acp",
+            "service": "__starness_builtin_acp__",
+            "states": [
+              "integrating",
+              "lane_1_run",
+              "lane_2_run",
+              "lane_3_run",
+              "planning"
+            ],
+            "details": []
+          },
+          {
+            "kind": "exec",
+            "service": "__starness_builtin_exec__",
+            "states": [
+              "verifying_tests"
+            ],
+            "details": [
+              "sh"
+            ]
+          }
+        ],
+        "secrets": [],
+        "context_schema": {
+          "type": "object",
+          "properties": {
+            "task": {
+              "type": "string"
+            },
+            "test_cmd": {
+              "type": "string"
+            },
+            "architect": {
+              "type": "string"
+            },
+            "worker": {
+              "type": "string"
+            },
+            "integrator": {
+              "type": "string"
+            },
+            "lanes": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "files": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "instructions": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "name",
+                  "files",
+                  "instructions"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "interfaces": {
+              "type": "string"
+            },
+            "lane_results": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "object",
+                "properties": {
+                  "status": {
+                    "type": "string",
+                    "enum": [
+                      "DONE",
+                      "BLOCKED",
+                      "ERROR"
+                    ]
+                  },
+                  "summary": {
+                    "type": "string"
+                  },
+                  "files_changed": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "blockers": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "required": [
+                  "status",
+                  "summary",
+                  "files_changed"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "blockers": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "test_exit_code": {
+              "type": "integer"
+            },
+            "test_output": {
+              "type": "string"
+            },
+            "integration_summary": {
+              "type": "string"
+            },
+            "integration_issues": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "lanes": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "file": {
+                    "type": "string"
+                  },
+                  "detail": {
+                    "type": "string"
+                  },
+                  "fix": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "lanes",
+                  "file",
+                  "detail",
+                  "fix"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "error": {
+              "type": "string"
+            }
+          },
+          "required": [],
+          "additionalProperties": false
+        },
+        "context_defaults": {
+          "task": "",
+          "test_cmd": "cargo test --workspace",
+          "architect": "agy",
+          "worker": "claude",
+          "integrator": "codex",
+          "lanes": [],
+          "interfaces": "",
+          "lane_results": {},
+          "blockers": [],
+          "test_exit_code": 0,
+          "test_output": "",
+          "integration_summary": "",
+          "integration_issues": [],
+          "error": ""
+        },
+        "external_events": [],
+        "has_human_in_the_loop": false,
+        "state_stats": {},
+        "diagram": ""
+      }
+    },
+    {
+      "id": "acp/pr-specialist-review",
+      "slug": "pr-specialist-review",
+      "category": "acp",
+      "title": "Team of Specialist PR Reviewers",
+      "description": "Replace proprietary AI PR reviewers (Greptile / CodeRabbit) with a local, multi-harness team of specialist reviewers (security, correctness, maintainability) that produces structured, deduplicated findings before posting a GitHub PR review.",
+      "pull": "github.com/starness-dev/starness/catalog/acp/pr-specialist-review",
+      "lines": 157,
+      "tags": [
+        "acp",
+        "antigravity",
+        "claude-code",
+        "codex-cli",
+        "exec",
+        "git-github-cli",
+        "human-in-the-loop",
+        "llm",
+        "multi-agent"
+      ],
+      "test_scenarios": 9,
+      "files": [
+        {
+          "path": "catalog/acp/pr-specialist-review.star",
+          "role": "chart",
+          "sha256": "b0b21673542437943bded689946001d11604f25f8ac8704545dc7e27c2be88b4"
+        },
+        {
+          "path": "catalog/acp/pr-specialist-review.ui.json",
+          "role": "ui",
+          "sha256": "82b06fd53f60b33dbe5e8123d9db63b2f649afcd8536bf97aaa842bd61a85423"
+        },
+        {
+          "path": "catalog/acp/pr-specialist-review_test.star",
+          "role": "test",
+          "sha256": "37070383adaa3f60d818984f1d0c1f51534eaa8069f1a6cd43f0f56f2757592b"
+        }
+      ],
+      "inspection": {
+        "modules": [
+          "@starness/acp",
+          "@starness/exec",
+          "@starness/llm",
+          "@starness/secrets"
+        ],
+        "capabilities": [
+          {
+            "kind": "acp",
+            "service": "__starness_builtin_acp__",
+            "states": [
+              "correctness_run",
+              "maintainability_run",
+              "security_run"
+            ],
+            "details": []
+          },
+          {
+            "kind": "exec",
+            "service": "__starness_builtin_exec__",
+            "states": [
+              "loading_diff",
+              "posting_review"
+            ],
+            "details": [
+              "git"
+            ]
+          },
+          {
+            "kind": "llm",
+            "service": "__starness_builtin_llm__",
+            "states": [
+              "synthesizing"
+            ],
+            "details": []
+          }
+        ],
+        "secrets": [
+          {
+            "name": "GH_TOKEN",
+            "source": "env",
+            "service": "starness",
+            "optional": true
+          }
+        ],
+        "context_schema": {
+          "type": "object",
+          "properties": {
+            "model": {
+              "type": "string"
+            },
+            "security_agent": {
+              "type": "string"
+            },
+            "correctness_agent": {
+              "type": "string"
+            },
+            "maintainability_agent": {
+              "type": "string"
+            },
+            "pr_number": {
+              "type": "string"
+            },
+            "repo": {
+              "type": "string"
+            },
+            "diff": {
+              "type": "string"
+            },
+            "reports": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "object",
+                "properties": {
+                  "approve": {
+                    "type": "boolean"
+                  },
+                  "summary": {
+                    "type": "string"
+                  },
+                  "findings": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "severity": {
+                          "type": "string",
+                          "enum": [
+                            "CRITICAL",
+                            "HIGH",
+                            "MEDIUM",
+                            "LOW",
+                            "INFO"
+                          ]
+                        },
+                        "file": {
+                          "type": "string"
+                        },
+                        "line": {
+                          "type": "integer"
+                        },
+                        "title": {
+                          "type": "string"
+                        },
+                        "detail": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "severity",
+                        "file",
+                        "title",
+                        "detail"
+                      ],
+                      "additionalProperties": false
+                    }
+                  },
+                  "error": {
+                    "type": "string"
+                  }
+                },
+                "required": [],
+                "additionalProperties": false
+              }
+            },
+            "recommended": {
+              "type": "string"
+            },
+            "finding_rows": {
+              "type": "array",
+              "items": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            },
+            "body": {
+              "type": "string"
+            },
+            "action": {
+              "type": "string"
+            },
+            "error": {
+              "type": "string"
+            }
+          },
+          "required": [],
+          "additionalProperties": false
+        },
+        "context_defaults": {
+          "model": "gpt-6-luna",
+          "security_agent": "claude",
+          "correctness_agent": "codex",
+          "maintainability_agent": "agy",
+          "pr_number": "",
+          "repo": "",
+          "diff": "",
+          "reports": {},
+          "recommended": "",
+          "finding_rows": [],
+          "body": "",
+          "action": "",
+          "error": ""
+        },
+        "external_events": [],
+        "has_human_in_the_loop": true,
+        "state_stats": {},
+        "diagram": ""
+      }
+    },
+    {
+      "id": "acp/super-team-loop",
+      "slug": "super-team-loop",
+      "category": "acp",
+      "title": "Super Team Plan-Build-Verify-Review Agent Loop",
+      "description": "Coordinate an end-to-end autonomous engineering loop combining upfront architecture planning with human sign-off, implementation, deterministic testing, and multi-harness code review.",
+      "pull": "github.com/starness-dev/starness/catalog/acp/super-team-loop",
+      "lines": 180,
+      "tags": [
+        "acp",
+        "antigravity",
+        "claude-code",
+        "codex-cli",
+        "exec",
+        "human-in-the-loop",
+        "multi-agent",
+        "project-test-lint-cli"
+      ],
+      "test_scenarios": 9,
+      "files": [
+        {
+          "path": "catalog/acp/super-team-loop.star",
+          "role": "chart",
+          "sha256": "b89086af03f7e48902ae2f4ef72b812ca2ceb6ea9d9373bcfbf82fe53c76fd7a"
+        },
+        {
+          "path": "catalog/acp/super-team-loop.ui.json",
+          "role": "ui",
+          "sha256": "0ca1d1d1078551997cf8e8a5d8b97776e2e4b2bc50a971bfb26a26e4e249e888"
+        },
+        {
+          "path": "catalog/acp/super-team-loop_test.star",
+          "role": "test",
+          "sha256": "be58678a9090531cae39337523b6431645c56dcc263999f4270245eb1536a54d"
+        }
+      ],
+      "inspection": {
+        "modules": [
+          "@starness/acp",
+          "@starness/exec"
+        ],
+        "capabilities": [
+          {
+            "kind": "acp",
+            "service": "__starness_builtin_acp__",
+            "states": [
+              "building",
+              "correctness_run",
+              "planning",
+              "security_run"
+            ],
+            "details": []
+          },
+          {
+            "kind": "exec",
+            "service": "__starness_builtin_exec__",
+            "states": [
+              "verifying"
+            ],
+            "details": [
+              "sh"
+            ]
+          }
+        ],
+        "secrets": [],
+        "context_schema": {
+          "type": "object",
+          "properties": {
+            "task": {
+              "type": "string"
+            },
+            "test_cmd": {
+              "type": "string"
+            },
+            "architect": {
+              "type": "string"
+            },
+            "builder": {
+              "type": "string"
+            },
+            "security_reviewer": {
+              "type": "string"
+            },
+            "correctness_reviewer": {
+              "type": "string"
+            },
+            "round": {
+              "type": "integer"
+            },
+            "max_rounds": {
+              "type": "integer"
+            },
+            "plan_revision": {
+              "type": "integer"
+            },
+            "plan_summary": {
+              "type": "string"
+            },
+            "plan_markdown": {
+              "type": "string"
+            },
+            "plan_feedback": {
+              "type": "string"
+            },
+            "build_summary": {
+              "type": "string"
+            },
+            "files_changed": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "test_output": {
+              "type": "string"
+            },
+            "security_approved": {
+              "type": "boolean"
+            },
+            "correctness_approved": {
+              "type": "boolean"
+            },
+            "review_findings": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "error": {
+              "type": "string"
+            }
+          },
+          "required": [],
+          "additionalProperties": false
+        },
+        "context_defaults": {
+          "task": "",
+          "test_cmd": "cargo test",
+          "architect": "agy",
+          "builder": "claude",
+          "security_reviewer": "codex",
+          "correctness_reviewer": "agy",
+          "round": 1,
+          "max_rounds": 3,
+          "plan_revision": 0,
+          "plan_summary": "",
+          "plan_markdown": "",
+          "plan_feedback": "",
+          "build_summary": "",
+          "files_changed": [],
+          "test_output": "",
+          "security_approved": false,
+          "correctness_approved": false,
+          "review_findings": [],
+          "error": ""
+        },
+        "external_events": [],
+        "has_human_in_the_loop": true,
+        "state_stats": {},
+        "diagram": ""
+      }
+    },
+    {
+      "id": "content/webpage-digest",
+      "slug": "webpage-digest",
+      "category": "content",
+      "title": "Summarize a Webpage and Its Linked Reading",
+      "description": "Turn a submitted public webpage into a concise, source-linked digest, optionally fetching relevant linked articles discovered on that page.",
+      "pull": "github.com/starness-dev/starness/catalog/content/webpage-digest",
+      "lines": 238,
+      "tags": [
+        "content",
+        "decide",
+        "http",
+        "human-in-the-loop",
+        "llm",
+        "openai"
+      ],
+      "test_scenarios": 11,
+      "files": [
+        {
+          "path": "catalog/content/webpage-digest.star",
+          "role": "chart",
+          "sha256": "9903a9f04cdc8e6e26f50d0d1e8c9f87f086e3b5a411e80bb3c0ed644a411c37"
+        },
+        {
+          "path": "catalog/content/webpage-digest.ui.json",
+          "role": "ui",
+          "sha256": "abea462c05f6e401ee33ed2d14853ffc2fd57c6aa2a05a93503b7e14d5317ae8"
+        },
+        {
+          "path": "catalog/content/webpage-digest_test.star",
+          "role": "test",
+          "sha256": "52e1b141eda7d9f3d4e738e5f4168150de9536cad21461d81bb8cfbdb6cec7b9"
+        }
+      ],
+      "inspection": {
+        "modules": [
+          "@starness/decide",
+          "@starness/http",
+          "@starness/llm"
+        ],
+        "capabilities": [
+          {
+            "kind": "batch",
+            "service": "__starness_builtin_batch__",
+            "states": [
+              "fetch_links"
+            ],
+            "details": []
+          },
+          {
+            "kind": "decide",
+            "service": "__starness_builtin_decide__",
+            "states": [
+              "screen_source"
+            ],
+            "details": []
+          },
+          {
+            "kind": "http",
+            "service": "__starness_builtin_http__",
+            "states": [
+              "fetch_source"
+            ],
+            "details": []
+          },
+          {
+            "kind": "llm",
+            "service": "__starness_builtin_llm__",
+            "states": [
+              "compose_digest",
+              "extract_source"
+            ],
+            "details": []
+          }
+        ],
+        "secrets": [],
+        "context_schema": {
+          "type": "object",
+          "properties": {
+            "url": {
+              "type": "string"
+            },
+            "model": {
+              "type": "string"
+            },
+            "decision_model": {
+              "type": "string"
+            },
+            "include_links": {
+              "type": "boolean"
+            },
+            "max_links": {
+              "type": "integer"
+            },
+            "max_retries": {
+              "type": "integer"
+            },
+            "max_chars": {
+              "type": "integer"
+            },
+            "attempt": {
+              "type": "integer"
+            },
+            "source_body": {
+              "type": "string"
+            },
+            "source_title": {
+              "type": "string"
+            },
+            "source_text": {
+              "type": "string"
+            },
+            "selected_urls": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "fetched_links": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "url": {
+                    "type": "string"
+                  },
+                  "body": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "url",
+                  "body"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "fetch_failures": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "url": {
+                    "type": "string"
+                  },
+                  "status": {
+                    "type": "integer"
+                  },
+                  "reason": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "url",
+                  "status",
+                  "reason"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "digest": {
+              "type": [
+                "object",
+                "null"
+              ],
+              "properties": {
+                "headline": {
+                  "type": "string"
+                },
+                "source_url": {
+                  "type": "string"
+                },
+                "overview": {
+                  "type": "string"
+                },
+                "key_takeaways": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "related_reading": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "url": {
+                        "type": "string"
+                      },
+                      "title": {
+                        "type": "string"
+                      },
+                      "summary": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "url",
+                      "title",
+                      "summary"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "failed_urls": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "url": {
+                        "type": "string"
+                      },
+                      "status": {
+                        "type": "integer"
+                      },
+                      "reason": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "url",
+                      "status",
+                      "reason"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "markdown": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "headline",
+                "source_url",
+                "overview",
+                "key_takeaways",
+                "related_reading",
+                "failed_urls",
+                "markdown"
+              ],
+              "additionalProperties": false
+            },
+            "error": {
+              "type": "string"
+            }
+          },
+          "required": [],
+          "additionalProperties": false
+        },
+        "context_defaults": {
+          "url": "http://www.paulgraham.com/articles.html",
+          "model": "gpt-6-luna",
+          "decision_model": "gpt-6-luna",
+          "include_links": true,
+          "max_links": 3,
+          "max_retries": 2,
+          "max_chars": 24000,
+          "attempt": 0,
+          "source_body": "",
+          "source_title": "",
+          "source_text": "",
+          "selected_urls": [],
+          "fetched_links": [],
+          "fetch_failures": [],
+          "digest": null,
+          "error": ""
+        },
+        "external_events": [],
+        "has_human_in_the_loop": false,
+        "state_stats": {},
+        "diagram": ""
+      }
+    },
+    {
+      "id": "data/postgres-natural-language-analyst",
+      "slug": "postgres-natural-language-analyst",
+      "category": "data",
+      "title": "Read-Only Natural-Language Database Analyst",
+      "description": "Let users ask questions about live database data in natural language, translate requests into safe read-only queries, and explain results.",
+      "pull": "github.com/starness-dev/starness/catalog/data/postgres-natural-language-analyst",
+      "lines": 177,
+      "tags": [
+        "data",
+        "decide",
+        "exec",
+        "human-in-the-loop",
+        "llm",
+        "openai",
+        "postgresql"
+      ],
+      "test_scenarios": 7,
+      "files": [
+        {
+          "path": "catalog/data/postgres-natural-language-analyst.star",
+          "role": "chart",
+          "sha256": "f965a5b1621784f9d054774a7a53e1614ff562a8448dbf151b7daa89d0ea2a6a"
+        },
+        {
+          "path": "catalog/data/postgres-natural-language-analyst.ui.json",
+          "role": "ui",
+          "sha256": "448480d455ee7a5b51ae6651581a4055586b64d57703027192f677543470771d"
+        },
+        {
+          "path": "catalog/data/postgres-natural-language-analyst_test.star",
+          "role": "test",
+          "sha256": "82f09f5947cf3135fb03aa267528984cb28939f0dad32552a8f90bf509a64779"
+        },
+        {
+          "path": "catalog/data/postgres-natural-language-analyst.md",
+          "role": "readme",
+          "sha256": "42cd9741a09b5a91b8832a1370382ffb8aef422549cb70c5442bb12732068f58"
+        }
+      ],
+      "inspection": {
+        "modules": [
+          "@starness/decide",
+          "@starness/exec",
+          "@starness/llm",
+          "@starness/secrets"
+        ],
+        "capabilities": [
+          {
+            "kind": "decide",
+            "service": "__starness_builtin_decide__",
+            "states": [
+              "safety_decision"
+            ],
+            "details": []
+          },
+          {
+            "kind": "exec",
+            "service": "__starness_builtin_exec__",
+            "states": [
+              "execute_read_only",
+              "query_schema"
+            ],
+            "details": [
+              "sh"
+            ]
+          },
+          {
+            "kind": "llm",
+            "service": "__starness_builtin_llm__",
+            "states": [
+              "draft_query",
+              "explain_results"
+            ],
+            "details": []
+          }
+        ],
+        "secrets": [
+          {
+            "name": "POSTGRES_CONNECTION_URL",
+            "source": "env",
+            "service": "starness",
+            "optional": false
+          }
+        ],
+        "context_schema": {
+          "type": "object",
+          "properties": {
+            "model": {
+              "type": "string"
+            },
+            "decision_model": {
+              "type": "string"
+            },
+            "db_schema": {
+              "type": "string"
+            },
+            "max_rows": {
+              "type": "integer"
+            },
+            "max_chars": {
+              "type": "integer"
+            },
+            "schema": {
+              "type": "string"
+            },
+            "question": {
+              "type": "string"
+            },
+            "clarifying": {
+              "type": "boolean"
+            },
+            "draft": {
+              "type": [
+                "object",
+                "null"
+              ],
+              "properties": {
+                "sql": {
+                  "type": "string"
+                },
+                "clarifying_question": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "sql",
+                "clarifying_question"
+              ],
+              "additionalProperties": false
+            },
+            "sql": {
+              "type": "string"
+            },
+            "rows": {
+              "type": "string"
+            },
+            "truncated": {
+              "type": "boolean"
+            },
+            "reply": {
+              "type": "string"
+            },
+            "error": {
+              "type": "string"
+            }
+          },
+          "required": [],
+          "additionalProperties": false
+        },
+        "context_defaults": {
+          "model": "gpt-6-luna",
+          "decision_model": "gpt-6-luna",
+          "db_schema": "public",
+          "max_rows": 100,
+          "max_chars": 8000,
+          "schema": "",
+          "question": "",
+          "clarifying": false,
+          "draft": null,
+          "sql": "",
+          "rows": "",
+          "truncated": false,
+          "reply": "",
+          "error": ""
+        },
+        "external_events": [],
+        "has_human_in_the_loop": true,
+        "state_stats": {},
+        "diagram": ""
+      }
+    },
+    {
+      "id": "finance/market-stock-brief",
+      "slug": "market-stock-brief",
+      "category": "finance",
+      "title": "Stock Snapshot and News-Sentiment Brief",
+      "description": "Create a periodic stock analysis brief from live market data and related news, clearly separating computed indicators from model-generated interpretation.",
+      "pull": "github.com/starness-dev/starness/catalog/finance/market-stock-brief",
+      "lines": 270,
+      "tags": [
+        "decide",
+        "email",
+        "exec",
+        "finance",
+        "http",
+        "llm",
+        "openai",
+        "public-rss-news-feeds",
+        "stooq-public-market-data"
+      ],
+      "test_scenarios": 12,
+      "files": [
+        {
+          "path": "catalog/finance/market-stock-brief.star",
+          "role": "chart",
+          "sha256": "05b29a21a71e95aa6cc6ef997450690ac5b16ec4001b5a085455cd2d003407e7"
+        },
+        {
+          "path": "catalog/finance/market-stock-brief_test.star",
+          "role": "test",
+          "sha256": "3cba56f292cbb880860f4bb50ec52db2e627b0e54972e36f4446b037e641e29e"
+        }
+      ],
+      "inspection": {
+        "modules": [
+          "@starness/decide",
+          "@starness/exec",
+          "@starness/http",
+          "@starness/llm",
+          "@starness/secrets"
+        ],
+        "capabilities": [
+          {
+            "kind": "batch",
+            "service": "__starness_builtin_batch__",
+            "states": [
+              "market_run",
+              "news_run"
+            ],
+            "details": [
+              "exec:bash",
+              "http:api.resend.com"
+            ]
+          },
+          {
+            "kind": "decide",
+            "service": "__starness_builtin_decide__",
+            "states": [
+              "confidence_gate"
+            ],
+            "details": []
+          },
+          {
+            "kind": "http",
+            "service": "__starness_builtin_http__",
+            "states": [
+              "deliver_email"
+            ],
+            "details": [
+              "api.resend.com"
+            ]
+          },
+          {
+            "kind": "llm",
+            "service": "__starness_builtin_llm__",
+            "states": [
+              "synthesize_sentiment"
+            ],
+            "details": []
+          }
+        ],
+        "secrets": [
+          {
+            "name": "RESEND_API_KEY",
+            "source": "env",
+            "service": "starness",
+            "optional": false
+          },
+          {
+            "name": "TWELVEDATA_API_KEY",
+            "source": "env",
+            "service": "starness",
+            "optional": false
+          }
+        ],
+        "context_schema": {
+          "type": "object",
+          "properties": {
+            "watchlist": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "recipient_email": {
+              "type": "string"
+            },
+            "from_email": {
+              "type": "string"
+            },
+            "model": {
+              "type": "string"
+            },
+            "decision_model": {
+              "type": "string"
+            },
+            "min_fresh_date": {
+              "type": "string"
+            },
+            "bars": {
+              "type": "integer"
+            },
+            "max_news_per_symbol": {
+              "type": "integer"
+            },
+            "series": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "symbol": {
+                    "type": "string"
+                  },
+                  "reason": {
+                    "type": "string"
+                  },
+                  "dates": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "closes": {
+                    "type": "array",
+                    "items": {
+                      "type": "number"
+                    }
+                  }
+                },
+                "required": [
+                  "symbol",
+                  "reason",
+                  "dates",
+                  "closes"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "news": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "symbol": {
+                    "type": "string"
+                  },
+                  "reason": {
+                    "type": "string"
+                  },
+                  "items": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "title": {
+                          "type": "string"
+                        },
+                        "link": {
+                          "type": "string"
+                        },
+                        "pub_date": {
+                          "type": "string"
+                        },
+                        "source": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "title",
+                        "link",
+                        "pub_date",
+                        "source"
+                      ],
+                      "additionalProperties": false
+                    }
+                  }
+                },
+                "required": [
+                  "symbol",
+                  "reason",
+                  "items"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "technicals": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "symbol": {
+                    "type": "string"
+                  },
+                  "data_status": {
+                    "type": "string"
+                  },
+                  "reason": {
+                    "type": "string"
+                  },
+                  "latest_date": {
+                    "type": "string"
+                  },
+                  "latest_close": {
+                    "type": [
+                      "number",
+                      "null"
+                    ]
+                  },
+                  "change_1d_pct": {
+                    "type": [
+                      "number",
+                      "null"
+                    ]
+                  },
+                  "change_period_pct": {
+                    "type": [
+                      "number",
+                      "null"
+                    ]
+                  },
+                  "period_low": {
+                    "type": [
+                      "number",
+                      "null"
+                    ]
+                  },
+                  "period_high": {
+                    "type": [
+                      "number",
+                      "null"
+                    ]
+                  },
+                  "sma_20": {
+                    "type": [
+                      "number",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "symbol",
+                  "data_status",
+                  "reason",
+                  "latest_date"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "analysis": {
+              "type": [
+                "object",
+                "null"
+              ],
+              "properties": {
+                "overview": {
+                  "type": "string"
+                },
+                "symbols": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "symbol": {
+                        "type": "string"
+                      },
+                      "sentiment": {
+                        "type": "string",
+                        "enum": [
+                          "BULLISH",
+                          "NEUTRAL",
+                          "BEARISH",
+                          "UNCLEAR"
+                        ]
+                      },
+                      "narrative": {
+                        "type": "string"
+                      },
+                      "cited_urls": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        }
+                      }
+                    },
+                    "required": [
+                      "symbol",
+                      "sentiment",
+                      "narrative",
+                      "cited_urls"
+                    ],
+                    "additionalProperties": false
+                  }
+                }
+              },
+              "required": [
+                "overview",
+                "symbols"
+              ],
+              "additionalProperties": false
+            },
+            "omitted_conclusions": {
+              "type": "boolean"
+            },
+            "coverage": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            },
+            "report_text": {
+              "type": "string"
+            },
+            "email_id": {
+              "type": "string"
+            },
+            "error": {
+              "type": "string"
+            }
+          },
+          "required": [],
+          "additionalProperties": false
+        },
+        "context_defaults": {
+          "watchlist": [
+            "AAPL",
+            "MSFT",
+            "NVDA"
+          ],
+          "recipient_email": "",
+          "from_email": "Starness Briefs <onboarding@resend.dev>",
+          "model": "gpt-6-luna",
+          "decision_model": "gpt-6-luna",
+          "min_fresh_date": "",
+          "bars": 30,
+          "max_news_per_symbol": 5,
+          "series": [],
+          "news": [],
+          "technicals": [],
+          "analysis": null,
+          "omitted_conclusions": false,
+          "coverage": {},
+          "report_text": "",
+          "email_id": "",
+          "error": ""
+        },
+        "external_events": [],
+        "has_human_in_the_loop": false,
+        "state_stats": {},
+        "diagram": ""
+      }
+    },
+    {
+      "id": "knowledge/drive-docs-rag",
+      "slug": "drive-docs-rag",
+      "category": "knowledge",
+      "title": "Grounded Answers from Company Drive Documents",
+      "description": "Index company documents from Google Drive and answer employee questions using retrieved passages rather than unsupported model knowledge.",
+      "pull": "github.com/starness-dev/starness/catalog/knowledge/drive-docs-rag",
+      "lines": 291,
+      "tags": [
+        "decide",
+        "google-drive",
+        "google-gemini",
+        "http",
+        "human-in-the-loop",
+        "knowledge",
+        "llm",
+        "pinecone"
+      ],
+      "test_scenarios": 10,
+      "files": [
+        {
+          "path": "catalog/knowledge/drive-docs-rag.star",
+          "role": "chart",
+          "sha256": "f2c9634804f0b0cca470618cc6a26c09ac35852ee438443d59a60b3606aa8da0"
+        },
+        {
+          "path": "catalog/knowledge/drive-docs-rag.ui.json",
+          "role": "ui",
+          "sha256": "392a5b5dbdc91bd26d81d1dbdcfe2c9a4baa6cf4dbb0f78c52979c0d1e1641e4"
+        },
+        {
+          "path": "catalog/knowledge/drive-docs-rag_test.star",
+          "role": "test",
+          "sha256": "f80c82a395ade2456b420958776fc9c94824c8d8a33eca3e6258370bb4e4b15b"
+        },
+        {
+          "path": "catalog/knowledge/drive-docs-rag.md",
+          "role": "readme",
+          "sha256": "ff43cb93322c5fb6f65019037047a18c825e71f62b0d7a430bed6d7e990331ec"
+        }
+      ],
+      "inspection": {
+        "modules": [
+          "@starness/decide",
+          "@starness/http",
+          "@starness/llm",
+          "@starness/secrets"
+        ],
+        "capabilities": [
+          {
+            "kind": "decide",
+            "service": "__starness_builtin_decide__",
+            "states": [
+              "verify_evidence"
+            ],
+            "details": []
+          },
+          {
+            "kind": "http",
+            "service": "__starness_builtin_http__",
+            "states": [
+              "delete_stale",
+              "embed_chunks",
+              "embed_query",
+              "fetch_document",
+              "retrieve_passages",
+              "upsert_vectors"
+            ],
+            "details": []
+          },
+          {
+            "kind": "llm",
+            "service": "__starness_builtin_llm__",
+            "states": [
+              "generate_answer"
+            ],
+            "details": []
+          }
+        ],
+        "secrets": [
+          {
+            "name": "GEMINI_API_KEY",
+            "source": "env",
+            "service": "starness",
+            "optional": false
+          },
+          {
+            "name": "GOOGLE_DRIVE_ACCESS_TOKEN",
+            "source": "env",
+            "service": "starness",
+            "optional": false
+          },
+          {
+            "name": "PINECONE_API_KEY",
+            "source": "env",
+            "service": "starness",
+            "optional": false
+          }
+        ],
+        "context_schema": {
+          "type": "object",
+          "properties": {
+            "model": {
+              "type": "string"
+            },
+            "decision_model": {
+              "type": "string"
+            },
+            "pinecone_host": {
+              "type": "string"
+            },
+            "namespace": {
+              "type": "string"
+            },
+            "top_k": {
+              "type": "integer"
+            },
+            "min_score": {
+              "type": "number"
+            },
+            "file_id": {
+              "type": "string"
+            },
+            "file_name": {
+              "type": "string"
+            },
+            "mime_type": {
+              "type": "string"
+            },
+            "chunks": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "vectors": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": {}
+              }
+            },
+            "question": {
+              "type": "string"
+            },
+            "query_vector": {
+              "type": "array",
+              "items": {
+                "type": "number"
+              }
+            },
+            "passages": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "file_name": {
+                    "type": "string"
+                  },
+                  "text": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "id",
+                  "file_name",
+                  "text"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "answer": {
+              "type": "string"
+            },
+            "citations": {
+              "type": "array",
+              "items": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            },
+            "status": {
+              "type": "string"
+            },
+            "error": {
+              "type": "string"
+            }
+          },
+          "required": [],
+          "additionalProperties": false
+        },
+        "context_defaults": {
+          "model": "gemini-2.5-flash",
+          "decision_model": "gemini-2.5-flash",
+          "pinecone_host": "",
+          "namespace": "company-docs",
+          "top_k": 6,
+          "min_score": 0.6,
+          "file_id": "",
+          "file_name": "",
+          "mime_type": "",
+          "chunks": [],
+          "vectors": [],
+          "question": "",
+          "query_vector": [],
+          "passages": [],
+          "answer": "",
+          "citations": [],
+          "status": "idle",
+          "error": ""
+        },
+        "external_events": [],
+        "has_human_in_the_loop": true,
+        "state_stats": {},
+        "diagram": ""
+      }
+    },
+    {
+      "id": "marketing/landing-page-conversion-audit",
+      "slug": "landing-page-conversion-audit",
+      "category": "marketing",
+      "title": "Landing Page Conversion and Usability Audit",
+      "description": "Review a submitted public landing page and produce practical optimization recommendations grounded in the page's actual copy and structure.",
+      "pull": "github.com/starness-dev/starness/catalog/marketing/landing-page-conversion-audit",
+      "lines": 149,
+      "tags": [
+        "http",
+        "human-in-the-loop",
+        "llm",
+        "marketing",
+        "openai"
+      ],
+      "test_scenarios": 10,
+      "files": [
+        {
+          "path": "catalog/marketing/landing-page-conversion-audit.star",
+          "role": "chart",
+          "sha256": "cb723922cc2960a082c8ccbf6da2b887432151e5929b44a1902692d4f1dd594e"
+        },
+        {
+          "path": "catalog/marketing/landing-page-conversion-audit.ui.json",
+          "role": "ui",
+          "sha256": "2eb875b868da724692afef7b349b3ff6e0ccf167e2646d0bbaecbbeba197e675"
+        },
+        {
+          "path": "catalog/marketing/landing-page-conversion-audit_test.star",
+          "role": "test",
+          "sha256": "eed07b538edef7f46c9846f9f4cc2b418b4e51854d2e9803d0f73b2e9d74e669"
+        }
+      ],
+      "inspection": {
+        "modules": [
+          "@starness/http",
+          "@starness/llm"
+        ],
+        "capabilities": [
+          {
+            "kind": "http",
+            "service": "__starness_builtin_http__",
+            "states": [
+              "fetch_page"
+            ],
+            "details": []
+          },
+          {
+            "kind": "llm",
+            "service": "__starness_builtin_llm__",
+            "states": [
+              "analyze_ctas_run",
+              "analyze_messaging_run",
+              "analyze_trust_and_friction_run",
+              "consolidate_findings"
+            ],
+            "details": []
+          }
+        ],
+        "secrets": [],
+        "context_schema": {
+          "type": "object",
+          "properties": {
+            "model": {
+              "type": "string"
+            },
+            "url": {
+              "type": "string"
+            },
+            "max_chars": {
+              "type": "integer"
+            },
+            "page": {
+              "type": "string"
+            },
+            "analyses": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "object",
+                "properties": {
+                  "assessment": {
+                    "type": "string",
+                    "enum": [
+                      "ASSESSED",
+                      "PARTIAL",
+                      "UNKNOWN"
+                    ]
+                  },
+                  "findings": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "observation": {
+                          "type": "string"
+                        },
+                        "evidence": {
+                          "type": "string"
+                        },
+                        "recommendation": {
+                          "type": "string"
+                        },
+                        "priority": {
+                          "type": "string",
+                          "enum": [
+                            "HIGH",
+                            "MEDIUM",
+                            "LOW"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "observation",
+                        "evidence",
+                        "recommendation",
+                        "priority"
+                      ],
+                      "additionalProperties": false
+                    }
+                  },
+                  "missing_evidence": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "required": [
+                  "assessment",
+                  "findings",
+                  "missing_evidence"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "audit": {
+              "type": [
+                "object",
+                "null"
+              ],
+              "properties": {
+                "summary": {
+                  "type": "string"
+                },
+                "recommendations": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "observation": {
+                        "type": "string"
+                      },
+                      "evidence": {
+                        "type": "string"
+                      },
+                      "recommendation": {
+                        "type": "string"
+                      },
+                      "priority": {
+                        "type": "string",
+                        "enum": [
+                          "HIGH",
+                          "MEDIUM",
+                          "LOW"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "observation",
+                      "evidence",
+                      "recommendation",
+                      "priority"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "unknowns": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              },
+              "required": [
+                "summary",
+                "recommendations",
+                "unknowns"
+              ],
+              "additionalProperties": false
+            },
+            "limitations": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "error": {
+              "type": "string"
+            }
+          },
+          "required": [],
+          "additionalProperties": false
+        },
+        "context_defaults": {
+          "model": "gpt-6-luna",
+          "url": "",
+          "max_chars": 60000,
+          "page": "",
+          "analyses": {},
+          "audit": null,
+          "limitations": [],
+          "error": ""
+        },
+        "external_events": [],
+        "has_human_in_the_loop": true,
+        "state_stats": {},
+        "diagram": ""
+      }
+    },
+    {
+      "id": "ops/gmail-label-triage",
+      "slug": "gmail-label-triage",
+      "category": "ops",
+      "title": "Confidence-Gated Gmail Inbox Labeling",
+      "description": "Classify new Gmail messages and apply useful labels while preventing uncertain model classifications from changing the inbox automatically.",
+      "pull": "github.com/starness-dev/starness/catalog/ops/gmail-label-triage",
+      "lines": 202,
+      "tags": [
+        "decide",
+        "gmail",
+        "http",
+        "human-in-the-loop",
+        "openai",
+        "ops"
+      ],
+      "test_scenarios": 12,
+      "files": [
+        {
+          "path": "catalog/ops/gmail-label-triage.star",
+          "role": "chart",
+          "sha256": "163f53c912329c0743814f03b44282738b6f4f45693166b18f60266ef916aa51"
+        },
+        {
+          "path": "catalog/ops/gmail-label-triage.ui.json",
+          "role": "ui",
+          "sha256": "36f6a6b09731200de555bda731f1bf15c0e86d82043d802879a78841c48d5240"
+        },
+        {
+          "path": "catalog/ops/gmail-label-triage_test.star",
+          "role": "test",
+          "sha256": "f7a4c356c897db72d0131a61f9d48d7e9d8d44f136a08706fdae1d72dfebaa99"
+        },
+        {
+          "path": "catalog/ops/gmail-label-triage.md",
+          "role": "readme",
+          "sha256": "e33eed0ba60bf05535910ea8b6db5d73050eb93d029e8433db48dc85de281dbf"
+        }
+      ],
+      "inspection": {
+        "modules": [
+          "@starness/decide",
+          "@starness/http",
+          "@starness/secrets"
+        ],
+        "capabilities": [
+          {
+            "kind": "decide",
+            "service": "__starness_builtin_decide__",
+            "states": [
+              "classify_message"
+            ],
+            "details": []
+          },
+          {
+            "kind": "http",
+            "service": "__starness_builtin_http__",
+            "states": [
+              "apply_label",
+              "create_label",
+              "fetch_message",
+              "list_messages",
+              "load_labels"
+            ],
+            "details": []
+          }
+        ],
+        "secrets": [
+          {
+            "name": "GMAIL_ACCESS_TOKEN",
+            "source": "env",
+            "service": "starness",
+            "optional": false
+          }
+        ],
+        "context_schema": {
+          "type": "object",
+          "properties": {
+            "model": {
+              "type": "string"
+            },
+            "confidence_threshold": {
+              "type": "number"
+            },
+            "max_messages": {
+              "type": "integer"
+            },
+            "label_map": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            },
+            "queue": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "message_id": {
+              "type": "string"
+            },
+            "sender": {
+              "type": "string"
+            },
+            "subject": {
+              "type": "string"
+            },
+            "snippet": {
+              "type": "string"
+            },
+            "label": {
+              "type": "string"
+            },
+            "confidence": {
+              "type": "number"
+            },
+            "labeled": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            },
+            "error": {
+              "type": "string"
+            }
+          },
+          "required": [],
+          "additionalProperties": false
+        },
+        "context_defaults": {
+          "model": "gpt-6-luna",
+          "confidence_threshold": 0.85,
+          "max_messages": 25,
+          "label_map": {},
+          "queue": [],
+          "message_id": "",
+          "sender": "",
+          "subject": "",
+          "snippet": "",
+          "label": "",
+          "confidence": 0,
+          "labeled": {},
+          "error": ""
+        },
+        "external_events": [],
+        "has_human_in_the_loop": true,
+        "state_stats": {},
+        "diagram": ""
+      }
+    },
+    {
+      "id": "personal/telegram-personal-assistant",
+      "slug": "telegram-personal-assistant",
+      "category": "personal",
+      "title": "Telegram Voice and Text Personal Assistant",
+      "description": "Handle a user's Telegram text and voice requests for practical personal assistance, including email summaries, calendar lookups, and reminders.",
+      "pull": "github.com/starness-dev/starness/catalog/personal/telegram-personal-assistant",
+      "lines": 263,
+      "tags": [
+        "exec",
+        "gmail",
+        "google-calendar",
+        "human-in-the-loop",
+        "llm",
+        "mcp",
+        "openai",
+        "personal",
+        "telegram"
+      ],
+      "test_scenarios": 10,
+      "files": [
+        {
+          "path": "catalog/personal/telegram-personal-assistant.star",
+          "role": "chart",
+          "sha256": "58e2c06cebcaad22124788e3ed7c0ecb83295681db5fcd0b01f88d5167d1d576"
+        },
+        {
+          "path": "catalog/personal/telegram-personal-assistant.ui.json",
+          "role": "ui",
+          "sha256": "e2b6f215b38d235082e6df09b4289906da2b1f813bc114af1058da27fea491db"
+        },
+        {
+          "path": "catalog/personal/telegram-personal-assistant_test.star",
+          "role": "test",
+          "sha256": "1e3e453516ca077cc3cb4bfca8fd886ff6391a686e532c2c930376d74cfea221"
+        }
+      ],
+      "inspection": {
+        "modules": [
+          "@starness/exec",
+          "@starness/llm",
+          "@starness/mcp",
+          "@starness/secrets"
+        ],
+        "capabilities": [
+          {
+            "kind": "exec",
+            "service": "__starness_builtin_exec__",
+            "states": [
+              "fetch_voice_path",
+              "polling",
+              "replying",
+              "stamping",
+              "transcribe_voice"
+            ],
+            "details": [
+              "date",
+              "sh"
+            ]
+          },
+          {
+            "kind": "llm",
+            "service": "__starness_builtin_llm__",
+            "states": [
+              "planning"
+            ],
+            "details": []
+          },
+          {
+            "kind": "mcp",
+            "service": "__starness_builtin_mcp__",
+            "states": [
+              "calling_mcp"
+            ],
+            "details": []
+          }
+        ],
+        "secrets": [
+          {
+            "name": "GOOGLE_OAUTH_CREDENTIALS",
+            "source": "env",
+            "service": "starness",
+            "optional": false
+          },
+          {
+            "name": "OPENAI_API_KEY",
+            "source": "env",
+            "service": "starness",
+            "optional": false
+          },
+          {
+            "name": "TELEGRAM_BOT_TOKEN",
+            "source": "env",
+            "service": "starness",
+            "optional": false
+          }
+        ],
+        "context_schema": {
+          "type": "object",
+          "properties": {
+            "model": {
+              "type": "string"
+            },
+            "owner_chat_id": {
+              "type": "integer"
+            },
+            "timezone": {
+              "type": "string"
+            },
+            "poll_enabled": {
+              "type": "boolean"
+            },
+            "poll_timeout_s": {
+              "type": "integer"
+            },
+            "calendar_id": {
+              "type": "string"
+            },
+            "history_limit": {
+              "type": "integer"
+            },
+            "update_offset": {
+              "type": "integer"
+            },
+            "messages": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "role": {
+                    "type": "string"
+                  },
+                  "text": {
+                    "type": "string"
+                  },
+                  "attachments": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "path": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "base64": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "url": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "mime": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "name": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        }
+                      },
+                      "required": [],
+                      "additionalProperties": false
+                    }
+                  },
+                  "call_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "fn_name": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "content": {},
+                  "results": {
+                    "type": [
+                      "array",
+                      "null"
+                    ],
+                    "items": {}
+                  },
+                  "cache": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "raw": {
+                    "type": [
+                      "object",
+                      "null"
+                    ],
+                    "additionalProperties": {}
+                  }
+                },
+                "required": [],
+                "additionalProperties": false
+              }
+            },
+            "now": {
+              "type": "string"
+            },
+            "user_text": {
+              "type": "string"
+            },
+            "voice_file_id": {
+              "type": "string"
+            },
+            "voice_file_path": {
+              "type": "string"
+            },
+            "fetched_data": {
+              "type": "string"
+            },
+            "pending": {
+              "type": [
+                "object",
+                "null"
+              ],
+              "properties": {
+                "action": {
+                  "type": "string",
+                  "enum": [
+                    "answer",
+                    "email_summary",
+                    "calendar_lookup",
+                    "create_reminder",
+                    "send_email"
+                  ]
+                },
+                "reply": {
+                  "type": "string"
+                },
+                "query": {
+                  "type": "string"
+                },
+                "start": {
+                  "type": "string"
+                },
+                "end": {
+                  "type": "string"
+                },
+                "title": {
+                  "type": "string"
+                },
+                "to": {
+                  "type": "string"
+                },
+                "subject": {
+                  "type": "string"
+                },
+                "body": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "action",
+                "reply",
+                "query",
+                "start",
+                "end",
+                "title",
+                "to",
+                "subject",
+                "body"
+              ],
+              "additionalProperties": false
+            },
+            "approval_md": {
+              "type": "string"
+            },
+            "approved": {
+              "type": "boolean"
+            },
+            "reply_text": {
+              "type": "string"
+            },
+            "error": {
+              "type": "string"
+            }
+          },
+          "required": [],
+          "additionalProperties": false
+        },
+        "context_defaults": {
+          "model": "gpt-6-luna",
+          "owner_chat_id": 0,
+          "timezone": "UTC",
+          "poll_enabled": true,
+          "poll_timeout_s": 25,
+          "calendar_id": "primary",
+          "history_limit": 12,
+          "update_offset": 0,
+          "messages": [],
+          "now": "",
+          "user_text": "",
+          "voice_file_id": "",
+          "voice_file_path": "",
+          "fetched_data": "",
+          "pending": null,
+          "approval_md": "",
+          "approved": false,
+          "reply_text": "",
+          "error": ""
+        },
+        "external_events": [],
+        "has_human_in_the_loop": true,
+        "state_stats": {},
+        "diagram": ""
+      }
+    },
+    {
+      "id": "research/web-research-chat",
+      "slug": "web-research-chat",
+      "category": "research",
+      "title": "Conversational Web Research Assistant",
+      "description": "Answer user questions conversationally, searching the live web when current facts are needed and retaining context across turns.",
+      "pull": "github.com/starness-dev/starness/catalog/research/web-research-chat",
+      "lines": 181,
+      "tags": [
+        "decide",
+        "human-in-the-loop",
+        "llm",
+        "mcp",
+        "openai",
+        "research",
+        "serpapi"
+      ],
+      "test_scenarios": 6,
+      "files": [
+        {
+          "path": "catalog/research/web-research-chat.star",
+          "role": "chart",
+          "sha256": "500599c16ac89058642996e46bc4a22027c3ea641be51560c8267bb5eb7ac1d3"
+        },
+        {
+          "path": "catalog/research/web-research-chat.ui.json",
+          "role": "ui",
+          "sha256": "29466bac06c9999ae3b126c25c8101bd1239abe5959573994f5401cab1bbaccf"
+        },
+        {
+          "path": "catalog/research/web-research-chat_test.star",
+          "role": "test",
+          "sha256": "781ccc68827e3f8f9e08767dc155ae56be8bd86efd8eeedfac5c3ad750b091f1"
+        }
+      ],
+      "inspection": {
+        "modules": [
+          "@starness/decide",
+          "@starness/llm",
+          "@starness/mcp",
+          "@starness/secrets"
+        ],
+        "capabilities": [
+          {
+            "kind": "decide",
+            "service": "__starness_builtin_decide__",
+            "states": [
+              "verifying"
+            ],
+            "details": []
+          },
+          {
+            "kind": "llm",
+            "service": "__starness_builtin_llm__",
+            "states": [
+              "clarifying",
+              "responding"
+            ],
+            "details": []
+          },
+          {
+            "kind": "mcp",
+            "service": "__starness_builtin_mcp__",
+            "states": [
+              "searching"
+            ],
+            "details": [
+              "mcp.serpapi.com"
+            ]
+          }
+        ],
+        "secrets": [
+          {
+            "name": "SERPAPI_API_KEY",
+            "source": "env",
+            "service": "starness",
+            "optional": false
+          }
+        ],
+        "context_schema": {
+          "type": "object",
+          "properties": {
+            "model": {
+              "type": "string"
+            },
+            "max_searches": {
+              "type": "integer"
+            },
+            "history_turns": {
+              "type": "integer"
+            },
+            "messages": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "role": {
+                    "type": "string"
+                  },
+                  "text": {
+                    "type": "string"
+                  },
+                  "attachments": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "path": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "base64": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "url": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "mime": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "name": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        }
+                      },
+                      "required": [],
+                      "additionalProperties": false
+                    }
+                  },
+                  "call_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "fn_name": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "content": {},
+                  "results": {
+                    "type": [
+                      "array",
+                      "null"
+                    ],
+                    "items": {}
+                  },
+                  "cache": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "raw": {
+                    "type": [
+                      "object",
+                      "null"
+                    ],
+                    "additionalProperties": {}
+                  }
+                },
+                "required": [],
+                "additionalProperties": false
+              }
+            },
+            "turn_start": {
+              "type": "integer"
+            },
+            "question": {
+              "type": "string"
+            },
+            "pending_calls": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "args": {
+                    "type": "object",
+                    "additionalProperties": {}
+                  }
+                },
+                "required": [
+                  "id",
+                  "name",
+                  "args"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "pending_reply": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "role": {
+                    "type": "string"
+                  },
+                  "text": {
+                    "type": "string"
+                  },
+                  "attachments": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "path": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "base64": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "url": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "mime": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "name": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        }
+                      },
+                      "required": [],
+                      "additionalProperties": false
+                    }
+                  },
+                  "call_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "fn_name": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "content": {},
+                  "results": {
+                    "type": [
+                      "array",
+                      "null"
+                    ],
+                    "items": {}
+                  },
+                  "cache": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "raw": {
+                    "type": [
+                      "object",
+                      "null"
+                    ],
+                    "additionalProperties": {}
+                  }
+                },
+                "required": [],
+                "additionalProperties": false
+              }
+            },
+            "search_attempts": {
+              "type": "integer"
+            },
+            "snippets": {
+              "type": "string"
+            },
+            "retry_note": {
+              "type": "string"
+            },
+            "error": {
+              "type": "string"
+            }
+          },
+          "required": [],
+          "additionalProperties": false
+        },
+        "context_defaults": {
+          "model": "gpt-6-luna",
+          "max_searches": 2,
+          "history_turns": 10,
+          "messages": [],
+          "turn_start": 0,
+          "question": "",
+          "pending_calls": [],
+          "pending_reply": [],
+          "search_attempts": 0,
+          "snippets": "",
+          "retry_note": "",
+          "error": ""
+        },
+        "external_events": [],
+        "has_human_in_the_loop": true,
+        "state_stats": {},
+        "diagram": ""
+      }
+    },
+    {
+      "id": "scheduling/meeting-slot-proposals",
+      "slug": "meeting-slot-proposals",
+      "category": "scheduling",
+      "title": "Email-Based Meeting Slot Proposals",
+      "description": "Detect meeting requests in incoming Gmail, identify the requested constraints, check calendar availability, and propose suitable slots without booking unapproved meetings.",
+      "pull": "github.com/starness-dev/starness/catalog/scheduling/meeting-slot-proposals",
+      "lines": 294,
+      "tags": [
+        "decide",
+        "gmail",
+        "google-calendar",
+        "http",
+        "human-in-the-loop",
+        "llm",
+        "mcp",
+        "openai",
+        "scheduling"
+      ],
+      "test_scenarios": 13,
+      "files": [
+        {
+          "path": "catalog/scheduling/meeting-slot-proposals.star",
+          "role": "chart",
+          "sha256": "dce39b2d997c6e2ae850123c4bbbb4021bf89c89fd221442a4db8f8d58b96f33"
+        },
+        {
+          "path": "catalog/scheduling/meeting-slot-proposals.ui.json",
+          "role": "ui",
+          "sha256": "32b7302930b7c6052f8348cb85f302b40e75ddac0866bbb741d4cea172f14f30"
+        },
+        {
+          "path": "catalog/scheduling/meeting-slot-proposals_test.star",
+          "role": "test",
+          "sha256": "2009f8dd620e3f9e953ca375329a3c0c4fafa45d6c8c31815facadd488117a65"
+        },
+        {
+          "path": "catalog/scheduling/meeting-slot-proposals.md",
+          "role": "readme",
+          "sha256": "0ce09b7cbf4976486ea16c2c5662e7a7cd4133eee5b6d969dd6021842234bf0e"
+        }
+      ],
+      "inspection": {
+        "modules": [
+          "@starness/decide",
+          "@starness/http",
+          "@starness/llm",
+          "@starness/mcp",
+          "@starness/secrets"
+        ],
+        "capabilities": [
+          {
+            "kind": "decide",
+            "service": "__starness_builtin_decide__",
+            "states": [
+              "classify_request"
+            ],
+            "details": []
+          },
+          {
+            "kind": "http",
+            "service": "__starness_builtin_http__",
+            "states": [
+              "check_availability",
+              "recheck_availability"
+            ],
+            "details": [
+              "www.googleapis.com"
+            ]
+          },
+          {
+            "kind": "llm",
+            "service": "__starness_builtin_llm__",
+            "states": [
+              "draft_proposal",
+              "extract_constraints"
+            ],
+            "details": []
+          },
+          {
+            "kind": "mcp",
+            "service": "__starness_builtin_mcp__",
+            "states": [
+              "send_reply"
+            ],
+            "details": [
+              "uvx"
+            ]
+          }
+        ],
+        "secrets": [
+          {
+            "name": "GOOGLE_CALENDAR_ACCESS_TOKEN",
+            "source": "env",
+            "service": "starness",
+            "optional": false
+          },
+          {
+            "name": "GOOGLE_OAUTH_CLIENT_ID",
+            "source": "env",
+            "service": "starness",
+            "optional": false
+          },
+          {
+            "name": "GOOGLE_OAUTH_CLIENT_SECRET",
+            "source": "env",
+            "service": "starness",
+            "optional": false
+          }
+        ],
+        "context_schema": {
+          "type": "object",
+          "properties": {
+            "model": {
+              "type": "string"
+            },
+            "decision_model": {
+              "type": "string"
+            },
+            "user_google_email": {
+              "type": "string"
+            },
+            "calendar_id": {
+              "type": "string"
+            },
+            "message_id": {
+              "type": "string"
+            },
+            "thread_id": {
+              "type": "string"
+            },
+            "sender": {
+              "type": "string"
+            },
+            "subject": {
+              "type": "string"
+            },
+            "body": {
+              "type": "string"
+            },
+            "received_at": {
+              "type": "string"
+            },
+            "classification_uncertain": {
+              "type": "boolean"
+            },
+            "constraints": {
+              "type": [
+                "object",
+                "null"
+              ],
+              "properties": {
+                "window_start": {
+                  "type": "string"
+                },
+                "window_end": {
+                  "type": "string"
+                },
+                "duration_minutes": {
+                  "type": "integer"
+                },
+                "timezone_label": {
+                  "type": "string"
+                },
+                "topic": {
+                  "type": "string"
+                },
+                "notes": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "window_start",
+                "window_end",
+                "duration_minutes",
+                "timezone_label",
+                "topic",
+                "notes"
+              ],
+              "additionalProperties": false
+            },
+            "busy_blocks": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "start": {
+                    "type": "string"
+                  },
+                  "end": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "start",
+                  "end"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "draft": {
+              "type": [
+                "object",
+                "null"
+              ],
+              "properties": {
+                "subject": {
+                  "type": "string"
+                },
+                "reply_body": {
+                  "type": "string"
+                },
+                "proposed_slots": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "start": {
+                        "type": "string"
+                      },
+                      "end": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "start",
+                      "end"
+                    ],
+                    "additionalProperties": false
+                  }
+                }
+              },
+              "required": [
+                "subject",
+                "reply_body",
+                "proposed_slots"
+              ],
+              "additionalProperties": false
+            },
+            "review_md": {
+              "type": "string"
+            },
+            "conflict_reason": {
+              "type": "string"
+            },
+            "feedback": {
+              "type": "string"
+            },
+            "draft_attempts": {
+              "type": "integer"
+            },
+            "recheck_conflicts": {
+              "type": "integer"
+            },
+            "outcome": {
+              "type": "string"
+            },
+            "send_receipt": {
+              "type": "string"
+            },
+            "error": {
+              "type": "string"
+            }
+          },
+          "required": [],
+          "additionalProperties": false
+        },
+        "context_defaults": {
+          "model": "gpt-6-luna",
+          "decision_model": "gpt-6-luna",
+          "user_google_email": "",
+          "calendar_id": "primary",
+          "message_id": "",
+          "thread_id": "",
+          "sender": "",
+          "subject": "",
+          "body": "",
+          "received_at": "",
+          "classification_uncertain": false,
+          "constraints": null,
+          "busy_blocks": [],
+          "draft": null,
+          "review_md": "",
+          "conflict_reason": "",
+          "feedback": "",
+          "draft_attempts": 0,
+          "recheck_conflicts": 0,
+          "outcome": "",
+          "send_receipt": "",
+          "error": ""
+        },
+        "external_events": [],
+        "has_human_in_the_loop": true,
+        "state_stats": {},
+        "diagram": ""
+      }
+    },
+    {
+      "id": "support/whatsapp-docs-support",
+      "slug": "whatsapp-docs-support",
+      "category": "support",
+      "title": "WhatsApp Support Answers from Product Docs",
+      "description": "Respond to customer questions arriving through WhatsApp using relevant product information from Google Docs, including supported voice, image, and PDF inputs.",
+      "pull": "github.com/starness-dev/starness/catalog/support/whatsapp-docs-support",
+      "lines": 280,
+      "tags": [
+        "decide",
+        "exec",
+        "google-docs",
+        "http",
+        "llm",
+        "openai",
+        "support",
+        "whatsapp-business-cloud"
+      ],
+      "test_scenarios": 18,
+      "files": [
+        {
+          "path": "catalog/support/whatsapp-docs-support.star",
+          "role": "chart",
+          "sha256": "82dface76239854077674d48e30b691894508ee746eb69b8c9a439fbd8046700"
+        },
+        {
+          "path": "catalog/support/whatsapp-docs-support_test.star",
+          "role": "test",
+          "sha256": "49a4fef21328a48a8e9bb2e20f84589d37da30b103a61d2643a53a8a9e3b7391"
+        },
+        {
+          "path": "catalog/support/whatsapp-docs-support.md",
+          "role": "readme",
+          "sha256": "86cc35cee32fe0a9306e7766230eb06bc7eb6876c780ac60c157d57ebd1fdb76"
+        }
+      ],
+      "inspection": {
+        "modules": [
+          "@starness/decide",
+          "@starness/exec",
+          "@starness/http",
+          "@starness/llm",
+          "@starness/secrets"
+        ],
+        "capabilities": [
+          {
+            "kind": "decide",
+            "service": "__starness_builtin_decide__",
+            "states": [
+              "verifying_reply"
+            ],
+            "details": []
+          },
+          {
+            "kind": "exec",
+            "service": "__starness_builtin_exec__",
+            "states": [
+              "downloading_media"
+            ],
+            "details": [
+              "sh"
+            ]
+          },
+          {
+            "kind": "http",
+            "service": "__starness_builtin_http__",
+            "states": [
+              "fetching_docs",
+              "resolving_media",
+              "sending_reply"
+            ],
+            "details": []
+          },
+          {
+            "kind": "llm",
+            "service": "__starness_builtin_llm__",
+            "states": [
+              "drafting_reply",
+              "extracting_media"
+            ],
+            "details": []
+          }
+        ],
+        "secrets": [
+          {
+            "name": "GOOGLE_DOCS_ACCESS_TOKEN",
+            "source": "env",
+            "service": "starness",
+            "optional": false
+          },
+          {
+            "name": "WHATSAPP_ACCESS_TOKEN",
+            "source": "env",
+            "service": "starness",
+            "optional": false
+          }
+        ],
+        "context_schema": {
+          "type": "object",
+          "properties": {
+            "model": {
+              "type": "string"
+            },
+            "decision_model": {
+              "type": "string"
+            },
+            "doc_id": {
+              "type": "string"
+            },
+            "phone_number_id": {
+              "type": "string"
+            },
+            "support_contact": {
+              "type": "string"
+            },
+            "message": {
+              "type": "object",
+              "additionalProperties": {}
+            },
+            "question": {
+              "type": "string"
+            },
+            "media_id": {
+              "type": "string"
+            },
+            "mime_type": {
+              "type": "string"
+            },
+            "media_url": {
+              "type": "string"
+            },
+            "media_b64": {
+              "type": "string"
+            },
+            "doc_text": {
+              "type": "string"
+            },
+            "draft": {
+              "type": "string"
+            },
+            "cited_section": {
+              "type": "string"
+            },
+            "outcome": {
+              "type": "string"
+            },
+            "final_reply": {
+              "type": "string"
+            },
+            "escalation_reason": {
+              "type": "string"
+            },
+            "error": {
+              "type": "string"
+            }
+          },
+          "required": [],
+          "additionalProperties": false
+        },
+        "context_defaults": {
+          "model": "gpt-6-luna",
+          "decision_model": "gpt-6-luna",
+          "doc_id": "",
+          "phone_number_id": "",
+          "support_contact": "our support team",
+          "message": {},
+          "question": "",
+          "media_id": "",
+          "mime_type": "",
+          "media_url": "",
+          "media_b64": "",
+          "doc_text": "",
+          "draft": "",
+          "cited_section": "",
+          "outcome": "",
+          "final_reply": "",
+          "escalation_reason": "",
+          "error": ""
+        },
+        "external_events": [],
+        "has_human_in_the_loop": false,
+        "state_stats": {},
+        "diagram": ""
+      }
+    }
+  ]
+}

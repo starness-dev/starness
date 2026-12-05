@@ -1,0 +1,115 @@
+{
+  "machine": "meeting_slot_proposals",
+  "views": {
+    "classify_request": {
+      "root": "status",
+      "elements": {
+        "status": { "type": "Badge", "props": { "label": "Checking whether this is a meeting request…", "variant": "info" } }
+      }
+    },
+    "extract_constraints": {
+      "root": "root",
+      "elements": {
+        "root": { "type": "Stack", "props": { "direction": "horizontal", "gap": "sm" }, "children": ["status", "cancel"] },
+        "status": { "type": "Badge", "props": { "label": "Reading the requested time window…", "variant": "info" } },
+        "cancel": { "type": "Button", "props": { "label": "Cancel", "event": "CANCEL", "variant": "secondary", "shortcut": "Esc" } }
+      }
+    },
+    "check_availability": {
+      "root": "root",
+      "elements": {
+        "root": { "type": "Stack", "props": { "direction": "horizontal", "gap": "sm" }, "children": ["status", "cancel"] },
+        "status": { "type": "Badge", "props": { "label": "Checking Google Calendar availability…", "variant": "info" } },
+        "cancel": { "type": "Button", "props": { "label": "Cancel", "event": "CANCEL", "variant": "secondary", "shortcut": "Esc" } }
+      }
+    },
+    "draft_proposal": {
+      "root": "root",
+      "elements": {
+        "root": { "type": "Stack", "props": { "direction": "horizontal", "gap": "sm" }, "children": ["status", "cancel"] },
+        "status": { "type": "Badge", "props": { "label": "Drafting slot proposals…", "variant": "info" } },
+        "cancel": { "type": "Button", "props": { "label": "Cancel", "event": "CANCEL", "variant": "secondary", "shortcut": "Esc" } }
+      }
+    },
+    "awaiting_approval": {
+      "root": "root",
+      "elements": {
+        "root": {
+          "type": "Stack",
+          "props": { "direction": "vertical", "gap": "md" },
+          "children": ["request", "flags", "review", "reject"]
+        },
+        "request": {
+          "type": "KeyValue",
+          "props": {
+            "items": {
+              "From": { "$state": "/sender" },
+              "Subject": { "$state": "/subject" },
+              "Received": { "$state": "/received_at" },
+              "Request": { "$state": "/body" }
+            }
+          }
+        },
+        "flags": {
+          "type": "KeyValue",
+          "props": {
+            "items": {
+              "Classification uncertain": { "$state": "/classification_uncertain" },
+              "Calendar conflict": { "$state": "/conflict_reason" }
+            }
+          }
+        },
+        "review": {
+          "type": "MarkdownReview",
+          "props": {
+            "title": "Reply proposal (nothing is booked; availability is re-checked before sending)",
+            "markdown": { "$state": "/review_md" },
+            "comments_path": "/review_comments",
+            "approve_event": "APPROVE",
+            "revise_event": "REVISE",
+            "approve_label": "Send reply",
+            "revise_label": "Redraft"
+          }
+        },
+        "reject": { "type": "Button", "props": { "label": "Don't reply", "event": "REJECT", "variant": "danger" } }
+      }
+    },
+    "recheck_availability": {
+      "root": "status",
+      "elements": {
+        "status": { "type": "Badge", "props": { "label": "Re-checking availability before sending…", "variant": "info" } }
+      }
+    },
+    "send_reply": {
+      "root": "status",
+      "elements": {
+        "status": { "type": "Badge", "props": { "label": "Sending reply via Gmail…", "variant": "info" } }
+      }
+    },
+    "done": {
+      "root": "root",
+      "elements": {
+        "root": { "type": "Stack", "props": { "direction": "vertical", "gap": "sm" }, "children": ["status", "result"] },
+        "status": { "type": "Badge", "props": { "label": "Finished", "variant": "success" } },
+        "result": {
+          "type": "KeyValue",
+          "props": {
+            "items": {
+              "Outcome": { "$state": "/outcome" },
+              "Gmail": { "$state": "/send_receipt" }
+            }
+          }
+        }
+      }
+    },
+    "failed": {
+      "root": "error_alert",
+      "elements": {
+        "error_alert": {
+          "type": "Alert",
+          "props": { "variant": "danger", "title": "Meeting proposal failed", "message": { "$state": "/error" } }
+        }
+      }
+    }
+  }
+}
