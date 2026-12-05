@@ -12,7 +12,7 @@ description: Every starness subcommand plus the built-in Starlark Language Serve
 | `starness check <files...> [--ui <ui.json>]` | Ahead-of-time static typecheck, graph reachability check, secret-in-context check, `@starness/test` stub/schema validation, and UI view-sheet validation (zero I/O). |
 | `starness test <paths...> [--filter <substr>] [--json]` | Run deterministic offline `@starness/test` suites (`*_test.star` files or directories) with sealed stubs and virtual clocks. |
 | `starness inspect <file.star> [--json]` | Statically audit a workflow's modules, capabilities, declared secrets, `--context` schema/defaults, external events, and Mermaid diagram (zero I/O). |
-| `starness pull <repo/path[@ref]> [--dest <dir>] [--force]` | Pull a workflow directly from any public or private Git repository (Go-style `github.com/<owner>/<repo>/<path>[@ref]`) using your local `git` credentials. Pass `--list [repo]` to browse a repo's `starness.json` catalog. |
+| `starness pull <repo/path[@ref]> [--dir <path>] [--minimal] [--force] [--json]` | Pull a workflow directly from any public or private Git repository (Go-style `github.com/<owner>/<repo>/<path>[@ref]`) using your local `git` credentials. Pass `--list [repo]` (with optional `--category` / `--search`) to browse a repo's `starness.json` catalog. |
 | `starness diagram <file.star>` | Output the verified control flow as a Mermaid `stateDiagram-v2`. |
 | `starness secrets <set\|check\|delete> <NAME>` | Manage API keys in the OS Keychain (macOS Keychain, Linux Secret Service, Windows Credential Manager). |
 | `starness auth <login\|status\|logout> <MCP_URL>` | Authenticate against OAuth 2.1 PKCE remote MCP servers and store tokens in the OS Keychain. |
@@ -27,11 +27,12 @@ Every Starness workflow is a plain `.star` file (optionally paired with `*_test.
 ```bash
 # List curated workflows from the official catalog (or any repo with a root starness.json)
 starness pull --list
+starness pull --list --category acp --search review
 starness pull --list github.com/your-org/your-workflows
 
 # Pull a workflow into a local folder (pinning an optional @tag, @branch, or @sha)
 starness pull github.com/starness-dev/starness/catalog/acp/best-of-n-eval
-starness pull github.com/your-org/internal-flows/triage@v1.2.0 --dest ./triage
+starness pull github.com/your-org/internal-flows/triage@v1.2.0 --dir ./triage --minimal
 ```
 
 - **Public & private repos**: `starness pull` runs shallow sparse `git` fetches using your existing local SSH/HTTPS `git` credentials — private team repositories work out of the box.
