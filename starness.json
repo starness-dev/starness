@@ -1306,6 +1306,225 @@
       }
     },
     {
+      "id": "content/release-post-generator",
+      "slug": "release-post-generator",
+      "category": "content",
+      "title": "Automated Release Post Generator",
+      "description": "Automated Release Post Generator — Powers the release posts on starness.dev. Concurrently gathers CHANGELOG.md entries, git commits, GitHub contributors, and the live docs catalog, then drafts a release post with Gemini 4 Neon, renders Starlight MDX with tabbed install commands, and optionally posts to Discord.",
+      "pull": "github.com/starness-dev/starness/catalog/content/release-post-generator",
+      "lines": 573,
+      "tags": [
+        "content",
+        "exec",
+        "llm",
+        "parallel"
+      ],
+      "test_scenarios": 5,
+      "files": [
+        {
+          "path": "catalog/content/release-post-generator.star",
+          "role": "chart",
+          "sha256": "26e213493d61f965c5136929ddff98f4702024ffe6851a774fc3e26d3ca61962"
+        },
+        {
+          "path": "catalog/content/release-post-generator_test.star",
+          "role": "test",
+          "sha256": "54821603517c5e83c761cd1bb3cc8625f170f761f296048921a55a09a9c85154"
+        }
+      ],
+      "inspection": {
+        "machine_id": "release_post_generator",
+        "initial": "gathering",
+        "modules": [
+          "@starness/exec",
+          "@starness/llm",
+          "@starness/secrets"
+        ],
+        "capabilities": [
+          {
+            "kind": "exec",
+            "service": "__starness_builtin_exec__",
+            "states": [
+              "announcing_discord",
+              "changelog_run",
+              "commits_run",
+              "contributors_run",
+              "docs_catalog_run",
+              "writing"
+            ],
+            "details": [
+              "cat",
+              "gh",
+              "git",
+              "sh"
+            ]
+          },
+          {
+            "kind": "llm",
+            "service": "__starness_builtin_llm__",
+            "states": [
+              "drafting"
+            ],
+            "details": []
+          }
+        ],
+        "secrets": [
+          {
+            "name": "DISCORD_WEBHOOK_URL",
+            "source": "env",
+            "service": "starness",
+            "optional": true
+          },
+          {
+            "name": "GEMINI_API_KEY",
+            "source": "env",
+            "service": "starness",
+            "optional": true
+          }
+        ],
+        "context_schema": {
+          "type": "object",
+          "properties": {
+            "tag": {
+              "type": "string"
+            },
+            "version": {
+              "type": "string"
+            },
+            "release_date": {
+              "type": "string"
+            },
+            "previous_tag": {
+              "type": "string"
+            },
+            "repo": {
+              "type": "string"
+            },
+            "exclude_contributors": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "model": {
+              "type": "string"
+            },
+            "output_dir": {
+              "type": "string"
+            },
+            "post_to_discord": {
+              "type": "boolean"
+            },
+            "changelog_section": {
+              "type": "string"
+            },
+            "git_commits": {
+              "type": "string"
+            },
+            "contributors": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "docs_catalog": {
+              "type": "string"
+            },
+            "post_title": {
+              "type": "string"
+            },
+            "post_description": {
+              "type": "string"
+            },
+            "post_body_markdown": {
+              "type": "string"
+            },
+            "post_path": {
+              "type": "string"
+            },
+            "post_url": {
+              "type": "string"
+            },
+            "discord_announcement": {
+              "type": "string"
+            },
+            "discord_posted": {
+              "type": "boolean"
+            },
+            "error": {
+              "type": "string"
+            }
+          },
+          "required": [],
+          "additionalProperties": false
+        },
+        "context_defaults": {
+          "tag": "",
+          "version": "",
+          "release_date": "",
+          "previous_tag": "",
+          "repo": "starness-dev/starness",
+          "exclude_contributors": [
+            "floodfx"
+          ],
+          "model": "gemini-4-neon",
+          "output_dir": "docs/src/content/docs/releases",
+          "post_to_discord": false,
+          "changelog_section": "",
+          "git_commits": "",
+          "contributors": [],
+          "docs_catalog": "",
+          "post_title": "",
+          "post_description": "",
+          "post_body_markdown": "",
+          "post_path": "",
+          "post_url": "",
+          "discord_announcement": "",
+          "discord_posted": false,
+          "error": ""
+        },
+        "external_events": [],
+        "has_human_in_the_loop": false,
+        "state_stats": {
+          "total": 18,
+          "atomic": 7,
+          "compound": 4,
+          "parallel": 1,
+          "final_states": 6,
+          "history": 0,
+          "ids": [
+            "gathering",
+            "changelog",
+            "changelog_run",
+            "changelog_done",
+            "commits",
+            "commits_run",
+            "commits_done",
+            "contributors",
+            "contributors_run",
+            "contributors_done",
+            "docs_catalog",
+            "docs_catalog_run",
+            "docs_catalog_done",
+            "drafting",
+            "writing",
+            "announcing_discord",
+            "published",
+            "failed"
+          ],
+          "final_ids": [
+            "changelog_done",
+            "commits_done",
+            "contributors_done",
+            "docs_catalog_done",
+            "published",
+            "failed"
+          ]
+        },
+        "diagram": "stateDiagram-v2\n    [*] --> gathering\n    state gathering {\n        [*] --> changelog\n        state changelog {\n            [*] --> changelog_run\n            changelog_run : invoke / exec\n        }\n        --\n        [*] --> commits\n        state commits {\n            [*] --> commits_run\n            commits_run : invoke / exec\n        }\n        --\n        [*] --> contributors\n        state contributors {\n            [*] --> contributors_run\n            contributors_run : invoke / exec\n        }\n        --\n        [*] --> docs_catalog\n        state docs_catalog {\n            [*] --> docs_catalog_run\n            docs_catalog_run : invoke / exec\n        }\n    }\n    drafting : invoke / llm\n    writing : invoke / exec\n    announcing_discord : invoke / exec\n\n    changelog_run --> changelog_done : done.invoke.read_changelog / assign save_changelog\n    changelog_run --> changelog_done : error.invoke.read_changelog / assign record_error\n    changelog_done --> [*]\n    commits_run --> commits_done : done.invoke.read_git_commits / assign save_commits\n    commits_run --> commits_done : error.invoke.read_git_commits / assign record_error\n    commits_done --> [*]\n    contributors_run --> contributors_done : done.invoke.fetch_contributors / assign save_contributors\n    contributors_run --> contributors_done : error.invoke.fetch_contributors / assign record_error\n    contributors_done --> [*]\n    docs_catalog_run --> docs_catalog_done : done.invoke.scan_docs_catalog / assign save_docs_catalog\n    docs_catalog_run --> docs_catalog_done : error.invoke.scan_docs_catalog / assign record_error\n    docs_catalog_done --> [*]\n    gathering --> failed : onDone [has_error]\n    gathering --> drafting : onDone\n    drafting --> writing : done.invoke.draft_release_post / assign save_draft\n    drafting --> failed : error.invoke.draft_release_post / assign record_error\n    writing --> announcing_discord : done.invoke.write_release_post [should_post_discord] / assign record_written_post\n    writing --> published : done.invoke.write_release_post / assign record_written_post\n    writing --> failed : error.invoke.write_release_post / assign record_error\n    announcing_discord --> published : done.invoke.post_discord_webhook / assign mark_discord_posted\n    announcing_discord --> failed : error.invoke.post_discord_webhook / assign record_error\n    published --> [*]\n    failed --> [*]"
+      }
+    },
+    {
       "id": "content/webpage-digest",
       "slug": "webpage-digest",
       "category": "content",

@@ -1,8 +1,32 @@
 ---
+import { getCollection } from "astro:content";
 import BaseLayout from "../layouts/BaseLayout.astro";
 import SpaceBackdrop from "../components/SpaceBackdrop.astro";
 import UpdatesSignup from "../components/UpdatesSignup.astro";
 import WorkflowExample from "../components/WorkflowExample.astro";
+
+const releaseEntries = await getCollection("docs", (entry) => {
+  const id = entry.id.replace(/\/index$/, "");
+  return id.startsWith("releases/") && id !== "releases";
+});
+
+const latestRelease = releaseEntries
+  .map((entry) => {
+    const slug = entry.id.replace(/\.(md|mdx)$/, "");
+    const label = entry.data.sidebar?.label ?? entry.data.title;
+    const order = entry.data.sidebar?.order ?? 999999;
+    const [versionPart] = label.split(" — ");
+    const summary = entry.data.title
+      .replace(/^Starness\s+v?[0-9][^:—–-]*[:—–-]\s*/i, "")
+      .trim();
+    return {
+      href: `/${slug}/`,
+      version: versionPart?.trim() ?? slug.replace(/^releases\//, ""),
+      summary,
+      order,
+    };
+  })
+  .sort((a, b) => a.order - b.order)[0];
 
 const heroExample = `load("@starness/llm", "invoke_llm", "llm_structured")
 
@@ -423,11 +447,71 @@ const softwareJsonLd = {
       .sn-hero {
         max-width: 1120px;
         margin: 0 auto;
-        padding: clamp(3rem, 7vw, 5.25rem) 1.5rem 3rem;
+        padding: clamp(2.4rem, 6vw, 4.5rem) 1.5rem 3rem;
         text-align: center;
         display: flex;
         flex-direction: column;
         align-items: center;
+      }
+
+      a.sn-release-eyebrow,
+      a.sn-release-eyebrow:visited {
+        display: inline-flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: center;
+        gap: 0.45rem;
+        margin-bottom: 1.25rem;
+        padding: 0.35rem 0.85rem;
+        border-radius: 999px;
+        border: 1px solid rgba(125, 211, 252, 0.16);
+        background: rgba(13, 20, 36, 0.55);
+        backdrop-filter: blur(10px);
+        color: #cbd5e1;
+        text-decoration: none;
+        font-size: 0.88rem;
+        line-height: 1.35;
+        transition:
+          border-color 150ms ease,
+          background-color 150ms ease,
+          color 150ms ease;
+      }
+
+      a.sn-release-eyebrow:hover {
+        border-color: rgba(56, 189, 248, 0.45);
+        background: rgba(15, 27, 46, 0.78);
+        color: #f8fafc;
+        text-decoration: none;
+      }
+
+      .sn-release-eyebrow-ver {
+        color: #f8fafc;
+        font-weight: 600;
+        letter-spacing: -0.01em;
+      }
+
+      .sn-release-eyebrow-text {
+        color: #94a3b8;
+        transition: color 150ms ease;
+      }
+
+      a.sn-release-eyebrow:hover .sn-release-eyebrow-ver,
+      a.sn-release-eyebrow:hover .sn-release-eyebrow-text {
+        text-decoration: underline;
+        text-underline-offset: 3px;
+      }
+
+      a.sn-release-eyebrow:hover .sn-release-eyebrow-text {
+        color: #e2e8f0;
+      }
+
+      .sn-release-eyebrow-arrow {
+        color: #7dd3fc;
+        transition: transform 150ms ease;
+      }
+
+      a.sn-release-eyebrow:hover .sn-release-eyebrow-arrow {
+        transform: translateX(3px);
       }
 
       .sn-wordmark {
@@ -1186,6 +1270,7 @@ const softwareJsonLd = {
         </a>
         <div class="sn-nav-links">
           <a href="/catalog/">Catalog</a>
+          <a href="/releases/">Releases</a>
           <a href="/getting-started/install/">Docs</a>
           <a
             href="https://github.com/starness-dev/starness"
@@ -1203,6 +1288,19 @@ const softwareJsonLd = {
 
       <!-- HERO -->
       <header class="sn-hero">
+        {
+          latestRelease && (
+            <a href={latestRelease.href} class="sn-release-eyebrow">
+              <strong class="sn-release-eyebrow-ver">
+                Starness {latestRelease.version}
+              </strong>
+              <span class="sn-release-eyebrow-text">{latestRelease.summary}</span>
+              <span class="sn-release-eyebrow-arrow" aria-hidden="true">
+                →
+              </span>
+            </a>
+          )
+        }
         <h1 class="sn-wordmark" aria-label="Starness">
           <svg viewBox="0 0 740 140" fill="none" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="STARNESS">
             <defs>

@@ -1,0 +1,50 @@
+---
+title: "Starness v0.1.2"
+description: "Starness v0.1.2 adds the parallel_state(branches = ...) shorthand for single-invoke parallel regions along with refreshed documentation, diagrams, examples, and Agent Skill updates."
+sidebar:
+  label: "v0.1.2 — 2026-11-28"
+  order: 999898
+---
+
+import { Tabs, TabItem } from "@astrojs/starlight/components";
+
+**Released:** 2026-11-28 · **Version:** `v0.1.2` · [GitHub Release](https://github.com/starness-dev/starness/releases/tag/v0.1.2) · [Full Diff (v0.1.1...v0.1.2)](https://github.com/starness-dev/starness/compare/v0.1.1...v0.1.2)
+
+### Install or upgrade Starness v0.1.2
+
+<Tabs>
+  <TabItem label="Homebrew">
+    ```bash
+    brew upgrade starness-dev/tap/starness
+    ```
+  </TabItem>
+  <TabItem label="Shell">
+    ```bash
+    curl -fsSL https://starness.dev/install.sh | sh
+    ```
+  </TabItem>
+  <TabItem label="Cargo">
+    ```bash
+    cargo install --git https://github.com/starness-dev/starness starness-cli
+    ```
+  </TabItem>
+</Tabs>
+
+See [Install & Agent Skill](/getting-started/install/) for checksum verification and coding-agent skill setup.
+
+Starness v0.1.2 introduces the `parallel_state(branches = ...)` shorthand in the Starlark DSL, removing boilerplate when declaring single-invoke parallel regions. This release also refreshes the project README, workflow diagrams, examples, and bundled Agent Skill.
+
+## Shorthand for single-invoke parallel regions
+
+Fanning out concurrent work in a Harel statechart—such as running independent model calls, tool executions, or HTTP requests side by side—previously required wiring full orthogonal regions even when each branch only performed a single invocation.
+
+With `parallel_state(branches = ...)` in `starness-starlark`, you can now declare single-invoke parallel regions directly without manually scaffolding nested state and completion boilerplate per branch. The shorthand keeps fan-out definitions concise while preserving deterministic parallel execution and ahead-of-time static verification.
+
+For full details on `parallel_state`, orthogonal regions, and parallel execution primitives, see the [Statechart DSL](/core/statecharts/) documentation.
+
+## Documentation & Agent Skill improvements
+
+- Refreshed `README.md` with updated examples, architecture diagrams, licensing information, and project acknowledgements.
+- Updated the bundled Starness Agent Skill (`skills/starness/SKILL.md`) to match the latest examples and guidance.
+
+Browse the [Curated Examples Walkthrough](/examples/), [Install & Agent Skill](/getting-started/install/), and [Gratitude](/gratitude/) pages to explore the updated material.

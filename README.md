@@ -274,9 +274,9 @@ Pricing uses a vendored [`models.dev`](https://models.dev) snapshot with automat
 
 ---
 
-## Built With & Acknowledgements
+## Built With & Gratitude
 
-Shoutout to [David K Piano](https://x.com/DavidKPiano) (creator of XState), who introduced me to statecharts. Starness stands on the shoulders of great open-source projects:
+Shoutout to [@davidkpiano](https://github.com/davidkpiano) (creator of XState), who introduced me to statecharts, and [@josharian](https://github.com/josharian), who introduced me to Starlark and more. Starness stands on the shoulders of great open-source projects:
 
 - **[`starlark-rust`](https://github.com/facebook/starlark-rust)** — Starlark evaluator, static typechecker, and LSP foundation.
 - **[`xstate-statemachine`](https://github.com/basiltt/xstate-statemachine-rs)** — Rust XState v5 / SCXML statechart engine.

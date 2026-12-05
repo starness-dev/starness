@@ -56,6 +56,7 @@ export default defineConfig({
         SkipLink: "./src/components/StarlightSkipLink.astro",
         ThemeSelect: "./src/components/StarlightThemeSelect.astro",
         ThemeProvider: "./src/components/StarlightThemeProvider.astro",
+        Pagination: "./src/components/StarlightPagination.astro",
       },
       head: [
         {
@@ -175,8 +176,12 @@ export default defineConfig({
           label: "Examples & Community",
           items: [
             { label: "Curated Examples Walkthrough", slug: "examples" },
-            { label: "Acknowledgements", slug: "acknowledgements" },
+            { label: "Gratitude", slug: "gratitude" },
           ],
+        },
+        {
+          label: "Releases",
+          autogenerate: { directory: "releases" },
         },
       ],
     }),

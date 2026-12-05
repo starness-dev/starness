@@ -48,7 +48,7 @@ const SECTIONS = [
   },
   {
     title: "Examples & Community",
-    slugs: ["examples", "acknowledgements"],
+    slugs: ["examples", "gratitude"],
   },
 ];
 

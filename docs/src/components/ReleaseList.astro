@@ -1,0 +1,106 @@
+---
+import { getCollection } from "astro:content";
+
+const entries = await getCollection("docs", (entry) => {
+  const id = entry.id.replace(/\/index$/, "");
+  return id.startsWith("releases/") && id !== "releases";
+});
+
+const releases = entries
+  .map((entry) => {
+    const slug = entry.id.replace(/\.(md|mdx)$/, "");
+    const label = entry.data.sidebar?.label ?? entry.data.title;
+    const order = entry.data.sidebar?.order ?? 999999;
+    const [versionPart, datePart] = label.split(" — ");
+    return {
+      href: `/${slug}/`,
+      title: entry.data.title,
+      description: entry.data.description ?? "",
+      version: versionPart?.trim() ?? slug.replace(/^releases\//, ""),
+      date: datePart?.trim() ?? "",
+      order,
+    };
+  })
+  .sort((a, b) => a.order - b.order);
+---
+
+<div class="release-list">
+  {
+    releases.map((rel) => (
+      <a class="release-card" href={rel.href}>
+        <div class="release-card-meta">
+          <span class="release-version-pill">{rel.version}</span>
+          {rel.date && <span class="release-date">{rel.date}</span>}
+        </div>
+        <h3 class="release-card-title">{rel.title}</h3>
+        {rel.description && <p class="release-card-desc">{rel.description}</p>}
+      </a>
+    ))
+  }
+</div>
+
+<style>
+  .release-list {
+    display: grid;
+    gap: 1rem;
+    margin-top: 1.25rem;
+  }
+
+  .release-card {
+    display: block;
+    padding: 1.25rem 1.4rem;
+    border-radius: 0.75rem;
+    border: 1px solid var(--sl-color-hairline);
+    background: color-mix(in srgb, var(--sl-color-gray-6) 78%, transparent);
+    text-decoration: none;
+    transition:
+      border-color 150ms ease,
+      transform 150ms ease,
+      background-color 150ms ease;
+  }
+
+  .release-card:hover {
+    border-color: var(--sl-color-accent);
+    background: color-mix(in srgb, var(--sl-color-accent-low) 45%, var(--sl-color-gray-6));
+    transform: translateY(-1px);
+  }
+
+  .release-card-meta {
+    display: flex;
+    align-items: center;
+    gap: 0.65rem;
+    margin-bottom: 0.45rem;
+  }
+
+  .release-version-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 0.15rem 0.55rem;
+    border-radius: 999px;
+    font-family: var(--sl-font-mono);
+    font-size: 0.78rem;
+    font-weight: 600;
+    color: var(--sl-color-accent-high);
+    background: var(--starness-cyan-soft);
+    border: 1px solid color-mix(in srgb, var(--sl-color-accent) 40%, transparent);
+  }
+
+  .release-date {
+    font-size: 0.82rem;
+    color: var(--sl-color-gray-3);
+    font-family: var(--sl-font-mono);
+  }
+
+  .release-card-title {
+    margin: 0;
+    font-size: 1.15rem;
+    color: var(--sl-color-white);
+  }
+
+  .release-card-desc {
+    margin: 0.45rem 0 0;
+    font-size: 0.94rem;
+    color: var(--sl-color-gray-2);
+    line-height: 1.5;
+  }
+</style>

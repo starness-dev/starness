@@ -22,8 +22,10 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test
         run: cargo test --workspace
-      - name: Check examples
-        run: cargo run -q -p starness-cli -- check examples/*.star
+      - name: Check & test examples
+        run: |
+          cargo run -q -p starness-cli -- check examples/*.star
+          cargo run -q -p starness-cli -- test examples/
       - name: Check & test catalog
         run: |
           cargo build -p starness-cli
