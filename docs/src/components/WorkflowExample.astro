@@ -28,13 +28,24 @@ const { filename, code, mermaid, copyTarget } = Astro.props;
         <Code code={code} lang="python" theme="github-dark" />
       </div>
 
-      <div class="sn-diagram-pane">
+      <div class="sn-diagram-pane" data-mz-root>
         <div class="sn-diagram-pane-label">
-          <span>Statechart Diagram</span>
-          <code>starness diagram {filename}</code>
+          <div class="sn-diagram-pane-title">
+            <span>Statechart Diagram</span>
+            <code>starness diagram {filename}</code>
+          </div>
+          <div class="sn-zoom-controls">
+            <button type="button" class="sn-zoom-btn" data-mz-out aria-label="Zoom out">−</button>
+            <span class="sn-zoom-readout" data-mz-level>100%</span>
+            <button type="button" class="sn-zoom-btn" data-mz-in aria-label="Zoom in">+</button>
+            <button type="button" class="sn-zoom-btn" data-mz-reset>Fit</button>
+            <button type="button" class="sn-zoom-btn" data-copy-text={mermaid}>Copy Mermaid</button>
+          </div>
         </div>
-        <div class="sn-diagram-pane-body">
-          <pre class="mermaid">{mermaid}</pre>
+        <div class="sn-mermaid-viewport" data-mz-viewport title="Drag to pan · Scroll to zoom">
+          <div class="sn-mermaid-stage" data-mz-stage>
+            <pre class="mermaid">{mermaid}</pre>
+          </div>
         </div>
       </div>
     </div>

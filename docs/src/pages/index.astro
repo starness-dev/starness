@@ -830,7 +830,7 @@ const softwareJsonLd = {
       }
 
       .sn-diagram-pane-label {
-        padding: 0.55rem 0.95rem;
+        padding: 0.6rem 0.95rem;
         border-bottom: 1px solid var(--sn-border);
         font-family: "JetBrains Mono", monospace;
         font-size: 0.74rem;
@@ -838,31 +838,83 @@ const softwareJsonLd = {
         display: flex;
         align-items: center;
         justify-content: space-between;
+        gap: 0.75rem;
+        flex-wrap: wrap;
       }
 
-      .sn-diagram-pane-body {
-        flex: 1;
-        padding: 1.25rem 1rem;
-        display: flex;
+      .sn-diagram-pane-title {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.65rem;
+        flex-wrap: wrap;
+      }
+
+      .sn-zoom-controls {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.35rem;
+        flex-wrap: wrap;
+      }
+
+      .sn-zoom-btn {
+        display: inline-flex;
         align-items: center;
         justify-content: center;
-        overflow-x: auto;
+        padding: 0.25rem 0.55rem;
+        border-radius: 0.4rem;
+        border: 1px solid var(--sn-border);
+        background: rgba(15, 23, 42, 0.78);
+        color: #cbd5e1;
+        font-family: "JetBrains Mono", monospace;
+        font-size: 0.74rem;
+        cursor: pointer;
+        transition: border-color 140ms ease, color 140ms ease;
       }
 
-      .sn-diagram-pane-body pre.mermaid,
-      .sn-mermaid-card pre.mermaid {
+      .sn-zoom-btn:hover {
+        border-color: var(--sn-border-bright);
+        color: #fff;
+      }
+
+      .sn-zoom-readout {
+        font-family: "JetBrains Mono", monospace;
+        font-size: 0.74rem;
+        color: var(--sn-muted);
+        min-width: 3rem;
+        text-align: center;
+      }
+
+      .sn-mermaid-viewport {
+        position: relative;
+        background: rgba(3, 7, 18, 0.78);
+        height: 420px;
+        overflow: hidden;
+        cursor: grab;
+        user-select: none;
+        touch-action: none;
+      }
+
+      .sn-mermaid-viewport.dragging {
+        cursor: grabbing;
+      }
+
+      .sn-mermaid-stage {
+        width: 100%;
+        height: 100%;
+      }
+
+      .sn-mermaid-stage pre.mermaid {
         margin: 0;
         width: 100%;
-        display: flex;
-        justify-content: center;
+        height: 100%;
         background: transparent;
       }
 
-      .sn-diagram-pane-body svg,
-      .sn-mermaid-card svg {
-        width: 100%;
-        max-width: 780px;
-        height: auto;
+      .sn-mermaid-stage svg {
+        display: block;
+        width: 100% !important;
+        height: 100% !important;
+        max-width: none !important;
       }
 
       /* Dual-target UI widget catalog */
@@ -1513,6 +1565,19 @@ const softwareJsonLd = {
         });
       });
 
+      document.querySelectorAll("[data-copy-text]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const text = btn.getAttribute("data-copy-text") || "";
+          if (!text) return;
+          try {
+            await navigator.clipboard.writeText(text);
+            const orig = btn.textContent;
+            btn.textContent = "Copied!";
+            setTimeout(() => (btn.textContent = orig), 1600);
+          } catch {}
+        });
+      });
+
       // MagicCard cursor spotlight
       document.querySelectorAll(".sn-magic-card").forEach((card) => {
         card.addEventListener("pointermove", (e) => {
@@ -1526,7 +1591,7 @@ const softwareJsonLd = {
     <script type="module">
       import mermaid from "https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs";
       mermaid.initialize({
-        startOnLoad: true,
+        startOnLoad: false,
         theme: "base",
         securityLevel: "loose",
         fontFamily: '"Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif',
@@ -1548,6 +1613,111 @@ const softwareJsonLd = {
           specialStateColor: "#fbbf24",
           fontSize: "15px",
         },
+      });
+
+      await mermaid.run();
+
+      // True vector pan + zoom via SVG viewBox for every diagram on the page
+      document.querySelectorAll("[data-mz-root]").forEach((root) => {
+        const viewport = root.querySelector("[data-mz-viewport]");
+        const stage = root.querySelector("[data-mz-stage]");
+        const levelEl = root.querySelector("[data-mz-level]");
+        const svg = stage?.querySelector("svg");
+        if (!viewport || !stage || !svg) return;
+
+        svg.removeAttribute("width");
+        svg.removeAttribute("height");
+        svg.style.removeProperty("max-width");
+        svg.setAttribute("preserveAspectRatio", "xMidYMid meet");
+
+        const rawVb = (svg.getAttribute("viewBox") || "").trim().split(/[\s,]+/).map(Number);
+        const bbox = svg.getBBox();
+        const baseX = rawVb.length === 4 && !Number.isNaN(rawVb[0]) ? rawVb[0] : bbox.x;
+        const baseY = rawVb.length === 4 && !Number.isNaN(rawVb[1]) ? rawVb[1] : bbox.y;
+        const baseW = rawVb.length === 4 && rawVb[2] > 0 ? rawVb[2] : Math.max(bbox.width, 400);
+        const baseH = rawVb.length === 4 && rawVb[3] > 0 ? rawVb[3] : Math.max(bbox.height, 300);
+
+        const padX = baseW * 0.04;
+        const padY = baseH * 0.04;
+        const initX = baseX - padX;
+        const initY = baseY - padY;
+        const initW = baseW + padX * 2;
+        const initH = baseH + padY * 2;
+
+        let vx = initX;
+        let vy = initY;
+        let vw = initW;
+        let vh = initH;
+        let dragging = false;
+        let lastClientX = 0;
+        let lastClientY = 0;
+
+        const apply = () => {
+          svg.setAttribute("viewBox", `${vx} ${vy} ${vw} ${vh}`);
+          if (levelEl) levelEl.textContent = `${Math.round((initW / vw) * 100)}%`;
+        };
+
+        const fitToView = () => {
+          vx = initX;
+          vy = initY;
+          vw = initW;
+          vh = initH;
+          apply();
+        };
+
+        const zoomAt = (factor, fracX, fracY) => {
+          const nextZoom = Math.min(12, Math.max(0.4, (initW / vw) * factor));
+          const nextW = initW / nextZoom;
+          const nextH = initH / nextZoom;
+          vx += (vw - nextW) * fracX;
+          vy += (vh - nextH) * fracY;
+          vw = nextW;
+          vh = nextH;
+          apply();
+        };
+
+        fitToView();
+
+        viewport.addEventListener("wheel", (e) => {
+          e.preventDefault();
+          const rect = viewport.getBoundingClientRect();
+          const fracX = (e.clientX - rect.left) / rect.width;
+          const fracY = (e.clientY - rect.top) / rect.height;
+          const factor = e.deltaY < 0 ? 1.18 : 1 / 1.18;
+          zoomAt(factor, fracX, fracY);
+        }, { passive: false });
+
+        viewport.addEventListener("pointerdown", (e) => {
+          dragging = true;
+          lastClientX = e.clientX;
+          lastClientY = e.clientY;
+          viewport.classList.add("dragging");
+          viewport.setPointerCapture(e.pointerId);
+        });
+
+        viewport.addEventListener("pointermove", (e) => {
+          if (!dragging) return;
+          const rect = viewport.getBoundingClientRect();
+          const dx = e.clientX - lastClientX;
+          const dy = e.clientY - lastClientY;
+          lastClientX = e.clientX;
+          lastClientY = e.clientY;
+          const scalePerPx = Math.max(vw / rect.width, vh / rect.height);
+          vx -= dx * scalePerPx;
+          vy -= dy * scalePerPx;
+          apply();
+        });
+
+        const endDrag = () => {
+          dragging = false;
+          viewport.classList.remove("dragging");
+        };
+        viewport.addEventListener("pointerup", endDrag);
+        viewport.addEventListener("pointercancel", endDrag);
+
+        root.querySelector("[data-mz-in]")?.addEventListener("click", () => zoomAt(1.3, 0.5, 0.5));
+        root.querySelector("[data-mz-out]")?.addEventListener("click", () => zoomAt(1 / 1.3, 0.5, 0.5));
+        root.querySelector("[data-mz-reset]")?.addEventListener("click", fitToView);
       });
     </script>
 </BaseLayout>
