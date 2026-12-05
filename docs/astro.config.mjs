@@ -137,6 +137,7 @@ export default defineConfig({
           items: [
             { label: "Install & Agent Skill", slug: "getting-started/install" },
             { label: "Quickstart", slug: "getting-started/quickstart" },
+            { label: "Catalogs & Sharing Workflows", slug: "getting-started/catalogs-and-sharing" },
             { label: "Why Statecharts?", slug: "getting-started/why-statecharts" },
           ],
         },
@@ -164,7 +165,6 @@ export default defineConfig({
         {
           label: "UI & Operations",
           items: [
-            { label: "Catalogs & Sharing Workflows", slug: "operations/catalogs-and-sharing" },
             { label: "External UI View-Sheets", slug: "operations/ui-view-sheets" },
             { label: "Costs, Usage & Budgeting", slug: "operations/costs-and-budgeting" },
             { label: "Durable Hosting (serve)", slug: "operations/serve" },

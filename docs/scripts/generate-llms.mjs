@@ -14,6 +14,7 @@ const SECTIONS = [
     slugs: [
       "getting-started/install",
       "getting-started/quickstart",
+      "getting-started/catalogs-and-sharing",
       "getting-started/why-statecharts",
     ],
   },
@@ -40,7 +41,6 @@ const SECTIONS = [
   {
     title: "UI & Operations",
     slugs: [
-      "operations/catalogs-and-sharing",
       "operations/ui-view-sheets",
       "operations/serve",
       "operations/cli-and-lsp",

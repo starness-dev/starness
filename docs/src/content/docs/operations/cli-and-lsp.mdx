@@ -37,7 +37,7 @@ starness pull github.com/your-org/internal-flows/triage@v1.2.0 --dir ./triage --
 
 - **Public & private repos**: `starness pull` runs shallow sparse `git` fetches using your existing local SSH/HTTPS `git` credentials — private team repositories work out of the box.
 - **Safety first**: Existing local directories are never overwritten unless you pass `--force`, and after pulling, Starness automatically inspects the downloaded `.star` file to show its required secrets, modules, and ready-to-run `test`/`run` commands.
-- **Full guide**: See [Catalogs & Sharing Workflows](/operations/catalogs-and-sharing/) for details on publishing your own `starness.json` catalog, pinning versions, and verifying workflows in CI.
+- **Full guide**: See [Catalogs & Sharing Workflows](/getting-started/catalogs-and-sharing/) for details on publishing your own `starness.json` catalog, pinning versions, and verifying workflows in CI.
 
 ## Export Selection (`--export`)
 
