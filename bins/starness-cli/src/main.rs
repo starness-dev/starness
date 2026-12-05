@@ -1,3 +1,4 @@
+mod pull;
 mod tui;
 mod tui_ratatui;
 
@@ -113,6 +114,40 @@ enum Commands {
         /// Omit the Mermaid `stateDiagram-v2` string from `--json` output.
         #[arg(long)]
         no_diagram: bool,
+    },
+
+    /// Pull a `.star` workflow (and companion `.ui.json`, `_test.star`, `.md`) from any Git repository.
+    Pull {
+        /// Workflow or repo reference (`github.com/<owner>/<repo>/<path>[@ref]`, `https://...`, or `file://...`).
+        target: Option<String>,
+
+        /// List workflows from a repository's `starness.json` (defaults to `github.com/starness-dev/starness`).
+        #[arg(long)]
+        list: bool,
+
+        /// Filter `--list` output by category.
+        #[arg(long)]
+        category: Option<String>,
+
+        /// Filter `--list` output by keyword (matches id, title, description, tags).
+        #[arg(long)]
+        search: Option<String>,
+
+        /// Destination directory (defaults to `./<slug>/`).
+        #[arg(long, short = 'd')]
+        dir: Option<PathBuf>,
+
+        /// Pull only the `.star` file (skip `.ui.json`, `_test.star`, and `.md`).
+        #[arg(long)]
+        minimal: bool,
+
+        /// Overwrite existing files in the destination directory.
+        #[arg(long)]
+        force: bool,
+
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
     },
 
     /// Execute a `.star` statechart with built-in HTTP, command, and ACP drivers.
@@ -401,6 +436,25 @@ fn main() -> ExitCode {
             json,
             no_diagram,
         } => run_inspect(&file, export.as_deref(), json, no_diagram),
+        Commands::Pull {
+            target,
+            list,
+            category,
+            search,
+            dir,
+            minimal,
+            force,
+            json,
+        } => pull::run_pull(pull::PullOptions {
+            target,
+            list,
+            category,
+            search,
+            dir,
+            minimal,
+            force,
+            json,
+        }),
         Commands::Run {
             file,
             export,

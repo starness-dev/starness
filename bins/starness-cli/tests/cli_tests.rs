@@ -3534,3 +3534,149 @@ fn inspect_subcommand_emits_human_and_json_metadata_with_diagram() {
         serde_json::from_str(&String::from_utf8_lossy(&no_diag.stdout)).unwrap();
     assert!(no_diag_json.get("mermaid").is_none());
 }
+
+#[test]
+fn pull_subcommand_lists_fetches_verifies_and_protects_overwrites() {
+    let uniq = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("starness_pull_e2e_{}_{uniq}", std::process::id()));
+    let repo = root.join("remote_repo");
+    let dest = root.join("pulled_demo");
+    std::fs::create_dir_all(repo.join("catalog/ops")).unwrap();
+
+    std::fs::write(
+        repo.join("catalog/ops/hello.star"),
+        r#"
+load("@starness/secrets", "secret")
+load("@starness/exec", "exec_spec", "invoke_cmd")
+
+Ctx = record(greeting = field(str, "hi"))
+S = state_space("run", "done", "failed")
+
+chart: StateChart = statechart(
+    id = "hello_demo",
+    initial = S.run,
+    context = Ctx(),
+    states = {
+        S.run: state(
+            invoke = invoke_cmd(
+                cmd = lambda ctx: exec_spec(cmd = ["echo", ctx.greeting], env = {"API_KEY": secret("DEMO_TOKEN")}),
+                on_done = S.done,
+                on_error = S.failed,
+            ),
+        ),
+        S.done: final_state(),
+        S.failed: final_state(),
+    },
+)
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("catalog/ops/hello_test.star"),
+        r#"
+load("hello.star", "S", "chart")
+load("@starness/test", "assert_terminal", "scenario", "stub_cmd", "suite")
+tests = suite(
+    machine = chart,
+    stubs = [stub_cmd(S.run, stdout = "hi")],
+    scenarios = [scenario(name = "ok", expect = [assert_terminal(S.done)])],
+)
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("starness.json"),
+        r#"{
+  "schema_version": 1,
+  "repo": "github.com/example/demo",
+  "ref": "main",
+  "workflows": [
+    {
+      "id": "ops/hello",
+      "slug": "hello",
+      "category": "ops",
+      "title": "Hello Demo",
+      "description": "Minimal echo demo workflow",
+      "pull": "github.com/example/demo/catalog/ops/hello",
+      "lines": 22,
+      "tags": ["ops", "exec"],
+      "test_scenarios": 1
+    }
+  ]
+}"#,
+    )
+    .unwrap();
+
+    // Initialize local git repo with one commit
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["config", "user.email", "test@starness.dev"][..],
+        &["config", "user.name", "Starness Test"][..],
+        &["add", "."][..],
+        &["commit", "-q", "-m", "init"][..],
+    ] {
+        let st = Command::new("git")
+            .current_dir(&repo)
+            .args(args)
+            .status()
+            .expect("run git");
+        assert!(st.success(), "git {args:?} failed");
+    }
+
+    let file_url = format!("file://{}", repo.display());
+
+    // 1. `starness pull --list file://<repo> --json`
+    let list_out = Command::new(bin_path())
+        .args(["pull", "--list", &file_url, "--json"])
+        .output()
+        .expect("run starness pull --list");
+    assert!(
+        list_out.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&list_out.stderr)
+    );
+    let listed: serde_json::Value =
+        serde_json::from_slice(&list_out.stdout).expect("valid list JSON");
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+    assert_eq!(listed[0]["id"], "ops/hello");
+
+    // 2. `starness pull file://<repo>#catalog/ops/hello --dir <dest>`
+    let pull_target = format!("{file_url}#catalog/ops/hello");
+    let pull_out = Command::new(bin_path())
+        .args(["pull", &pull_target, "--dir", dest.to_str().unwrap()])
+        .output()
+        .expect("run starness pull");
+    let pull_stdout = String::from_utf8_lossy(&pull_out.stdout);
+    let pull_stderr = String::from_utf8_lossy(&pull_out.stderr);
+    assert!(
+        pull_out.status.success(),
+        "stdout:\n{pull_stdout}\nstderr:\n{pull_stderr}"
+    );
+    assert!(dest.join("hello.star").is_file());
+    assert!(dest.join("hello_test.star").is_file());
+    assert!(pull_stdout.contains("hello_demo"), "stdout:\n{pull_stdout}");
+    assert!(pull_stdout.contains("DEMO_TOKEN"), "stdout:\n{pull_stdout}");
+
+    // 3. Second pull without `--force` fails to protect existing files
+    let overwrite_fail = Command::new(bin_path())
+        .args(["pull", &pull_target, "--dir", dest.to_str().unwrap()])
+        .output()
+        .expect("run duplicate pull");
+    assert!(!overwrite_fail.status.success());
+    assert!(
+        String::from_utf8_lossy(&overwrite_fail.stderr).contains("already exists"),
+        "expected already exists error"
+    );
+
+    // 4. With `--force` succeeds
+    let overwrite_ok = Command::new(bin_path())
+        .args(["pull", &pull_target, "--dir", dest.to_str().unwrap(), "--force"])
+        .output()
+        .expect("run forced pull");
+    assert!(overwrite_ok.status.success());
+
+    let _ = std::fs::remove_dir_all(&root);
+}
