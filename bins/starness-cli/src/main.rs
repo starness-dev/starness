@@ -13,6 +13,9 @@ use indexmap::IndexMap;
 use serde_json::Value;
 use starness_ir::{ActionDef, StateId, StateKind, StateNodeDef, UiViewSheet};
 use starness_runtime::builtins::acp::serve_chart_as_acp_agent;
+use starness_runtime::builtins::secrets::{
+    SecretAvailability, check_required_secrets, check_secret_available,
+};
 use starness_runtime::{
     HostCallbacks, McpServerOptions, ServeDefinition, ServeOptions, StarnessActor,
     StarnessSyncRunner, TestSuiteReport, TraceReceiver, active_states_have_autonomous_work,
@@ -21,7 +24,8 @@ use starness_runtime::{
 };
 use starness_starlark::{
     CompiledArtifact, CompiledChart, chart_dialect, chart_globals, compile_starlark_artifact_file,
-    compile_starlark_file, compile_test_suite_file, is_builtin_service, resolve_builtin_module,
+    compile_starlark_file, compile_test_suite_file, inspect_compiled_chart, is_builtin_service,
+    resolve_builtin_module,
 };
 use starlark::analysis::EvalMessage;
 use starlark::docs::DocModule;
@@ -91,6 +95,24 @@ enum Commands {
         export: Option<String>,
     },
 
+    /// Statically inspect a `.star` statechart's capabilities, secrets, context schema, and diagram (zero I/O).
+    Inspect {
+        /// Path to the `.star` statechart file.
+        file: PathBuf,
+
+        /// Exported variable name holding the `StateChart` (auto-discovered when omitted).
+        #[arg(long)]
+        export: Option<String>,
+
+        /// Emit machine-readable JSON metadata (includes Mermaid diagram unless `--no-diagram` is set).
+        #[arg(long)]
+        json: bool,
+
+        /// Omit the Mermaid `stateDiagram-v2` string from `--json` output.
+        #[arg(long)]
+        no_diagram: bool,
+    },
+
     /// Execute a `.star` statechart with built-in HTTP, command, and ACP drivers.
     Run {
         /// Path to the `.star` statechart file.
@@ -147,6 +169,10 @@ enum Commands {
         /// Suppress the end-of-run token and cost usage summary.
         #[arg(long)]
         no_usage_summary: bool,
+
+        /// Skip static pre-flight check for required `@starness/secrets` before starting execution.
+        #[arg(long)]
+        skip_preflight: bool,
     },
 
     /// Run one or more `.star` statecharts as a multi-instance HTTP + SSE daemon backed by SQLite.
@@ -367,6 +393,12 @@ fn main() -> ExitCode {
             json,
         } => run_test(&paths, export.as_deref(), filter.as_deref(), json),
         Commands::Diagram { file, export } => run_diagram(&file, export.as_deref()),
+        Commands::Inspect {
+            file,
+            export,
+            json,
+            no_diagram,
+        } => run_inspect(&file, export.as_deref(), json, no_diagram),
         Commands::Run {
             file,
             export,
@@ -381,6 +413,7 @@ fn main() -> ExitCode {
             max_cost_usd,
             require_pricing,
             no_usage_summary,
+            skip_preflight,
         } => {
             let cli_budget = match build_cli_budget(max_tokens, max_cost_usd, require_pricing) {
                 Ok(b) => b,
@@ -401,6 +434,7 @@ fn main() -> ExitCode {
                 trace.as_deref(),
                 cli_budget,
                 no_usage_summary,
+                skip_preflight,
             )
         }
         Commands::Serve {
@@ -1077,6 +1111,133 @@ fn run_diagram(file: &Path, export: Option<&str>) -> ExitCode {
     }
 }
 
+fn run_inspect(
+    file: &Path,
+    export: Option<&str>,
+    json_output: bool,
+    no_diagram: bool,
+) -> ExitCode {
+    let compiled = match compile_starlark_file(file, export) {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("ERROR {}:\n{err}", file.display());
+            return ExitCode::from(1);
+        }
+    };
+
+    let mut inspection = inspect_compiled_chart(&compiled);
+    if !no_diagram {
+        match render_mermaid(&compiled) {
+            Ok(mermaid) => inspection.mermaid = Some(mermaid),
+            Err(err) => {
+                eprintln!("ERROR rendering diagram for {}:\n{err}", file.display());
+                return ExitCode::from(1);
+            }
+        }
+    }
+
+    if json_output {
+        match serde_json::to_string_pretty(&inspection) {
+            Ok(rendered) => {
+                println!("{rendered}");
+                return ExitCode::SUCCESS;
+            }
+            Err(err) => {
+                eprintln!("ERROR serializing inspection JSON: {err}");
+                return ExitCode::from(1);
+            }
+        }
+    }
+
+    println!(
+        "Machine: {} (initial: {}, {} states, HITL: {})",
+        inspection.id,
+        inspection.initial,
+        inspection.states.total,
+        if inspection.has_human_in_the_loop {
+            "yes"
+        } else {
+            "no"
+        }
+    );
+    if !inspection.modules.is_empty() {
+        println!("Modules: {}", inspection.modules.join(", "));
+    }
+    if inspection.capabilities.is_empty() {
+        println!("Capabilities: none (pure statechart)");
+    } else {
+        println!("Capabilities:");
+        for cap in &inspection.capabilities {
+            let details = if cap.details.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", cap.details.join(", "))
+            };
+            let svc = if cap.kind == "custom" {
+                format!("custom:{}", cap.service)
+            } else {
+                cap.kind.clone()
+            };
+            println!("  - {svc}{details} [states: {}]", cap.states.join(", "));
+        }
+    }
+    if !inspection.secrets.is_empty() || inspection.has_dynamic_secrets {
+        println!("Secrets:");
+        for sec in &inspection.secrets {
+            let req_label = if sec.optional { "optional" } else { "required" };
+            let status = match sec.source.as_str() {
+                "env" => {
+                    if std::env::var(&sec.name).is_ok_and(|v| !v.is_empty()) {
+                        "OK (env)".to_owned()
+                    } else if sec.optional {
+                        "unset in env (optional)".to_owned()
+                    } else {
+                        format!(
+                            "not set in env (export {0}=... or `starness secrets set {0}`)",
+                            sec.name
+                        )
+                    }
+                }
+                "file" => match check_secret_available(
+                    &sec.source,
+                    &sec.name,
+                    &sec.service,
+                    Some(&inspection.id),
+                ) {
+                    SecretAvailability::Present { via } => format!("OK ({via})"),
+                    SecretAvailability::Missing { hint } => {
+                        if sec.optional {
+                            "missing (optional)".to_owned()
+                        } else {
+                            format!("MISSING ({hint})")
+                        }
+                    }
+                },
+                "keychain" => format!("keychain service `{}`", sec.service),
+                other => other.to_owned(),
+            };
+            println!(
+                "  - {} ({}, {}) — {status}",
+                sec.name, sec.source, req_label
+            );
+        }
+        if inspection.has_dynamic_secrets {
+            println!("  - <dynamic secret(...) name detected; resolved at runtime>");
+        }
+    }
+    if !inspection.events.is_empty() {
+        println!("Events: {}", inspection.events.join(", "));
+    }
+    if let Some(obj) = inspection.context_defaults.as_object()
+        && !obj.is_empty()
+    {
+        let keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+        println!("Context fields: {}", keys.join(", "));
+    }
+
+    ExitCode::SUCCESS
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_execute(
     file: &Path,
@@ -1090,6 +1251,7 @@ fn run_execute(
     trace_target: Option<&str>,
     cli_budget: Option<starness_ir::BudgetDef>,
     no_usage_summary: bool,
+    skip_preflight: bool,
 ) -> ExitCode {
     let trace_out = match trace_target.map(open_trace_sink).transpose() {
         Ok(sink) => sink,
@@ -1151,6 +1313,24 @@ fn run_execute(
                 eprintln!("ERROR invalid `--context` JSON: {err}");
                 return ExitCode::from(1);
             }
+        }
+    }
+
+    if !skip_preflight {
+        let inspection = inspect_compiled_chart(&compiled);
+        let missing = check_required_secrets(&inspection.secrets, Some(&compiled.ir.id));
+        if !missing.is_empty() {
+            eprintln!(
+                "ERROR missing required secret(s) for machine `{}`:",
+                compiled.ir.id
+            );
+            for sec in &missing {
+                eprintln!("  - {} ({}): {}", sec.name, sec.source, sec.hint);
+            }
+            eprintln!(
+                "Pass `--skip-preflight` to bypass this check if the secret is only used in an untaken branch."
+            );
+            return ExitCode::from(1);
         }
     }
 

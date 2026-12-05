@@ -1,6 +1,7 @@
 //! Starlark DSL, static typechecker, and multi-file loader for `starness`.
 
 pub mod dsl;
+pub mod inspect;
 pub mod loader;
 pub mod schema;
 pub mod stdlib;
@@ -8,6 +9,10 @@ pub mod testing;
 pub mod types;
 
 pub use dsl::{chart_dialect, chart_globals, register_dsl};
+pub use inspect::{
+    AstScan, CapabilityInfo, ChartInspection, SecretRequirement, StateStats,
+    inspect_compiled_chart, scan_ast_module,
+};
 pub use loader::{
     ChartCompileError, CompiledAgentTool, CompiledArtifact, CompiledChart, FsResolver,
     InMemoryResolver, SourceResolver, compile_starlark_artifact_file, compile_starlark_file,

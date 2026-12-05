@@ -1475,10 +1475,35 @@ chart = machine(
         String::from_utf8_lossy(&check_chart.stderr)
     );
 
-    // 5. Running WITHOUT `STARNESS_TEST_EXEC_SECRET` fails cleanly with a clear missing-secret message
+    // 5a. Running WITHOUT `STARNESS_TEST_EXEC_SECRET` fails immediately at pre-flight before
+    //     any HTTP/MCP/exec calls run.
+    let preflight_fail = Command::new(bin_path())
+        .arg("run")
+        .arg(&chart_path)
+        .env("STARNESS_KEYCHAIN_MOCK_FILE", &keychain_file)
+        .env_remove("STARNESS_TEST_EXEC_SECRET")
+        .output()
+        .unwrap();
+    assert!(
+        !preflight_fail.status.success(),
+        "expected pre-flight failure when required secret is missing"
+    );
+    let preflight_stderr = String::from_utf8_lossy(&preflight_fail.stderr);
+    assert!(
+        preflight_stderr.contains("STARNESS_TEST_EXEC_SECRET"),
+        "expected missing secret name in pre-flight error:\n{preflight_stderr}"
+    );
+    assert!(
+        preflight_stderr.contains("--skip-preflight"),
+        "expected --skip-preflight hint in pre-flight error:\n{preflight_stderr}"
+    );
+
+    // 5b. With `--skip-preflight`, running WITHOUT `STARNESS_TEST_EXEC_SECRET` fails cleanly at
+    //     the runtime `exec` step with a clear missing-secret message routed to `on_error`.
     let missing_run = Command::new(bin_path())
         .arg("run")
         .arg(&chart_path)
+        .arg("--skip-preflight")
         .arg("--trace")
         .arg("-")
         .env("STARNESS_KEYCHAIN_MOCK_FILE", &keychain_file)
@@ -3452,4 +3477,60 @@ fn test_examples_suites_pass_with_json_report_and_filter() {
         serde_json::from_str(&String::from_utf8_lossy(&filtered.stdout)).unwrap();
     assert_eq!(f_json["passed"], 1);
     assert_eq!(f_json["failed"], 0);
+}
+
+#[test]
+fn inspect_subcommand_emits_human_and_json_metadata_with_diagram() {
+    let example = workspace_file("examples/02_coding_harness.star");
+
+    // 1. Human-readable summary
+    let human = Command::new(bin_path())
+        .args(["inspect"])
+        .arg(&example)
+        .output()
+        .expect("run starness inspect");
+    let human_stdout = String::from_utf8_lossy(&human.stdout);
+    let human_stderr = String::from_utf8_lossy(&human.stderr);
+    assert!(
+        human.status.success(),
+        "stdout:\n{human_stdout}\nstderr:\n{human_stderr}"
+    );
+    assert!(human_stdout.contains("Machine: coding_harness"));
+    assert!(human_stdout.contains("HITL: yes"));
+    assert!(human_stdout.contains("OPENAI_API_KEY"));
+
+    // 2. Machine-readable JSON (with Mermaid diagram by default)
+    let json_out = Command::new(bin_path())
+        .args(["inspect", "--json"])
+        .arg(&example)
+        .output()
+        .expect("run starness inspect --json");
+    let json_stdout = String::from_utf8_lossy(&json_out.stdout);
+    assert!(
+        json_out.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    let parsed: serde_json::Value = serde_json::from_str(&json_stdout).expect("valid JSON");
+    assert_eq!(parsed["id"], "coding_harness");
+    assert_eq!(parsed["initial"], "gather_input");
+    assert_eq!(parsed["has_human_in_the_loop"], true);
+    assert!(
+        parsed["mermaid"]
+            .as_str()
+            .is_some_and(|m| m.contains("stateDiagram-v2")),
+        "expected mermaid diagram in JSON:\n{json_stdout}"
+    );
+    assert!(parsed["context_schema"]["properties"]["model"].is_object());
+
+    // 3. `--no-diagram` omits `mermaid`
+    let no_diag = Command::new(bin_path())
+        .args(["inspect", "--json", "--no-diagram"])
+        .arg(&example)
+        .output()
+        .expect("run starness inspect --json --no-diagram");
+    assert!(no_diag.status.success());
+    let no_diag_json: serde_json::Value =
+        serde_json::from_str(&String::from_utf8_lossy(&no_diag.stdout)).unwrap();
+    assert!(no_diag_json.get("mermaid").is_none());
 }
