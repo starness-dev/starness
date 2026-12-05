@@ -1,0 +1,509 @@
+---
+import SpaceBackdrop from "../../components/SpaceBackdrop.astro";
+import { categoryLabel, loadCatalog } from "../../lib/catalog";
+
+const catalog = loadCatalog();
+const workflows = catalog.workflows;
+const totalTests = workflows.reduce((acc, w) => acc + w.test_scenarios, 0);
+const categories = Array.from(new Set(workflows.map((w) => w.category))).sort((a, b) =>
+  a === "acp" ? -1 : b === "acp" ? 1 : a.localeCompare(b),
+);
+const topModules = ["@starness/acp", "@starness/decide", "@starness/llm", "@starness/mcp", "@starness/http", "@starness/exec"];
+
+const pageTitle = "Starness Workflow Catalog — Verified AI Agent & Automation Statecharts";
+const pageDescription = `Browse ${workflows.length} statically verified, single-file Starness workflows and multi-agent ACP harnesses (${totalTests} passing offline tests). Inspect capabilities, secrets, and Mermaid statecharts, then pull directly from Git.`;
+const canonicalUrl = "https://starness.dev/catalog/";
+
+const jsonLd = {
+  "@context": "https://schema.org",
+  "@type": "CollectionPage",
+  name: pageTitle,
+  description: pageDescription,
+  url: canonicalUrl,
+  mainEntity: {
+    "@type": "ItemList",
+    numberOfItems: workflows.length,
+    itemListElement: workflows.map((w, i) => ({
+      "@type": "ListItem",
+      position: i + 1,
+      name: w.title,
+      description: w.description,
+      url: `https://starness.dev/catalog/${w.category}/${w.slug}/`,
+    })),
+  },
+};
+---
+
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>{pageTitle}</title>
+    <meta name="description" content={pageDescription} />
+    <link rel="canonical" href={canonicalUrl} />
+    <meta property="og:type" content="website" />
+    <meta property="og:title" content={pageTitle} />
+    <meta property="og:description" content={pageDescription} />
+    <meta property="og:url" content={canonicalUrl} />
+    <meta property="og:image" content="https://starness.dev/og-image.png" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content={pageTitle} />
+    <meta name="twitter:description" content={pageDescription} />
+    <meta name="twitter:image" content="https://starness.dev/og-image.png" />
+    <script type="application/ld+json" set:html={JSON.stringify(jsonLd)} />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Space+Grotesk:wght@500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <style is:global>
+      :root {
+        --sn-bg: #030712;
+        --sn-surface: rgba(10, 17, 34, 0.78);
+        --sn-surface-strong: rgba(7, 13, 28, 0.92);
+        --sn-border: rgba(125, 211, 252, 0.16);
+        --sn-border-bright: rgba(125, 211, 252, 0.44);
+        --sn-text: #f8fafc;
+        --sn-muted: #94a3b8;
+        --sn-cyan: #38bdf8;
+        --sn-cyan-hi: #bae6fd;
+        --sn-gold: #fbbf24;
+        --sn-emerald: #34d399;
+      }
+      * { box-sizing: border-box; }
+      html, body {
+        margin: 0;
+        padding: 0;
+        background: var(--sn-bg);
+        color: var(--sn-text);
+        font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+        -webkit-font-smoothing: antialiased;
+        overflow-x: hidden;
+      }
+      a { color: var(--sn-cyan-hi); text-decoration: none; }
+      .sn-content { position: relative; z-index: 1; min-height: 100vh; }
+
+      .sn-nav {
+        position: sticky; top: 0; z-index: 30;
+        display: flex; align-items: center; justify-content: space-between;
+        padding: 0.85rem clamp(1.25rem, 4vw, 3rem);
+        background: rgba(3, 7, 18, 0.78);
+        backdrop-filter: blur(16px);
+        border-bottom: 1px solid var(--sn-border);
+      }
+      .sn-brand {
+        display: inline-flex; align-items: center; gap: 0.6rem;
+        color: var(--sn-text); font-family: "Space Grotesk", sans-serif;
+        font-weight: 700; font-size: 1.1rem; letter-spacing: 0.05em;
+      }
+      .sn-nav-links {
+        display: flex; align-items: center; gap: clamp(0.9rem, 2.5vw, 1.75rem);
+        font-size: 0.92rem;
+      }
+      .sn-nav-links a { color: var(--sn-muted); font-weight: 500; transition: color 140ms ease; }
+      .sn-nav-links a:hover, .sn-nav-links a.active { color: var(--sn-text); }
+      .sn-nav-links a.active { color: var(--sn-cyan); }
+
+      .cat-wrap {
+        max-width: 1180px;
+        margin: 0 auto;
+        padding: clamp(2.25rem, 5vw, 4rem) 1.5rem 5rem;
+      }
+      .cat-hero {
+        text-align: center;
+        max-width: 780px;
+        margin: 0 auto 2.5rem;
+      }
+      .cat-eyebrow {
+        display: inline-flex; align-items: center; gap: 0.5rem;
+        padding: 0.32rem 0.8rem;
+        border-radius: 999px;
+        border: 1px solid rgba(56, 189, 248, 0.35);
+        background: rgba(56, 189, 248, 0.1);
+        color: var(--sn-cyan-hi);
+        font-size: 0.8rem; font-weight: 600; letter-spacing: 0.04em;
+        margin-bottom: 1rem;
+      }
+      .cat-hero h1 {
+        font-family: "Space Grotesk", sans-serif;
+        font-size: clamp(2rem, 4.5vw, 3.25rem);
+        line-height: 1.12;
+        margin: 0 0 0.9rem;
+        letter-spacing: -0.02em;
+      }
+      .cat-hero p {
+        color: #cbd5e1;
+        font-size: clamp(1rem, 1.7vw, 1.15rem);
+        line-height: 1.6;
+        margin: 0 0 1.4rem;
+      }
+      .cat-cli-bar {
+        display: inline-flex; align-items: center; gap: 0.75rem;
+        background: var(--sn-surface-strong);
+        border: 1px solid var(--sn-border-bright);
+        border-radius: 0.75rem;
+        padding: 0.55rem 0.75rem 0.55rem 1rem;
+        font-family: "JetBrains Mono", monospace;
+        font-size: 0.86rem;
+        color: var(--sn-cyan-hi);
+        max-width: 100%;
+      }
+      .cat-cli-bar code { overflow-x: auto; white-space: nowrap; }
+
+      .cat-controls {
+        background: var(--sn-surface);
+        border: 1px solid var(--sn-border);
+        border-radius: 1rem;
+        padding: 1.15rem 1.25rem;
+        margin-bottom: 2rem;
+        display: flex;
+        flex-direction: column;
+        gap: 0.95rem;
+        backdrop-filter: blur(12px);
+      }
+      .cat-search-row {
+        display: flex; gap: 0.75rem; align-items: center; flex-wrap: wrap;
+      }
+      .cat-search {
+        flex: 1; min-width: 220px;
+        background: rgba(3, 7, 18, 0.85);
+        border: 1px solid var(--sn-border);
+        border-radius: 0.65rem;
+        color: var(--sn-text);
+        font-family: inherit;
+        font-size: 0.95rem;
+        padding: 0.65rem 0.95rem;
+        outline: none;
+        transition: border-color 140ms ease;
+      }
+      .cat-search:focus { border-color: var(--sn-cyan); }
+      .cat-count {
+        font-size: 0.85rem; color: var(--sn-muted);
+        font-family: "JetBrains Mono", monospace;
+      }
+      .cat-pills {
+        display: flex; flex-wrap: wrap; gap: 0.45rem; align-items: center;
+      }
+      .cat-pill-label {
+        font-size: 0.75rem; color: var(--sn-muted);
+        text-transform: uppercase; letter-spacing: 0.06em;
+        margin-right: 0.25rem; font-weight: 600;
+      }
+      .cat-pill {
+        border: 1px solid var(--sn-border);
+        background: rgba(15, 23, 42, 0.7);
+        color: #cbd5e1;
+        border-radius: 999px;
+        padding: 0.3rem 0.72rem;
+        font-size: 0.8rem; font-weight: 500;
+        cursor: pointer;
+        transition: all 140ms ease;
+        font-family: inherit;
+      }
+      .cat-pill:hover { border-color: var(--sn-border-bright); color: #fff; }
+      .cat-pill.active {
+        background: rgba(56, 189, 248, 0.18);
+        border-color: var(--sn-cyan);
+        color: var(--sn-cyan-hi);
+      }
+      .cat-pill.mono { font-family: "JetBrains Mono", monospace; font-size: 0.76rem; }
+
+      .cat-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fill, minmax(340px, 1fr));
+        gap: 1.25rem;
+      }
+      .cat-card {
+        position: relative;
+        display: flex; flex-direction: column; justify-content: space-between;
+        background: var(--sn-surface);
+        border: 1px solid var(--sn-border);
+        border-radius: 1rem;
+        padding: 1.25rem;
+        transition: border-color 160ms ease, transform 160ms ease;
+        overflow: hidden;
+      }
+      .cat-card:hover {
+        border-color: var(--sn-border-bright);
+        transform: translateY(-2px);
+      }
+      .cat-card-top {
+        display: flex; align-items: center; justify-content: space-between;
+        gap: 0.5rem; margin-bottom: 0.65rem;
+      }
+      .cat-badge {
+        display: inline-flex; align-items: center; gap: 0.35rem;
+        padding: 0.2rem 0.6rem; border-radius: 999px;
+        font-size: 0.73rem; font-weight: 600; letter-spacing: 0.03em;
+        background: rgba(56, 189, 248, 0.14);
+        border: 1px solid rgba(56, 189, 248, 0.3);
+        color: var(--sn-cyan-hi);
+      }
+      .cat-badge.acp {
+        background: rgba(251, 191, 36, 0.14);
+        border-color: rgba(251, 191, 36, 0.35);
+        color: #fde68a;
+      }
+      .cat-badge.hitl {
+        background: rgba(52, 211, 153, 0.12);
+        border-color: rgba(52, 211, 153, 0.32);
+        color: #a7f3d0;
+      }
+      .cat-card h2 {
+        font-family: "Space Grotesk", sans-serif;
+        font-size: 1.18rem; line-height: 1.3;
+        margin: 0 0 0.5rem;
+      }
+      .cat-card h2 a { color: var(--sn-text); }
+      .cat-card h2 a:hover { color: var(--sn-cyan-hi); }
+      .cat-desc {
+        color: var(--sn-muted);
+        font-size: 0.9rem; line-height: 1.55;
+        margin: 0 0 1rem;
+      }
+      .cat-mods {
+        display: flex; flex-wrap: wrap; gap: 0.35rem;
+        margin-bottom: 1rem;
+      }
+      .cat-mod {
+        font-family: "JetBrains Mono", monospace;
+        font-size: 0.72rem;
+        padding: 0.16rem 0.48rem;
+        border-radius: 0.35rem;
+        background: rgba(15, 23, 42, 0.9);
+        border: 1px solid rgba(148, 163, 184, 0.2);
+        color: #cbd5e1;
+      }
+      .cat-meta {
+        display: flex; gap: 0.9rem; flex-wrap: wrap;
+        font-size: 0.78rem; color: var(--sn-muted);
+        font-family: "JetBrains Mono", monospace;
+        padding-top: 0.85rem;
+        border-top: 1px solid rgba(125, 211, 252, 0.1);
+        margin-bottom: 0.85rem;
+      }
+      .cat-meta strong { color: var(--sn-text); font-weight: 600; }
+      .cat-actions {
+        display: flex; align-items: center; justify-content: space-between; gap: 0.5rem;
+      }
+      .sn-btn {
+        display: inline-flex; align-items: center; gap: 0.4rem;
+        padding: 0.44rem 0.8rem;
+        border-radius: 0.55rem;
+        border: 1px solid var(--sn-border-bright);
+        background: rgba(56, 189, 248, 0.12);
+        color: var(--sn-cyan-hi);
+        font-size: 0.8rem; font-weight: 600;
+        cursor: pointer; font-family: inherit;
+        transition: all 140ms ease;
+      }
+      .sn-btn:hover { background: rgba(56, 189, 248, 0.22); color: #fff; }
+      .sn-btn.ghost {
+        background: rgba(15, 23, 42, 0.7);
+        border-color: var(--sn-border);
+        color: #cbd5e1;
+      }
+      .sn-btn.ghost:hover { border-color: var(--sn-border-bright); color: #fff; }
+      .cat-empty {
+        text-align: center; padding: 3rem 1rem; color: var(--sn-muted);
+        border: 1px dashed var(--sn-border); border-radius: 1rem;
+        display: none;
+      }
+      .cat-footer {
+        margin-top: 3.5rem; padding-top: 1.5rem;
+        border-top: 1px solid var(--sn-border);
+        display: flex; justify-content: space-between; flex-wrap: wrap; gap: 1rem;
+        font-size: 0.85rem; color: var(--sn-muted);
+      }
+    </style>
+  </head>
+  <body>
+    <SpaceBackdrop />
+    <div class="sn-content">
+      <nav class="sn-nav" aria-label="Primary">
+        <a class="sn-brand" href="/">
+          <img src="/favicon.svg" alt="" width="24" height="24" />
+          <span>STARNESS</span>
+        </a>
+        <div class="sn-nav-links">
+          <a href="/catalog/" class="active">Catalog</a>
+          <a href="/getting-started/install/">Docs</a>
+          <a href="/llms.txt">llms.txt</a>
+          <a href="https://github.com/starness-dev/starness" target="_blank" rel="noopener">GitHub</a>
+        </div>
+      </nav>
+
+      <main class="cat-wrap">
+        <header class="cat-hero">
+          <div class="cat-eyebrow">
+            <span>{workflows.length} Verified Workflows</span>
+            <span>·</span>
+            <span>{totalTests} Offline Tests</span>
+            <span>·</span>
+            <span>Static AST Audited</span>
+          </div>
+          <h1>Starness Workflow Catalog</h1>
+          <p>
+            Single-file, statically verified AI statecharts and multi-agent ACP coding harnesses.
+            Inspect every capability, secret, and Mermaid diagram upfront — then pull directly from Git.
+          </p>
+          <div class="cat-cli-bar">
+            <code>starness pull --list</code>
+            <button class="sn-btn" type="button" data-copy="starness pull --list">Copy</button>
+          </div>
+        </header>
+
+        <section class="cat-controls" aria-label="Filter catalog">
+          <div class="cat-search-row">
+            <input
+              id="cat-search"
+              class="cat-search"
+              type="search"
+              placeholder="Search workflows, integrations, modules, tags… (press /)"
+              aria-label="Search workflows"
+            />
+            <span id="cat-count" class="cat-count">{workflows.length} of {workflows.length} workflows</span>
+          </div>
+          <div class="cat-pills" role="group" aria-label="Filter by category">
+            <span class="cat-pill-label">Category</span>
+            <button class="cat-pill active" type="button" data-cat="all">All</button>
+            {categories.map((cat) => (
+              <button class="cat-pill" type="button" data-cat={cat}>{categoryLabel(cat)}</button>
+            ))}
+          </div>
+          <div class="cat-pills" role="group" aria-label="Filter by module">
+            <span class="cat-pill-label">Module</span>
+            <button class="cat-pill mono active" type="button" data-mod="all">any</button>
+            {topModules.map((mod) => (
+              <button class="cat-pill mono" type="button" data-mod={mod}>{mod.replace("@starness/", "")}</button>
+            ))}
+          </div>
+        </section>
+
+        <section id="cat-grid" class="cat-grid" aria-label="Workflow list">
+          {workflows.map((w) => {
+            const detailHref = `/catalog/${w.category}/${w.slug}/`;
+            const pullCmd = `starness pull ${w.pull}`;
+            const searchBlob = [w.id, w.title, w.description, ...w.tags, ...w.inspection.modules].join(" ").toLowerCase();
+            return (
+              <article
+                class="cat-card"
+                data-category={w.category}
+                data-modules={w.inspection.modules.join(",")}
+                data-search={searchBlob}
+              >
+                <div>
+                  <div class="cat-card-top">
+                    <span class={`cat-badge ${w.category === "acp" ? "acp" : ""}`}>
+                      {categoryLabel(w.category)}
+                    </span>
+                    {w.inspection.has_human_in_the_loop && (
+                      <span class="cat-badge hitl">HITL UI</span>
+                    )}
+                  </div>
+                  <h2><a href={detailHref}>{w.title}</a></h2>
+                  <p class="cat-desc">{w.description}</p>
+                  <div class="cat-mods">
+                    {w.inspection.modules.map((m) => (
+                      <span class="cat-mod">{m}</span>
+                    ))}
+                  </div>
+                </div>
+                <div>
+                  <div class="cat-meta">
+                    <span><strong>{w.inspection.state_stats?.total ?? 0}</strong> states</span>
+                    <span><strong>{w.lines}</strong> lines</span>
+                    <span><strong>{w.test_scenarios}</strong> tests</span>
+                    <span><strong>{w.inspection.secrets.length}</strong> secrets</span>
+                  </div>
+                  <div class="cat-actions">
+                    <button class="sn-btn ghost" type="button" data-copy={pullCmd}>Copy pull cmd</button>
+                    <a class="sn-btn" href={detailHref}>Inspect &amp; View →</a>
+                  </div>
+                </div>
+              </article>
+            );
+          })}
+        </section>
+
+        <div id="cat-empty" class="cat-empty">
+          No workflows match your filters. Try clearing your search or selecting <strong>All</strong>.
+        </div>
+
+        <footer class="cat-footer">
+          <span>Machine-readable manifest: <a href="/starness.json">starness.json</a> · <a href="/llms.txt">llms.txt</a> · <a href="/llms-full.txt">llms-full.txt</a></span>
+          <span>Pull from any public or private Git repo via <code>starness pull github.com/&lt;owner&gt;/&lt;repo&gt;/&lt;path&gt;</code></span>
+        </footer>
+      </main>
+    </div>
+
+    <script>
+      const searchEl = document.getElementById("cat-search") as HTMLInputElement | null;
+      const countEl = document.getElementById("cat-count");
+      const emptyEl = document.getElementById("cat-empty");
+      const cards = Array.from(document.querySelectorAll<HTMLElement>(".cat-card"));
+      let activeCat = "all";
+      let activeMod = "all";
+
+      function applyFilters() {
+        const q = (searchEl?.value || "").trim().toLowerCase();
+        let shown = 0;
+        for (const card of cards) {
+          const cat = card.dataset.category || "";
+          const mods = (card.dataset.modules || "").split(",");
+          const hay = card.dataset.search || "";
+          const okCat = activeCat === "all" || cat === activeCat;
+          const okMod = activeMod === "all" || mods.includes(activeMod);
+          const okQ = !q || hay.includes(q);
+          const vis = okCat && okMod && okQ;
+          card.style.display = vis ? "" : "none";
+          if (vis) shown++;
+        }
+        if (countEl) countEl.textContent = `${shown} of ${cards.length} workflows`;
+        if (emptyEl) emptyEl.style.display = shown === 0 ? "block" : "none";
+      }
+
+      document.querySelectorAll<HTMLButtonElement>("[data-cat]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          document.querySelectorAll("[data-cat]").forEach((b) => b.classList.remove("active"));
+          btn.classList.add("active");
+          activeCat = btn.dataset.cat || "all";
+          applyFilters();
+        });
+      });
+
+      document.querySelectorAll<HTMLButtonElement>("[data-mod]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          document.querySelectorAll("[data-mod]").forEach((b) => b.classList.remove("active"));
+          btn.classList.add("active");
+          activeMod = btn.dataset.mod || "all";
+          applyFilters();
+        });
+      });
+
+      searchEl?.addEventListener("input", applyFilters);
+      window.addEventListener("keydown", (e) => {
+        if (e.key === "/" && document.activeElement !== searchEl && !e.metaKey && !e.ctrlKey) {
+          e.preventDefault();
+          searchEl?.focus();
+        }
+      });
+
+      document.querySelectorAll<HTMLButtonElement>("[data-copy]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const text = btn.dataset.copy || "";
+          if (!text) return;
+          try {
+            await navigator.clipboard.writeText(text);
+            const prev = btn.textContent;
+            btn.textContent = "Copied!";
+            setTimeout(() => (btn.textContent = prev), 1500);
+          } catch {}
+        });
+      });
+    </script>
+  </body>
+</html>

@@ -225,9 +225,59 @@ for (const section of SECTIONS) {
   indexLines.push("");
 }
 
+// 2. Append Verified Workflow Catalog from ../starness.json (GEO + discoverability)
+const catalogManifestPath = path.resolve(docsRoot, "..", "starness.json");
+let catalogCount = 0;
+if (fs.existsSync(catalogManifestPath)) {
+  const manifest = JSON.parse(fs.readFileSync(catalogManifestPath, "utf8"));
+  const workflows = manifest.workflows ?? [];
+  catalogCount = workflows.length;
+  if (workflows.length > 0) {
+    indexLines.push("## Workflow Catalog", "");
+    indexLines.push(
+      `- [Browse All Workflows](${SITE}/catalog/): ${workflows.length} statically verified, single-file Starness workflows & multi-agent ACP harnesses (also machine-readable at ${SITE}/starness.json)`,
+    );
+    for (const w of workflows) {
+      const url = `${SITE}/catalog/${w.category}/${w.slug}/`;
+      const mods = (w.inspection?.modules ?? []).join(", ");
+      indexLines.push(
+        `- [${w.title}](${url}): ${w.description} — Pull: \`starness pull ${w.pull}\` (modules: ${mods || "pure"}; ${w.test_scenarios} tests)`,
+      );
+
+      const secrets = (w.inspection?.secrets ?? [])
+        .map((s) => `${s.name}${s.optional ? " (optional)" : ""}`)
+        .join(", ");
+      const ctxKeys = Object.entries(w.inspection?.context_defaults ?? {})
+        .slice(0, 10)
+        .map(([k, v]) => `\`${k}=${JSON.stringify(v)}\``)
+        .join(", ");
+      fullChunks.push(
+        "---",
+        "",
+        `# Catalog Workflow: ${w.title}`,
+        "",
+        `URL: ${url}`,
+        `Pull: \`starness pull ${w.pull}\``,
+        `Category: ${w.category} | Lines: ${w.lines} | States: ${w.inspection?.state_stats?.total ?? 0} | Verified Offline Tests: ${w.test_scenarios}`,
+        `Modules: ${mods || "none"}`,
+        `Secrets: ${secrets || "none declared"}`,
+        `Tags: ${(w.tags ?? []).join(", ")}`,
+        ctxKeys ? `Context defaults: ${ctxKeys}` : "",
+        "",
+        w.description,
+        "",
+        w.inspection?.diagram
+          ? ["```mermaid", w.inspection.diagram, "```", ""].join("\n")
+          : "",
+      );
+    }
+    indexLines.push("");
+  }
+}
+
 fs.writeFileSync(path.join(publicDir, "llms.txt"), indexLines.join("\n").trimEnd() + "\n");
 fs.writeFileSync(path.join(publicDir, "llms-full.txt"), fullChunks.join("\n").trimEnd() + "\n");
 
 console.log(
-  `Generated public/llms.txt and public/llms-full.txt (${SECTIONS.reduce((n, s) => n + s.slugs.length, 0)} pages)`
+  `Generated public/llms.txt and public/llms-full.txt (${SECTIONS.reduce((n, s) => n + s.slugs.length, 0)} doc pages + ${catalogCount} catalog workflows)`
 );
