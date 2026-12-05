@@ -26,7 +26,7 @@ IntegrationVerdict = record(approved = bool, summary = str, issues = field(list[
 
 Ctx = record(
     task = field(str, ""),
-    test_cmd = field(str, "cargo test --workspace"),
+    test_cmd = field(str, ""),  # optional workspace test command (e.g. "npm test", "pytest", "cargo test"); leave empty to skip shell step
     architect = field(str, "agy"),
     worker = field(str, "claude"),
     integrator = field(str, "codex"),
@@ -87,7 +87,8 @@ def build_chart() -> StateChart:
             S.executing_lanes: parallel_state(
                 branches = {name: lane_worker(i, name) for i, name in enumerate(LANES)},
                 on_done = [
-                    outcome(target = S.verifying_tests, guard = all_lanes_succeeded),
+                    outcome(target = S.verifying_tests, guard = lambda ctx, _ev: all_lanes_succeeded(ctx, _ev) and ctx.test_cmd.strip() != ""),
+                    outcome(target = S.integrating, guard = all_lanes_succeeded),
                     outcome(target = S.failed, assign = collect_blockers),
                 ],
             ),

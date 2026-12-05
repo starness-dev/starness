@@ -62,9 +62,9 @@
     {
       "slug": "best-of-n-eval",
       "category": "acp",
-      "title": "Best of N Candidates with Automated Evals",
+      "title": "Best of N Candidates with Automated Checks",
       "n8n_id": "",
-      "problem": "Improve pass rates on hard coding tasks by generating N independent candidate implementations across different harnesses in isolated git worktrees, running automated evals on each, and selecting the best passing patch.",
+      "problem": "Improve pass rates on hard coding tasks by generating N independent candidate implementations across different harnesses in isolated git worktrees, running your repository's test suite on each candidate, and selecting the best passing patch.",
       "real_integrations": [
         "Git worktrees + eval CLI (@starness/exec)",
         "Claude Code (claude_agent)",

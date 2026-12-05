@@ -21,7 +21,7 @@ VerificationReport = record(approved = bool, summary = str, defects = field(list
 
 LoopCtx = record(
     task = field(str, ""),
-    verify_cmd = field(str, "cargo test"),
+    verify_cmd = field(str, ""),  # optional deterministic check command (e.g. "npm test", "pytest", "cargo test"); when empty, agents detect & run repo tests
     builder = field(str, "claude"),
     verifier = field(str, "codex"),
     round = field(int, 1),
@@ -66,7 +66,10 @@ def build_chart() -> StateChart:
                     )),
                     S.capturing_diff: state(invoke = invoke_cmd(
                         cmd = exec_spec(cmd = DIFF_CMD, timeout_ms = 30000, check = True),
-                        on_done = outcome(target = S.running_checks, assign = lambda ctx, ev: update(ctx, diff = ev["output"]["stdout"])),
+                        on_done = [
+                            outcome(target = S.running_checks, guard = lambda ctx, _ev: ctx.verify_cmd.strip() != "", assign = lambda ctx, ev: update(ctx, diff = ev["output"]["stdout"])),
+                            outcome(target = S.verifying, assign = lambda ctx, ev: update(ctx, diff = ev["output"]["stdout"])),
+                        ],
                         on_error = outcome(target = S.failed, assign = capture_error),
                     )),
                     S.running_checks: state(invoke = invoke_cmd(

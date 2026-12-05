@@ -28,7 +28,7 @@ ReviewVerdict = record(approved = bool, summary = str, findings = field(list[str
 
 Ctx = record(
     task = field(str, ""),
-    test_cmd = field(str, "cargo test"),
+    test_cmd = field(str, ""),  # optional deterministic test command (e.g. "npm test", "pytest", "cargo test"); leave empty to let agents run repo tests
     architect = field(str, "agy"),
     builder = field(str, "claude"),
     security_reviewer = field(str, "codex"),
@@ -79,7 +79,10 @@ def build_chart() -> StateChart:
                 agent = lambda ctx: agent_spec(ctx.builder, id = "builder"),
                 prompt = builder_prompt,
                 tools = [artifact_tool("submit_build", description = "Report what you implemented.", schema = BuildReport, mode = ArtifactMode.replace, required = True)],
-                on_done = outcome(target = S.verifying, assign = save_build),
+                on_done = [
+                    outcome(target = S.verifying, guard = lambda ctx, _ev: ctx.test_cmd.strip() != "", assign = save_build),
+                    outcome(target = S.reviewing, assign = save_build),
+                ],
                 on_error = outcome(target = S.failed, assign = capture_error),
             )),
             S.verifying: state(invoke = invoke_cmd(

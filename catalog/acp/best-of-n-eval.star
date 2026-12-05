@@ -20,7 +20,7 @@ ReviewEvent = enum("SELECT_CANDIDATE", "APPROVE", "REJECT")
 JudgeVerdict = record(winner_id = str, rationale = str)
 
 Ctx = record(
-    task = field(str, ""), eval_cmd = field(str, "cargo test --workspace"), model = field(str, "gpt-6-luna"),
+    task = field(str, ""), eval_cmd = field(str, ""), model = field(str, "gpt-6-luna"),
     candidate_1 = field(str, "claude"), candidate_2 = field(str, "codex"), candidate_3 = field(str, "agy"),
     base_commit = field(str, ""), status = field(dict[str, str], {}),  # status: per-candidate progress / failure reason
     patches = field(dict[str, str], {}), logs = field(dict[str, str], {}), passing_ids = field(list[str], []),

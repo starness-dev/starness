@@ -7,8 +7,8 @@
       "id": "acp/best-of-n-eval",
       "slug": "best-of-n-eval",
       "category": "acp",
-      "title": "Best of N Candidates with Automated Evals",
-      "description": "Improve pass rates on hard coding tasks by generating N independent candidate implementations across different harnesses in isolated git worktrees, running automated evals on each, and selecting the best passing patch.",
+      "title": "Best of N Candidates with Automated Checks",
+      "description": "Improve pass rates on hard coding tasks by generating N independent candidate implementations across different harnesses in isolated git worktrees, running your repository's test suite on each candidate, and selecting the best passing patch.",
       "pull": "github.com/starness-dev/starness/catalog/acp/best-of-n-eval",
       "lines": 222,
       "tags": [
@@ -28,7 +28,7 @@
         {
           "path": "catalog/acp/best-of-n-eval.star",
           "role": "chart",
-          "sha256": "adf883eb1ce3ac3367fd161140f81220cfefffc3dd9716d7ffcf124e18e19fae"
+          "sha256": "ddae99e40e7572c6c51f3bb635ede5e7ff1e854d0b1c52e8ad4206b42552aef0"
         },
         {
           "path": "catalog/acp/best-of-n-eval.ui.json",
@@ -175,7 +175,7 @@
         },
         "context_defaults": {
           "task": "",
-          "eval_cmd": "cargo test --workspace",
+          "eval_cmd": "",
           "model": "gpt-6-luna",
           "candidate_1": "claude",
           "candidate_2": "codex",
@@ -245,7 +245,7 @@
       "title": "Separate Builder and Adversarial Verifier Loop",
       "description": "Prevent a single coding agent from grading its own homework by separating implementation (Builder) from deterministic test verification and independent adversarial code review (Verifier).",
       "pull": "github.com/starness-dev/starness/catalog/acp/builder-verifier-loop",
-      "lines": 177,
+      "lines": 180,
       "tags": [
         "acp",
         "claude-code",
@@ -260,7 +260,7 @@
         {
           "path": "catalog/acp/builder-verifier-loop.star",
           "role": "chart",
-          "sha256": "e2d0060ce1b4b412ad8e846028e89b33a1fed8fd5d42271554e9c55bb5d375f8"
+          "sha256": "5f2b6bf8496387c010781fc883dba0bc1e4504e20e921b804a698adfa431478b"
         },
         {
           "path": "catalog/acp/builder-verifier-loop.ui.json",
@@ -360,7 +360,7 @@
         },
         "context_defaults": {
           "task": "",
-          "verify_cmd": "cargo test",
+          "verify_cmd": "",
           "builder": "claude",
           "verifier": "codex",
           "round": 1,
@@ -404,7 +404,7 @@
             "failed"
           ]
         },
-        "diagram": "stateDiagram-v2\n    [*] --> loop\n    state loop {\n        [*] --> building\n        building : invoke / acp agent ()\n        capturing_diff : invoke / exec sh\n        running_checks : invoke / exec\n        verifying : invoke / acp agent ()\n    }\n\n    building --> capturing_diff : done.invoke.builder\n    building --> failed : error.invoke.builder / assign capture_error\n    capturing_diff --> running_checks : done.invoke.exec / assign lambda\n    capturing_diff --> failed : error.invoke.exec / assign capture_error\n    running_checks --> verifying : done.invoke.exec [tests_passed] / assign save_tests\n    running_checks --> building : done.invoke.exec [can_retry] / assign retry_tests\n    running_checks --> awaiting_human : done.invoke.exec / assign escalate_tests\n    running_checks --> failed : error.invoke.exec / assign capture_error\n    verifying --> verified : done.invoke.verifier [approved] / assign save_report\n    verifying --> building : done.invoke.verifier [can_retry] / assign retry_report\n    verifying --> awaiting_human : done.invoke.verifier / assign escalate_report\n    verifying --> failed : error.invoke.verifier / assign capture_error\n    loop --> aborted : ABORT\n    awaiting_human --> verified : APPROVE\n    awaiting_human --> loop : RETRY / assign retry_with_feedback\n    awaiting_human --> aborted : ABORT\n    verified --> [*]\n    aborted --> [*]\n    failed --> [*]"
+        "diagram": "stateDiagram-v2\n    [*] --> loop\n    state loop {\n        [*] --> building\n        building : invoke / acp agent ()\n        capturing_diff : invoke / exec sh\n        running_checks : invoke / exec\n        verifying : invoke / acp agent ()\n    }\n\n    building --> capturing_diff : done.invoke.builder\n    building --> failed : error.invoke.builder / assign capture_error\n    capturing_diff --> running_checks : done.invoke.exec [lambda] / assign lambda\n    capturing_diff --> verifying : done.invoke.exec / assign lambda\n    capturing_diff --> failed : error.invoke.exec / assign capture_error\n    running_checks --> verifying : done.invoke.exec [tests_passed] / assign save_tests\n    running_checks --> building : done.invoke.exec [can_retry] / assign retry_tests\n    running_checks --> awaiting_human : done.invoke.exec / assign escalate_tests\n    running_checks --> failed : error.invoke.exec / assign capture_error\n    verifying --> verified : done.invoke.verifier [approved] / assign save_report\n    verifying --> building : done.invoke.verifier [can_retry] / assign retry_report\n    verifying --> awaiting_human : done.invoke.verifier / assign escalate_report\n    verifying --> failed : error.invoke.verifier / assign capture_error\n    loop --> aborted : ABORT\n    awaiting_human --> verified : APPROVE\n    awaiting_human --> loop : RETRY / assign retry_with_feedback\n    awaiting_human --> aborted : ABORT\n    verified --> [*]\n    aborted --> [*]\n    failed --> [*]"
       }
     },
     {
@@ -608,7 +608,7 @@
       "title": "Split Coding Work into Parallel Lanes",
       "description": "Accelerate multi-module coding tasks by decomposing work into non-overlapping file lanes, executing independent ACP workers concurrently, and running a unified verification and integration audit.",
       "pull": "github.com/starness-dev/starness/catalog/acp/parallel-work-lanes",
-      "lines": 207,
+      "lines": 208,
       "tags": [
         "acp",
         "antigravity",
@@ -624,7 +624,7 @@
         {
           "path": "catalog/acp/parallel-work-lanes.star",
           "role": "chart",
-          "sha256": "44e9b801d113b07d7be0ac571d2c23ae752b047d81815677353715f09e43e134"
+          "sha256": "9167d501034d2479ff48718f9ed452d1fdc74194902d549f41844a391b252aed"
         },
         {
           "path": "catalog/acp/parallel-work-lanes_test.star",
@@ -802,7 +802,7 @@
         },
         "context_defaults": {
           "task": "",
-          "test_cmd": "cargo test --workspace",
+          "test_cmd": "",
           "architect": "agy",
           "worker": "claude",
           "integrator": "codex",
@@ -852,7 +852,7 @@
             "failed"
           ]
         },
-        "diagram": "stateDiagram-v2\n    [*] --> planning\n    planning : invoke / acp agent ()\n    state executing_lanes {\n        [*] --> lane_1\n        state lane_1 {\n            [*] --> lane_1_run\n            lane_1_run : invoke / acp agent ()\n        }\n        --\n        [*] --> lane_2\n        state lane_2 {\n            [*] --> lane_2_run\n            lane_2_run : invoke / acp agent ()\n        }\n        --\n        [*] --> lane_3\n        state lane_3 {\n            [*] --> lane_3_run\n            lane_3_run : invoke / acp agent ()\n        }\n    }\n    verifying_tests : invoke / exec\n    integrating : invoke / acp agent ()\n\n    planning --> executing_lanes : done.invoke.architect / assign save_plan\n    planning --> failed : error.invoke.architect / assign capture_error\n    lane_1_run --> lane_1_done : done.invoke.lane_1 / assign save_result\n    lane_1_run --> lane_1_done : error.invoke.lane_1 / assign save_crash\n    lane_1_done --> [*]\n    lane_2_run --> lane_2_done : done.invoke.lane_2 / assign save_result\n    lane_2_run --> lane_2_done : error.invoke.lane_2 / assign save_crash\n    lane_2_done --> [*]\n    lane_3_run --> lane_3_done : done.invoke.lane_3 / assign save_result\n    lane_3_run --> lane_3_done : error.invoke.lane_3 / assign save_crash\n    lane_3_done --> [*]\n    executing_lanes --> verifying_tests : onDone [all_lanes_succeeded]\n    executing_lanes --> failed : onDone / assign collect_blockers\n    verifying_tests --> integrating : done.invoke.exec [tests_passed] / assign save_tests\n    verifying_tests --> failed : done.invoke.exec / assign fail_tests\n    verifying_tests --> failed : error.invoke.exec / assign capture_error\n    integrating --> completed : done.invoke.integrator [approved] / assign save_verdict\n    integrating --> needs_rework : done.invoke.integrator / assign save_verdict\n    integrating --> failed : error.invoke.integrator / assign capture_error\n    completed --> [*]\n    needs_rework --> [*]\n    failed --> [*]"
+        "diagram": "stateDiagram-v2\n    [*] --> planning\n    planning : invoke / acp agent ()\n    state executing_lanes {\n        [*] --> lane_1\n        state lane_1 {\n            [*] --> lane_1_run\n            lane_1_run : invoke / acp agent ()\n        }\n        --\n        [*] --> lane_2\n        state lane_2 {\n            [*] --> lane_2_run\n            lane_2_run : invoke / acp agent ()\n        }\n        --\n        [*] --> lane_3\n        state lane_3 {\n            [*] --> lane_3_run\n            lane_3_run : invoke / acp agent ()\n        }\n    }\n    verifying_tests : invoke / exec\n    integrating : invoke / acp agent ()\n\n    planning --> executing_lanes : done.invoke.architect / assign save_plan\n    planning --> failed : error.invoke.architect / assign capture_error\n    lane_1_run --> lane_1_done : done.invoke.lane_1 / assign save_result\n    lane_1_run --> lane_1_done : error.invoke.lane_1 / assign save_crash\n    lane_1_done --> [*]\n    lane_2_run --> lane_2_done : done.invoke.lane_2 / assign save_result\n    lane_2_run --> lane_2_done : error.invoke.lane_2 / assign save_crash\n    lane_2_done --> [*]\n    lane_3_run --> lane_3_done : done.invoke.lane_3 / assign save_result\n    lane_3_run --> lane_3_done : error.invoke.lane_3 / assign save_crash\n    lane_3_done --> [*]\n    executing_lanes --> verifying_tests : onDone [lambda]\n    executing_lanes --> integrating : onDone [all_lanes_succeeded]\n    executing_lanes --> failed : onDone / assign collect_blockers\n    verifying_tests --> integrating : done.invoke.exec [tests_passed] / assign save_tests\n    verifying_tests --> failed : done.invoke.exec / assign fail_tests\n    verifying_tests --> failed : error.invoke.exec / assign capture_error\n    integrating --> completed : done.invoke.integrator [approved] / assign save_verdict\n    integrating --> needs_rework : done.invoke.integrator / assign save_verdict\n    integrating --> failed : error.invoke.integrator / assign capture_error\n    completed --> [*]\n    needs_rework --> [*]\n    failed --> [*]"
       }
     },
     {
@@ -1113,7 +1113,7 @@
       "title": "Super Team Plan-Build-Verify-Review Agent Loop",
       "description": "Coordinate an end-to-end autonomous engineering loop combining upfront architecture planning with human sign-off, implementation, deterministic testing, and multi-harness code review.",
       "pull": "github.com/starness-dev/starness/catalog/acp/super-team-loop",
-      "lines": 180,
+      "lines": 183,
       "tags": [
         "acp",
         "antigravity",
@@ -1130,7 +1130,7 @@
         {
           "path": "catalog/acp/super-team-loop.star",
           "role": "chart",
-          "sha256": "b89086af03f7e48902ae2f4ef72b812ca2ceb6ea9d9373bcfbf82fe53c76fd7a"
+          "sha256": "a6413c7bdbe6156e891cca559a288e9ee3a2314a5f3f144ecc6251a5b64d17f0"
         },
         {
           "path": "catalog/acp/super-team-loop.ui.json",
@@ -1246,7 +1246,7 @@
         },
         "context_defaults": {
           "task": "",
-          "test_cmd": "cargo test",
+          "test_cmd": "",
           "architect": "agy",
           "builder": "claude",
           "security_reviewer": "codex",
@@ -1302,7 +1302,7 @@
             "failed"
           ]
         },
-        "diagram": "stateDiagram-v2\n    [*] --> planning\n    planning : invoke / acp agent ()\n    building : invoke / acp agent ()\n    verifying : invoke / exec\n    state reviewing {\n        [*] --> security\n        state security {\n            [*] --> security_run\n            security_run : invoke / acp agent ()\n        }\n        --\n        [*] --> correctness\n        state correctness {\n            [*] --> correctness_run\n            correctness_run : invoke / acp agent ()\n        }\n    }\n\n    planning --> awaiting_plan_approval : done.invoke.architect / assign save_plan\n    planning --> failed : error.invoke.architect / assign capture_error\n    awaiting_plan_approval --> building : APPROVE / assign lambda\n    awaiting_plan_approval --> planning : REQUEST_REVISIONS / assign save_feedback\n    awaiting_plan_approval --> aborted : ABORT\n    building --> verifying : done.invoke.builder / assign save_build\n    building --> failed : error.invoke.builder / assign capture_error\n    verifying --> reviewing : done.invoke.exec [tests_passed] / assign save_tests\n    verifying --> building : done.invoke.exec [can_retry] / assign lambda\n    verifying --> failed : done.invoke.exec / assign tests_exhausted\n    verifying --> failed : error.invoke.exec / assign capture_error\n    security_run --> security_done : done.invoke.security_reviewer / assign save\n    security_run --> failed : error.invoke.security_reviewer / assign capture_error\n    security_done --> [*]\n    correctness_run --> correctness_done : done.invoke.correctness_reviewer / assign save\n    correctness_run --> failed : error.invoke.correctness_reviewer / assign capture_error\n    correctness_done --> [*]\n    reviewing --> done : onDone [both_approved]\n    reviewing --> building : onDone [can_retry] / assign lambda\n    reviewing --> failed : onDone / assign reviews_exhausted\n    done --> [*]\n    aborted --> [*]\n    failed --> [*]"
+        "diagram": "stateDiagram-v2\n    [*] --> planning\n    planning : invoke / acp agent ()\n    building : invoke / acp agent ()\n    verifying : invoke / exec\n    state reviewing {\n        [*] --> security\n        state security {\n            [*] --> security_run\n            security_run : invoke / acp agent ()\n        }\n        --\n        [*] --> correctness\n        state correctness {\n            [*] --> correctness_run\n            correctness_run : invoke / acp agent ()\n        }\n    }\n\n    planning --> awaiting_plan_approval : done.invoke.architect / assign save_plan\n    planning --> failed : error.invoke.architect / assign capture_error\n    awaiting_plan_approval --> building : APPROVE / assign lambda\n    awaiting_plan_approval --> planning : REQUEST_REVISIONS / assign save_feedback\n    awaiting_plan_approval --> aborted : ABORT\n    building --> verifying : done.invoke.builder [lambda] / assign save_build\n    building --> reviewing : done.invoke.builder / assign save_build\n    building --> failed : error.invoke.builder / assign capture_error\n    verifying --> reviewing : done.invoke.exec [tests_passed] / assign save_tests\n    verifying --> building : done.invoke.exec [can_retry] / assign lambda\n    verifying --> failed : done.invoke.exec / assign tests_exhausted\n    verifying --> failed : error.invoke.exec / assign capture_error\n    security_run --> security_done : done.invoke.security_reviewer / assign save\n    security_run --> failed : error.invoke.security_reviewer / assign capture_error\n    security_done --> [*]\n    correctness_run --> correctness_done : done.invoke.correctness_reviewer / assign save\n    correctness_run --> failed : error.invoke.correctness_reviewer / assign capture_error\n    correctness_done --> [*]\n    reviewing --> done : onDone [both_approved]\n    reviewing --> building : onDone [can_retry] / assign lambda\n    reviewing --> failed : onDone / assign reviews_exhausted\n    done --> [*]\n    aborted --> [*]\n    failed --> [*]"
       }
     },
     {
