@@ -1,0 +1,154 @@
+---
+title: Catalogs & Sharing Workflows
+description: Pull, customize, and share single-file Starness workflows from any public or private Git repository — and publish your own team catalog with starness.json.
+---
+
+One of Starness's core design goals is making AI workflows and coding harnesses **as easy to share as a single file**.
+
+There is no central registry lock-in, no package manager, and no build step. Every workflow lives as a readable `.star` file (optionally paired with deterministic offline tests and a `.ui.json` view-sheet) in any Git repository. You can pull a workflow in one command, inspect every capability and secret statically before a single API call executes, run its offline test suite, and edit the file directly to fit your stack.
+
+## Pulling Workflows (`starness pull`)
+
+Starness uses **Go-style Git URLs** (`<host>/<owner>/<repo>/<path>[@ref]`):
+
+```bash
+# Browse the official Starness catalog
+starness pull --list
+starness pull --list --category acp
+starness pull --list --search review
+
+# Pull a workflow directly from GitHub into ./best-of-n-eval/
+starness pull github.com/starness-dev/starness/catalog/acp/best-of-n-eval
+```
+
+You can also browse every official workflow visually — with interactive statechart diagrams, capability audits, and copyable commands — in the **[Starness Workflow Catalog](/catalog/)**.
+
+### What Gets Downloaded
+
+By default, `starness pull` fetches the `.star` file plus any sibling companion files into `./<slug>/`:
+
+- `<slug>.star` — the verified statechart
+- `<slug>_test.star` — deterministic offline `@starness/test` suite (zero API spend)
+- `<slug>.ui.json` — optional Terminal TUI & Web UI view-sheet
+- `<slug>.md` — workflow notes and setup instructions
+
+Right after downloading, Starness automatically runs a local static audit (`starness inspect`) on the pulled `.star` file and prints:
+- Every `@starness/*` module the workflow uses
+- Any `secret(...)` keys it requires (and whether they are already configured)
+- Ready-to-run `starness test` and `starness run` commands
+
+### Common Flags
+
+```bash
+# Pin to a specific Git tag, branch, or commit SHA
+starness pull github.com/starness-dev/starness/catalog/ops/gmail-label-triage@v0.1.5
+
+# Pull into a custom directory
+starness pull github.com/starness-dev/starness/catalog/acp/builder-verifier-loop --dir ./workflows/loop
+
+# Pull only the .star file (skip tests, UI sheet, and README)
+starness pull github.com/starness-dev/starness/catalog/content/webpage-digest --minimal
+
+# Overwrite existing files in the destination directory
+starness pull github.com/starness-dev/starness/catalog/acp/council-of-models --force
+
+# Machine-readable JSON output for scripts and coding agents
+starness pull --list --json
+```
+
+Existing local files are never overwritten unless you explicitly pass `--force`.
+
+## Private Team Repositories
+
+Because `starness pull` performs a shallow sparse `git` fetch under the hood, **private repositories work automatically** using your existing local Git authentication (SSH keys, `gh auth setup-git`, OS Keychain, or `~/.netrc`) — no Starness account or token needed:
+
+```bash
+# Pull from a private GitHub, GitLab, Bitbucket, or internal Git repo
+starness pull github.com/acme-corp/internal-workflows/deploy-gate@v1.2.0
+starness pull https://git.internal.acme.com/platform/workflows/oncall-triage
+```
+
+Direct pulls work **even if the repository has no `starness.json` manifest** — point `starness pull` at any directory or `.star` file path in any Git repo and Starness will fetch it and run the local static audit.
+
+## Publishing Your Own Catalog (`starness.json`)
+
+Any team or open-source project can turn a Git repository into a browsable Starness catalog by placing a `starness.json` manifest at the repository root. Teammates can then discover and pull your workflows with:
+
+```bash
+starness pull --list github.com/acme-corp/internal-workflows
+starness pull --list github.com/acme-corp/internal-workflows --category ops
+```
+
+### Recommended Repo Layout
+
+Organize each workflow in its own folder (or flat `<slug>.star` files) alongside optional tests, UI view-sheets, and docs:
+
+```text
+internal-workflows/
+├── starness.json
+└── catalog/
+    ├── ops/
+    │   └── deploy-gate/
+    │       ├── deploy-gate.star
+    │       ├── deploy-gate_test.star
+    │       ├── deploy-gate.ui.json
+    │       └── deploy-gate.md
+    └── acp/
+        └── pr-reviewer/
+            ├── pr-reviewer.star
+            └── pr-reviewer_test.star
+```
+
+### Minimal `starness.json` Format
+
+```json
+{
+  "schema_version": 1,
+  "repository": "github.com/acme-corp/internal-workflows",
+  "workflows": [
+    {
+      "id": "ops/deploy-gate",
+      "slug": "deploy-gate",
+      "category": "ops",
+      "title": "Production Deploy Gate",
+      "description": "Verify CI checks, summarize the diff, and pause for human approval before triggering a deploy.",
+      "tags": ["deploy", "ops", "hitl"],
+      "pull": "github.com/acme-corp/internal-workflows/catalog/ops/deploy-gate",
+      "files": {
+        "star": "catalog/ops/deploy-gate/deploy-gate.star",
+        "test": "catalog/ops/deploy-gate/deploy-gate_test.star",
+        "ui": "catalog/ops/deploy-gate/deploy-gate.ui.json",
+        "readme": "catalog/ops/deploy-gate/deploy-gate.md"
+      }
+    }
+  ]
+}
+```
+
+### Keeping Your Catalog Verified in CI
+
+Because Starness checks and tests run completely offline with zero API calls, you can verify every workflow in your catalog on every pull request:
+
+```bash
+# Static typecheck, graph reachability, secret hygiene, and UI view-sheet validation
+starness check catalog/ops/deploy-gate/deploy-gate.star --ui catalog/ops/deploy-gate/deploy-gate.ui.json
+
+# Run all deterministic offline test suites
+starness test catalog/
+
+# Export machine-readable capabilities, secrets, --context schema, and Mermaid diagram
+starness inspect catalog/ops/deploy-gate/deploy-gate.star --json
+```
+
+For a full reference implementation of an automated `starness.json` generator and CI check, see [`scripts/catalog/build-catalog.mjs`](https://github.com/starness-dev/starness/blob/main/scripts/catalog/build-catalog.mjs) in the Starness repository.
+
+## Inspecting Before You Run (`starness inspect`)
+
+Whenever you pull or receive a `.star` file from someone else, you can audit it statically (zero I/O, zero code execution side effects) before running it:
+
+```bash
+starness inspect deploy-gate/deploy-gate.star
+starness inspect deploy-gate/deploy-gate.star --json
+```
+
+`starness inspect` reports every imported `@starness/*` module, declared `secret(...)` requirements, external events, start-time `--context` parameters and defaults, and the verified Mermaid statechart diagram.

@@ -1,0 +1,802 @@
+---
+import { Code } from "astro:components";
+import SpaceBackdrop from "../../../components/SpaceBackdrop.astro";
+import { categoryLabel, loadCatalog, loadWorkflowFiles, type CatalogWorkflow } from "../../../lib/catalog";
+
+export function getStaticPaths() {
+  const catalog = loadCatalog();
+  return catalog.workflows.map((workflow) => ({
+    params: { category: workflow.category, slug: workflow.slug },
+    props: { workflow },
+  }));
+}
+
+interface Props {
+  workflow: CatalogWorkflow;
+}
+
+const { workflow } = Astro.props;
+const files = loadWorkflowFiles(workflow);
+const hasUi = files.some((f) => f.role === "ui");
+const hasTest = files.some((f) => f.role === "test");
+
+const pullCmd = `starness pull ${workflow.pull}`;
+const testCmd = hasTest ? `starness test ${workflow.slug}/${workflow.slug}_test.star` : null;
+const runCmd = hasUi
+  ? `starness run -i ${workflow.slug}/${workflow.slug}.star --ui ${workflow.slug}/${workflow.slug}.ui.json`
+  : `starness run ${workflow.slug}/${workflow.slug}.star`;
+
+const githubUrl = `https://github.com/starness-dev/starness/blob/main/catalog/${workflow.category}/${workflow.slug}.star`;
+const canonicalUrl = `https://starness.dev/catalog/${workflow.category}/${workflow.slug}/`;
+const pageTitle = `${workflow.title} — Starness Workflow Catalog`;
+const pageDescription = `${workflow.description} (${workflow.lines} lines, ${workflow.inspection.state_stats?.total ?? 0} states, ${workflow.test_scenarios} verified offline tests). Pull via \`${pullCmd}\`.`;
+
+const ctxProps = workflow.inspection.context_schema?.properties ?? {};
+const ctxDefaults = workflow.inspection.context_defaults ?? {};
+const ctxFields = Object.keys(ctxDefaults).map((key) => {
+  const prop = ctxProps[key] ?? {};
+  const rawType = Array.isArray(prop.type)
+    ? prop.type.join(" | ")
+    : prop.type || (prop.anyOf ? prop.anyOf.map((x: any) => x.type).filter(Boolean).join(" | ") : "any");
+  const defVal = ctxDefaults[key];
+  const formatted = typeof defVal === "string" ? JSON.stringify(defVal) : JSON.stringify(defVal);
+  return { key, type: rawType, defaultVal: formatted };
+});
+
+const jsonLd = {
+  "@context": "https://schema.org",
+  "@type": "SoftwareSourceCode",
+  name: workflow.title,
+  description: workflow.description,
+  url: canonicalUrl,
+  codeRepository: githubUrl,
+  programmingLanguage: "Starlark",
+  runtimePlatform: "Starness",
+  keywords: workflow.tags.join(", "),
+  license: "https://www.apache.org/licenses/LICENSE-2.0",
+};
+
+const mods = workflow.inspection.modules ?? [];
+const usesAcp = mods.includes("@starness/acp") || mods.includes("@starness/agents");
+const usesModelApi = mods.includes("@starness/llm") || mods.includes("@starness/decide");
+const noSecretsNote = usesAcp && usesModelApi
+  ? "Relies on authenticated ACP coding agent(s) plus the provider API key for ctx.model."
+  : usesAcp
+    ? "Relies on authenticated ACP coding agent(s) (no separate API keys declared)."
+    : usesModelApi
+      ? "Uses the provider API key matching ctx.model (via env var or OS Keychain)."
+      : "None required.";
+
+const roleLabel: Record<string, string> = {
+  chart: "Workflow (.star)",
+  ui: "UI Sheet (.ui.json)",
+  test: "Offline Tests (_test.star)",
+  readme: "Setup Guide (.md)",
+};
+---
+
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>{pageTitle}</title>
+    <meta name="description" content={pageDescription} />
+    <link rel="canonical" href={canonicalUrl} />
+    <meta property="og:type" content="article" />
+    <meta property="og:title" content={pageTitle} />
+    <meta property="og:description" content={pageDescription} />
+    <meta property="og:url" content={canonicalUrl} />
+    <meta property="og:image" content="https://starness.dev/og-image.png" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content={pageTitle} />
+    <meta name="twitter:description" content={pageDescription} />
+    <meta name="twitter:image" content="https://starness.dev/og-image.png" />
+    <script type="application/ld+json" set:html={JSON.stringify(jsonLd)} />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Space+Grotesk:wght@500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <style is:global>
+      :root {
+        --sn-bg: #030712;
+        --sn-surface: rgba(10, 17, 34, 0.8);
+        --sn-surface-strong: rgba(7, 13, 28, 0.94);
+        --sn-border: rgba(125, 211, 252, 0.16);
+        --sn-border-bright: rgba(125, 211, 252, 0.44);
+        --sn-text: #f8fafc;
+        --sn-muted: #94a3b8;
+        --sn-cyan: #38bdf8;
+        --sn-cyan-hi: #bae6fd;
+        --sn-gold: #fbbf24;
+        --sn-emerald: #34d399;
+      }
+      * { box-sizing: border-box; }
+      html, body {
+        margin: 0; padding: 0;
+        background: var(--sn-bg); color: var(--sn-text);
+        font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+        -webkit-font-smoothing: antialiased;
+        overflow-x: hidden;
+      }
+      a { color: var(--sn-cyan-hi); text-decoration: none; }
+      a:hover { text-decoration: underline; }
+      .sn-content { position: relative; z-index: 1; min-height: 100vh; }
+
+      .sn-nav {
+        position: sticky; top: 0; z-index: 30;
+        display: flex; align-items: center; justify-content: space-between;
+        padding: 0.85rem clamp(1.25rem, 4vw, 3rem);
+        background: rgba(3, 7, 18, 0.78);
+        backdrop-filter: blur(16px);
+        border-bottom: 1px solid var(--sn-border);
+      }
+      .sn-brand {
+        display: inline-flex; align-items: center; gap: 0.6rem;
+        color: var(--sn-text); font-family: "Space Grotesk", sans-serif;
+        font-weight: 700; font-size: 1.1rem; letter-spacing: 0.05em;
+      }
+      .sn-nav-links {
+        display: flex; align-items: center; gap: clamp(0.9rem, 2.5vw, 1.75rem);
+        font-size: 0.92rem;
+      }
+      .sn-nav-links a { color: var(--sn-muted); font-weight: 500; text-decoration: none; }
+      .sn-nav-links a:hover { color: var(--sn-text); }
+      .sn-nav-links a.active { color: var(--sn-cyan); }
+
+      .wf-wrap {
+        max-width: 1140px;
+        margin: 0 auto;
+        padding: 2rem 1.5rem 5rem;
+      }
+      .wf-crumb {
+        display: flex; align-items: center; gap: 0.45rem;
+        font-size: 0.85rem; color: var(--sn-muted);
+        margin-bottom: 1.25rem;
+      }
+      .wf-header {
+        margin-bottom: 2rem;
+      }
+      .wf-badges {
+        display: flex; flex-wrap: wrap; gap: 0.45rem;
+        margin-bottom: 0.85rem;
+      }
+      .wf-badge {
+        display: inline-flex; align-items: center;
+        padding: 0.22rem 0.65rem; border-radius: 999px;
+        font-size: 0.75rem; font-weight: 600;
+        background: rgba(56, 189, 248, 0.14);
+        border: 1px solid rgba(56, 189, 248, 0.32);
+        color: var(--sn-cyan-hi);
+      }
+      .wf-badge.acp {
+        background: rgba(129, 140, 248, 0.16);
+        border-color: rgba(129, 140, 248, 0.38);
+        color: #c7d2fe;
+      }
+      .wf-badge.ok {
+        background: rgba(52, 211, 153, 0.12);
+        border-color: rgba(52, 211, 153, 0.32);
+        color: #a7f3d0;
+      }
+      .wf-header h1 {
+        font-family: "Space Grotesk", sans-serif;
+        font-size: clamp(1.85rem, 4vw, 2.75rem);
+        line-height: 1.14;
+        margin: 0 0 0.75rem;
+        letter-spacing: -0.02em;
+      }
+      .wf-header p {
+        color: #cbd5e1;
+        font-size: 1.05rem; line-height: 1.6;
+        max-width: 54rem;
+        margin: 0 0 1.25rem;
+      }
+      .wf-tags {
+        display: flex; flex-wrap: wrap; gap: 0.4rem;
+      }
+      .wf-tag {
+        font-family: "JetBrains Mono", monospace;
+        font-size: 0.74rem; color: var(--sn-muted);
+        background: rgba(15, 23, 42, 0.85);
+        border: 1px solid rgba(148, 163, 184, 0.2);
+        padding: 0.15rem 0.5rem; border-radius: 0.35rem;
+      }
+
+      .wf-panel {
+        background: var(--sn-surface);
+        border: 1px solid var(--sn-border);
+        border-radius: 1rem;
+        padding: 1.25rem 1.4rem;
+        margin-bottom: 1.5rem;
+        backdrop-filter: blur(12px);
+      }
+      .wf-panel-head {
+        display: flex; align-items: center; justify-content: space-between;
+        gap: 0.75rem; flex-wrap: wrap;
+        margin-bottom: 1rem;
+      }
+      .wf-panel h2 {
+        font-family: "Space Grotesk", sans-serif;
+        font-size: 1.1rem;
+        margin: 0;
+        color: var(--sn-text);
+      }
+
+      .cmd-list { display: flex; flex-direction: column; gap: 0.65rem; }
+      .cmd-row {
+        display: flex; align-items: center; justify-content: space-between; gap: 0.75rem;
+        background: var(--sn-surface-strong);
+        border: 1px solid var(--sn-border);
+        border-radius: 0.65rem;
+        padding: 0.6rem 0.8rem;
+      }
+      .cmd-row code {
+        font-family: "JetBrains Mono", monospace;
+        font-size: 0.84rem; color: var(--sn-cyan-hi);
+        overflow-x: auto; white-space: nowrap;
+      }
+      .cmd-label {
+        font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.06em;
+        color: var(--sn-muted); font-weight: 600; margin-bottom: 0.25rem;
+      }
+
+      .sn-btn {
+        display: inline-flex; align-items: center; gap: 0.38rem;
+        padding: 0.4rem 0.75rem;
+        border-radius: 0.5rem;
+        border: 1px solid var(--sn-border-bright);
+        background: rgba(56, 189, 248, 0.13);
+        color: var(--sn-cyan-hi);
+        font-size: 0.78rem; font-weight: 600;
+        cursor: pointer; font-family: inherit;
+        white-space: nowrap;
+        transition: all 140ms ease;
+      }
+      .sn-btn:hover { background: rgba(56, 189, 248, 0.24); color: #fff; text-decoration: none; }
+      .sn-btn.ghost {
+        background: rgba(15, 23, 42, 0.75);
+        border-color: var(--sn-border);
+        color: #cbd5e1;
+      }
+      .sn-btn.ghost:hover { border-color: var(--sn-border-bright); color: #fff; }
+
+      .wf-mermaid-viewport {
+        position: relative;
+        background: rgba(3, 7, 18, 0.78);
+        border: 1px solid rgba(125, 211, 252, 0.14);
+        border-radius: 0.75rem;
+        height: 520px;
+        overflow: hidden;
+        cursor: grab;
+        user-select: none;
+        touch-action: none;
+      }
+      .wf-mermaid-viewport.dragging { cursor: grabbing; }
+      .wf-mermaid-stage {
+        width: 100%;
+        height: 100%;
+      }
+      .wf-mermaid-stage pre.mermaid {
+        margin: 0;
+        width: 100%;
+        height: 100%;
+        background: transparent;
+      }
+      .wf-mermaid-stage svg {
+        display: block;
+        width: 100% !important;
+        height: 100% !important;
+        max-width: none !important;
+      }
+      .wf-zoom-controls {
+        display: inline-flex; align-items: center; gap: 0.35rem; flex-wrap: wrap;
+      }
+      .wf-zoom-readout {
+        font-family: "JetBrains Mono", monospace;
+        font-size: 0.76rem; color: var(--sn-muted);
+        min-width: 3.1rem; text-align: center;
+      }
+      .wf-more-cmds {
+        margin-top: 0.75rem;
+        font-size: 0.84rem;
+        color: var(--sn-muted);
+      }
+      .wf-more-cmds summary {
+        cursor: pointer;
+        color: var(--sn-muted);
+        font-weight: 500;
+        user-select: none;
+      }
+      .wf-more-cmds summary:hover { color: var(--sn-text); }
+      .wf-more-cmds .cmd-list { margin-top: 0.65rem; }
+
+      .wf-grid-2 {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+        gap: 1.25rem;
+        margin-bottom: 1.5rem;
+      }
+      .wf-kv {
+        display: flex; flex-direction: column; gap: 0.75rem;
+      }
+      .wf-kv-item h3 {
+        font-size: 0.76rem; text-transform: uppercase; letter-spacing: 0.06em;
+        color: var(--sn-muted); margin: 0 0 0.4rem;
+      }
+      .wf-chip-list { display: flex; flex-wrap: wrap; gap: 0.4rem; }
+      .wf-chip {
+        font-family: "JetBrains Mono", monospace;
+        font-size: 0.78rem;
+        padding: 0.22rem 0.55rem; border-radius: 0.4rem;
+        background: rgba(15, 23, 42, 0.9);
+        border: 1px solid rgba(125, 211, 252, 0.22);
+        color: var(--sn-cyan-hi);
+      }
+      .wf-chip.secret {
+        border-color: rgba(251, 191, 36, 0.35);
+        color: #fde68a;
+        background: rgba(251, 191, 36, 0.08);
+      }
+
+      .wf-table-wrap { overflow-x: auto; }
+      .wf-table {
+        width: 100%; border-collapse: collapse;
+        font-size: 0.84rem;
+      }
+      .wf-table th, .wf-table td {
+        text-align: left; padding: 0.55rem 0.75rem;
+        border-bottom: 1px solid rgba(125, 211, 252, 0.1);
+      }
+      .wf-table th {
+        font-size: 0.74rem; text-transform: uppercase; letter-spacing: 0.05em;
+        color: var(--sn-muted); font-weight: 600;
+      }
+      .wf-table td code {
+        font-family: "JetBrains Mono", monospace;
+        font-size: 0.8rem; color: var(--sn-cyan-hi);
+      }
+
+      .wf-tabs {
+        display: flex; flex-wrap: wrap; gap: 0.4rem;
+      }
+      .wf-tab {
+        padding: 0.42rem 0.85rem;
+        border-radius: 0.55rem;
+        border: 1px solid var(--sn-border);
+        background: rgba(15, 23, 42, 0.7);
+        color: #cbd5e1;
+        font-size: 0.82rem; font-weight: 600;
+        cursor: pointer; font-family: inherit;
+      }
+      .wf-tab.active {
+        background: rgba(56, 189, 248, 0.18);
+        border-color: var(--sn-cyan);
+        color: var(--sn-cyan-hi);
+      }
+      .wf-file-pane { display: none; }
+      .wf-file-pane.active { display: block; }
+      .wf-file-bar {
+        display: flex; align-items: center; justify-content: space-between;
+        gap: 0.75rem; flex-wrap: wrap;
+        margin: 0.9rem 0 0.65rem;
+        font-family: "JetBrains Mono", monospace;
+        font-size: 0.8rem; color: var(--sn-muted);
+      }
+      .wf-file-actions { display: flex; gap: 0.45rem; }
+      .wf-code-box pre.astro-code {
+        margin: 0;
+        border-radius: 0.75rem;
+        border: 1px solid rgba(125, 211, 252, 0.15);
+        padding: 1.1rem 1.25rem;
+        font-family: "JetBrains Mono", monospace;
+        font-size: 0.82rem;
+        line-height: 1.58;
+        overflow-x: auto;
+        max-height: 680px;
+      }
+    </style>
+  </head>
+  <body>
+    <SpaceBackdrop />
+    <div class="sn-content">
+      <nav class="sn-nav" aria-label="Primary">
+        <a class="sn-brand" href="/">
+          <img src="/favicon.svg" alt="" width="24" height="24" />
+          <span>STARNESS</span>
+        </a>
+        <div class="sn-nav-links">
+          <a href="/catalog/" class="active">Catalog</a>
+          <a href="/getting-started/install/">Docs</a>
+          <a
+            href="https://github.com/starness-dev/starness"
+            target="_blank"
+            rel="noopener noreferrer"
+            aria-label="Starness on GitHub"
+            title="GitHub"
+          >
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+              <path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0112 6.844c.85.004 1.705.115 2.504.337 1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0022 12.017C22 6.484 17.522 2 12 2z" />
+            </svg>
+          </a>
+        </div>
+      </nav>
+
+      <main class="wf-wrap">
+        <div class="wf-crumb">
+          <a href="/catalog/">← Catalog</a>
+          <span>/</span>
+          <span>{categoryLabel(workflow.category)}</span>
+          <span>/</span>
+          <span>{workflow.slug}</span>
+        </div>
+
+        <header class="wf-header">
+          <div class="wf-badges">
+            <span class={`wf-badge ${workflow.category === "acp" ? "acp" : ""}`}>
+              {categoryLabel(workflow.category)}
+            </span>
+            {workflow.inspection.has_human_in_the_loop && (
+              <span class="wf-badge ok">Interactive UI (.ui.json)</span>
+            )}
+          </div>
+          <h1>{workflow.title}</h1>
+          <p>{workflow.description}</p>
+        </header>
+
+        <section class="wf-panel" aria-label="Get this workflow">
+          <div class="wf-panel-head">
+            <h2>Get this Starness workflow</h2>
+            <a class="sn-btn ghost" href={githubUrl} target="_blank" rel="noopener">View on GitHub ↗</a>
+          </div>
+          <div class="cmd-row">
+            <code>{pullCmd}</code>
+            <button class="sn-btn" type="button" data-copy={pullCmd}>Copy</button>
+          </div>
+          <details class="wf-more-cmds">
+            <summary>Test &amp; run commands (also printed automatically by <code>starness pull</code>)</summary>
+            <div class="cmd-list">
+              {testCmd && (
+                <div>
+                  <div class="cmd-label">Run deterministic offline tests (zero API spend)</div>
+                  <div class="cmd-row">
+                    <code>{testCmd}</code>
+                    <button class="sn-btn ghost" type="button" data-copy={testCmd}>Copy</button>
+                  </div>
+                </div>
+              )}
+              <div>
+                <div class="cmd-label">Run workflow</div>
+                <div class="cmd-row">
+                  <code>{runCmd}</code>
+                  <button class="sn-btn ghost" type="button" data-copy={runCmd}>Copy</button>
+                </div>
+              </div>
+            </div>
+          </details>
+        </section>
+
+        {workflow.inspection.diagram && (
+          <section class="wf-panel" aria-label="Statechart diagram">
+            <div class="wf-panel-head">
+              <h2>Statechart Diagram</h2>
+              <div class="wf-zoom-controls">
+                <button class="sn-btn ghost" type="button" id="mz-out" aria-label="Zoom out">−</button>
+                <span class="wf-zoom-readout" id="mz-level">100%</span>
+                <button class="sn-btn ghost" type="button" id="mz-in" aria-label="Zoom in">+</button>
+                <button class="sn-btn ghost" type="button" id="mz-reset">Fit</button>
+                <button class="sn-btn ghost" type="button" data-copy={workflow.inspection.diagram}>Copy Mermaid</button>
+              </div>
+            </div>
+            <div class="wf-mermaid-viewport" id="mz-viewport" title="Drag to pan · Scroll to zoom">
+              <div class="wf-mermaid-stage" id="mz-stage">
+                <pre class="mermaid">{workflow.inspection.diagram}</pre>
+              </div>
+            </div>
+          </section>
+        )}
+
+        <div class="wf-grid-2">
+          <section class="wf-panel" aria-label="Static capability audit">
+            <div class="wf-panel-head">
+              <h2>Static Capability Audit</h2>
+            </div>
+            <div class="wf-kv">
+              <div class="wf-kv-item">
+                <h3>Modules Used</h3>
+                <div class="wf-chip-list">
+                  {workflow.inspection.modules.map((m) => <span class="wf-chip">{m}</span>)}
+                </div>
+              </div>
+              <div class="wf-kv-item">
+                <h3>Declared Secrets</h3>
+                <div class="wf-chip-list">
+                  {workflow.inspection.secrets.length > 0 ? (
+                    workflow.inspection.secrets.map((s) => (
+                      <span class="wf-chip secret">
+                        {s.name}{s.optional ? " (optional)" : ""}
+                      </span>
+                    ))
+                  ) : (
+                    <span class="wf-tag">{noSecretsNote}</span>
+                  )}
+                </div>
+              </div>
+              {workflow.inspection.external_events.length > 0 && (
+                <div class="wf-kv-item">
+                  <h3>External Events</h3>
+                  <div class="wf-chip-list">
+                    {workflow.inspection.external_events.map((ev) => <span class="wf-chip">{ev}</span>)}
+                  </div>
+                </div>
+              )}
+            </div>
+          </section>
+
+          <section class="wf-panel" aria-label="Start-time context parameters">
+            <div class="wf-panel-head">
+              <h2>Start-Time <code>--context</code> Options</h2>
+            </div>
+            {ctxFields.length > 0 ? (
+              <div class="wf-table-wrap">
+                <table class="wf-table">
+                  <thead>
+                    <tr>
+                      <th>Field</th>
+                      <th>Type</th>
+                      <th>Default</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {ctxFields.slice(0, 12).map((f) => (
+                      <tr>
+                        <td><code>{f.key}</code></td>
+                        <td>{f.type}</td>
+                        <td><code>{f.defaultVal.length > 36 ? f.defaultVal.slice(0, 33) + "…" : f.defaultVal}</code></td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            ) : (
+              <p style="color: var(--sn-muted); margin: 0;">No initial context parameters.</p>
+            )}
+          </section>
+        </div>
+
+        <section class="wf-panel" aria-label="Source files">
+          <div class="wf-panel-head">
+            <h2>Source Files</h2>
+            <div class="wf-tabs" role="tablist">
+              {files.map((f, idx) => (
+                <button
+                  class={`wf-tab ${idx === 0 ? "active" : ""}`}
+                  type="button"
+                  role="tab"
+                  aria-selected={idx === 0 ? "true" : "false"}
+                  data-file-tab={f.role}
+                >
+                  {roleLabel[f.role] ?? f.filename}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {files.map((f, idx) => (
+            <div class={`wf-file-pane ${idx === 0 ? "active" : ""}`} data-file-pane={f.role}>
+              <div class="wf-file-bar">
+                <span>{f.path}</span>
+                <div class="wf-file-actions">
+                  <button class="sn-btn ghost" type="button" data-copy-file={f.role}>Copy</button>
+                  <button class="sn-btn" type="button" data-download-file={f.role} data-filename={f.filename}>Download</button>
+                </div>
+              </div>
+              <div class="wf-code-box">
+                <Code code={f.content} lang={f.lang} theme="github-dark" />
+              </div>
+            </div>
+          ))}
+        </section>
+      </main>
+    </div>
+
+    <script define:vars={{ fileContents: Object.fromEntries(files.map((f) => [f.role, f.content])) }}>
+      // Tabs
+      document.querySelectorAll("[data-file-tab]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const role = btn.getAttribute("data-file-tab");
+          document.querySelectorAll("[data-file-tab]").forEach((b) => {
+            b.classList.toggle("active", b === btn);
+            b.setAttribute("aria-selected", b === btn ? "true" : "false");
+          });
+          document.querySelectorAll("[data-file-pane]").forEach((pane) => {
+            pane.classList.toggle("active", pane.getAttribute("data-file-pane") === role);
+          });
+        });
+      });
+
+      // Copy buttons for commands & diagram
+      document.querySelectorAll("[data-copy]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const text = btn.getAttribute("data-copy") || "";
+          if (!text) return;
+          try {
+            await navigator.clipboard.writeText(text);
+            const prev = btn.textContent;
+            btn.textContent = "Copied!";
+            setTimeout(() => (btn.textContent = prev), 1500);
+          } catch {}
+        });
+      });
+
+      // Copy buttons for source files
+      document.querySelectorAll("[data-copy-file]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const role = btn.getAttribute("data-copy-file");
+          const text = role ? fileContents[role] : "";
+          if (!text) return;
+          try {
+            await navigator.clipboard.writeText(text);
+            const prev = btn.textContent;
+            btn.textContent = "Copied!";
+            setTimeout(() => (btn.textContent = prev), 1500);
+          } catch {}
+        });
+      });
+
+      // Download buttons for source files
+      document.querySelectorAll("[data-download-file]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const role = btn.getAttribute("data-download-file");
+          const filename = btn.getAttribute("data-filename") || "workflow.star";
+          const text = role ? fileContents[role] : "";
+          if (!text) return;
+          const blob = new Blob([text], { type: "text/plain;charset=utf-8" });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          a.href = url;
+          a.download = filename;
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          URL.revokeObjectURL(url);
+        });
+      });
+    </script>
+
+    <script type="module">
+      import mermaid from "https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs";
+      mermaid.initialize({
+        startOnLoad: false,
+        theme: "base",
+        securityLevel: "loose",
+        fontFamily: '"Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif',
+        state: { padding: 12 },
+        themeVariables: {
+          background: "transparent",
+          primaryColor: "#132238",
+          primaryTextColor: "#f8fafc",
+          primaryBorderColor: "#38bdf8",
+          lineColor: "#7dd3fc",
+          secondaryColor: "#1e293b",
+          tertiaryColor: "#0d1424",
+          edgeLabelBackground: "#070d1c",
+          clusterBkg: "#0f1b2e",
+          clusterBorder: "#38bdf8",
+          transitionColor: "#7dd3fc",
+          transitionLabelColor: "#f1f5f9",
+          stateLabelColor: "#f8fafc",
+          specialStateColor: "#fbbf24",
+          fontSize: "14px",
+        },
+      });
+
+      await mermaid.run();
+
+      // True vector pan + zoom via SVG viewBox (stays razor-sharp at any zoom level)
+      const viewport = document.getElementById("mz-viewport");
+      const stage = document.getElementById("mz-stage");
+      const levelEl = document.getElementById("mz-level");
+      const svg = stage?.querySelector("svg");
+
+      if (viewport && stage && svg) {
+        svg.removeAttribute("width");
+        svg.removeAttribute("height");
+        svg.style.removeProperty("max-width");
+        svg.setAttribute("preserveAspectRatio", "xMidYMid meet");
+
+        const rawVb = (svg.getAttribute("viewBox") || "").trim().split(/[\s,]+/).map(Number);
+        const bbox = svg.getBBox();
+        const baseX = rawVb.length === 4 && !Number.isNaN(rawVb[0]) ? rawVb[0] : bbox.x;
+        const baseY = rawVb.length === 4 && !Number.isNaN(rawVb[1]) ? rawVb[1] : bbox.y;
+        const baseW = rawVb.length === 4 && rawVb[2] > 0 ? rawVb[2] : Math.max(bbox.width, 400);
+        const baseH = rawVb.length === 4 && rawVb[3] > 0 ? rawVb[3] : Math.max(bbox.height, 300);
+
+        const padX = baseW * 0.04;
+        const padY = baseH * 0.04;
+        const initX = baseX - padX;
+        const initY = baseY - padY;
+        const initW = baseW + padX * 2;
+        const initH = baseH + padY * 2;
+
+        let vx = initX;
+        let vy = initY;
+        let vw = initW;
+        let vh = initH;
+        let dragging = false;
+        let lastClientX = 0;
+        let lastClientY = 0;
+
+        const apply = () => {
+          svg.setAttribute("viewBox", `${vx} ${vy} ${vw} ${vh}`);
+          if (levelEl) levelEl.textContent = `${Math.round((initW / vw) * 100)}%`;
+        };
+
+        const fitToView = () => {
+          vx = initX;
+          vy = initY;
+          vw = initW;
+          vh = initH;
+          apply();
+        };
+
+        const zoomAt = (factor, fracX, fracY) => {
+          const nextZoom = Math.min(12, Math.max(0.4, (initW / vw) * factor));
+          const nextW = initW / nextZoom;
+          const nextH = initH / nextZoom;
+          vx += (vw - nextW) * fracX;
+          vy += (vh - nextH) * fracY;
+          vw = nextW;
+          vh = nextH;
+          apply();
+        };
+
+        fitToView();
+
+        viewport.addEventListener("wheel", (e) => {
+          e.preventDefault();
+          const rect = viewport.getBoundingClientRect();
+          const fracX = (e.clientX - rect.left) / rect.width;
+          const fracY = (e.clientY - rect.top) / rect.height;
+          const factor = e.deltaY < 0 ? 1.18 : 1 / 1.18;
+          zoomAt(factor, fracX, fracY);
+        }, { passive: false });
+
+        viewport.addEventListener("pointerdown", (e) => {
+          dragging = true;
+          lastClientX = e.clientX;
+          lastClientY = e.clientY;
+          viewport.classList.add("dragging");
+          viewport.setPointerCapture(e.pointerId);
+        });
+
+        viewport.addEventListener("pointermove", (e) => {
+          if (!dragging) return;
+          const rect = viewport.getBoundingClientRect();
+          const dx = e.clientX - lastClientX;
+          const dy = e.clientY - lastClientY;
+          lastClientX = e.clientX;
+          lastClientY = e.clientY;
+          const scalePerPx = Math.max(vw / rect.width, vh / rect.height);
+          vx -= dx * scalePerPx;
+          vy -= dy * scalePerPx;
+          apply();
+        });
+
+        const endDrag = () => {
+          dragging = false;
+          viewport.classList.remove("dragging");
+        };
+        viewport.addEventListener("pointerup", endDrag);
+        viewport.addEventListener("pointercancel", endDrag);
+
+        document.getElementById("mz-in")?.addEventListener("click", () => zoomAt(1.3, 0.5, 0.5));
+        document.getElementById("mz-out")?.addEventListener("click", () => zoomAt(1 / 1.3, 0.5, 0.5));
+        document.getElementById("mz-reset")?.addEventListener("click", fitToView);
+      }
+    </script>
+  </body>
+</html>
