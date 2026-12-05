@@ -1,0 +1,56 @@
+{
+  "machine": "drive_docs_rag",
+  "views": {
+    "ready": {
+      "root": "root",
+      "elements": {
+        "root": {
+          "type": "Stack",
+          "props": { "direction": "vertical", "gap": "md" },
+          "children": ["status", "error_alert", "answer", "citations", "prompt_bar"]
+        },
+        "status": {
+          "type": "KeyValue",
+          "props": { "items": { "Status": { "$state": "/status" }, "Question": { "$state": "/question" }, "Last file": { "$state": "/file_name" } } }
+        },
+        "error_alert": {
+          "type": "Alert",
+          "props": { "variant": "danger", "title": "Last error", "message": { "$state": "/error" } }
+        },
+        "answer": { "type": "Markdown", "props": { "title": "Answer", "content": { "$state": "/answer" } } },
+        "citations": {
+          "type": "Table",
+          "props": { "title": "Verified citations", "columns": ["File", "Chunk", "Quote"], "rows": { "$state": "/citations" } }
+        },
+        "prompt_bar": {
+          "type": "PromptInput",
+          "props": {
+            "label": "Question",
+            "placeholder": "e.g. How many vacation days carry over into next year?",
+            "submit_event": "ASK_QUESTION",
+            "submit_label": "Ask",
+            "field_name": "question"
+          }
+        }
+      }
+    },
+    "ingesting": {
+      "root": "root",
+      "elements": {
+        "root": { "type": "Stack", "props": { "direction": "vertical", "gap": "sm" }, "children": ["status", "file", "cancel"] },
+        "status": { "type": "Badge", "props": { "label": "Indexing Drive document…", "variant": "info" } },
+        "file": { "type": "KeyValue", "props": { "items": { "File": { "$state": "/file_name" }, "Drive ID": { "$state": "/file_id" } } } },
+        "cancel": { "type": "Button", "props": { "label": "Cancel", "event": "CANCEL", "variant": "danger", "shortcut": "Esc" } }
+      }
+    },
+    "answering": {
+      "root": "root",
+      "elements": {
+        "root": { "type": "Stack", "props": { "direction": "vertical", "gap": "sm" }, "children": ["status", "question", "cancel"] },
+        "status": { "type": "Badge", "props": { "label": "Retrieving passages and checking evidence…", "variant": "info" } },
+        "question": { "type": "KeyValue", "props": { "items": { "Question": { "$state": "/question" } } } },
+        "cancel": { "type": "Button", "props": { "label": "Cancel", "event": "CANCEL", "variant": "danger", "shortcut": "Esc" } }
+      }
+    }
+  }
+}

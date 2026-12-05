@@ -1,0 +1,105 @@
+{
+  "machine": "landing_page_conversion_audit",
+  "views": {
+    "intake_url": {
+      "root": "root",
+      "elements": {
+        "root": {
+          "type": "Stack",
+          "props": {
+            "direction": "vertical",
+            "gap": "md"
+          },
+          "children": [
+            "url_input",
+            "error_note"
+          ]
+        },
+        "url_input": {
+          "type": "PromptInput",
+          "props": {
+            "label": "Landing page URL",
+            "placeholder": "https://www.yourproduct.com/",
+            "submit_event": "SUBMIT_URL",
+            "submit_label": "Audit",
+            "field_name": "url"
+          }
+        },
+        "error_note": {
+          "type": "Markdown",
+          "props": {
+            "content": {
+              "$state": "/error"
+            }
+          }
+        }
+      }
+    },
+    "fetch_page": {
+      "root": "status",
+      "elements": {
+        "status": {
+          "type": "Badge",
+          "props": {
+            "label": "Fetching page…",
+            "variant": "info"
+          }
+        }
+      }
+    },
+    "parallel_analyze": {
+      "root": "status",
+      "elements": {
+        "status": {
+          "type": "Badge",
+          "props": {
+            "label": "Analyzing messaging, CTAs, and trust cues…",
+            "variant": "info"
+          }
+        }
+      }
+    },
+    "consolidate_findings": {
+      "root": "status",
+      "elements": {
+        "status": {
+          "type": "Badge",
+          "props": {
+            "label": "Consolidating recommendations…",
+            "variant": "info"
+          }
+        }
+      }
+    },
+    "page_inaccessible": {
+      "root": "error_alert",
+      "elements": {
+        "error_alert": {
+          "type": "Alert",
+          "props": {
+            "variant": "danger",
+            "title": "Page inaccessible",
+            "message": {
+              "$state": "/error"
+            }
+          }
+        }
+      }
+    },
+    "failed": {
+      "root": "error_alert",
+      "elements": {
+        "error_alert": {
+          "type": "Alert",
+          "props": {
+            "variant": "danger",
+            "title": "Audit failed",
+            "message": {
+              "$state": "/error"
+            }
+          }
+        }
+      }
+    }
+  }
+}

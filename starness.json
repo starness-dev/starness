@@ -1,0 +1,4156 @@
+{
+  "schema_version": 1,
+  "repo": "github.com/starness-dev/starness",
+  "ref": "main",
+  "workflows": [
+    {
+      "id": "acp/best-of-n-eval",
+      "slug": "best-of-n-eval",
+      "category": "acp",
+      "title": "Best of N Candidates with Automated Checks",
+      "description": "Improve pass rates on hard coding tasks by generating N independent candidate implementations across different harnesses in isolated git worktrees, running your repository's test suite on each candidate, and selecting the best passing patch.",
+      "pull": "github.com/starness-dev/starness/catalog/acp/best-of-n-eval",
+      "lines": 222,
+      "tags": [
+        "acp",
+        "antigravity",
+        "claude-code",
+        "codex-cli",
+        "exec",
+        "git-worktrees-eval-cli",
+        "human-in-the-loop",
+        "llm",
+        "multi-agent",
+        "parallel"
+      ],
+      "test_scenarios": 6,
+      "files": [
+        {
+          "path": "catalog/acp/best-of-n-eval.star",
+          "role": "chart",
+          "sha256": "ddae99e40e7572c6c51f3bb635ede5e7ff1e854d0b1c52e8ad4206b42552aef0"
+        },
+        {
+          "path": "catalog/acp/best-of-n-eval.ui.json",
+          "role": "ui",
+          "sha256": "26f475aa5f0ccf8b0ad2764acb7c15417d84a82124cdc71d0ff9dd796a6f1600"
+        },
+        {
+          "path": "catalog/acp/best-of-n-eval_test.star",
+          "role": "test",
+          "sha256": "427a4e6116ed605617f1280f2dc40003e16d3a546a5b921f5ff10161aa4adcf2"
+        }
+      ],
+      "inspection": {
+        "machine_id": "best_of_n_eval",
+        "initial": "creating_worktrees",
+        "modules": [
+          "@starness/acp",
+          "@starness/exec",
+          "@starness/llm"
+        ],
+        "capabilities": [
+          {
+            "kind": "acp",
+            "service": "__starness_builtin_acp__",
+            "states": [
+              "agy_run",
+              "claude_run",
+              "codex_run"
+            ],
+            "details": []
+          },
+          {
+            "kind": "batch",
+            "service": "__starness_builtin_batch__",
+            "states": [
+              "cleaning_up",
+              "collecting_patches",
+              "evaluating"
+            ],
+            "details": [
+              "exec:git",
+              "exec:rmdir",
+              "exec:sh"
+            ]
+          },
+          {
+            "kind": "exec",
+            "service": "__starness_builtin_exec__",
+            "states": [
+              "applying_patch",
+              "creating_worktrees"
+            ],
+            "details": [
+              "git",
+              "rmdir",
+              "sh"
+            ]
+          },
+          {
+            "kind": "llm",
+            "service": "__starness_builtin_llm__",
+            "states": [
+              "ranking"
+            ],
+            "details": []
+          }
+        ],
+        "secrets": [],
+        "context_schema": {
+          "type": "object",
+          "properties": {
+            "task": {
+              "type": "string"
+            },
+            "eval_cmd": {
+              "type": "string"
+            },
+            "model": {
+              "type": "string"
+            },
+            "candidate_1": {
+              "type": "string"
+            },
+            "candidate_2": {
+              "type": "string"
+            },
+            "candidate_3": {
+              "type": "string"
+            },
+            "base_commit": {
+              "type": "string"
+            },
+            "status": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            },
+            "patches": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            },
+            "logs": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            },
+            "passing_ids": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "judge_rationale": {
+              "type": "string"
+            },
+            "selected_id": {
+              "type": "string"
+            },
+            "selected_patch": {
+              "type": "string"
+            },
+            "selection_error": {
+              "type": "string"
+            },
+            "outcome": {
+              "type": "string"
+            },
+            "cleanup_errors": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "error": {
+              "type": "string"
+            }
+          },
+          "required": [],
+          "additionalProperties": false
+        },
+        "context_defaults": {
+          "task": "",
+          "eval_cmd": "",
+          "model": "gpt-6-luna",
+          "candidate_1": "claude",
+          "candidate_2": "codex",
+          "candidate_3": "agy",
+          "base_commit": "",
+          "status": {},
+          "patches": {},
+          "logs": {},
+          "passing_ids": [],
+          "judge_rationale": "",
+          "selected_id": "",
+          "selected_patch": "",
+          "selection_error": "",
+          "outcome": "",
+          "cleanup_errors": [],
+          "error": ""
+        },
+        "external_events": [
+          "APPROVE",
+          "REJECT",
+          "SELECT_CANDIDATE"
+        ],
+        "has_human_in_the_loop": true,
+        "state_stats": {
+          "total": 19,
+          "atomic": 10,
+          "compound": 3,
+          "parallel": 1,
+          "final_states": 5,
+          "history": 0,
+          "ids": [
+            "creating_worktrees",
+            "generating_candidates",
+            "claude",
+            "claude_run",
+            "claude_done",
+            "codex",
+            "codex_run",
+            "codex_done",
+            "agy",
+            "agy_run",
+            "agy_done",
+            "collecting_patches",
+            "evaluating",
+            "ranking",
+            "awaiting_human",
+            "applying_patch",
+            "cleaning_up",
+            "done",
+            "failed"
+          ],
+          "final_ids": [
+            "claude_done",
+            "codex_done",
+            "agy_done",
+            "done",
+            "failed"
+          ]
+        },
+        "diagram": "stateDiagram-v2\n    [*] --> creating_worktrees\n    creating_worktrees : invoke / exec sh\n    state generating_candidates {\n        [*] --> claude\n        state claude {\n            [*] --> claude_run\n            claude_run : invoke / acp agent ()\n        }\n        --\n        [*] --> codex\n        state codex {\n            [*] --> codex_run\n            codex_run : invoke / acp agent ()\n        }\n        --\n        [*] --> agy\n        state agy {\n            [*] --> agy_run\n            agy_run : invoke / acp agent ()\n        }\n    }\n    collecting_patches : invoke / __starness_builtin_batch__\n    evaluating : invoke / __starness_builtin_batch__\n    ranking : invoke / llm\n    awaiting_human : internal SELECT_CANDIDATE [lambda] / assign lambda\n    awaiting_human : internal SELECT_CANDIDATE / assign lambda\n    applying_patch : invoke / exec\n    cleaning_up : invoke / __starness_builtin_batch__\n\n    creating_worktrees --> generating_candidates : done.invoke.exec / assign lambda\n    creating_worktrees --> failed : error.invoke.exec / assign lambda\n    claude_run --> claude_done : done.invoke.claude / assign lambda\n    claude_run --> claude_done : error.invoke.claude / assign lambda\n    claude_done --> [*]\n    codex_run --> codex_done : done.invoke.codex / assign lambda\n    codex_run --> codex_done : error.invoke.codex / assign lambda\n    codex_done --> [*]\n    agy_run --> agy_done : done.invoke.agy / assign lambda\n    agy_run --> agy_done : error.invoke.agy / assign lambda\n    agy_done --> [*]\n    generating_candidates --> collecting_patches : onDone [lambda]\n    generating_candidates --> cleaning_up : onDone / assign lambda\n    collecting_patches --> evaluating : done.invoke.collect_patches [lambda] / assign save_patches\n    collecting_patches --> cleaning_up : done.invoke.collect_patches / assign lambda\n    collecting_patches --> cleaning_up : error.invoke.collect_patches / assign lambda\n    evaluating --> ranking : done.invoke.run_evals [lambda] / assign save_evals\n    evaluating --> awaiting_human : done.invoke.run_evals [lambda] / assign lambda\n    evaluating --> cleaning_up : done.invoke.run_evals / assign lambda\n    evaluating --> cleaning_up : error.invoke.run_evals / assign lambda\n    ranking --> awaiting_human : done.invoke.llm / assign judge_pick\n    ranking --> awaiting_human : error.invoke.llm / assign lambda\n    awaiting_human --> applying_patch : APPROVE [lambda]\n    awaiting_human --> cleaning_up : REJECT / assign lambda\n    applying_patch --> cleaning_up : done.invoke.exec [lambda] / assign lambda\n    applying_patch --> cleaning_up : done.invoke.exec / assign apply_failed\n    applying_patch --> cleaning_up : error.invoke.exec / assign lambda\n    cleaning_up --> done : done.invoke.cleanup [lambda] / assign lambda\n    cleaning_up --> failed : done.invoke.cleanup / assign lambda\n    cleaning_up --> done : error.invoke.cleanup [lambda] / assign lambda\n    cleaning_up --> failed : error.invoke.cleanup / assign lambda\n    done --> [*]\n    failed --> [*]"
+      }
+    },
+    {
+      "id": "acp/builder-verifier-loop",
+      "slug": "builder-verifier-loop",
+      "category": "acp",
+      "title": "Separate Builder and Adversarial Verifier Loop",
+      "description": "Prevent a single coding agent from grading its own homework by separating implementation (Builder) from deterministic test verification and independent adversarial code review (Verifier).",
+      "pull": "github.com/starness-dev/starness/catalog/acp/builder-verifier-loop",
+      "lines": 180,
+      "tags": [
+        "acp",
+        "claude-code",
+        "codex-cli",
+        "exec",
+        "human-in-the-loop",
+        "multi-agent",
+        "project-test-lint-cli"
+      ],
+      "test_scenarios": 11,
+      "files": [
+        {
+          "path": "catalog/acp/builder-verifier-loop.star",
+          "role": "chart",
+          "sha256": "5f2b6bf8496387c010781fc883dba0bc1e4504e20e921b804a698adfa431478b"
+        },
+        {
+          "path": "catalog/acp/builder-verifier-loop.ui.json",
+          "role": "ui",
+          "sha256": "0938f0e531f5c7f27851144de261f5dacc43afaf16ba17999c14876b4bcba5d8"
+        },
+        {
+          "path": "catalog/acp/builder-verifier-loop_test.star",
+          "role": "test",
+          "sha256": "2b66a3de0278d9c73c5e85aa423ac97feb8e55bd3bf10c391c806d77cc9f57a7"
+        }
+      ],
+      "inspection": {
+        "machine_id": "builder_verifier_loop",
+        "initial": "loop",
+        "modules": [
+          "@starness/acp",
+          "@starness/exec"
+        ],
+        "capabilities": [
+          {
+            "kind": "acp",
+            "service": "__starness_builtin_acp__",
+            "states": [
+              "building",
+              "verifying"
+            ],
+            "details": []
+          },
+          {
+            "kind": "exec",
+            "service": "__starness_builtin_exec__",
+            "states": [
+              "capturing_diff",
+              "running_checks"
+            ],
+            "details": [
+              "sh"
+            ]
+          }
+        ],
+        "secrets": [],
+        "context_schema": {
+          "type": "object",
+          "properties": {
+            "task": {
+              "type": "string"
+            },
+            "verify_cmd": {
+              "type": "string"
+            },
+            "builder": {
+              "type": "string"
+            },
+            "verifier": {
+              "type": "string"
+            },
+            "round": {
+              "type": "integer"
+            },
+            "max_rounds": {
+              "type": "integer"
+            },
+            "diff": {
+              "type": "string"
+            },
+            "test_exit_code": {
+              "type": "integer"
+            },
+            "test_output": {
+              "type": "string"
+            },
+            "verdict_summary": {
+              "type": "string"
+            },
+            "defect_rows": {
+              "type": "array",
+              "items": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            },
+            "human_feedback": {
+              "type": "string"
+            },
+            "escalation_reason": {
+              "type": "string"
+            },
+            "error": {
+              "type": "string"
+            }
+          },
+          "required": [],
+          "additionalProperties": false
+        },
+        "context_defaults": {
+          "task": "",
+          "verify_cmd": "",
+          "builder": "claude",
+          "verifier": "codex",
+          "round": 1,
+          "max_rounds": 3,
+          "diff": "",
+          "test_exit_code": 0,
+          "test_output": "",
+          "verdict_summary": "",
+          "defect_rows": [],
+          "human_feedback": "",
+          "escalation_reason": "",
+          "error": ""
+        },
+        "external_events": [
+          "ABORT",
+          "APPROVE",
+          "RETRY"
+        ],
+        "has_human_in_the_loop": true,
+        "state_stats": {
+          "total": 9,
+          "atomic": 5,
+          "compound": 1,
+          "parallel": 0,
+          "final_states": 3,
+          "history": 0,
+          "ids": [
+            "loop",
+            "building",
+            "capturing_diff",
+            "running_checks",
+            "verifying",
+            "awaiting_human",
+            "verified",
+            "aborted",
+            "failed"
+          ],
+          "final_ids": [
+            "verified",
+            "aborted",
+            "failed"
+          ]
+        },
+        "diagram": "stateDiagram-v2\n    [*] --> loop\n    state loop {\n        [*] --> building\n        building : invoke / acp agent ()\n        capturing_diff : invoke / exec sh\n        running_checks : invoke / exec\n        verifying : invoke / acp agent ()\n    }\n\n    building --> capturing_diff : done.invoke.builder\n    building --> failed : error.invoke.builder / assign capture_error\n    capturing_diff --> running_checks : done.invoke.exec [lambda] / assign lambda\n    capturing_diff --> verifying : done.invoke.exec / assign lambda\n    capturing_diff --> failed : error.invoke.exec / assign capture_error\n    running_checks --> verifying : done.invoke.exec [tests_passed] / assign save_tests\n    running_checks --> building : done.invoke.exec [can_retry] / assign retry_tests\n    running_checks --> awaiting_human : done.invoke.exec / assign escalate_tests\n    running_checks --> failed : error.invoke.exec / assign capture_error\n    verifying --> verified : done.invoke.verifier [approved] / assign save_report\n    verifying --> building : done.invoke.verifier [can_retry] / assign retry_report\n    verifying --> awaiting_human : done.invoke.verifier / assign escalate_report\n    verifying --> failed : error.invoke.verifier / assign capture_error\n    loop --> aborted : ABORT\n    awaiting_human --> verified : APPROVE\n    awaiting_human --> loop : RETRY / assign retry_with_feedback\n    awaiting_human --> aborted : ABORT\n    verified --> [*]\n    aborted --> [*]\n    failed --> [*]"
+      }
+    },
+    {
+      "id": "acp/council-of-models",
+      "slug": "council-of-models",
+      "category": "acp",
+      "title": "Council of Models Architecture and Debug Consensus",
+      "description": "Reduce single-model blind spots on high-stakes architecture decisions or tricky production bugs by consulting 3 independent coding harnesses in parallel and synthesizing consensus vs. dissent.",
+      "pull": "github.com/starness-dev/starness/catalog/acp/council-of-models",
+      "lines": 154,
+      "tags": [
+        "acp",
+        "antigravity",
+        "claude-code",
+        "codex-cli",
+        "human-in-the-loop",
+        "multi-agent",
+        "parallel"
+      ],
+      "test_scenarios": 8,
+      "files": [
+        {
+          "path": "catalog/acp/council-of-models.star",
+          "role": "chart",
+          "sha256": "5fe3bdb0e7956e6e6920a3700d23925e5cface811a20ea5037c9ca3407554ba7"
+        },
+        {
+          "path": "catalog/acp/council-of-models.ui.json",
+          "role": "ui",
+          "sha256": "026f3b2d0f647ef0de016dc8ef2046aab85418cc3cdfbf8ecd3014eaad52e670"
+        },
+        {
+          "path": "catalog/acp/council-of-models_test.star",
+          "role": "test",
+          "sha256": "817fc68710dde3f07a47d05885d23fcab34ef9e94e29d50c3b9933df056e0c2a"
+        }
+      ],
+      "inspection": {
+        "machine_id": "council_of_models",
+        "initial": "gather_problem",
+        "modules": [
+          "@starness/acp",
+          "@starness/secrets"
+        ],
+        "capabilities": [
+          {
+            "kind": "acp",
+            "service": "__starness_builtin_acp__",
+            "states": [
+              "agy_run",
+              "claude_run",
+              "codex_run",
+              "synthesizing"
+            ],
+            "details": []
+          }
+        ],
+        "secrets": [],
+        "context_schema": {
+          "type": "object",
+          "properties": {
+            "problem": {
+              "type": "string"
+            },
+            "member_1": {
+              "type": "string"
+            },
+            "member_2": {
+              "type": "string"
+            },
+            "member_3": {
+              "type": "string"
+            },
+            "chair": {
+              "type": "string"
+            },
+            "opinions": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "object",
+                "properties": {
+                  "position": {
+                    "type": "string"
+                  },
+                  "confidence": {
+                    "type": "number"
+                  },
+                  "rationale": {
+                    "type": "string"
+                  },
+                  "risks": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "required": [
+                  "position",
+                  "confidence",
+                  "rationale",
+                  "risks"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "member_errors": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            },
+            "consensus": {
+              "type": "boolean"
+            },
+            "recommended_position": {
+              "type": "string"
+            },
+            "decision_brief": {
+              "type": "string"
+            },
+            "dissent": {
+              "type": "string"
+            },
+            "chosen_by": {
+              "type": "string"
+            },
+            "chosen_position": {
+              "type": "string"
+            },
+            "error": {
+              "type": "string"
+            }
+          },
+          "required": [],
+          "additionalProperties": false
+        },
+        "context_defaults": {
+          "problem": "",
+          "member_1": "claude",
+          "member_2": "codex",
+          "member_3": "agy",
+          "chair": "codex",
+          "opinions": {},
+          "member_errors": {},
+          "consensus": false,
+          "recommended_position": "",
+          "decision_brief": "",
+          "dissent": "",
+          "chosen_by": "",
+          "chosen_position": "",
+          "error": ""
+        },
+        "external_events": [
+          "ABORT",
+          "SELECT_OPTION",
+          "SUBMIT_PROBLEM"
+        ],
+        "has_human_in_the_loop": true,
+        "state_stats": {
+          "total": 16,
+          "atomic": 6,
+          "compound": 3,
+          "parallel": 1,
+          "final_states": 6,
+          "history": 0,
+          "ids": [
+            "gather_problem",
+            "deliberating",
+            "claude",
+            "claude_run",
+            "claude_done",
+            "codex",
+            "codex_run",
+            "codex_done",
+            "agy",
+            "agy_run",
+            "agy_done",
+            "synthesizing",
+            "awaiting_human",
+            "decided",
+            "aborted",
+            "failed"
+          ],
+          "final_ids": [
+            "claude_done",
+            "codex_done",
+            "agy_done",
+            "decided",
+            "aborted",
+            "failed"
+          ]
+        },
+        "diagram": "stateDiagram-v2\n    [*] --> gather_problem\n    state deliberating {\n        [*] --> claude\n        state claude {\n            [*] --> claude_run\n            claude_run : invoke / acp agent ()\n        }\n        --\n        [*] --> codex\n        state codex {\n            [*] --> codex_run\n            codex_run : invoke / acp agent ()\n        }\n        --\n        [*] --> agy\n        state agy {\n            [*] --> agy_run\n            agy_run : invoke / acp agent ()\n        }\n    }\n    synthesizing : invoke / acp agent ()\n\n    gather_problem --> deliberating : always [lambda]\n    gather_problem --> deliberating : SUBMIT_PROBLEM [submitted_problem] / assign lambda\n    gather_problem --> aborted : ABORT\n    claude_run --> claude_done : done.invoke.claude / assign lambda\n    claude_run --> claude_done : error.invoke.claude / assign lambda\n    claude_done --> [*]\n    codex_run --> codex_done : done.invoke.codex / assign lambda\n    codex_run --> codex_done : error.invoke.codex / assign lambda\n    codex_done --> [*]\n    agy_run --> agy_done : done.invoke.agy / assign lambda\n    agy_run --> agy_done : error.invoke.agy / assign lambda\n    agy_done --> [*]\n    deliberating --> synthesizing : onDone [has_quorum]\n    deliberating --> failed : onDone / assign lambda\n    synthesizing --> decided : done.invoke.chair [is_consensus] / assign lambda\n    synthesizing --> awaiting_human : done.invoke.chair / assign save_synthesis\n    synthesizing --> failed : error.invoke.chair / assign lambda\n    awaiting_human --> decided : SELECT_OPTION [valid_choice] / assign take_choice\n    awaiting_human --> aborted : ABORT\n    decided --> [*]\n    aborted --> [*]\n    failed --> [*]"
+      }
+    },
+    {
+      "id": "acp/parallel-work-lanes",
+      "slug": "parallel-work-lanes",
+      "category": "acp",
+      "title": "Split Coding Work into Parallel Lanes",
+      "description": "Accelerate multi-module coding tasks by decomposing work into non-overlapping file lanes, executing independent ACP workers concurrently, and running a unified verification and integration audit.",
+      "pull": "github.com/starness-dev/starness/catalog/acp/parallel-work-lanes",
+      "lines": 208,
+      "tags": [
+        "acp",
+        "antigravity",
+        "claude-code",
+        "codex-cli",
+        "exec",
+        "multi-agent",
+        "parallel",
+        "project-test-build-cli"
+      ],
+      "test_scenarios": 14,
+      "files": [
+        {
+          "path": "catalog/acp/parallel-work-lanes.star",
+          "role": "chart",
+          "sha256": "9167d501034d2479ff48718f9ed452d1fdc74194902d549f41844a391b252aed"
+        },
+        {
+          "path": "catalog/acp/parallel-work-lanes_test.star",
+          "role": "test",
+          "sha256": "efa9c8f9118c1f2cd037c2e43183b43487a29d81cc2b1e10c907db87df611f39"
+        }
+      ],
+      "inspection": {
+        "machine_id": "parallel_work_lanes",
+        "initial": "planning",
+        "modules": [
+          "@starness/acp",
+          "@starness/exec"
+        ],
+        "capabilities": [
+          {
+            "kind": "acp",
+            "service": "__starness_builtin_acp__",
+            "states": [
+              "integrating",
+              "lane_1_run",
+              "lane_2_run",
+              "lane_3_run",
+              "planning"
+            ],
+            "details": []
+          },
+          {
+            "kind": "exec",
+            "service": "__starness_builtin_exec__",
+            "states": [
+              "verifying_tests"
+            ],
+            "details": [
+              "sh"
+            ]
+          }
+        ],
+        "secrets": [],
+        "context_schema": {
+          "type": "object",
+          "properties": {
+            "task": {
+              "type": "string"
+            },
+            "test_cmd": {
+              "type": "string"
+            },
+            "architect": {
+              "type": "string"
+            },
+            "worker": {
+              "type": "string"
+            },
+            "integrator": {
+              "type": "string"
+            },
+            "lanes": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "files": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "instructions": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "name",
+                  "files",
+                  "instructions"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "interfaces": {
+              "type": "string"
+            },
+            "lane_results": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "object",
+                "properties": {
+                  "status": {
+                    "type": "string",
+                    "enum": [
+                      "DONE",
+                      "BLOCKED",
+                      "ERROR"
+                    ]
+                  },
+                  "summary": {
+                    "type": "string"
+                  },
+                  "files_changed": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "blockers": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "required": [
+                  "status",
+                  "summary",
+                  "files_changed"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "blockers": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "test_exit_code": {
+              "type": "integer"
+            },
+            "test_output": {
+              "type": "string"
+            },
+            "integration_summary": {
+              "type": "string"
+            },
+            "integration_issues": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "lanes": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "file": {
+                    "type": "string"
+                  },
+                  "detail": {
+                    "type": "string"
+                  },
+                  "fix": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "lanes",
+                  "file",
+                  "detail",
+                  "fix"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "error": {
+              "type": "string"
+            }
+          },
+          "required": [],
+          "additionalProperties": false
+        },
+        "context_defaults": {
+          "task": "",
+          "test_cmd": "",
+          "architect": "agy",
+          "worker": "claude",
+          "integrator": "codex",
+          "lanes": [],
+          "interfaces": "",
+          "lane_results": {},
+          "blockers": [],
+          "test_exit_code": 0,
+          "test_output": "",
+          "integration_summary": "",
+          "integration_issues": [],
+          "error": ""
+        },
+        "external_events": [],
+        "has_human_in_the_loop": false,
+        "state_stats": {
+          "total": 16,
+          "atomic": 6,
+          "compound": 3,
+          "parallel": 1,
+          "final_states": 6,
+          "history": 0,
+          "ids": [
+            "planning",
+            "executing_lanes",
+            "lane_1",
+            "lane_1_run",
+            "lane_1_done",
+            "lane_2",
+            "lane_2_run",
+            "lane_2_done",
+            "lane_3",
+            "lane_3_run",
+            "lane_3_done",
+            "verifying_tests",
+            "integrating",
+            "completed",
+            "needs_rework",
+            "failed"
+          ],
+          "final_ids": [
+            "lane_1_done",
+            "lane_2_done",
+            "lane_3_done",
+            "completed",
+            "needs_rework",
+            "failed"
+          ]
+        },
+        "diagram": "stateDiagram-v2\n    [*] --> planning\n    planning : invoke / acp agent ()\n    state executing_lanes {\n        [*] --> lane_1\n        state lane_1 {\n            [*] --> lane_1_run\n            lane_1_run : invoke / acp agent ()\n        }\n        --\n        [*] --> lane_2\n        state lane_2 {\n            [*] --> lane_2_run\n            lane_2_run : invoke / acp agent ()\n        }\n        --\n        [*] --> lane_3\n        state lane_3 {\n            [*] --> lane_3_run\n            lane_3_run : invoke / acp agent ()\n        }\n    }\n    verifying_tests : invoke / exec\n    integrating : invoke / acp agent ()\n\n    planning --> executing_lanes : done.invoke.architect / assign save_plan\n    planning --> failed : error.invoke.architect / assign capture_error\n    lane_1_run --> lane_1_done : done.invoke.lane_1 / assign save_result\n    lane_1_run --> lane_1_done : error.invoke.lane_1 / assign save_crash\n    lane_1_done --> [*]\n    lane_2_run --> lane_2_done : done.invoke.lane_2 / assign save_result\n    lane_2_run --> lane_2_done : error.invoke.lane_2 / assign save_crash\n    lane_2_done --> [*]\n    lane_3_run --> lane_3_done : done.invoke.lane_3 / assign save_result\n    lane_3_run --> lane_3_done : error.invoke.lane_3 / assign save_crash\n    lane_3_done --> [*]\n    executing_lanes --> verifying_tests : onDone [lambda]\n    executing_lanes --> integrating : onDone [all_lanes_succeeded]\n    executing_lanes --> failed : onDone / assign collect_blockers\n    verifying_tests --> integrating : done.invoke.exec [tests_passed] / assign save_tests\n    verifying_tests --> failed : done.invoke.exec / assign fail_tests\n    verifying_tests --> failed : error.invoke.exec / assign capture_error\n    integrating --> completed : done.invoke.integrator [approved] / assign save_verdict\n    integrating --> needs_rework : done.invoke.integrator / assign save_verdict\n    integrating --> failed : error.invoke.integrator / assign capture_error\n    completed --> [*]\n    needs_rework --> [*]\n    failed --> [*]"
+      }
+    },
+    {
+      "id": "acp/pr-specialist-review",
+      "slug": "pr-specialist-review",
+      "category": "acp",
+      "title": "Team of Specialist PR Reviewers",
+      "description": "Replace proprietary AI PR reviewers (Greptile / CodeRabbit) with a local, multi-harness team of specialist reviewers (security, correctness, maintainability) that produces structured, deduplicated findings before posting a GitHub PR review.",
+      "pull": "github.com/starness-dev/starness/catalog/acp/pr-specialist-review",
+      "lines": 157,
+      "tags": [
+        "acp",
+        "antigravity",
+        "claude-code",
+        "codex-cli",
+        "exec",
+        "git-github-cli",
+        "human-in-the-loop",
+        "llm",
+        "multi-agent",
+        "parallel"
+      ],
+      "test_scenarios": 9,
+      "files": [
+        {
+          "path": "catalog/acp/pr-specialist-review.star",
+          "role": "chart",
+          "sha256": "b0b21673542437943bded689946001d11604f25f8ac8704545dc7e27c2be88b4"
+        },
+        {
+          "path": "catalog/acp/pr-specialist-review.ui.json",
+          "role": "ui",
+          "sha256": "82b06fd53f60b33dbe5e8123d9db63b2f649afcd8536bf97aaa842bd61a85423"
+        },
+        {
+          "path": "catalog/acp/pr-specialist-review_test.star",
+          "role": "test",
+          "sha256": "37070383adaa3f60d818984f1d0c1f51534eaa8069f1a6cd43f0f56f2757592b"
+        }
+      ],
+      "inspection": {
+        "machine_id": "pr_specialist_review",
+        "initial": "loading_diff",
+        "modules": [
+          "@starness/acp",
+          "@starness/exec",
+          "@starness/llm",
+          "@starness/secrets"
+        ],
+        "capabilities": [
+          {
+            "kind": "acp",
+            "service": "__starness_builtin_acp__",
+            "states": [
+              "correctness_run",
+              "maintainability_run",
+              "security_run"
+            ],
+            "details": []
+          },
+          {
+            "kind": "exec",
+            "service": "__starness_builtin_exec__",
+            "states": [
+              "loading_diff",
+              "posting_review"
+            ],
+            "details": [
+              "git"
+            ]
+          },
+          {
+            "kind": "llm",
+            "service": "__starness_builtin_llm__",
+            "states": [
+              "synthesizing"
+            ],
+            "details": []
+          }
+        ],
+        "secrets": [
+          {
+            "name": "GH_TOKEN",
+            "source": "env",
+            "service": "starness",
+            "optional": true
+          }
+        ],
+        "context_schema": {
+          "type": "object",
+          "properties": {
+            "model": {
+              "type": "string"
+            },
+            "security_agent": {
+              "type": "string"
+            },
+            "correctness_agent": {
+              "type": "string"
+            },
+            "maintainability_agent": {
+              "type": "string"
+            },
+            "pr_number": {
+              "type": "string"
+            },
+            "repo": {
+              "type": "string"
+            },
+            "diff": {
+              "type": "string"
+            },
+            "reports": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "object",
+                "properties": {
+                  "approve": {
+                    "type": "boolean"
+                  },
+                  "summary": {
+                    "type": "string"
+                  },
+                  "findings": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "severity": {
+                          "type": "string",
+                          "enum": [
+                            "CRITICAL",
+                            "HIGH",
+                            "MEDIUM",
+                            "LOW",
+                            "INFO"
+                          ]
+                        },
+                        "file": {
+                          "type": "string"
+                        },
+                        "line": {
+                          "type": "integer"
+                        },
+                        "title": {
+                          "type": "string"
+                        },
+                        "detail": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "severity",
+                        "file",
+                        "title",
+                        "detail"
+                      ],
+                      "additionalProperties": false
+                    }
+                  },
+                  "error": {
+                    "type": "string"
+                  }
+                },
+                "required": [],
+                "additionalProperties": false
+              }
+            },
+            "recommended": {
+              "type": "string"
+            },
+            "finding_rows": {
+              "type": "array",
+              "items": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            },
+            "body": {
+              "type": "string"
+            },
+            "action": {
+              "type": "string"
+            },
+            "error": {
+              "type": "string"
+            }
+          },
+          "required": [],
+          "additionalProperties": false
+        },
+        "context_defaults": {
+          "model": "gpt-6-luna",
+          "security_agent": "claude",
+          "correctness_agent": "codex",
+          "maintainability_agent": "agy",
+          "pr_number": "",
+          "repo": "",
+          "diff": "",
+          "reports": {},
+          "recommended": "",
+          "finding_rows": [],
+          "body": "",
+          "action": "",
+          "error": ""
+        },
+        "external_events": [
+          "APPROVE",
+          "CANCEL",
+          "COMMENT",
+          "REQUEST_CHANGES"
+        ],
+        "has_human_in_the_loop": true,
+        "state_stats": {
+          "total": 17,
+          "atomic": 7,
+          "compound": 3,
+          "parallel": 1,
+          "final_states": 6,
+          "history": 0,
+          "ids": [
+            "loading_diff",
+            "reviewing",
+            "security",
+            "security_run",
+            "security_done",
+            "correctness",
+            "correctness_run",
+            "correctness_done",
+            "maintainability",
+            "maintainability_run",
+            "maintainability_done",
+            "synthesizing",
+            "awaiting_human",
+            "posting_review",
+            "posted",
+            "cancelled",
+            "failed"
+          ],
+          "final_ids": [
+            "security_done",
+            "correctness_done",
+            "maintainability_done",
+            "posted",
+            "cancelled",
+            "failed"
+          ]
+        },
+        "diagram": "stateDiagram-v2\n    [*] --> loading_diff\n    loading_diff : invoke / exec\n    state reviewing {\n        [*] --> security\n        state security {\n            [*] --> security_run\n            security_run : invoke / acp agent ()\n        }\n        --\n        [*] --> correctness\n        state correctness {\n            [*] --> correctness_run\n            correctness_run : invoke / acp agent ()\n        }\n        --\n        [*] --> maintainability\n        state maintainability {\n            [*] --> maintainability_run\n            maintainability_run : invoke / acp agent ()\n        }\n    }\n    synthesizing : invoke / llm\n    posting_review : invoke / exec\n\n    loading_diff --> reviewing : done.invoke.exec [has_diff] / assign lambda\n    loading_diff --> failed : done.invoke.exec / assign lambda\n    loading_diff --> failed : error.invoke.exec / assign capture_error\n    security_run --> security_done : done.invoke.security / assign save\n    security_run --> security_done : error.invoke.security / assign failed\n    security_done --> [*]\n    correctness_run --> correctness_done : done.invoke.correctness / assign save\n    correctness_run --> correctness_done : error.invoke.correctness / assign failed\n    correctness_done --> [*]\n    maintainability_run --> maintainability_done : done.invoke.maintainability / assign save\n    maintainability_run --> maintainability_done : error.invoke.maintainability / assign failed\n    maintainability_done --> [*]\n    reviewing --> failed : onDone [all_reviewers_failed] / assign lambda\n    reviewing --> synthesizing : onDone\n    synthesizing --> awaiting_human : done.invoke.llm / assign save_synthesis\n    synthesizing --> failed : error.invoke.llm / assign capture_error\n    awaiting_human --> posting_review : APPROVE / assign lambda\n    awaiting_human --> posting_review : REQUEST_CHANGES / assign lambda\n    awaiting_human --> posting_review : COMMENT / assign lambda\n    awaiting_human --> cancelled : CANCEL\n    posting_review --> posted : done.invoke.exec\n    posting_review --> failed : error.invoke.exec / assign capture_error\n    posted --> [*]\n    cancelled --> [*]\n    failed --> [*]"
+      }
+    },
+    {
+      "id": "acp/super-team-loop",
+      "slug": "super-team-loop",
+      "category": "acp",
+      "title": "Super Team Plan-Build-Verify-Review Agent Loop",
+      "description": "Coordinate an end-to-end autonomous engineering loop combining upfront architecture planning with human sign-off, implementation, deterministic testing, and multi-harness code review.",
+      "pull": "github.com/starness-dev/starness/catalog/acp/super-team-loop",
+      "lines": 183,
+      "tags": [
+        "acp",
+        "antigravity",
+        "claude-code",
+        "codex-cli",
+        "exec",
+        "human-in-the-loop",
+        "multi-agent",
+        "parallel",
+        "project-test-lint-cli"
+      ],
+      "test_scenarios": 9,
+      "files": [
+        {
+          "path": "catalog/acp/super-team-loop.star",
+          "role": "chart",
+          "sha256": "a6413c7bdbe6156e891cca559a288e9ee3a2314a5f3f144ecc6251a5b64d17f0"
+        },
+        {
+          "path": "catalog/acp/super-team-loop.ui.json",
+          "role": "ui",
+          "sha256": "0ca1d1d1078551997cf8e8a5d8b97776e2e4b2bc50a971bfb26a26e4e249e888"
+        },
+        {
+          "path": "catalog/acp/super-team-loop_test.star",
+          "role": "test",
+          "sha256": "be58678a9090531cae39337523b6431645c56dcc263999f4270245eb1536a54d"
+        }
+      ],
+      "inspection": {
+        "machine_id": "super_team_loop",
+        "initial": "planning",
+        "modules": [
+          "@starness/acp",
+          "@starness/exec"
+        ],
+        "capabilities": [
+          {
+            "kind": "acp",
+            "service": "__starness_builtin_acp__",
+            "states": [
+              "building",
+              "correctness_run",
+              "planning",
+              "security_run"
+            ],
+            "details": []
+          },
+          {
+            "kind": "exec",
+            "service": "__starness_builtin_exec__",
+            "states": [
+              "verifying"
+            ],
+            "details": [
+              "sh"
+            ]
+          }
+        ],
+        "secrets": [],
+        "context_schema": {
+          "type": "object",
+          "properties": {
+            "task": {
+              "type": "string"
+            },
+            "test_cmd": {
+              "type": "string"
+            },
+            "architect": {
+              "type": "string"
+            },
+            "builder": {
+              "type": "string"
+            },
+            "security_reviewer": {
+              "type": "string"
+            },
+            "correctness_reviewer": {
+              "type": "string"
+            },
+            "round": {
+              "type": "integer"
+            },
+            "max_rounds": {
+              "type": "integer"
+            },
+            "plan_revision": {
+              "type": "integer"
+            },
+            "plan_summary": {
+              "type": "string"
+            },
+            "plan_markdown": {
+              "type": "string"
+            },
+            "plan_feedback": {
+              "type": "string"
+            },
+            "build_summary": {
+              "type": "string"
+            },
+            "files_changed": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "test_output": {
+              "type": "string"
+            },
+            "security_approved": {
+              "type": "boolean"
+            },
+            "correctness_approved": {
+              "type": "boolean"
+            },
+            "review_findings": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "error": {
+              "type": "string"
+            }
+          },
+          "required": [],
+          "additionalProperties": false
+        },
+        "context_defaults": {
+          "task": "",
+          "test_cmd": "",
+          "architect": "agy",
+          "builder": "claude",
+          "security_reviewer": "codex",
+          "correctness_reviewer": "agy",
+          "round": 1,
+          "max_rounds": 3,
+          "plan_revision": 0,
+          "plan_summary": "",
+          "plan_markdown": "",
+          "plan_feedback": "",
+          "build_summary": "",
+          "files_changed": [],
+          "test_output": "",
+          "security_approved": false,
+          "correctness_approved": false,
+          "review_findings": [],
+          "error": ""
+        },
+        "external_events": [
+          "ABORT",
+          "APPROVE",
+          "REQUEST_REVISIONS"
+        ],
+        "has_human_in_the_loop": true,
+        "state_stats": {
+          "total": 14,
+          "atomic": 6,
+          "compound": 2,
+          "parallel": 1,
+          "final_states": 5,
+          "history": 0,
+          "ids": [
+            "planning",
+            "awaiting_plan_approval",
+            "building",
+            "verifying",
+            "reviewing",
+            "security",
+            "security_run",
+            "security_done",
+            "correctness",
+            "correctness_run",
+            "correctness_done",
+            "done",
+            "aborted",
+            "failed"
+          ],
+          "final_ids": [
+            "security_done",
+            "correctness_done",
+            "done",
+            "aborted",
+            "failed"
+          ]
+        },
+        "diagram": "stateDiagram-v2\n    [*] --> planning\n    planning : invoke / acp agent ()\n    building : invoke / acp agent ()\n    verifying : invoke / exec\n    state reviewing {\n        [*] --> security\n        state security {\n            [*] --> security_run\n            security_run : invoke / acp agent ()\n        }\n        --\n        [*] --> correctness\n        state correctness {\n            [*] --> correctness_run\n            correctness_run : invoke / acp agent ()\n        }\n    }\n\n    planning --> awaiting_plan_approval : done.invoke.architect / assign save_plan\n    planning --> failed : error.invoke.architect / assign capture_error\n    awaiting_plan_approval --> building : APPROVE / assign lambda\n    awaiting_plan_approval --> planning : REQUEST_REVISIONS / assign save_feedback\n    awaiting_plan_approval --> aborted : ABORT\n    building --> verifying : done.invoke.builder [lambda] / assign save_build\n    building --> reviewing : done.invoke.builder / assign save_build\n    building --> failed : error.invoke.builder / assign capture_error\n    verifying --> reviewing : done.invoke.exec [tests_passed] / assign save_tests\n    verifying --> building : done.invoke.exec [can_retry] / assign lambda\n    verifying --> failed : done.invoke.exec / assign tests_exhausted\n    verifying --> failed : error.invoke.exec / assign capture_error\n    security_run --> security_done : done.invoke.security_reviewer / assign save\n    security_run --> failed : error.invoke.security_reviewer / assign capture_error\n    security_done --> [*]\n    correctness_run --> correctness_done : done.invoke.correctness_reviewer / assign save\n    correctness_run --> failed : error.invoke.correctness_reviewer / assign capture_error\n    correctness_done --> [*]\n    reviewing --> done : onDone [both_approved]\n    reviewing --> building : onDone [can_retry] / assign lambda\n    reviewing --> failed : onDone / assign reviews_exhausted\n    done --> [*]\n    aborted --> [*]\n    failed --> [*]"
+      }
+    },
+    {
+      "id": "content/webpage-digest",
+      "slug": "webpage-digest",
+      "category": "content",
+      "title": "Summarize a Webpage and Its Linked Reading",
+      "description": "Turn a submitted public webpage into a concise, source-linked digest, optionally fetching relevant linked articles discovered on that page.",
+      "pull": "github.com/starness-dev/starness/catalog/content/webpage-digest",
+      "lines": 238,
+      "tags": [
+        "content",
+        "decide",
+        "http",
+        "human-in-the-loop",
+        "llm",
+        "openai"
+      ],
+      "test_scenarios": 11,
+      "files": [
+        {
+          "path": "catalog/content/webpage-digest.star",
+          "role": "chart",
+          "sha256": "9903a9f04cdc8e6e26f50d0d1e8c9f87f086e3b5a411e80bb3c0ed644a411c37"
+        },
+        {
+          "path": "catalog/content/webpage-digest.ui.json",
+          "role": "ui",
+          "sha256": "abea462c05f6e401ee33ed2d14853ffc2fd57c6aa2a05a93503b7e14d5317ae8"
+        },
+        {
+          "path": "catalog/content/webpage-digest_test.star",
+          "role": "test",
+          "sha256": "52e1b141eda7d9f3d4e738e5f4168150de9536cad21461d81bb8cfbdb6cec7b9"
+        }
+      ],
+      "inspection": {
+        "machine_id": "webpage_digest",
+        "initial": "working",
+        "modules": [
+          "@starness/decide",
+          "@starness/http",
+          "@starness/llm"
+        ],
+        "capabilities": [
+          {
+            "kind": "batch",
+            "service": "__starness_builtin_batch__",
+            "states": [
+              "fetch_links"
+            ],
+            "details": []
+          },
+          {
+            "kind": "decide",
+            "service": "__starness_builtin_decide__",
+            "states": [
+              "screen_source"
+            ],
+            "details": []
+          },
+          {
+            "kind": "http",
+            "service": "__starness_builtin_http__",
+            "states": [
+              "fetch_source"
+            ],
+            "details": []
+          },
+          {
+            "kind": "llm",
+            "service": "__starness_builtin_llm__",
+            "states": [
+              "compose_digest",
+              "extract_source"
+            ],
+            "details": []
+          }
+        ],
+        "secrets": [],
+        "context_schema": {
+          "type": "object",
+          "properties": {
+            "url": {
+              "type": "string"
+            },
+            "model": {
+              "type": "string"
+            },
+            "decision_model": {
+              "type": "string"
+            },
+            "include_links": {
+              "type": "boolean"
+            },
+            "max_links": {
+              "type": "integer"
+            },
+            "max_retries": {
+              "type": "integer"
+            },
+            "max_chars": {
+              "type": "integer"
+            },
+            "attempt": {
+              "type": "integer"
+            },
+            "source_body": {
+              "type": "string"
+            },
+            "source_title": {
+              "type": "string"
+            },
+            "source_text": {
+              "type": "string"
+            },
+            "selected_urls": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "fetched_links": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "url": {
+                    "type": "string"
+                  },
+                  "body": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "url",
+                  "body"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "fetch_failures": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "url": {
+                    "type": "string"
+                  },
+                  "status": {
+                    "type": "integer"
+                  },
+                  "reason": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "url",
+                  "status",
+                  "reason"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "digest": {
+              "type": [
+                "object",
+                "null"
+              ],
+              "properties": {
+                "headline": {
+                  "type": "string"
+                },
+                "source_url": {
+                  "type": "string"
+                },
+                "overview": {
+                  "type": "string"
+                },
+                "key_takeaways": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "related_reading": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "url": {
+                        "type": "string"
+                      },
+                      "title": {
+                        "type": "string"
+                      },
+                      "summary": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "url",
+                      "title",
+                      "summary"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "failed_urls": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "url": {
+                        "type": "string"
+                      },
+                      "status": {
+                        "type": "integer"
+                      },
+                      "reason": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "url",
+                      "status",
+                      "reason"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "markdown": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "headline",
+                "source_url",
+                "overview",
+                "key_takeaways",
+                "related_reading",
+                "failed_urls",
+                "markdown"
+              ],
+              "additionalProperties": false
+            },
+            "error": {
+              "type": "string"
+            }
+          },
+          "required": [],
+          "additionalProperties": false
+        },
+        "context_defaults": {
+          "url": "http://www.paulgraham.com/articles.html",
+          "model": "gpt-6-luna",
+          "decision_model": "gpt-6-luna",
+          "include_links": true,
+          "max_links": 3,
+          "max_retries": 2,
+          "max_chars": 24000,
+          "attempt": 0,
+          "source_body": "",
+          "source_title": "",
+          "source_text": "",
+          "selected_urls": [],
+          "fetched_links": [],
+          "fetch_failures": [],
+          "digest": null,
+          "error": ""
+        },
+        "external_events": [
+          "CANCEL"
+        ],
+        "has_human_in_the_loop": false,
+        "state_stats": {
+          "total": 9,
+          "atomic": 6,
+          "compound": 1,
+          "parallel": 0,
+          "final_states": 2,
+          "history": 0,
+          "ids": [
+            "working",
+            "fetch_source",
+            "retry_fetch",
+            "screen_source",
+            "extract_source",
+            "fetch_links",
+            "compose_digest",
+            "done",
+            "failed"
+          ],
+          "final_ids": [
+            "done",
+            "failed"
+          ]
+        },
+        "diagram": "stateDiagram-v2\n    [*] --> working\n    state working {\n        [*] --> fetch_source\n        fetch_source : invoke / http\n        screen_source : invoke / decide decide\n        extract_source : invoke / llm\n        fetch_links : invoke / __starness_builtin_batch__\n        compose_digest : invoke / llm\n    }\n\n    fetch_source --> screen_source : done.invoke.http [fetched_ok] / assign save_source\n    fetch_source --> retry_fetch : done.invoke.http [can_retry] / assign fetch_problem\n    fetch_source --> failed : done.invoke.http / assign fetch_problem\n    fetch_source --> retry_fetch : error.invoke.http [can_retry] / assign capture_error\n    fetch_source --> failed : error.invoke.http / assign capture_error\n    retry_fetch --> fetch_source : after backoff_ms / assign next_attempt\n    screen_source --> failed : done.invoke.decide [injection_detected] / assign flag_injection\n    screen_source --> extract_source : done.invoke.decide\n    screen_source --> failed : error.invoke.decide / assign capture_error\n    extract_source --> fetch_links : done.invoke.llm [has_links] / assign save_extraction\n    extract_source --> compose_digest : done.invoke.llm / assign save_extraction\n    extract_source --> failed : error.invoke.llm / assign capture_error\n    fetch_links --> compose_digest : done.invoke.fetch_links / assign partition_links\n    fetch_links --> compose_digest : error.invoke.fetch_links / assign batch_failed\n    compose_digest --> done : done.invoke.llm / assign save_digest\n    compose_digest --> failed : error.invoke.llm / assign capture_error\n    working --> failed : CANCEL / assign cancelled\n    done --> [*]\n    failed --> [*]"
+      }
+    },
+    {
+      "id": "data/postgres-natural-language-analyst",
+      "slug": "postgres-natural-language-analyst",
+      "category": "data",
+      "title": "Read-Only Natural-Language Database Analyst",
+      "description": "Let users ask questions about live database data in natural language, translate requests into safe read-only queries, and explain results.",
+      "pull": "github.com/starness-dev/starness/catalog/data/postgres-natural-language-analyst",
+      "lines": 177,
+      "tags": [
+        "data",
+        "decide",
+        "exec",
+        "human-in-the-loop",
+        "llm",
+        "openai",
+        "postgresql"
+      ],
+      "test_scenarios": 7,
+      "files": [
+        {
+          "path": "catalog/data/postgres-natural-language-analyst.star",
+          "role": "chart",
+          "sha256": "f965a5b1621784f9d054774a7a53e1614ff562a8448dbf151b7daa89d0ea2a6a"
+        },
+        {
+          "path": "catalog/data/postgres-natural-language-analyst.ui.json",
+          "role": "ui",
+          "sha256": "448480d455ee7a5b51ae6651581a4055586b64d57703027192f677543470771d"
+        },
+        {
+          "path": "catalog/data/postgres-natural-language-analyst_test.star",
+          "role": "test",
+          "sha256": "82f09f5947cf3135fb03aa267528984cb28939f0dad32552a8f90bf509a64779"
+        },
+        {
+          "path": "catalog/data/postgres-natural-language-analyst.md",
+          "role": "readme",
+          "sha256": "42cd9741a09b5a91b8832a1370382ffb8aef422549cb70c5442bb12732068f58"
+        }
+      ],
+      "inspection": {
+        "machine_id": "postgres_natural_language_analyst",
+        "initial": "query_schema",
+        "modules": [
+          "@starness/decide",
+          "@starness/exec",
+          "@starness/llm",
+          "@starness/secrets"
+        ],
+        "capabilities": [
+          {
+            "kind": "decide",
+            "service": "__starness_builtin_decide__",
+            "states": [
+              "safety_decision"
+            ],
+            "details": []
+          },
+          {
+            "kind": "exec",
+            "service": "__starness_builtin_exec__",
+            "states": [
+              "execute_read_only",
+              "query_schema"
+            ],
+            "details": [
+              "sh"
+            ]
+          },
+          {
+            "kind": "llm",
+            "service": "__starness_builtin_llm__",
+            "states": [
+              "draft_query",
+              "explain_results"
+            ],
+            "details": []
+          }
+        ],
+        "secrets": [
+          {
+            "name": "POSTGRES_CONNECTION_URL",
+            "source": "env",
+            "service": "starness",
+            "optional": false
+          }
+        ],
+        "context_schema": {
+          "type": "object",
+          "properties": {
+            "model": {
+              "type": "string"
+            },
+            "decision_model": {
+              "type": "string"
+            },
+            "db_schema": {
+              "type": "string"
+            },
+            "max_rows": {
+              "type": "integer"
+            },
+            "max_chars": {
+              "type": "integer"
+            },
+            "schema": {
+              "type": "string"
+            },
+            "question": {
+              "type": "string"
+            },
+            "clarifying": {
+              "type": "boolean"
+            },
+            "draft": {
+              "type": [
+                "object",
+                "null"
+              ],
+              "properties": {
+                "sql": {
+                  "type": "string"
+                },
+                "clarifying_question": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "sql",
+                "clarifying_question"
+              ],
+              "additionalProperties": false
+            },
+            "sql": {
+              "type": "string"
+            },
+            "rows": {
+              "type": "string"
+            },
+            "truncated": {
+              "type": "boolean"
+            },
+            "reply": {
+              "type": "string"
+            },
+            "error": {
+              "type": "string"
+            }
+          },
+          "required": [],
+          "additionalProperties": false
+        },
+        "context_defaults": {
+          "model": "gpt-6-luna",
+          "decision_model": "gpt-6-luna",
+          "db_schema": "public",
+          "max_rows": 100,
+          "max_chars": 8000,
+          "schema": "",
+          "question": "",
+          "clarifying": false,
+          "draft": null,
+          "sql": "",
+          "rows": "",
+          "truncated": false,
+          "reply": "",
+          "error": ""
+        },
+        "external_events": [
+          "CANCEL",
+          "END",
+          "QUESTION"
+        ],
+        "has_human_in_the_loop": true,
+        "state_stats": {
+          "total": 9,
+          "atomic": 6,
+          "compound": 1,
+          "parallel": 0,
+          "final_states": 2,
+          "history": 0,
+          "ids": [
+            "query_schema",
+            "receive_request",
+            "analyzing",
+            "draft_query",
+            "safety_decision",
+            "execute_read_only",
+            "explain_results",
+            "closed",
+            "failed"
+          ],
+          "final_ids": [
+            "closed",
+            "failed"
+          ]
+        },
+        "diagram": "stateDiagram-v2\n    [*] --> query_schema\n    query_schema : invoke / exec\n    state analyzing {\n        [*] --> draft_query\n        draft_query : invoke / llm\n        safety_decision : invoke / decide decide\n        execute_read_only : invoke / exec\n        explain_results : invoke / llm\n    }\n\n    query_schema --> receive_request : done.invoke.exec / assign save_schema\n    query_schema --> failed : error.invoke.exec / assign record_fatal_error\n    receive_request --> analyzing : QUESTION [has_text] / assign take_question\n    receive_request --> closed : END\n    draft_query --> safety_decision : done.invoke.llm / assign lambda\n    draft_query --> receive_request : error.invoke.llm / assign not_run\n    safety_decision --> execute_read_only : done.invoke.decide [approved] / assign bound_sql\n    safety_decision --> receive_request : done.invoke.decide [needs_clarification] / assign ask_clarification\n    safety_decision --> receive_request : done.invoke.decide / assign reject\n    safety_decision --> receive_request : error.invoke.decide / assign not_run\n    execute_read_only --> explain_results : done.invoke.exec / assign save_rows\n    execute_read_only --> receive_request : error.invoke.exec / assign not_run\n    explain_results --> receive_request : done.invoke.llm / assign lambda\n    explain_results --> receive_request : error.invoke.llm / assign lambda\n    analyzing --> receive_request : CANCEL / assign lambda\n    closed --> [*]\n    failed --> [*]"
+      }
+    },
+    {
+      "id": "finance/market-stock-brief",
+      "slug": "market-stock-brief",
+      "category": "finance",
+      "title": "Stock Snapshot and News-Sentiment Brief",
+      "description": "Create a periodic stock analysis brief from live market data and related news, clearly separating computed indicators from model-generated interpretation.",
+      "pull": "github.com/starness-dev/starness/catalog/finance/market-stock-brief",
+      "lines": 270,
+      "tags": [
+        "decide",
+        "email",
+        "exec",
+        "finance",
+        "http",
+        "llm",
+        "openai",
+        "parallel",
+        "public-rss-news-feeds",
+        "stooq-public-market-data"
+      ],
+      "test_scenarios": 12,
+      "files": [
+        {
+          "path": "catalog/finance/market-stock-brief.star",
+          "role": "chart",
+          "sha256": "05b29a21a71e95aa6cc6ef997450690ac5b16ec4001b5a085455cd2d003407e7"
+        },
+        {
+          "path": "catalog/finance/market-stock-brief_test.star",
+          "role": "test",
+          "sha256": "3cba56f292cbb880860f4bb50ec52db2e627b0e54972e36f4446b037e641e29e"
+        }
+      ],
+      "inspection": {
+        "machine_id": "market_stock_brief",
+        "initial": "validate",
+        "modules": [
+          "@starness/decide",
+          "@starness/exec",
+          "@starness/http",
+          "@starness/llm",
+          "@starness/secrets"
+        ],
+        "capabilities": [
+          {
+            "kind": "batch",
+            "service": "__starness_builtin_batch__",
+            "states": [
+              "market_run",
+              "news_run"
+            ],
+            "details": [
+              "exec:bash",
+              "http:api.resend.com"
+            ]
+          },
+          {
+            "kind": "decide",
+            "service": "__starness_builtin_decide__",
+            "states": [
+              "confidence_gate"
+            ],
+            "details": []
+          },
+          {
+            "kind": "http",
+            "service": "__starness_builtin_http__",
+            "states": [
+              "deliver_email"
+            ],
+            "details": [
+              "api.resend.com"
+            ]
+          },
+          {
+            "kind": "llm",
+            "service": "__starness_builtin_llm__",
+            "states": [
+              "synthesize_sentiment"
+            ],
+            "details": []
+          }
+        ],
+        "secrets": [
+          {
+            "name": "RESEND_API_KEY",
+            "source": "env",
+            "service": "starness",
+            "optional": false
+          },
+          {
+            "name": "TWELVEDATA_API_KEY",
+            "source": "env",
+            "service": "starness",
+            "optional": false
+          }
+        ],
+        "context_schema": {
+          "type": "object",
+          "properties": {
+            "watchlist": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "recipient_email": {
+              "type": "string"
+            },
+            "from_email": {
+              "type": "string"
+            },
+            "model": {
+              "type": "string"
+            },
+            "decision_model": {
+              "type": "string"
+            },
+            "min_fresh_date": {
+              "type": "string"
+            },
+            "bars": {
+              "type": "integer"
+            },
+            "max_news_per_symbol": {
+              "type": "integer"
+            },
+            "series": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "symbol": {
+                    "type": "string"
+                  },
+                  "reason": {
+                    "type": "string"
+                  },
+                  "dates": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "closes": {
+                    "type": "array",
+                    "items": {
+                      "type": "number"
+                    }
+                  }
+                },
+                "required": [
+                  "symbol",
+                  "reason",
+                  "dates",
+                  "closes"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "news": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "symbol": {
+                    "type": "string"
+                  },
+                  "reason": {
+                    "type": "string"
+                  },
+                  "items": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "title": {
+                          "type": "string"
+                        },
+                        "link": {
+                          "type": "string"
+                        },
+                        "pub_date": {
+                          "type": "string"
+                        },
+                        "source": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "title",
+                        "link",
+                        "pub_date",
+                        "source"
+                      ],
+                      "additionalProperties": false
+                    }
+                  }
+                },
+                "required": [
+                  "symbol",
+                  "reason",
+                  "items"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "technicals": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "symbol": {
+                    "type": "string"
+                  },
+                  "data_status": {
+                    "type": "string"
+                  },
+                  "reason": {
+                    "type": "string"
+                  },
+                  "latest_date": {
+                    "type": "string"
+                  },
+                  "latest_close": {
+                    "type": [
+                      "number",
+                      "null"
+                    ]
+                  },
+                  "change_1d_pct": {
+                    "type": [
+                      "number",
+                      "null"
+                    ]
+                  },
+                  "change_period_pct": {
+                    "type": [
+                      "number",
+                      "null"
+                    ]
+                  },
+                  "period_low": {
+                    "type": [
+                      "number",
+                      "null"
+                    ]
+                  },
+                  "period_high": {
+                    "type": [
+                      "number",
+                      "null"
+                    ]
+                  },
+                  "sma_20": {
+                    "type": [
+                      "number",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "symbol",
+                  "data_status",
+                  "reason",
+                  "latest_date"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "analysis": {
+              "type": [
+                "object",
+                "null"
+              ],
+              "properties": {
+                "overview": {
+                  "type": "string"
+                },
+                "symbols": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "symbol": {
+                        "type": "string"
+                      },
+                      "sentiment": {
+                        "type": "string",
+                        "enum": [
+                          "BULLISH",
+                          "NEUTRAL",
+                          "BEARISH",
+                          "UNCLEAR"
+                        ]
+                      },
+                      "narrative": {
+                        "type": "string"
+                      },
+                      "cited_urls": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        }
+                      }
+                    },
+                    "required": [
+                      "symbol",
+                      "sentiment",
+                      "narrative",
+                      "cited_urls"
+                    ],
+                    "additionalProperties": false
+                  }
+                }
+              },
+              "required": [
+                "overview",
+                "symbols"
+              ],
+              "additionalProperties": false
+            },
+            "omitted_conclusions": {
+              "type": "boolean"
+            },
+            "coverage": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            },
+            "report_text": {
+              "type": "string"
+            },
+            "email_id": {
+              "type": "string"
+            },
+            "error": {
+              "type": "string"
+            }
+          },
+          "required": [],
+          "additionalProperties": false
+        },
+        "context_defaults": {
+          "watchlist": [
+            "AAPL",
+            "MSFT",
+            "NVDA"
+          ],
+          "recipient_email": "",
+          "from_email": "Starness Briefs <onboarding@resend.dev>",
+          "model": "gpt-6-luna",
+          "decision_model": "gpt-6-luna",
+          "min_fresh_date": "",
+          "bars": 30,
+          "max_news_per_symbol": 5,
+          "series": [],
+          "news": [],
+          "technicals": [],
+          "analysis": null,
+          "omitted_conclusions": false,
+          "coverage": {},
+          "report_text": "",
+          "email_id": "",
+          "error": ""
+        },
+        "external_events": [
+          "CANCEL"
+        ],
+        "has_human_in_the_loop": false,
+        "state_stats": {
+          "total": 15,
+          "atomic": 7,
+          "compound": 3,
+          "parallel": 1,
+          "final_states": 4,
+          "history": 0,
+          "ids": [
+            "validate",
+            "gather",
+            "market",
+            "market_run",
+            "market_done",
+            "news",
+            "news_run",
+            "news_done",
+            "analyze",
+            "compute_technicals",
+            "synthesize_sentiment",
+            "confidence_gate",
+            "deliver_email",
+            "sent",
+            "failed"
+          ],
+          "final_ids": [
+            "market_done",
+            "news_done",
+            "sent",
+            "failed"
+          ]
+        },
+        "diagram": "stateDiagram-v2\n    [*] --> validate\n    state gather {\n        [*] --> market\n        state market {\n            [*] --> market_run\n            market_run : invoke / __starness_builtin_batch__\n        }\n        --\n        [*] --> news\n        state news {\n            [*] --> news_run\n            news_run : invoke / __starness_builtin_batch__\n        }\n    }\n    state analyze {\n        [*] --> compute_technicals\n        synthesize_sentiment : invoke / llm\n    }\n    confidence_gate : invoke / decide decide\n    deliver_email : invoke / http\n\n    validate --> gather : always [valid_request] / assign normalize_request\n    validate --> failed : always / assign lambda\n    market_run --> market_done : done.invoke.fetch_market / assign save_series\n    market_run --> market_done : error.invoke.fetch_market / assign capture_error\n    market_done --> [*]\n    news_run --> news_done : done.invoke.fetch_news / assign save_news\n    news_run --> news_done : error.invoke.fetch_news / assign capture_error\n    news_done --> [*]\n    gather --> analyze : onDone [has_usable_data]\n    gather --> failed : onDone / assign lambda\n    compute_technicals --> synthesize_sentiment : always / assign compute_technicals\n    synthesize_sentiment --> confidence_gate : done.invoke.llm / assign lambda\n    synthesize_sentiment --> failed : error.invoke.llm / assign capture_error\n    analyze --> failed : CANCEL / assign lambda\n    confidence_gate --> deliver_email : done.invoke.decide [grounded] / assign lambda\n    confidence_gate --> deliver_email : done.invoke.decide / assign lambda\n    confidence_gate --> failed : error.invoke.decide / assign capture_error\n    deliver_email --> sent : done.invoke.http [lambda] / assign lambda\n    deliver_email --> failed : done.invoke.http / assign lambda\n    deliver_email --> failed : error.invoke.http / assign capture_error\n    sent --> [*]\n    failed --> [*]"
+      }
+    },
+    {
+      "id": "knowledge/drive-docs-rag",
+      "slug": "drive-docs-rag",
+      "category": "knowledge",
+      "title": "Grounded Answers from Company Drive Documents",
+      "description": "Index company documents from Google Drive and answer employee questions using retrieved passages rather than unsupported model knowledge.",
+      "pull": "github.com/starness-dev/starness/catalog/knowledge/drive-docs-rag",
+      "lines": 291,
+      "tags": [
+        "decide",
+        "google-drive",
+        "google-gemini",
+        "http",
+        "human-in-the-loop",
+        "knowledge",
+        "llm",
+        "pinecone"
+      ],
+      "test_scenarios": 10,
+      "files": [
+        {
+          "path": "catalog/knowledge/drive-docs-rag.star",
+          "role": "chart",
+          "sha256": "f2c9634804f0b0cca470618cc6a26c09ac35852ee438443d59a60b3606aa8da0"
+        },
+        {
+          "path": "catalog/knowledge/drive-docs-rag.ui.json",
+          "role": "ui",
+          "sha256": "392a5b5dbdc91bd26d81d1dbdcfe2c9a4baa6cf4dbb0f78c52979c0d1e1641e4"
+        },
+        {
+          "path": "catalog/knowledge/drive-docs-rag_test.star",
+          "role": "test",
+          "sha256": "f80c82a395ade2456b420958776fc9c94824c8d8a33eca3e6258370bb4e4b15b"
+        },
+        {
+          "path": "catalog/knowledge/drive-docs-rag.md",
+          "role": "readme",
+          "sha256": "ff43cb93322c5fb6f65019037047a18c825e71f62b0d7a430bed6d7e990331ec"
+        }
+      ],
+      "inspection": {
+        "machine_id": "drive_docs_rag",
+        "initial": "ready",
+        "modules": [
+          "@starness/decide",
+          "@starness/http",
+          "@starness/llm",
+          "@starness/secrets"
+        ],
+        "capabilities": [
+          {
+            "kind": "decide",
+            "service": "__starness_builtin_decide__",
+            "states": [
+              "verify_evidence"
+            ],
+            "details": []
+          },
+          {
+            "kind": "http",
+            "service": "__starness_builtin_http__",
+            "states": [
+              "delete_stale",
+              "embed_chunks",
+              "embed_query",
+              "fetch_document",
+              "retrieve_passages",
+              "upsert_vectors"
+            ],
+            "details": []
+          },
+          {
+            "kind": "llm",
+            "service": "__starness_builtin_llm__",
+            "states": [
+              "generate_answer"
+            ],
+            "details": []
+          }
+        ],
+        "secrets": [
+          {
+            "name": "GEMINI_API_KEY",
+            "source": "env",
+            "service": "starness",
+            "optional": false
+          },
+          {
+            "name": "GOOGLE_DRIVE_ACCESS_TOKEN",
+            "source": "env",
+            "service": "starness",
+            "optional": false
+          },
+          {
+            "name": "PINECONE_API_KEY",
+            "source": "env",
+            "service": "starness",
+            "optional": false
+          }
+        ],
+        "context_schema": {
+          "type": "object",
+          "properties": {
+            "model": {
+              "type": "string"
+            },
+            "decision_model": {
+              "type": "string"
+            },
+            "pinecone_host": {
+              "type": "string"
+            },
+            "namespace": {
+              "type": "string"
+            },
+            "top_k": {
+              "type": "integer"
+            },
+            "min_score": {
+              "type": "number"
+            },
+            "file_id": {
+              "type": "string"
+            },
+            "file_name": {
+              "type": "string"
+            },
+            "mime_type": {
+              "type": "string"
+            },
+            "chunks": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "vectors": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": {}
+              }
+            },
+            "question": {
+              "type": "string"
+            },
+            "query_vector": {
+              "type": "array",
+              "items": {
+                "type": "number"
+              }
+            },
+            "passages": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "file_name": {
+                    "type": "string"
+                  },
+                  "text": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "id",
+                  "file_name",
+                  "text"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "answer": {
+              "type": "string"
+            },
+            "citations": {
+              "type": "array",
+              "items": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            },
+            "status": {
+              "type": "string"
+            },
+            "error": {
+              "type": "string"
+            }
+          },
+          "required": [],
+          "additionalProperties": false
+        },
+        "context_defaults": {
+          "model": "gemini-2.5-flash",
+          "decision_model": "gemini-2.5-flash",
+          "pinecone_host": "",
+          "namespace": "company-docs",
+          "top_k": 6,
+          "min_score": 0.6,
+          "file_id": "",
+          "file_name": "",
+          "mime_type": "",
+          "chunks": [],
+          "vectors": [],
+          "question": "",
+          "query_vector": [],
+          "passages": [],
+          "answer": "",
+          "citations": [],
+          "status": "idle",
+          "error": ""
+        },
+        "external_events": [
+          "ASK_QUESTION",
+          "CANCEL",
+          "DRIVE_FILE_CHANGED"
+        ],
+        "has_human_in_the_loop": true,
+        "state_stats": {
+          "total": 11,
+          "atomic": 9,
+          "compound": 2,
+          "parallel": 0,
+          "final_states": 0,
+          "history": 0,
+          "ids": [
+            "ready",
+            "ingesting",
+            "fetch_document",
+            "embed_chunks",
+            "delete_stale",
+            "upsert_vectors",
+            "answering",
+            "embed_query",
+            "retrieve_passages",
+            "verify_evidence",
+            "generate_answer"
+          ],
+          "final_ids": []
+        },
+        "diagram": "stateDiagram-v2\n    [*] --> ready\n    state ingesting {\n        [*] --> fetch_document\n        fetch_document : invoke / http\n        embed_chunks : invoke / http\n        delete_stale : invoke / http\n        upsert_vectors : invoke / http\n    }\n    state answering {\n        [*] --> embed_query\n        embed_query : invoke / http\n        retrieve_passages : invoke / http\n        verify_evidence : invoke / decide decide\n        generate_answer : invoke / llm\n    }\n\n    ready --> ingesting : DRIVE_FILE_CHANGED [has_file] / assign begin_ingest\n    ready --> answering : ASK_QUESTION [has_question] / assign begin_question\n    fetch_document --> embed_chunks : done.invoke.http [has_chunks] / assign save_chunks\n    fetch_document --> delete_stale : done.invoke.http [is_blank]\n    fetch_document --> ready : done.invoke.http / assign reject_document\n    fetch_document --> ready : error.invoke.http / assign capture_error\n    embed_chunks --> delete_stale : done.invoke.http [embeddings_match] / assign save_vectors\n    embed_chunks --> ready : done.invoke.http [http_ok] / assign embedding_mismatch\n    embed_chunks --> ready : done.invoke.http / assign http_failed\n    embed_chunks --> ready : error.invoke.http / assign capture_error\n    delete_stale --> upsert_vectors : done.invoke.http [deleted_and_has_vectors]\n    delete_stale --> ready : done.invoke.http [http_ok] / assign purged\n    delete_stale --> ready : done.invoke.http / assign http_failed\n    delete_stale --> ready : error.invoke.http / assign capture_error\n    upsert_vectors --> ready : done.invoke.http [http_ok] / assign indexed\n    upsert_vectors --> ready : done.invoke.http / assign http_failed\n    upsert_vectors --> ready : error.invoke.http / assign capture_error\n    ingesting --> ready : CANCEL / assign cancelled\n    embed_query --> retrieve_passages : done.invoke.http [http_ok] / assign save_query_vector\n    embed_query --> ready : done.invoke.http / assign http_failed\n    embed_query --> ready : error.invoke.http / assign capture_error\n    retrieve_passages --> verify_evidence : done.invoke.http [has_passages] / assign save_passages\n    retrieve_passages --> ready : done.invoke.http [http_ok] / assign decline\n    retrieve_passages --> ready : done.invoke.http / assign http_failed\n    retrieve_passages --> ready : error.invoke.http / assign capture_error\n    verify_evidence --> generate_answer : done.invoke.decide [supported]\n    verify_evidence --> ready : done.invoke.decide / assign decline\n    verify_evidence --> ready : error.invoke.decide / assign capture_error\n    generate_answer --> ready : done.invoke.llm [citations_verified] / assign save_answer\n    generate_answer --> ready : done.invoke.llm / assign reject_citations\n    generate_answer --> ready : error.invoke.llm / assign capture_error\n    answering --> ready : CANCEL / assign cancelled"
+      }
+    },
+    {
+      "id": "marketing/landing-page-conversion-audit",
+      "slug": "landing-page-conversion-audit",
+      "category": "marketing",
+      "title": "Landing Page Conversion and Usability Audit",
+      "description": "Review a submitted public landing page and produce practical optimization recommendations grounded in the page's actual copy and structure.",
+      "pull": "github.com/starness-dev/starness/catalog/marketing/landing-page-conversion-audit",
+      "lines": 149,
+      "tags": [
+        "http",
+        "human-in-the-loop",
+        "llm",
+        "marketing",
+        "openai",
+        "parallel"
+      ],
+      "test_scenarios": 10,
+      "files": [
+        {
+          "path": "catalog/marketing/landing-page-conversion-audit.star",
+          "role": "chart",
+          "sha256": "cb723922cc2960a082c8ccbf6da2b887432151e5929b44a1902692d4f1dd594e"
+        },
+        {
+          "path": "catalog/marketing/landing-page-conversion-audit.ui.json",
+          "role": "ui",
+          "sha256": "2eb875b868da724692afef7b349b3ff6e0ccf167e2646d0bbaecbbeba197e675"
+        },
+        {
+          "path": "catalog/marketing/landing-page-conversion-audit_test.star",
+          "role": "test",
+          "sha256": "eed07b538edef7f46c9846f9f4cc2b418b4e51854d2e9803d0f73b2e9d74e669"
+        }
+      ],
+      "inspection": {
+        "machine_id": "landing_page_conversion_audit",
+        "initial": "intake_url",
+        "modules": [
+          "@starness/http",
+          "@starness/llm"
+        ],
+        "capabilities": [
+          {
+            "kind": "http",
+            "service": "__starness_builtin_http__",
+            "states": [
+              "fetch_page"
+            ],
+            "details": []
+          },
+          {
+            "kind": "llm",
+            "service": "__starness_builtin_llm__",
+            "states": [
+              "analyze_ctas_run",
+              "analyze_messaging_run",
+              "analyze_trust_and_friction_run",
+              "consolidate_findings"
+            ],
+            "details": []
+          }
+        ],
+        "secrets": [],
+        "context_schema": {
+          "type": "object",
+          "properties": {
+            "model": {
+              "type": "string"
+            },
+            "url": {
+              "type": "string"
+            },
+            "max_chars": {
+              "type": "integer"
+            },
+            "page": {
+              "type": "string"
+            },
+            "analyses": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "object",
+                "properties": {
+                  "assessment": {
+                    "type": "string",
+                    "enum": [
+                      "ASSESSED",
+                      "PARTIAL",
+                      "UNKNOWN"
+                    ]
+                  },
+                  "findings": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "observation": {
+                          "type": "string"
+                        },
+                        "evidence": {
+                          "type": "string"
+                        },
+                        "recommendation": {
+                          "type": "string"
+                        },
+                        "priority": {
+                          "type": "string",
+                          "enum": [
+                            "HIGH",
+                            "MEDIUM",
+                            "LOW"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "observation",
+                        "evidence",
+                        "recommendation",
+                        "priority"
+                      ],
+                      "additionalProperties": false
+                    }
+                  },
+                  "missing_evidence": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "required": [
+                  "assessment",
+                  "findings",
+                  "missing_evidence"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "audit": {
+              "type": [
+                "object",
+                "null"
+              ],
+              "properties": {
+                "summary": {
+                  "type": "string"
+                },
+                "recommendations": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "observation": {
+                        "type": "string"
+                      },
+                      "evidence": {
+                        "type": "string"
+                      },
+                      "recommendation": {
+                        "type": "string"
+                      },
+                      "priority": {
+                        "type": "string",
+                        "enum": [
+                          "HIGH",
+                          "MEDIUM",
+                          "LOW"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "observation",
+                      "evidence",
+                      "recommendation",
+                      "priority"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "unknowns": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              },
+              "required": [
+                "summary",
+                "recommendations",
+                "unknowns"
+              ],
+              "additionalProperties": false
+            },
+            "limitations": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "error": {
+              "type": "string"
+            }
+          },
+          "required": [],
+          "additionalProperties": false
+        },
+        "context_defaults": {
+          "model": "gpt-6-luna",
+          "url": "",
+          "max_chars": 60000,
+          "page": "",
+          "analyses": {},
+          "audit": null,
+          "limitations": [],
+          "error": ""
+        },
+        "external_events": [
+          "SUBMIT_URL"
+        ],
+        "has_human_in_the_loop": true,
+        "state_stats": {
+          "total": 17,
+          "atomic": 7,
+          "compound": 3,
+          "parallel": 1,
+          "final_states": 6,
+          "history": 0,
+          "ids": [
+            "intake_url",
+            "validate_url",
+            "fetch_page",
+            "parallel_analyze",
+            "analyze_messaging",
+            "analyze_messaging_run",
+            "analyze_messaging_done",
+            "analyze_ctas",
+            "analyze_ctas_run",
+            "analyze_ctas_done",
+            "analyze_trust_and_friction",
+            "analyze_trust_and_friction_run",
+            "analyze_trust_and_friction_done",
+            "consolidate_findings",
+            "return_audit",
+            "page_inaccessible",
+            "failed"
+          ],
+          "final_ids": [
+            "analyze_messaging_done",
+            "analyze_ctas_done",
+            "analyze_trust_and_friction_done",
+            "return_audit",
+            "page_inaccessible",
+            "failed"
+          ]
+        },
+        "diagram": "stateDiagram-v2\n    [*] --> intake_url\n    fetch_page : invoke / http\n    state parallel_analyze {\n        [*] --> analyze_messaging\n        state analyze_messaging {\n            [*] --> analyze_messaging_run\n            analyze_messaging_run : invoke / llm\n        }\n        --\n        [*] --> analyze_ctas\n        state analyze_ctas {\n            [*] --> analyze_ctas_run\n            analyze_ctas_run : invoke / llm\n        }\n        --\n        [*] --> analyze_trust_and_friction\n        state analyze_trust_and_friction {\n            [*] --> analyze_trust_and_friction_run\n            analyze_trust_and_friction_run : invoke / llm\n        }\n    }\n    consolidate_findings : invoke / llm\n\n    intake_url --> validate_url : SUBMIT_URL / assign take_url\n    validate_url --> fetch_page : always [is_http_url]\n    validate_url --> intake_url : always / assign reject_url\n    fetch_page --> parallel_analyze : done.invoke.http [is_html_page] / assign save_page\n    fetch_page --> page_inaccessible : done.invoke.http / assign not_a_page\n    fetch_page --> page_inaccessible : error.invoke.http / assign lambda\n    analyze_messaging_run --> analyze_messaging_done : done.invoke.llm / assign save\n    analyze_messaging_run --> analyze_messaging_done : error.invoke.llm / assign unassessed\n    analyze_messaging_done --> [*]\n    analyze_ctas_run --> analyze_ctas_done : done.invoke.llm / assign save\n    analyze_ctas_run --> analyze_ctas_done : error.invoke.llm / assign unassessed\n    analyze_ctas_done --> [*]\n    analyze_trust_and_friction_run --> analyze_trust_and_friction_done : done.invoke.llm / assign save\n    analyze_trust_and_friction_run --> analyze_trust_and_friction_done : error.invoke.llm / assign unassessed\n    analyze_trust_and_friction_done --> [*]\n    parallel_analyze --> consolidate_findings : onDone [lambda]\n    parallel_analyze --> failed : onDone\n    consolidate_findings --> return_audit : done.invoke.llm / assign lambda\n    consolidate_findings --> failed : error.invoke.llm / assign capture_error\n    return_audit --> [*]\n    page_inaccessible --> [*]\n    failed --> [*]"
+      }
+    },
+    {
+      "id": "ops/gmail-label-triage",
+      "slug": "gmail-label-triage",
+      "category": "ops",
+      "title": "Confidence-Gated Gmail Inbox Labeling",
+      "description": "Classify new Gmail messages and apply useful labels while preventing uncertain model classifications from changing the inbox automatically.",
+      "pull": "github.com/starness-dev/starness/catalog/ops/gmail-label-triage",
+      "lines": 202,
+      "tags": [
+        "decide",
+        "gmail",
+        "http",
+        "human-in-the-loop",
+        "openai",
+        "ops"
+      ],
+      "test_scenarios": 12,
+      "files": [
+        {
+          "path": "catalog/ops/gmail-label-triage.star",
+          "role": "chart",
+          "sha256": "163f53c912329c0743814f03b44282738b6f4f45693166b18f60266ef916aa51"
+        },
+        {
+          "path": "catalog/ops/gmail-label-triage.ui.json",
+          "role": "ui",
+          "sha256": "36f6a6b09731200de555bda731f1bf15c0e86d82043d802879a78841c48d5240"
+        },
+        {
+          "path": "catalog/ops/gmail-label-triage_test.star",
+          "role": "test",
+          "sha256": "f7a4c356c897db72d0131a61f9d48d7e9d8d44f136a08706fdae1d72dfebaa99"
+        },
+        {
+          "path": "catalog/ops/gmail-label-triage.md",
+          "role": "readme",
+          "sha256": "e33eed0ba60bf05535910ea8b6db5d73050eb93d029e8433db48dc85de281dbf"
+        }
+      ],
+      "inspection": {
+        "machine_id": "gmail_label_triage",
+        "initial": "load_labels",
+        "modules": [
+          "@starness/decide",
+          "@starness/http",
+          "@starness/secrets"
+        ],
+        "capabilities": [
+          {
+            "kind": "decide",
+            "service": "__starness_builtin_decide__",
+            "states": [
+              "classify_message"
+            ],
+            "details": []
+          },
+          {
+            "kind": "http",
+            "service": "__starness_builtin_http__",
+            "states": [
+              "apply_label",
+              "create_label",
+              "fetch_message",
+              "list_messages",
+              "load_labels"
+            ],
+            "details": []
+          }
+        ],
+        "secrets": [
+          {
+            "name": "GMAIL_ACCESS_TOKEN",
+            "source": "env",
+            "service": "starness",
+            "optional": false
+          }
+        ],
+        "context_schema": {
+          "type": "object",
+          "properties": {
+            "model": {
+              "type": "string"
+            },
+            "confidence_threshold": {
+              "type": "number"
+            },
+            "max_messages": {
+              "type": "integer"
+            },
+            "label_map": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            },
+            "queue": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "message_id": {
+              "type": "string"
+            },
+            "sender": {
+              "type": "string"
+            },
+            "subject": {
+              "type": "string"
+            },
+            "snippet": {
+              "type": "string"
+            },
+            "label": {
+              "type": "string"
+            },
+            "confidence": {
+              "type": "number"
+            },
+            "labeled": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            },
+            "error": {
+              "type": "string"
+            }
+          },
+          "required": [],
+          "additionalProperties": false
+        },
+        "context_defaults": {
+          "model": "gpt-6-luna",
+          "confidence_threshold": 0.85,
+          "max_messages": 25,
+          "label_map": {},
+          "queue": [],
+          "message_id": "",
+          "sender": "",
+          "subject": "",
+          "snippet": "",
+          "label": "",
+          "confidence": 0,
+          "labeled": {},
+          "error": ""
+        },
+        "external_events": [
+          "APPROVE_LABEL",
+          "CANCEL",
+          "SKIP_MESSAGE"
+        ],
+        "has_human_in_the_loop": true,
+        "state_stats": {
+          "total": 10,
+          "atomic": 8,
+          "compound": 0,
+          "parallel": 0,
+          "final_states": 2,
+          "history": 0,
+          "ids": [
+            "load_labels",
+            "list_messages",
+            "next_message",
+            "fetch_message",
+            "classify_message",
+            "awaiting_human",
+            "create_label",
+            "apply_label",
+            "done",
+            "failed"
+          ],
+          "final_ids": [
+            "done",
+            "failed"
+          ]
+        },
+        "diagram": "stateDiagram-v2\n    [*] --> load_labels\n    load_labels : invoke / http\n    list_messages : invoke / http\n    fetch_message : invoke / http\n    classify_message : invoke / decide decide\n    create_label : invoke / http\n    apply_label : invoke / http\n\n    load_labels --> list_messages : done.invoke.http [http_ok] / assign save_labels\n    load_labels --> failed : done.invoke.http / assign capture_error\n    load_labels --> failed : error.invoke.http / assign capture_error\n    list_messages --> next_message : done.invoke.http [http_ok] / assign save_queue\n    list_messages --> failed : done.invoke.http / assign capture_error\n    list_messages --> failed : error.invoke.http / assign capture_error\n    next_message --> done : always [queue_empty]\n    next_message --> fetch_message : always / assign take_next\n    fetch_message --> next_message : done.invoke.http [already_triaged]\n    fetch_message --> classify_message : done.invoke.http [http_ok] / assign save_message\n    fetch_message --> failed : done.invoke.http / assign capture_error\n    fetch_message --> failed : error.invoke.http / assign capture_error\n    classify_message --> apply_label : done.invoke.decide [confident_existing] / assign save_suggestion\n    classify_message --> create_label : done.invoke.decide [confident] / assign save_suggestion\n    classify_message --> awaiting_human : done.invoke.decide / assign save_suggestion\n    classify_message --> failed : error.invoke.decide / assign capture_error\n    awaiting_human --> apply_label : APPROVE_LABEL [existing_choice] / assign take_choice\n    awaiting_human --> create_label : APPROVE_LABEL [valid_choice] / assign take_choice\n    awaiting_human --> next_message : SKIP_MESSAGE\n    awaiting_human --> done : CANCEL\n    create_label --> apply_label : done.invoke.http [http_ok] / assign save_created_label\n    create_label --> failed : done.invoke.http / assign capture_error\n    create_label --> failed : error.invoke.http / assign capture_error\n    apply_label --> next_message : done.invoke.http [http_ok] / assign record_label\n    apply_label --> failed : done.invoke.http / assign capture_error\n    apply_label --> failed : error.invoke.http / assign capture_error\n    done --> [*]\n    failed --> [*]"
+      }
+    },
+    {
+      "id": "personal/telegram-personal-assistant",
+      "slug": "telegram-personal-assistant",
+      "category": "personal",
+      "title": "Telegram Voice and Text Personal Assistant",
+      "description": "Handle a user's Telegram text and voice requests for practical personal assistance, including email summaries, calendar lookups, and reminders.",
+      "pull": "github.com/starness-dev/starness/catalog/personal/telegram-personal-assistant",
+      "lines": 263,
+      "tags": [
+        "exec",
+        "gmail",
+        "google-calendar",
+        "human-in-the-loop",
+        "llm",
+        "mcp",
+        "openai",
+        "personal",
+        "telegram"
+      ],
+      "test_scenarios": 10,
+      "files": [
+        {
+          "path": "catalog/personal/telegram-personal-assistant.star",
+          "role": "chart",
+          "sha256": "58e2c06cebcaad22124788e3ed7c0ecb83295681db5fcd0b01f88d5167d1d576"
+        },
+        {
+          "path": "catalog/personal/telegram-personal-assistant.ui.json",
+          "role": "ui",
+          "sha256": "e2b6f215b38d235082e6df09b4289906da2b1f813bc114af1058da27fea491db"
+        },
+        {
+          "path": "catalog/personal/telegram-personal-assistant_test.star",
+          "role": "test",
+          "sha256": "1e3e453516ca077cc3cb4bfca8fd886ff6391a686e532c2c930376d74cfea221"
+        }
+      ],
+      "inspection": {
+        "machine_id": "telegram_personal_assistant",
+        "initial": "listening",
+        "modules": [
+          "@starness/exec",
+          "@starness/llm",
+          "@starness/mcp",
+          "@starness/secrets"
+        ],
+        "capabilities": [
+          {
+            "kind": "exec",
+            "service": "__starness_builtin_exec__",
+            "states": [
+              "fetch_voice_path",
+              "polling",
+              "replying",
+              "stamping",
+              "transcribe_voice"
+            ],
+            "details": [
+              "date",
+              "sh"
+            ]
+          },
+          {
+            "kind": "llm",
+            "service": "__starness_builtin_llm__",
+            "states": [
+              "planning"
+            ],
+            "details": []
+          },
+          {
+            "kind": "mcp",
+            "service": "__starness_builtin_mcp__",
+            "states": [
+              "calling_mcp"
+            ],
+            "details": []
+          }
+        ],
+        "secrets": [
+          {
+            "name": "GOOGLE_OAUTH_CREDENTIALS",
+            "source": "env",
+            "service": "starness",
+            "optional": false
+          },
+          {
+            "name": "OPENAI_API_KEY",
+            "source": "env",
+            "service": "starness",
+            "optional": false
+          },
+          {
+            "name": "TELEGRAM_BOT_TOKEN",
+            "source": "env",
+            "service": "starness",
+            "optional": false
+          }
+        ],
+        "context_schema": {
+          "type": "object",
+          "properties": {
+            "model": {
+              "type": "string"
+            },
+            "owner_chat_id": {
+              "type": "integer"
+            },
+            "timezone": {
+              "type": "string"
+            },
+            "poll_enabled": {
+              "type": "boolean"
+            },
+            "poll_timeout_s": {
+              "type": "integer"
+            },
+            "calendar_id": {
+              "type": "string"
+            },
+            "history_limit": {
+              "type": "integer"
+            },
+            "update_offset": {
+              "type": "integer"
+            },
+            "messages": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "role": {
+                    "type": "string"
+                  },
+                  "text": {
+                    "type": "string"
+                  },
+                  "attachments": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "path": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "base64": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "url": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "mime": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "name": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        }
+                      },
+                      "required": [],
+                      "additionalProperties": false
+                    }
+                  },
+                  "call_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "fn_name": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "content": {},
+                  "results": {
+                    "type": [
+                      "array",
+                      "null"
+                    ],
+                    "items": {}
+                  },
+                  "cache": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "raw": {
+                    "type": [
+                      "object",
+                      "null"
+                    ],
+                    "additionalProperties": {}
+                  }
+                },
+                "required": [],
+                "additionalProperties": false
+              }
+            },
+            "now": {
+              "type": "string"
+            },
+            "user_text": {
+              "type": "string"
+            },
+            "voice_file_id": {
+              "type": "string"
+            },
+            "voice_file_path": {
+              "type": "string"
+            },
+            "fetched_data": {
+              "type": "string"
+            },
+            "pending": {
+              "type": [
+                "object",
+                "null"
+              ],
+              "properties": {
+                "action": {
+                  "type": "string",
+                  "enum": [
+                    "answer",
+                    "email_summary",
+                    "calendar_lookup",
+                    "create_reminder",
+                    "send_email"
+                  ]
+                },
+                "reply": {
+                  "type": "string"
+                },
+                "query": {
+                  "type": "string"
+                },
+                "start": {
+                  "type": "string"
+                },
+                "end": {
+                  "type": "string"
+                },
+                "title": {
+                  "type": "string"
+                },
+                "to": {
+                  "type": "string"
+                },
+                "subject": {
+                  "type": "string"
+                },
+                "body": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "action",
+                "reply",
+                "query",
+                "start",
+                "end",
+                "title",
+                "to",
+                "subject",
+                "body"
+              ],
+              "additionalProperties": false
+            },
+            "approval_md": {
+              "type": "string"
+            },
+            "approved": {
+              "type": "boolean"
+            },
+            "reply_text": {
+              "type": "string"
+            },
+            "error": {
+              "type": "string"
+            }
+          },
+          "required": [],
+          "additionalProperties": false
+        },
+        "context_defaults": {
+          "model": "gpt-6-luna",
+          "owner_chat_id": 0,
+          "timezone": "UTC",
+          "poll_enabled": true,
+          "poll_timeout_s": 25,
+          "calendar_id": "primary",
+          "history_limit": 12,
+          "update_offset": 0,
+          "messages": [],
+          "now": "",
+          "user_text": "",
+          "voice_file_id": "",
+          "voice_file_path": "",
+          "fetched_data": "",
+          "pending": null,
+          "approval_md": "",
+          "approved": false,
+          "reply_text": "",
+          "error": ""
+        },
+        "external_events": [
+          "APPROVE",
+          "CANCEL",
+          "MESSAGE",
+          "REJECT"
+        ],
+        "has_human_in_the_loop": true,
+        "state_stats": {
+          "total": 11,
+          "atomic": 9,
+          "compound": 1,
+          "parallel": 0,
+          "final_states": 1,
+          "history": 0,
+          "ids": [
+            "listening",
+            "polling",
+            "handling",
+            "stamping",
+            "fetch_voice_path",
+            "transcribe_voice",
+            "planning",
+            "calling_mcp",
+            "awaiting_approval",
+            "replying",
+            "failed"
+          ],
+          "final_ids": [
+            "failed"
+          ]
+        },
+        "diagram": "stateDiagram-v2\n    [*] --> listening\n    polling : invoke / exec\n    state handling {\n        [*] --> stamping\n        stamping : invoke / exec\n        fetch_voice_path : invoke / exec\n        transcribe_voice : invoke / exec\n        planning : invoke / llm\n        calling_mcp : invoke / mcp mcp.call\n        replying : invoke / exec\n    }\n\n    listening --> polling : after 1000ms [should_poll]\n    listening --> handling : MESSAGE [is_owner_request] / assign begin_turn\n    polling --> handling : done.invoke.exec [is_owner_request] / assign begin_turn\n    polling --> listening : done.invoke.exec / assign lambda\n    polling --> failed : error.invoke.exec / assign lambda\n    stamping --> fetch_voice_path : done.invoke.exec [lambda] / assign save_now\n    stamping --> planning : done.invoke.exec / assign save_now\n    stamping --> failed : error.invoke.exec / assign lambda\n    fetch_voice_path --> transcribe_voice : done.invoke.exec [lambda] / assign lambda\n    fetch_voice_path --> failed : done.invoke.exec / assign lambda\n    fetch_voice_path --> failed : error.invoke.exec / assign lambda\n    transcribe_voice --> planning : done.invoke.exec [lambda] / assign lambda\n    transcribe_voice --> replying : done.invoke.exec / assign lambda\n    transcribe_voice --> failed : error.invoke.exec / assign lambda\n    planning --> awaiting_approval : done.invoke.llm [lambda] / assign save_pending\n    planning --> calling_mcp : done.invoke.llm [needs_lookup] / assign lambda\n    planning --> replying : done.invoke.llm / assign lambda\n    planning --> failed : error.invoke.llm / assign lambda\n    calling_mcp --> replying : done.invoke.mcp [lambda] / assign lambda\n    calling_mcp --> planning : done.invoke.mcp / assign lambda\n    calling_mcp --> failed : error.invoke.mcp / assign lambda\n    awaiting_approval --> calling_mcp : APPROVE / assign lambda\n    awaiting_approval --> listening : REJECT / assign reset_turn\n    replying --> listening : done.invoke.exec / assign commit_turn\n    replying --> failed : error.invoke.exec / assign lambda\n    handling --> listening : CANCEL / assign reset_turn\n    failed --> [*]"
+      }
+    },
+    {
+      "id": "research/web-research-chat",
+      "slug": "web-research-chat",
+      "category": "research",
+      "title": "Conversational Web Research Assistant",
+      "description": "Answer user questions conversationally, searching the live web when current facts are needed and retaining context across turns.",
+      "pull": "github.com/starness-dev/starness/catalog/research/web-research-chat",
+      "lines": 181,
+      "tags": [
+        "decide",
+        "human-in-the-loop",
+        "llm",
+        "mcp",
+        "openai",
+        "research",
+        "serpapi"
+      ],
+      "test_scenarios": 6,
+      "files": [
+        {
+          "path": "catalog/research/web-research-chat.star",
+          "role": "chart",
+          "sha256": "500599c16ac89058642996e46bc4a22027c3ea641be51560c8267bb5eb7ac1d3"
+        },
+        {
+          "path": "catalog/research/web-research-chat.ui.json",
+          "role": "ui",
+          "sha256": "29466bac06c9999ae3b126c25c8101bd1239abe5959573994f5401cab1bbaccf"
+        },
+        {
+          "path": "catalog/research/web-research-chat_test.star",
+          "role": "test",
+          "sha256": "781ccc68827e3f8f9e08767dc155ae56be8bd86efd8eeedfac5c3ad750b091f1"
+        }
+      ],
+      "inspection": {
+        "machine_id": "web_research_chat",
+        "initial": "idle",
+        "modules": [
+          "@starness/decide",
+          "@starness/llm",
+          "@starness/mcp",
+          "@starness/secrets"
+        ],
+        "capabilities": [
+          {
+            "kind": "decide",
+            "service": "__starness_builtin_decide__",
+            "states": [
+              "verifying"
+            ],
+            "details": []
+          },
+          {
+            "kind": "llm",
+            "service": "__starness_builtin_llm__",
+            "states": [
+              "clarifying",
+              "responding"
+            ],
+            "details": []
+          },
+          {
+            "kind": "mcp",
+            "service": "__starness_builtin_mcp__",
+            "states": [
+              "searching"
+            ],
+            "details": [
+              "mcp.serpapi.com"
+            ]
+          }
+        ],
+        "secrets": [
+          {
+            "name": "SERPAPI_API_KEY",
+            "source": "env",
+            "service": "starness",
+            "optional": false
+          }
+        ],
+        "context_schema": {
+          "type": "object",
+          "properties": {
+            "model": {
+              "type": "string"
+            },
+            "max_searches": {
+              "type": "integer"
+            },
+            "history_turns": {
+              "type": "integer"
+            },
+            "messages": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "role": {
+                    "type": "string"
+                  },
+                  "text": {
+                    "type": "string"
+                  },
+                  "attachments": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "path": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "base64": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "url": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "mime": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "name": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        }
+                      },
+                      "required": [],
+                      "additionalProperties": false
+                    }
+                  },
+                  "call_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "fn_name": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "content": {},
+                  "results": {
+                    "type": [
+                      "array",
+                      "null"
+                    ],
+                    "items": {}
+                  },
+                  "cache": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "raw": {
+                    "type": [
+                      "object",
+                      "null"
+                    ],
+                    "additionalProperties": {}
+                  }
+                },
+                "required": [],
+                "additionalProperties": false
+              }
+            },
+            "turn_start": {
+              "type": "integer"
+            },
+            "question": {
+              "type": "string"
+            },
+            "pending_calls": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "args": {
+                    "type": "object",
+                    "additionalProperties": {}
+                  }
+                },
+                "required": [
+                  "id",
+                  "name",
+                  "args"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "pending_reply": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "role": {
+                    "type": "string"
+                  },
+                  "text": {
+                    "type": "string"
+                  },
+                  "attachments": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "path": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "base64": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "url": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "mime": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "name": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        }
+                      },
+                      "required": [],
+                      "additionalProperties": false
+                    }
+                  },
+                  "call_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "fn_name": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "content": {},
+                  "results": {
+                    "type": [
+                      "array",
+                      "null"
+                    ],
+                    "items": {}
+                  },
+                  "cache": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "raw": {
+                    "type": [
+                      "object",
+                      "null"
+                    ],
+                    "additionalProperties": {}
+                  }
+                },
+                "required": [],
+                "additionalProperties": false
+              }
+            },
+            "search_attempts": {
+              "type": "integer"
+            },
+            "snippets": {
+              "type": "string"
+            },
+            "retry_note": {
+              "type": "string"
+            },
+            "error": {
+              "type": "string"
+            }
+          },
+          "required": [],
+          "additionalProperties": false
+        },
+        "context_defaults": {
+          "model": "gpt-6-luna",
+          "max_searches": 2,
+          "history_turns": 10,
+          "messages": [],
+          "turn_start": 0,
+          "question": "",
+          "pending_calls": [],
+          "pending_reply": [],
+          "search_attempts": 0,
+          "snippets": "",
+          "retry_note": "",
+          "error": ""
+        },
+        "external_events": [
+          "INTERRUPT",
+          "PROMPT"
+        ],
+        "has_human_in_the_loop": true,
+        "state_stats": {
+          "total": 8,
+          "atomic": 5,
+          "compound": 1,
+          "parallel": 0,
+          "final_states": 2,
+          "history": 0,
+          "ids": [
+            "idle",
+            "turn",
+            "responding",
+            "searching",
+            "verifying",
+            "clarifying",
+            "done",
+            "failed"
+          ],
+          "final_ids": [
+            "done",
+            "failed"
+          ]
+        },
+        "diagram": "stateDiagram-v2\n    [*] --> idle\n    state turn {\n        [*] --> responding\n        responding : invoke / llm\n        searching : invoke / mcp serpapi.search\n        verifying : invoke / decide decide\n        clarifying : invoke / llm\n    }\n\n    idle --> done : PROMPT [is_exit]\n    idle --> turn : PROMPT [has_text] / assign begin_turn\n    responding --> searching : done.invoke.llm [can_search] / assign request_search\n    responding --> clarifying : done.invoke.llm [lambda]\n    responding --> verifying : done.invoke.llm / assign lambda\n    responding --> failed : error.invoke.llm / assign record_error\n    searching --> responding : done.invoke.serpapi_search / assign save_results\n    searching --> failed : error.invoke.serpapi_search / assign record_error\n    verifying --> idle : done.invoke.decide [lambda] / assign commit_reply\n    verifying --> responding : done.invoke.decide [should_search_more] / assign set_retry_note\n    verifying --> clarifying : done.invoke.decide\n    verifying --> failed : error.invoke.decide / assign record_error\n    clarifying --> idle : done.invoke.llm / assign lambda\n    clarifying --> failed : error.invoke.llm / assign record_error\n    turn --> idle : INTERRUPT / assign cancel_turn\n    done --> [*]\n    failed --> [*]"
+      }
+    },
+    {
+      "id": "scheduling/meeting-slot-proposals",
+      "slug": "meeting-slot-proposals",
+      "category": "scheduling",
+      "title": "Email-Based Meeting Slot Proposals",
+      "description": "Detect meeting requests in incoming Gmail, identify the requested constraints, check calendar availability, and propose suitable slots without booking unapproved meetings.",
+      "pull": "github.com/starness-dev/starness/catalog/scheduling/meeting-slot-proposals",
+      "lines": 294,
+      "tags": [
+        "decide",
+        "gmail",
+        "google-calendar",
+        "http",
+        "human-in-the-loop",
+        "llm",
+        "mcp",
+        "openai",
+        "scheduling"
+      ],
+      "test_scenarios": 13,
+      "files": [
+        {
+          "path": "catalog/scheduling/meeting-slot-proposals.star",
+          "role": "chart",
+          "sha256": "dce39b2d997c6e2ae850123c4bbbb4021bf89c89fd221442a4db8f8d58b96f33"
+        },
+        {
+          "path": "catalog/scheduling/meeting-slot-proposals.ui.json",
+          "role": "ui",
+          "sha256": "32b7302930b7c6052f8348cb85f302b40e75ddac0866bbb741d4cea172f14f30"
+        },
+        {
+          "path": "catalog/scheduling/meeting-slot-proposals_test.star",
+          "role": "test",
+          "sha256": "2009f8dd620e3f9e953ca375329a3c0c4fafa45d6c8c31815facadd488117a65"
+        },
+        {
+          "path": "catalog/scheduling/meeting-slot-proposals.md",
+          "role": "readme",
+          "sha256": "0ce09b7cbf4976486ea16c2c5662e7a7cd4133eee5b6d969dd6021842234bf0e"
+        }
+      ],
+      "inspection": {
+        "machine_id": "meeting_slot_proposals",
+        "initial": "classify_request",
+        "modules": [
+          "@starness/decide",
+          "@starness/http",
+          "@starness/llm",
+          "@starness/mcp",
+          "@starness/secrets"
+        ],
+        "capabilities": [
+          {
+            "kind": "decide",
+            "service": "__starness_builtin_decide__",
+            "states": [
+              "classify_request"
+            ],
+            "details": []
+          },
+          {
+            "kind": "http",
+            "service": "__starness_builtin_http__",
+            "states": [
+              "check_availability",
+              "recheck_availability"
+            ],
+            "details": [
+              "www.googleapis.com"
+            ]
+          },
+          {
+            "kind": "llm",
+            "service": "__starness_builtin_llm__",
+            "states": [
+              "draft_proposal",
+              "extract_constraints"
+            ],
+            "details": []
+          },
+          {
+            "kind": "mcp",
+            "service": "__starness_builtin_mcp__",
+            "states": [
+              "send_reply"
+            ],
+            "details": [
+              "uvx"
+            ]
+          }
+        ],
+        "secrets": [
+          {
+            "name": "GOOGLE_CALENDAR_ACCESS_TOKEN",
+            "source": "env",
+            "service": "starness",
+            "optional": false
+          },
+          {
+            "name": "GOOGLE_OAUTH_CLIENT_ID",
+            "source": "env",
+            "service": "starness",
+            "optional": false
+          },
+          {
+            "name": "GOOGLE_OAUTH_CLIENT_SECRET",
+            "source": "env",
+            "service": "starness",
+            "optional": false
+          }
+        ],
+        "context_schema": {
+          "type": "object",
+          "properties": {
+            "model": {
+              "type": "string"
+            },
+            "decision_model": {
+              "type": "string"
+            },
+            "user_google_email": {
+              "type": "string"
+            },
+            "calendar_id": {
+              "type": "string"
+            },
+            "message_id": {
+              "type": "string"
+            },
+            "thread_id": {
+              "type": "string"
+            },
+            "sender": {
+              "type": "string"
+            },
+            "subject": {
+              "type": "string"
+            },
+            "body": {
+              "type": "string"
+            },
+            "received_at": {
+              "type": "string"
+            },
+            "classification_uncertain": {
+              "type": "boolean"
+            },
+            "constraints": {
+              "type": [
+                "object",
+                "null"
+              ],
+              "properties": {
+                "window_start": {
+                  "type": "string"
+                },
+                "window_end": {
+                  "type": "string"
+                },
+                "duration_minutes": {
+                  "type": "integer"
+                },
+                "timezone_label": {
+                  "type": "string"
+                },
+                "topic": {
+                  "type": "string"
+                },
+                "notes": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "window_start",
+                "window_end",
+                "duration_minutes",
+                "timezone_label",
+                "topic",
+                "notes"
+              ],
+              "additionalProperties": false
+            },
+            "busy_blocks": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "start": {
+                    "type": "string"
+                  },
+                  "end": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "start",
+                  "end"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "draft": {
+              "type": [
+                "object",
+                "null"
+              ],
+              "properties": {
+                "subject": {
+                  "type": "string"
+                },
+                "reply_body": {
+                  "type": "string"
+                },
+                "proposed_slots": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "start": {
+                        "type": "string"
+                      },
+                      "end": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "start",
+                      "end"
+                    ],
+                    "additionalProperties": false
+                  }
+                }
+              },
+              "required": [
+                "subject",
+                "reply_body",
+                "proposed_slots"
+              ],
+              "additionalProperties": false
+            },
+            "review_md": {
+              "type": "string"
+            },
+            "conflict_reason": {
+              "type": "string"
+            },
+            "feedback": {
+              "type": "string"
+            },
+            "draft_attempts": {
+              "type": "integer"
+            },
+            "recheck_conflicts": {
+              "type": "integer"
+            },
+            "outcome": {
+              "type": "string"
+            },
+            "send_receipt": {
+              "type": "string"
+            },
+            "error": {
+              "type": "string"
+            }
+          },
+          "required": [],
+          "additionalProperties": false
+        },
+        "context_defaults": {
+          "model": "gpt-6-luna",
+          "decision_model": "gpt-6-luna",
+          "user_google_email": "",
+          "calendar_id": "primary",
+          "message_id": "",
+          "thread_id": "",
+          "sender": "",
+          "subject": "",
+          "body": "",
+          "received_at": "",
+          "classification_uncertain": false,
+          "constraints": null,
+          "busy_blocks": [],
+          "draft": null,
+          "review_md": "",
+          "conflict_reason": "",
+          "feedback": "",
+          "draft_attempts": 0,
+          "recheck_conflicts": 0,
+          "outcome": "",
+          "send_receipt": "",
+          "error": ""
+        },
+        "external_events": [
+          "APPROVE",
+          "CANCEL",
+          "REJECT",
+          "REVISE"
+        ],
+        "has_human_in_the_loop": true,
+        "state_stats": {
+          "total": 10,
+          "atomic": 7,
+          "compound": 1,
+          "parallel": 0,
+          "final_states": 2,
+          "history": 0,
+          "ids": [
+            "classify_request",
+            "prepare_proposal",
+            "extract_constraints",
+            "check_availability",
+            "draft_proposal",
+            "awaiting_approval",
+            "recheck_availability",
+            "send_reply",
+            "done",
+            "failed"
+          ],
+          "final_ids": [
+            "done",
+            "failed"
+          ]
+        },
+        "diagram": "stateDiagram-v2\n    [*] --> classify_request\n    classify_request : invoke / decide decide\n    state prepare_proposal {\n        [*] --> extract_constraints\n        extract_constraints : invoke / llm\n        check_availability : invoke / http\n        draft_proposal : invoke / llm\n    }\n    recheck_availability : invoke / http\n    send_reply : invoke / mcp gmail.send_gmail_message\n\n    classify_request --> done : done.invoke.decide [confident_not_meeting] / assign lambda\n    classify_request --> prepare_proposal : done.invoke.decide / assign save_classification\n    classify_request --> failed : error.invoke.decide / assign capture_error\n    extract_constraints --> check_availability : done.invoke.llm [valid_constraints] / assign save_constraints\n    extract_constraints --> failed : done.invoke.llm / assign lambda\n    extract_constraints --> failed : error.invoke.llm / assign capture_error\n    check_availability --> failed : done.invoke.http [freebusy_bad] / assign freebusy_failed\n    check_availability --> draft_proposal : done.invoke.http / assign save_busy\n    check_availability --> failed : error.invoke.http / assign capture_error\n    draft_proposal --> awaiting_approval : done.invoke.llm [valid_draft] / assign save_draft\n    draft_proposal --> draft_proposal : done.invoke.llm [can_retry] / assign note_invalid_draft\n    draft_proposal --> failed : done.invoke.llm / assign draft_failed\n    draft_proposal --> failed : error.invoke.llm / assign capture_error\n    prepare_proposal --> done : CANCEL / assign lambda\n    awaiting_approval --> recheck_availability : APPROVE\n    awaiting_approval --> draft_proposal : REVISE / assign save_feedback\n    awaiting_approval --> done : REJECT / assign lambda\n    recheck_availability --> failed : done.invoke.http [freebusy_bad] / assign freebusy_failed\n    recheck_availability --> send_reply : done.invoke.http [still_free] / assign save_busy\n    recheck_availability --> draft_proposal : done.invoke.http [can_redraft] / assign save_conflict\n    recheck_availability --> failed : done.invoke.http / assign lambda\n    recheck_availability --> failed : error.invoke.http / assign capture_error\n    send_reply --> done : done.invoke.gmail_send_gmail_message / assign save_sent\n    send_reply --> failed : error.invoke.gmail_send_gmail_message / assign capture_error\n    done --> [*]\n    failed --> [*]"
+      }
+    },
+    {
+      "id": "support/whatsapp-docs-support",
+      "slug": "whatsapp-docs-support",
+      "category": "support",
+      "title": "WhatsApp Support Answers from Product Docs",
+      "description": "Respond to customer questions arriving through WhatsApp using relevant product information from Google Docs, including supported voice, image, and PDF inputs.",
+      "pull": "github.com/starness-dev/starness/catalog/support/whatsapp-docs-support",
+      "lines": 280,
+      "tags": [
+        "decide",
+        "exec",
+        "google-docs",
+        "http",
+        "llm",
+        "openai",
+        "support",
+        "whatsapp-business-cloud"
+      ],
+      "test_scenarios": 18,
+      "files": [
+        {
+          "path": "catalog/support/whatsapp-docs-support.star",
+          "role": "chart",
+          "sha256": "82dface76239854077674d48e30b691894508ee746eb69b8c9a439fbd8046700"
+        },
+        {
+          "path": "catalog/support/whatsapp-docs-support_test.star",
+          "role": "test",
+          "sha256": "49a4fef21328a48a8e9bb2e20f84589d37da30b103a61d2643a53a8a9e3b7391"
+        },
+        {
+          "path": "catalog/support/whatsapp-docs-support.md",
+          "role": "readme",
+          "sha256": "86cc35cee32fe0a9306e7766230eb06bc7eb6876c780ac60c157d57ebd1fdb76"
+        }
+      ],
+      "inspection": {
+        "machine_id": "whatsapp_docs_support",
+        "initial": "preparing",
+        "modules": [
+          "@starness/decide",
+          "@starness/exec",
+          "@starness/http",
+          "@starness/llm",
+          "@starness/secrets"
+        ],
+        "capabilities": [
+          {
+            "kind": "decide",
+            "service": "__starness_builtin_decide__",
+            "states": [
+              "verifying_reply"
+            ],
+            "details": []
+          },
+          {
+            "kind": "exec",
+            "service": "__starness_builtin_exec__",
+            "states": [
+              "downloading_media"
+            ],
+            "details": [
+              "sh"
+            ]
+          },
+          {
+            "kind": "http",
+            "service": "__starness_builtin_http__",
+            "states": [
+              "fetching_docs",
+              "resolving_media",
+              "sending_reply"
+            ],
+            "details": []
+          },
+          {
+            "kind": "llm",
+            "service": "__starness_builtin_llm__",
+            "states": [
+              "drafting_reply",
+              "extracting_media"
+            ],
+            "details": []
+          }
+        ],
+        "secrets": [
+          {
+            "name": "GOOGLE_DOCS_ACCESS_TOKEN",
+            "source": "env",
+            "service": "starness",
+            "optional": false
+          },
+          {
+            "name": "WHATSAPP_ACCESS_TOKEN",
+            "source": "env",
+            "service": "starness",
+            "optional": false
+          }
+        ],
+        "context_schema": {
+          "type": "object",
+          "properties": {
+            "model": {
+              "type": "string"
+            },
+            "decision_model": {
+              "type": "string"
+            },
+            "doc_id": {
+              "type": "string"
+            },
+            "phone_number_id": {
+              "type": "string"
+            },
+            "support_contact": {
+              "type": "string"
+            },
+            "message": {
+              "type": "object",
+              "additionalProperties": {}
+            },
+            "question": {
+              "type": "string"
+            },
+            "media_id": {
+              "type": "string"
+            },
+            "mime_type": {
+              "type": "string"
+            },
+            "media_url": {
+              "type": "string"
+            },
+            "media_b64": {
+              "type": "string"
+            },
+            "doc_text": {
+              "type": "string"
+            },
+            "draft": {
+              "type": "string"
+            },
+            "cited_section": {
+              "type": "string"
+            },
+            "outcome": {
+              "type": "string"
+            },
+            "final_reply": {
+              "type": "string"
+            },
+            "escalation_reason": {
+              "type": "string"
+            },
+            "error": {
+              "type": "string"
+            }
+          },
+          "required": [],
+          "additionalProperties": false
+        },
+        "context_defaults": {
+          "model": "gpt-6-luna",
+          "decision_model": "gpt-6-luna",
+          "doc_id": "",
+          "phone_number_id": "",
+          "support_contact": "our support team",
+          "message": {},
+          "question": "",
+          "media_id": "",
+          "mime_type": "",
+          "media_url": "",
+          "media_b64": "",
+          "doc_text": "",
+          "draft": "",
+          "cited_section": "",
+          "outcome": "",
+          "final_reply": "",
+          "escalation_reason": "",
+          "error": ""
+        },
+        "external_events": [
+          "CANCEL"
+        ],
+        "has_human_in_the_loop": false,
+        "state_stats": {
+          "total": 11,
+          "atomic": 8,
+          "compound": 1,
+          "parallel": 0,
+          "final_states": 2,
+          "history": 0,
+          "ids": [
+            "preparing",
+            "routing_input",
+            "resolving_media",
+            "downloading_media",
+            "extracting_media",
+            "fetching_docs",
+            "drafting_reply",
+            "verifying_reply",
+            "sending_reply",
+            "resolved",
+            "failed"
+          ],
+          "final_ids": [
+            "resolved",
+            "failed"
+          ]
+        },
+        "diagram": "stateDiagram-v2\n    [*] --> preparing\n    state preparing {\n        [*] --> routing_input\n        resolving_media : invoke / http\n        downloading_media : invoke / exec\n        extracting_media : invoke / llm\n        fetching_docs : invoke / http\n        drafting_reply : invoke / llm\n    }\n    verifying_reply : invoke / decide decide\n    sending_reply : invoke / http\n\n    routing_input --> fetching_docs : always [is_text] / assign take_text\n    routing_input --> resolving_media : always [is_supported_media] / assign take_media\n    routing_input --> sending_reply : always / assign lambda\n    resolving_media --> downloading_media : done.invoke.http [media_resolved] / assign save_media_url\n    resolving_media --> failed : done.invoke.http / assign http_problem\n    resolving_media --> failed : error.invoke.http / assign capture_error\n    downloading_media --> extracting_media : done.invoke.exec [downloaded] / assign lambda\n    downloading_media --> failed : done.invoke.exec / assign download_failed\n    downloading_media --> failed : error.invoke.exec / assign capture_error\n    extracting_media --> fetching_docs : done.invoke.llm [extraction_clear] / assign lambda\n    extracting_media --> sending_reply : done.invoke.llm / assign lambda\n    extracting_media --> failed : error.invoke.llm / assign lambda\n    fetching_docs --> drafting_reply : done.invoke.http [doc_usable] / assign lambda\n    fetching_docs --> failed : done.invoke.http [http_ok] / assign lambda\n    fetching_docs --> failed : done.invoke.http / assign http_problem\n    fetching_docs --> failed : error.invoke.http / assign capture_error\n    drafting_reply --> sending_reply : done.invoke.llm [not_answerable] / assign lambda\n    drafting_reply --> verifying_reply : done.invoke.llm [cites_real_section] / assign save_draft\n    drafting_reply --> sending_reply : done.invoke.llm / assign lambda\n    drafting_reply --> failed : error.invoke.llm / assign capture_error\n    preparing --> failed : CANCEL / assign lambda\n    verifying_reply --> sending_reply : done.invoke.decide [verified] / assign answer\n    verifying_reply --> sending_reply : done.invoke.decide / assign lambda\n    verifying_reply --> failed : error.invoke.decide / assign capture_error\n    sending_reply --> resolved : done.invoke.http [http_ok]\n    sending_reply --> failed : done.invoke.http / assign http_problem\n    sending_reply --> failed : error.invoke.http / assign capture_error\n    resolved --> [*]\n    failed --> [*]"
+      }
+    }
+  ]
+}

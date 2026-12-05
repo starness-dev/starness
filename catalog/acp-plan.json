@@ -1,0 +1,122 @@
+{
+  "workflows": [
+    {
+      "slug": "pr-specialist-review",
+      "category": "acp",
+      "title": "Team of Specialist PR Reviewers",
+      "n8n_id": "",
+      "problem": "Replace proprietary AI PR reviewers (Greptile / CodeRabbit) with a local, multi-harness team of specialist reviewers (security, correctness, maintainability) that produces structured, deduplicated findings before posting a GitHub PR review.",
+      "real_integrations": [
+        "Git / GitHub CLI (gh)",
+        "Claude Code (claude_agent)",
+        "Codex CLI (codex_agent)",
+        "Antigravity (agy_agent)"
+      ],
+      "starness_pattern": "Load PR diff via @starness/exec (`gh pr diff` or `git diff`), fan out 3 specialist reviewers concurrently in a `parallel_state` (security, correctness, maintainability) using typed `artifact_tool` findings, synthesize and deduplicate findings, and pause in `awaiting_human` (*.ui.json) before posting via `gh pr review`.",
+      "needs_ui_sheet": true,
+      "key_scenarios": [
+        "All three specialist reviewers run in parallel and approve a clean diff, posting an approval after human sign-off.",
+        "One specialist flags a critical security or correctness bug; findings are synthesized and routed to human review before posting.",
+        "Human rejects or cancels the review so no GitHub comment or review is posted."
+      ]
+    },
+    {
+      "slug": "builder-verifier-loop",
+      "category": "acp",
+      "title": "Separate Builder and Adversarial Verifier Loop",
+      "n8n_id": "",
+      "problem": "Prevent a single coding agent from grading its own homework by separating implementation (Builder) from deterministic test verification and independent adversarial code review (Verifier).",
+      "real_integrations": [
+        "Claude Code (claude_agent)",
+        "Codex CLI (codex_agent)",
+        "Project test/lint CLI (@starness/exec)"
+      ],
+      "starness_pattern": "Pass the user task verbatim to `claude_agent` (Builder), run a deterministic `@starness/exec` verification command, hand diff + test results to read-only `codex_agent` (Verifier) returning a typed `VerificationReport` artifact, loop back to Builder on failures up to `max_rounds`, and escalate to `awaiting_human` (*.ui.json) on exhaustion.",
+      "needs_ui_sheet": true,
+      "key_scenarios": [
+        "Builder implements cleanly, deterministic tests pass, and Verifier approves on the first round.",
+        "Deterministic test command fails or Verifier rejects with concrete defects; Builder fixes them on round 2 and passes.",
+        "Max rounds are exhausted and the workflow pauses in `awaiting_human` so the developer can inspect findings and decide next steps."
+      ]
+    },
+    {
+      "slug": "parallel-work-lanes",
+      "category": "acp",
+      "title": "Split Coding Work into Parallel Lanes",
+      "n8n_id": "",
+      "problem": "Accelerate multi-module coding tasks by decomposing work into non-overlapping file lanes, executing independent ACP workers concurrently, and running a unified verification and integration audit.",
+      "real_integrations": [
+        "Antigravity (agy_agent)",
+        "Claude Code (claude_agent)",
+        "Codex CLI (codex_agent)",
+        "Project test/build CLI (@starness/exec)"
+      ],
+      "starness_pattern": "Architect (`agy_agent`) produces a typed `LanePlan` splitting the task into 3 disjoint file lanes; a `parallel_state` executes all 3 lane workers concurrently with verbatim lane instructions and typed `LaneResult` artifacts; `@starness/exec` runs the workspace test suite; an Integrator (`codex_agent`) verifies cross-lane compatibility.",
+      "needs_ui_sheet": false,
+      "key_scenarios": [
+        "Architect splits a task into 3 disjoint lanes, all 3 workers complete in parallel, tests pass, and Integrator approves.",
+        "One lane worker reports a blocker or workspace tests fail, routing to `failed` with structured diagnostics.",
+        "Integrator flags a cross-lane interface mismatch and captures actionable feedback."
+      ]
+    },
+    {
+      "slug": "best-of-n-eval",
+      "category": "acp",
+      "title": "Best of N Candidates with Automated Checks",
+      "n8n_id": "",
+      "problem": "Improve pass rates on hard coding tasks by generating N independent candidate implementations across different harnesses in isolated git worktrees, running your repository's test suite on each candidate, and selecting the best passing patch.",
+      "real_integrations": [
+        "Git worktrees + eval CLI (@starness/exec)",
+        "Claude Code (claude_agent)",
+        "Codex CLI (codex_agent)",
+        "Antigravity (agy_agent)"
+      ],
+      "starness_pattern": "Create isolated worktrees, run 3 competing harnesses concurrently in `parallel_state` (`claude_agent`, `codex_agent`, `agy_agent`), evaluate all candidates via `invoke_all` deterministic test commands, rank passing candidates (selecting the cleanest winner), and pause in `awaiting_human` (*.ui.json) before applying the winning patch.",
+      "needs_ui_sheet": true,
+      "key_scenarios": [
+        "Multiple candidates pass evals; the workflow selects the highest-scoring candidate and applies it after human approval.",
+        "Only one candidate passes automated evals while others fail; the sole passing candidate is selected.",
+        "All candidates fail evals; the workflow cleans up worktrees and exits cleanly to `failed` with per-candidate error logs."
+      ]
+    },
+    {
+      "slug": "council-of-models",
+      "category": "acp",
+      "title": "Council of Models Architecture and Debug Consensus",
+      "n8n_id": "",
+      "problem": "Reduce single-model blind spots on high-stakes architecture decisions or tricky production bugs by consulting 3 independent coding harnesses in parallel and synthesizing consensus vs. dissent.",
+      "real_integrations": [
+        "Claude Code (claude_agent)",
+        "Codex CLI (codex_agent)",
+        "Antigravity (agy_agent)"
+      ],
+      "starness_pattern": "Send the problem statement verbatim to 3 read-only harnesses concurrently in `parallel_state` returning typed `CouncilOpinion` artifacts (position, confidence, rationale, risks); check quorum in Starlark and synthesize via a Chair (`codex_agent`); pause in `awaiting_human` (*.ui.json) when the council is split so the user picks the winning option.",
+      "needs_ui_sheet": true,
+      "key_scenarios": [
+        "All three council members reach consensus; the Chair produces a unified decision brief and finishes.",
+        "Council members disagree on the approach; the workflow pauses in `awaiting_human` showing each position and rationale for the user to decide.",
+        "One council member errors out; the error is captured cleanly without losing the other members' opinions."
+      ]
+    },
+    {
+      "slug": "super-team-loop",
+      "category": "acp",
+      "title": "Super Team Plan-Build-Verify-Review Agent Loop",
+      "n8n_id": "",
+      "problem": "Coordinate an end-to-end autonomous engineering loop combining upfront architecture planning with human sign-off, implementation, deterministic testing, and multi-harness code review.",
+      "real_integrations": [
+        "Antigravity (agy_agent)",
+        "Claude Code (claude_agent)",
+        "Codex CLI (codex_agent)",
+        "Project test/lint CLI (@starness/exec)"
+      ],
+      "starness_pattern": "Architect (`agy_agent`) produces a typed `EngineeringPlan` -> `awaiting_plan_approval` (*.ui.json) lets the human approve or request revisions -> Builder (`claude_agent`) implements -> deterministic `@starness/exec` verifies -> `parallel_state` runs Security & Correctness reviewers (`codex_agent` + `agy_agent`) -> loops back to Builder on findings up to `max_rounds`.",
+      "needs_ui_sheet": true,
+      "key_scenarios": [
+        "Human approves the plan, Builder implements, tests pass, and both parallel reviewers approve.",
+        "Human requests plan revisions before any code is written, then approves the revised plan.",
+        "Tests or parallel reviewers flag issues; Builder addresses feedback on round 2 and passes."
+      ]
+    }
+  ]
+}

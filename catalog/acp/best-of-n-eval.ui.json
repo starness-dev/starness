@@ -1,0 +1,91 @@
+{
+  "machine": "best_of_n_eval",
+  "views": {
+    "creating_worktrees": {
+      "root": "status",
+      "elements": {"status": {"type": "Badge", "props": {"label": "Pinning HEAD and creating isolated worktrees…", "variant": "info"}}}
+    },
+    "generating_candidates": {
+      "root": "status",
+      "elements": {"status": {"type": "Badge", "props": {"label": "Claude Code, Codex, and Antigravity implementing the task in parallel…", "variant": "info"}}}
+    },
+    "collecting_patches": {
+      "root": "status",
+      "elements": {"status": {"type": "Badge", "props": {"label": "Capturing each candidate's patch against the base commit…", "variant": "info"}}}
+    },
+    "evaluating": {
+      "root": "status",
+      "elements": {"status": {"type": "Badge", "props": {"label": "Running the eval command in every candidate worktree…", "variant": "info"}}}
+    },
+    "ranking": {"root": "status", "elements": {"status": {"type": "Badge", "props": {"label": "Judge ranking the passing candidates…", "variant": "info"}}}},
+    "awaiting_human": {
+      "root": "root",
+      "elements": {
+        "root": {"type": "Stack", "props": {"direction": "vertical", "gap": "md"}, "children": ["candidates", "judge", "selection", "pickers", "diff"]},
+        "judge": {"type": "Markdown", "props": {"title": "Why this candidate", "content": {"$state": "/judge_rationale"}}},
+        "selection": {
+          "type": "KeyValue",
+          "props": {"title": "Selection", "items": {"Selected": {"$state": "/selected_id"}, "Selection error": {"$state": "/selection_error"}}}
+        },
+        "pickers": {"type": "Stack", "props": {"direction": "horizontal", "gap": "sm"}, "children": ["pick_claude", "pick_codex", "pick_agy"]},
+        "pick_claude": {
+          "type": "Button",
+          "props": {"label": "Review Claude's patch", "event": "SELECT_CANDIDATE", "payload": {"candidate_id": "claude"}, "variant": "secondary"}
+        },
+        "pick_codex": {
+          "type": "Button",
+          "props": {"label": "Review Codex's patch", "event": "SELECT_CANDIDATE", "payload": {"candidate_id": "codex"}, "variant": "secondary"}
+        },
+        "pick_agy": {
+          "type": "Button",
+          "props": {"label": "Review Antigravity's patch", "event": "SELECT_CANDIDATE", "payload": {"candidate_id": "agy"}, "variant": "secondary"}
+        },
+        "diff": {
+          "type": "DiffReview",
+          "props": {
+            "title": "Selected patch (applied exactly as shown)",
+            "diff": {"$state": "/selected_patch"},
+            "comments_path": "/review_comments",
+            "approve_event": "APPROVE",
+            "revise_event": "REJECT",
+            "approve_label": "Apply this patch",
+            "revise_label": "Reject all"
+          }
+        },
+        "candidates": {"type": "KeyValue", "props": {"title": "Candidates", "items": {"$state": "/status"}}}
+      }
+    },
+    "applying_patch": {
+      "root": "status",
+      "elements": {"status": {"type": "Badge", "props": {"label": "Verifying the repository and applying the patch (strict git apply)…", "variant": "info"}}}
+    },
+    "cleaning_up": {"root": "status", "elements": {"status": {"type": "Badge", "props": {"label": "Removing this run's worktrees…", "variant": "info"}}}},
+    "done": {
+      "root": "root",
+      "elements": {
+        "root": {"type": "Stack", "props": {"direction": "vertical", "gap": "md"}, "children": ["ok", "details"]},
+        "ok": {
+          "type": "Alert",
+          "props": {
+            "variant": "success",
+            "title": "Patch applied",
+            "message": "The winning patch was applied to your working tree. Review it with `git diff` and commit."
+          }
+        },
+        "details": {
+          "type": "KeyValue",
+          "props": {"items": {"Winner": {"$state": "/selected_id"}, "Base commit": {"$state": "/base_commit"}, "Cleanup errors": {"$state": "/cleanup_errors"}}}
+        }
+      }
+    },
+    "failed": {
+      "root": "root",
+      "elements": {
+        "root": {"type": "Stack", "props": {"direction": "vertical", "gap": "md"}, "children": ["error_alert", "details", "candidates"]},
+        "error_alert": {"type": "Alert", "props": {"variant": "danger", "title": "No patch applied", "message": {"$state": "/error"}}},
+        "details": {"type": "KeyValue", "props": {"items": {"Outcome": {"$state": "/outcome"}, "Cleanup errors": {"$state": "/cleanup_errors"}}}},
+        "candidates": {"type": "KeyValue", "props": {"title": "Candidates", "items": {"$state": "/status"}}}
+      }
+    }
+  }
+}

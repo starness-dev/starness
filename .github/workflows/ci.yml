@@ -24,6 +24,11 @@ jobs:
         run: cargo test --workspace
       - name: Check examples
         run: cargo run -q -p starness-cli -- check examples/*.star
+      - name: Check & test catalog
+        run: |
+          cargo build -p starness-cli
+          STARNESS_BIN=./target/debug/starness node scripts/catalog/build-catalog.mjs --check
+          ./target/debug/starness test scripts/catalog/ catalog/
 
   ui:
     name: Web Studio UI (Vitest + build)

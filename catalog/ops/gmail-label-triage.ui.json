@@ -1,0 +1,108 @@
+{
+  "machine": "gmail_label_triage",
+  "views": {
+    "load_labels": {
+      "root": "status",
+      "elements": {
+        "status": { "type": "Badge", "props": { "label": "Loading Gmail labels…", "variant": "info" } }
+      }
+    },
+    "list_messages": {
+      "root": "status",
+      "elements": {
+        "status": { "type": "Badge", "props": { "label": "Listing new inbox messages…", "variant": "info" } }
+      }
+    },
+    "fetch_message": {
+      "root": "status",
+      "elements": {
+        "status": { "type": "Badge", "props": { "label": "Reading message metadata…", "variant": "info" } }
+      }
+    },
+    "classify_message": {
+      "root": "root",
+      "elements": {
+        "root": { "type": "Stack", "props": { "direction": "vertical", "gap": "sm" }, "children": ["status", "meta"] },
+        "status": { "type": "Badge", "props": { "label": "Classifying…", "variant": "info" } },
+        "meta": {
+          "type": "KeyValue",
+          "props": { "items": { "From": { "$state": "/sender" }, "Subject": { "$state": "/subject" } } }
+        }
+      }
+    },
+    "awaiting_human": {
+      "root": "root",
+      "elements": {
+        "root": {
+          "type": "Stack",
+          "props": { "direction": "vertical", "gap": "md" },
+          "children": ["note", "meta", "snippet", "label_select", "actions"]
+        },
+        "note": {
+          "type": "Alert",
+          "props": {
+            "variant": "warning",
+            "title": "Low-confidence classification",
+            "message": "The label below is the model suggestion (empty if it declined). Approve it, pick another, or skip. Nothing has changed in Gmail yet."
+          }
+        },
+        "meta": {
+          "type": "KeyValue",
+          "props": {
+            "items": {
+              "From": { "$state": "/sender" },
+              "Subject": { "$state": "/subject" },
+              "Model confidence": { "$state": "/confidence" }
+            }
+          }
+        },
+        "snippet": { "type": "Markdown", "props": { "content": { "$state": "/snippet" } } },
+        "label_select": {
+          "type": "Select",
+          "props": {
+            "label": "Label",
+            "bind": "/label",
+            "options": ["AI/Action", "AI/FYI", "AI/Newsletter", "AI/Receipt", "AI/Notification"]
+          }
+        },
+        "actions": {
+          "type": "Stack",
+          "props": { "direction": "horizontal", "gap": "sm" },
+          "children": ["btn_approve", "btn_skip", "btn_cancel"]
+        },
+        "btn_approve": { "type": "Button", "props": { "label": "Apply label", "event": "APPROVE_LABEL", "variant": "primary" } },
+        "btn_skip": { "type": "Button", "props": { "label": "Skip message", "event": "SKIP_MESSAGE", "variant": "secondary" } },
+        "btn_cancel": { "type": "Button", "props": { "label": "Stop run", "event": "CANCEL", "variant": "danger", "shortcut": "Esc" } }
+      }
+    },
+    "create_label": {
+      "root": "status",
+      "elements": {
+        "status": { "type": "Badge", "props": { "label": "Creating Gmail label…", "variant": "info" } }
+      }
+    },
+    "apply_label": {
+      "root": "status",
+      "elements": {
+        "status": { "type": "Badge", "props": { "label": "Applying label…", "variant": "info" } }
+      }
+    },
+    "done": {
+      "root": "root",
+      "elements": {
+        "root": { "type": "Stack", "props": { "direction": "vertical", "gap": "sm" }, "children": ["status", "labeled"] },
+        "status": { "type": "Badge", "props": { "label": "Triage complete", "variant": "success" } },
+        "labeled": { "type": "KeyValue", "props": { "items": { "$state": "/labeled" } } }
+      }
+    },
+    "failed": {
+      "root": "error_alert",
+      "elements": {
+        "error_alert": {
+          "type": "Alert",
+          "props": { "variant": "danger", "title": "Gmail triage failed", "message": { "$state": "/error" } }
+        }
+      }
+    }
+  }
+}

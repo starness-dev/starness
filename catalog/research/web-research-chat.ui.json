@@ -1,0 +1,83 @@
+{
+  "machine": "web_research_chat",
+  "views": {
+    "idle": {
+      "root": "root",
+      "elements": {
+        "root": {
+          "type": "Stack",
+          "props": { "direction": "vertical", "gap": "md" },
+          "children": ["transcript", "prompt_bar"]
+        },
+        "transcript": {
+          "type": "Conversation",
+          "props": {
+            "title": "Web Research Assistant",
+            "messages": { "$state": "/messages" },
+            "empty_text": "Ask anything. I search the live web when current facts are needed."
+          }
+        },
+        "prompt_bar": {
+          "type": "PromptInput",
+          "props": {
+            "label": "Message",
+            "placeholder": "Ask a question or answer my clarification… (/exit to quit)",
+            "submit_event": "PROMPT",
+            "submit_label": "Send",
+            "field_name": "text"
+          }
+        }
+      }
+    },
+    "turn": {
+      "root": "root",
+      "elements": {
+        "root": {
+          "type": "Stack",
+          "props": { "direction": "vertical", "gap": "md" },
+          "children": ["transcript", "status_badge", "btn_interrupt"]
+        },
+        "transcript": {
+          "type": "Conversation",
+          "props": {
+            "title": "Web Research Assistant",
+            "messages": { "$state": "/messages" }
+          }
+        },
+        "status_badge": {
+          "type": "Badge",
+          "props": { "label": "Researching — answering, searching, or verifying…", "variant": "info" }
+        },
+        "btn_interrupt": {
+          "type": "Button",
+          "props": { "label": "Interrupt", "event": "INTERRUPT", "variant": "danger", "shortcut": "Esc" }
+        }
+      }
+    },
+    "failed": {
+      "root": "root",
+      "elements": {
+        "root": {
+          "type": "Stack",
+          "props": { "direction": "vertical", "gap": "md" },
+          "children": ["error_alert", "transcript"]
+        },
+        "error_alert": {
+          "type": "Alert",
+          "props": {
+            "variant": "danger",
+            "title": "Research Assistant Failed",
+            "message": { "$state": "/error" }
+          }
+        },
+        "transcript": {
+          "type": "Conversation",
+          "props": {
+            "title": "Conversation",
+            "messages": { "$state": "/messages" }
+          }
+        }
+      }
+    }
+  }
+}

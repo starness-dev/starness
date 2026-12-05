@@ -1,0 +1,83 @@
+{
+  "machine": "builder_verifier_loop",
+  "views": {
+    "building": {
+      "root": "status",
+      "elements": {
+        "status": { "type": "Badge", "props": { "label": "Builder (Claude Code) implementing…", "variant": "info" } }
+      }
+    },
+    "running_checks": {
+      "root": "status",
+      "elements": {
+        "status": { "type": "Badge", "props": { "label": "Running verification command…", "variant": "info" } }
+      }
+    },
+    "verifying": {
+      "root": "status",
+      "elements": {
+        "status": { "type": "Badge", "props": { "label": "Verifier (Codex, read-only) reviewing…", "variant": "info" } }
+      }
+    },
+    "awaiting_human": {
+      "root": "root",
+      "elements": {
+        "root": {
+          "type": "Stack",
+          "props": { "direction": "vertical", "gap": "md" },
+          "children": ["escalation", "summary", "defects", "tests", "diff", "abort"]
+        },
+        "escalation": {
+          "type": "Alert",
+          "props": { "variant": "warning", "title": "Max rounds reached", "message": { "$state": "/escalation_reason" } }
+        },
+        "summary": {
+          "type": "KeyValue",
+          "props": {
+            "items": {
+              "task": { "$state": "/task" },
+              "round": { "$state": "/round" },
+              "max_rounds": { "$state": "/max_rounds" },
+              "verifier": { "$state": "/verdict_summary" }
+            }
+          }
+        },
+        "defects": {
+          "type": "Table",
+          "props": { "title": "Verifier defects", "columns": ["Severity", "File", "Detail"], "rows": { "$state": "/defect_rows" } }
+        },
+        "tests": {
+          "type": "Terminal",
+          "props": {
+            "title": "Verification command",
+            "command": { "$state": "/verify_cmd" },
+            "stdout": { "$state": "/test_output" },
+            "exit_code": { "$state": "/test_exit_code" }
+          }
+        },
+        "diff": {
+          "type": "DiffReview",
+          "props": {
+            "title": "Builder diff",
+            "diff": { "$state": "/diff" },
+            "comments_path": "/review_comments",
+            "approve_event": "APPROVE",
+            "revise_event": "RETRY",
+            "approve_label": "Accept as-is",
+            "revise_label": "Retry one more round"
+          }
+        },
+        "abort": {
+          "type": "Button",
+          "props": { "label": "Abort", "event": "ABORT", "variant": "danger", "shortcut": "Esc" }
+        }
+      }
+    },
+    "failed": {
+      "root": "error_alert",
+      "elements": {
+        "error_alert": { "type": "Alert", "props": { "variant": "danger", "title": "Builder/Verifier loop failed", "message": { "$state": "/error" } } }
+      }
+    }
+  }
+}

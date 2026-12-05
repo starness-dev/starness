@@ -1,0 +1,117 @@
+{
+  "machine": "postgres_natural_language_analyst",
+  "views": {
+    "query_schema": {
+      "root": "root",
+      "elements": {
+        "root": {
+          "type": "Stack",
+          "props": { "direction": "vertical", "gap": "md" },
+          "children": ["status_card"]
+        },
+        "status_card": {
+          "type": "Card",
+          "props": { "title": "PostgreSQL Analyst" },
+          "children": ["status_badge"]
+        },
+        "status_badge": {
+          "type": "Badge",
+          "props": { "label": "Discovering database schema…", "variant": "info" }
+        }
+      }
+    },
+    "receive_request": {
+      "root": "root",
+      "elements": {
+        "root": {
+          "type": "Stack",
+          "props": { "direction": "vertical", "gap": "md" },
+          "children": ["reply_card", "prompt_bar", "actions"]
+        },
+        "reply_card": {
+          "type": "Card",
+          "props": { "title": "PostgreSQL Analyst" },
+          "children": ["reply_md"]
+        },
+        "reply_md": {
+          "type": "Markdown",
+          "props": { "content": { "$state": "/reply" } }
+        },
+        "prompt_bar": {
+          "type": "PromptInput",
+          "props": {
+            "label": "Ask your database",
+            "placeholder": "e.g. What was the longest call session? (or answer clarification)",
+            "submit_event": "QUESTION",
+            "submit_label": "Ask",
+            "field_name": "text"
+          }
+        },
+        "actions": {
+          "type": "Stack",
+          "props": { "direction": "horizontal", "gap": "sm" },
+          "children": ["btn_end"]
+        },
+        "btn_end": {
+          "type": "Button",
+          "props": { "label": "Quit", "event": "END", "variant": "secondary", "shortcut": "Esc" }
+        }
+      }
+    },
+    "analyzing": {
+      "root": "root",
+      "elements": {
+        "root": {
+          "type": "Stack",
+          "props": { "direction": "vertical", "gap": "md" },
+          "children": ["working_card", "actions"]
+        },
+        "working_card": {
+          "type": "Card",
+          "props": { "title": "Analyzing Question…" },
+          "children": ["q_kv", "working_badge"]
+        },
+        "q_kv": {
+          "type": "KeyValue",
+          "props": {
+            "items": {
+              "question": { "$state": "/question" },
+              "sql": { "$state": "/sql" }
+            }
+          }
+        },
+        "working_badge": {
+          "type": "Badge",
+          "props": { "label": "Drafting, gating, or querying Postgres…", "variant": "info" }
+        },
+        "actions": {
+          "type": "Stack",
+          "props": { "direction": "horizontal", "gap": "sm" },
+          "children": ["btn_cancel"]
+        },
+        "btn_cancel": {
+          "type": "Button",
+          "props": { "label": "Cancel", "event": "CANCEL", "variant": "danger", "shortcut": "Esc" }
+        }
+      }
+    },
+    "failed": {
+      "root": "root",
+      "elements": {
+        "root": {
+          "type": "Stack",
+          "props": { "direction": "vertical", "gap": "md" },
+          "children": ["error_alert"]
+        },
+        "error_alert": {
+          "type": "Alert",
+          "props": {
+            "variant": "danger",
+            "title": "PostgreSQL Analyst Failed",
+            "message": { "$state": "/error" }
+          }
+        }
+      }
+    }
+  }
+}
