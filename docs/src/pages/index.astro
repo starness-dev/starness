@@ -1,8 +1,8 @@
 ---
-import { Code } from "astro:components";
 import BaseLayout from "../layouts/BaseLayout.astro";
 import SpaceBackdrop from "../components/SpaceBackdrop.astro";
 import UpdatesSignup from "../components/UpdatesSignup.astro";
+import WorkflowExample from "../components/WorkflowExample.astro";
 
 const heroExample = `load("@starness/llm", "invoke_llm", "llm_structured")
 
@@ -219,21 +219,66 @@ chart: StateChart = statechart(
     },
 )`;
 
-const uiSheetExample = `{
-  "views": {
-    "awaiting_human": {
-      "root": "panel",
-      "elements": {
-        "panel": { "type": "Stack", "children": ["ticket", "actions"] },
-        "ticket": { "type": "MarkdownReview", "props": { "content": { "$state": "/context/ticket" } } },
-        "actions": { "type": "ButtonRow", "props": { "buttons": [
-          { "label": "Approve & Auto-Reply", "event": "APPROVE" },
-          { "label": "Reject", "event": "REJECT" }
-        ]}}
-      }
+const uiWidgetGroups = [
+  {
+    title: "Layout & Display",
+    description: "Structure state views and render live context values.",
+    widgets: ["Stack", "Card", "Markdown", "Alert", "KeyValue", "Table", "Badge"],
+  },
+  {
+    title: "Forms & Reviews",
+    description: "Collect structured input, approvals, and code/doc reviews with keyboard shortcuts.",
+    widgets: ["TextInput", "Textarea", "Select", "MultiSelect", "Button", "Confirm", "MarkdownReview", "DiffReview"],
+  },
+  {
+    title: "AI & Agent Widgets",
+    description: "Stream LLM tokens, tool calls, reasoning traces, and drag-and-drop file attachments.",
+    widgets: ["Conversation", "PromptInput", "ToolCall", "Reasoning", "TaskList", "Terminal"],
+  },
+];
+
+const acpMermaid = `stateDiagram-v2
+    [*] --> reviewing
+    state reviewing {
+        [*] --> claude
+        state claude {
+            [*] --> claude_run
+            claude_run : invoke / acp claude (claude)
+        }
+        --
+        [*] --> codex
+        state codex {
+            [*] --> codex_run
+            codex_run : invoke / acp codex (codex)
+        }
+        --
+        [*] --> agy
+        state agy {
+            [*] --> agy_run
+            agy_run : invoke / acp agy (agy)
+        }
     }
-  }
-}`;
+    merging : invoke / exec
+    commenting : invoke / exec
+
+    claude_run --> claude_done : done.invoke.claude / assign record_verdict
+    claude_run --> claude_done : error.invoke.claude
+    claude_done --> [*]
+    codex_run --> codex_done : done.invoke.codex / assign record_verdict
+    codex_run --> codex_done : error.invoke.codex
+    codex_done --> [*]
+    agy_run --> agy_done : done.invoke.agy / assign record_verdict
+    agy_run --> agy_done : error.invoke.agy
+    agy_done --> [*]
+    reviewing --> merging : onDone [lambda]
+    reviewing --> commenting : onDone
+    merging --> merged : done.invoke.exec
+    merging --> failed : error.invoke.exec
+    commenting --> needs_human : done.invoke.exec
+    commenting --> failed : error.invoke.exec
+    merged --> [*]
+    needs_human --> [*]
+    failed --> [*]`;
 
 const basicMermaid = `stateDiagram-v2
     [*] --> triaging
@@ -820,6 +865,61 @@ const softwareJsonLd = {
         height: auto;
       }
 
+      /* Dual-target UI widget catalog */
+      .sn-widget-grid {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 1rem;
+        margin: 1.5rem 0;
+      }
+
+      @media (max-width: 820px) {
+        .sn-widget-grid {
+          grid-template-columns: 1fr;
+        }
+      }
+
+      .sn-widget-group {
+        border-radius: 1rem;
+        border: 1px solid var(--sn-border);
+        background: var(--sn-surface);
+        backdrop-filter: blur(14px);
+        padding: 1.2rem 1.25rem;
+        display: flex;
+        flex-direction: column;
+        gap: 0.7rem;
+      }
+
+      .sn-widget-group h3 {
+        margin: 0;
+        font-size: 1rem;
+        color: var(--sn-text);
+      }
+
+      .sn-widget-group p {
+        margin: 0;
+        font-size: 0.86rem;
+        line-height: 1.5;
+        color: var(--sn-muted);
+      }
+
+      .sn-widget-pills {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.4rem;
+        margin-top: 0.15rem;
+      }
+
+      .sn-widget-pill {
+        font-family: "JetBrains Mono", ui-monospace, monospace;
+        font-size: 0.75rem;
+        padding: 0.22rem 0.52rem;
+        border-radius: 0.4rem;
+        background: rgba(56, 189, 248, 0.1);
+        border: 1px solid rgba(56, 189, 248, 0.24);
+        color: var(--sn-cyan-hi);
+      }
+
       /* Sections */
       .sn-section {
         max-width: 1060px;
@@ -1035,8 +1135,6 @@ const softwareJsonLd = {
         <div class="sn-nav-links">
           <a href="/catalog/">Catalog</a>
           <a href="/getting-started/install/">Docs</a>
-          <a href="/core/statecharts/">Language</a>
-          <a href="/examples/">Examples</a>
           <a
             href="https://github.com/starness-dev/starness"
             target="_blank"
@@ -1146,35 +1244,12 @@ const softwareJsonLd = {
         </div>
 
         <!-- Hero Showcase: Complete GitHub Issue Categorizer + Labeled Statechart Diagram -->
-        <div class="sn-showcase-shell">
-          <div class="sn-showcase-inner">
-            <div class="sn-showcase-header">
-              <span style="color: #bae6fd;">✦ Example: categorize_issue.star</span>
-              <button type="button" class="sn-copy-btn" data-copy-target="hero" aria-label="Copy categorize_issue.star">
-                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
-                  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
-                </svg>
-                <span>Copy</span>
-              </button>
-            </div>
-            <div class="sn-showcase-grid">
-              <div class="sn-code-frame">
-                <Code code={heroExample} lang="python" theme="github-dark" />
-              </div>
-
-              <div class="sn-diagram-pane">
-                <div class="sn-diagram-pane-label">
-                  <span>Statechart Diagram</span>
-                  <code>starness diagram categorize_issue.star</code>
-                </div>
-                <div class="sn-diagram-pane-body">
-                  <pre class="mermaid">{heroMermaid}</pre>
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
+        <WorkflowExample
+          filename="categorize_issue.star"
+          code={heroExample}
+          mermaid={heroMermaid}
+          copyTarget="hero"
+        />
       </header>
 
       <!-- WHY STARNESS (6 focused cards) -->
@@ -1231,27 +1306,12 @@ const softwareJsonLd = {
           Combine a fast calibrated decision model (<code>@starness/decide</code>) with an LLM (<code>@starness/llm</code>) and human escalation: high-confidence routine tickets get auto-replied, while uncertain ones pause for a human to approve or reject with feedback.
         </p>
 
-        <div class="sn-code-frame">
-          <div class="sn-code-header">
-            <span>✦ Example: ticket_triage.star</span>
-            <button type="button" class="sn-copy-btn" data-copy-target="triage" aria-label="Copy ticket_triage.star">
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
-                <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
-              </svg>
-              <span>Copy</span>
-            </button>
-          </div>
-          <Code code={basicExample} lang="python" theme="github-dark" />
-        </div>
-
-        <h3>Visualize the Flow</h3>
-        <p class="sn-lead">
-          Run <code>starness diagram ticket_triage.star</code> to render the verified statechart directly from your code:
-        </p>
-        <div class="sn-mermaid-card">
-          <pre class="mermaid">{basicMermaid}</pre>
-        </div>
+        <WorkflowExample
+          filename="ticket_triage.star"
+          code={basicExample}
+          mermaid={basicMermaid}
+          copyTarget="triage"
+        />
       </section>
 
       <hr class="sn-divider" />
@@ -1312,20 +1372,15 @@ const softwareJsonLd = {
           For every agent turn, Starness spins up an <strong>ephemeral, turn-scoped MCP server</strong> (<code>read_tool</code> for scoped context reads, <code>artifact_tool</code> backed by a Starlark <code>record</code> schema). Setting <code>required = True</code> makes the contract deterministic: if a harness exits without submitting a schema-valid artifact, Starness automatically routes to <code>on_error</code> — zero brittle stdout scraping. Any Starness workflow can also be exposed as an ACP agent itself via <code>starness acp</code>.
         </p>
 
-        <div class="sn-code-frame">
-          <div class="sn-code-header">
-            <span>✦ Example: pr_auto_merge.star</span>
-            <button type="button" class="sn-copy-btn" data-copy-target="acp" aria-label="Copy pr_auto_merge.star">
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
-                <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
-              </svg>
-              <span>Copy</span>
-            </button>
-          </div>
-          <Code code={acpExample} lang="python" theme="github-dark" />
+        <WorkflowExample
+          filename="pr_auto_merge.star"
+          code={acpExample}
+          mermaid={acpMermaid}
+          copyTarget="acp"
+        />
+        <div style="margin-top: 1.25rem;">
+          <a href="/modules/acp/" class="sn-link-arrow">Explore @starness/acp →</a>
         </div>
-        <a href="/modules/acp/" class="sn-link-arrow">Explore @starness/acp →</a>
       </section>
 
       <hr class="sn-divider" />
@@ -1338,8 +1393,18 @@ const softwareJsonLd = {
           Your <code>.star</code> file stays <strong>100% headless</strong> — no UI imports, no framework lock-in — so the exact same workflow runs in CI, over HTTP/SSE, or as an ACP agent. When you want to prototype, test, or share a workflow interactively with humans, attach a lightweight <code>*.ui.json</code> view-sheet right next to your <code>.star</code> file:
         </p>
 
-        <div class="sn-code-frame">
-          <Code code={uiSheetExample} lang="json" theme="github-dark" />
+        <div class="sn-widget-grid">
+          {uiWidgetGroups.map((group) => (
+            <div class="sn-widget-group">
+              <h3>{group.title}</h3>
+              <p>{group.description}</p>
+              <div class="sn-widget-pills">
+                {group.widgets.map((widget) => (
+                  <span class="sn-widget-pill">{widget}</span>
+                ))}
+              </div>
+            </div>
+          ))}
         </div>
 
         <ul class="sn-list">

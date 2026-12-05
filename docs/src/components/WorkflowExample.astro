@@ -1,0 +1,42 @@
+---
+import { Code } from "astro:components";
+
+interface Props {
+  filename: string;
+  code: string;
+  mermaid: string;
+  copyTarget: string;
+}
+
+const { filename, code, mermaid, copyTarget } = Astro.props;
+---
+
+<div class="sn-showcase-shell">
+  <div class="sn-showcase-inner">
+    <div class="sn-showcase-header">
+      <span style="color: #bae6fd;">✦ Example: {filename}</span>
+      <button type="button" class="sn-copy-btn" data-copy-target={copyTarget} aria-label={`Copy ${filename}`}>
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+          <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+        </svg>
+        <span>Copy</span>
+      </button>
+    </div>
+    <div class="sn-showcase-grid">
+      <div class="sn-code-frame">
+        <Code code={code} lang="python" theme="github-dark" />
+      </div>
+
+      <div class="sn-diagram-pane">
+        <div class="sn-diagram-pane-label">
+          <span>Statechart Diagram</span>
+          <code>starness diagram {filename}</code>
+        </div>
+        <div class="sn-diagram-pane-body">
+          <pre class="mermaid">{mermaid}</pre>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
