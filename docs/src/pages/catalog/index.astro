@@ -3,7 +3,17 @@ import SpaceBackdrop from "../../components/SpaceBackdrop.astro";
 import { categoryLabel, loadCatalog } from "../../lib/catalog";
 
 const catalog = loadCatalog();
-const workflows = catalog.workflows;
+// Interleave ACP and non-ACP categories deterministically so every row showcases variety.
+const acpList = catalog.workflows.filter((w) => w.category === "acp");
+const otherList = catalog.workflows.filter((w) => w.category !== "acp");
+const workflows: typeof catalog.workflows = [];
+let ai = 0;
+let oi = 0;
+while (ai < acpList.length || oi < otherList.length) {
+  if (ai < acpList.length) workflows.push(acpList[ai++]);
+  if (oi < otherList.length) workflows.push(otherList[oi++]);
+  if (oi < otherList.length) workflows.push(otherList[oi++]);
+}
 const totalTests = workflows.reduce((acc, w) => acc + w.test_scenarios, 0);
 const categories = Array.from(new Set(workflows.map((w) => w.category))).sort((a, b) =>
   a === "acp" ? -1 : b === "acp" ? 1 : a.localeCompare(b),
