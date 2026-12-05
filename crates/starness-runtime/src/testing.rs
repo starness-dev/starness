@@ -60,6 +60,12 @@ pub enum InvocationRequest {
     Acp {
         agent_id: String,
         harness: String,
+        /// `AgentProtocol` (`ACP`, `CLAUDE_CLI`, `CODEX_CLI`, `AGY_CLI`) and driver `config`
+        /// (`permission_mode`, `sandbox`, ...) so tests can assert harness permissions.
+        #[serde(default)]
+        protocol: String,
+        #[serde(default)]
+        config: BTreeMap<String, JsonValue>,
         prompt: String,
         declared_tools: Vec<String>,
     },
@@ -721,6 +727,16 @@ impl StubInvoker {
             .and_then(JsonValue::as_str)
             .unwrap_or("acp")
             .to_owned();
+        let protocol = agent
+            .and_then(|a| a.get("protocol"))
+            .and_then(JsonValue::as_str)
+            .unwrap_or("ACP")
+            .to_owned();
+        let config = agent
+            .and_then(|a| a.get("config"))
+            .and_then(JsonValue::as_object)
+            .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+            .unwrap_or_default();
         let prompt = input
             .get("prompt")
             .and_then(JsonValue::as_str)
@@ -746,6 +762,8 @@ impl StubInvoker {
         let req = InvocationRequest::Acp {
             agent_id: agent_id.clone(),
             harness,
+            protocol,
+            config,
             prompt,
             declared_tools,
         };
@@ -1571,6 +1589,8 @@ fn alloc_invocation_struct<'v>(
         InvocationRequest::Acp {
             agent_id,
             harness,
+            protocol,
+            config,
             prompt,
             declared_tools,
         } => heap.alloc(AllocStruct([
@@ -1578,6 +1598,8 @@ fn alloc_invocation_struct<'v>(
             ("state", st),
             ("agent_id", heap.alloc_str(agent_id).to_value()),
             ("harness", heap.alloc_str(harness).to_value()),
+            ("protocol", heap.alloc_str(protocol).to_value()),
+            ("config", alloc_plain_json(&json!(config), heap)),
             ("prompt", heap.alloc_str(prompt).to_value()),
             ("tools", alloc_plain_json(&json!(declared_tools), heap)),
         ])),
@@ -2543,5 +2565,113 @@ tests = suite(machine = chart, stubs = [stub_decision(S.t, answers = {"typo": Tr
             err.to_string().contains("answer key `typo` is not declared"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn dynamic_agent_spec_and_decision_model_resolve_from_context() {
+        let src = r#"
+load("@starness/acp", "agent_spec", "invoke_agent")
+load("@starness/decide", "invoke_decision", "is_yes", "noul")
+load(
+    "@starness/test",
+    "assert_invoked",
+    "assert_terminal",
+    "decision_answer",
+    "scenario",
+    "stub_agent",
+    "stub_decision",
+    "suite",
+)
+
+Ctx = record(
+    agent = field(str, "claude"),
+    decision_model = field(str, "gpt-6-luna"),
+    cwd = field(str, ""),
+)
+S = state_space("review", "gate", "done", "failed")
+
+chart = statechart(
+    id = "dynamic_cfg",
+    initial = S.review,
+    context = Ctx(),
+    states = {
+        S.review: state(
+            invoke = invoke_agent(
+                agent = lambda ctx: agent_spec(ctx.agent, read_only = True, cwd = ctx.cwd or None),
+                prompt = "Inspect",
+                on_done = S.gate,
+                on_error = S.failed,
+            ),
+        ),
+        S.gate: state(
+            invoke = invoke_decision(
+                provider = lambda ctx: ctx.decision_model,
+                evidence = {"ok": True},
+                questions = {"ship": noul("Ship it?")},
+                on_done = [
+                    outcome(target = S.done, guard = lambda _c, ev: is_yes(ev, "ship")),
+                    outcome(target = S.failed),
+                ],
+                on_error = S.failed,
+            ),
+        ),
+        S.done: final_state(),
+        S.failed: final_state(),
+    },
+)
+
+tests = suite(
+    machine = chart,
+    stubs = [
+        stub_agent(S.review, text = "looks good"),
+        stub_decision(S.gate, answers = {"ship": decision_answer("yes", prob = 0.95)}),
+    ],
+    scenarios = [
+        scenario(
+            name = "override_codex_and_gemini_at_start_time",
+            context = {"agent": "codex", "decision_model": "gemini-2.5-flash", "cwd": "/tmp/repo"},
+            expect = [
+                assert_terminal(S.done),
+                assert_invoked(
+                    S.review,
+                    times = 1,
+                    check = lambda call: call.harness == "codex"
+                        and call.protocol == "CODEX_CLI"
+                        and call.config["sandbox"] == "read-only",
+                ),
+                assert_invoked(
+                    S.gate,
+                    times = 1,
+                    check = lambda call: call.provider == "gemini",
+                ),
+            ],
+        ),
+        scenario(
+            name = "override_agy_and_openrouter_at_start_time",
+            context = {"agent": "agy", "decision_model": "openai/gpt-6-luna"},
+            expect = [
+                assert_terminal(S.done),
+                assert_invoked(
+                    S.review,
+                    times = 1,
+                    check = lambda call: call.harness == "agy"
+                        and call.protocol == "AGY_CLI"
+                        and call.config["sandbox"] == "read-only",
+                ),
+                assert_invoked(
+                    S.gate,
+                    times = 1,
+                    check = lambda call: call.provider == "openrouter",
+                ),
+            ],
+        ),
+    ],
+)
+"#;
+        let compiled = compile_test_suite_str("dynamic_cfg_test.star", src, None)
+            .expect("dynamic_cfg_test should compile");
+        let report = run_test_suite(&compiled, None);
+        assert_eq!(report.passed, 2, "report={report:#?}");
+        assert_eq!(report.failed, 0);
     }
 }

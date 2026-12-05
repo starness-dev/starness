@@ -1149,4 +1149,62 @@ chart: StateChart = statechart(
         assert_eq!(encoded_val, serde_json::json!({"ok": true, "n": 3}));
         assert_eq!(compiled.reducers.len(), 1);
     }
+
+    #[test]
+    fn dynamic_invoke_agent_and_provider_neutral_decide_typecheck_and_compile() {
+        let src = r#"
+load("@starness/acp", "agent_spec", "invoke_agent")
+load("@starness/decide", "decision_model", "invoke_decision", "is_yes", "noul")
+
+S = state_space("build", "gate", "done", "failed")
+Ctx = record(
+    builder = field(str, "claude"),
+    decision_model = field(str, "gemini-2.5-flash"),
+    cwd = field(str, ""),
+)
+
+# Compile-time check of helpers
+_ro_claude = agent_spec("claude", read_only = True)
+_ro_codex = agent_spec("codex", read_only = True)
+_ro_agy = agent_spec("agy", read_only = True)
+_gem = decision_model("gemini-2.5-flash")
+_oai = decision_model("gpt-6-luna")
+_or = decision_model("openai/gpt-6-luna")
+
+chart: StateChart = statechart(
+    id = "dynamic_agents_and_decide",
+    initial = S.build,
+    context = Ctx(),
+    states = {
+        S.build: state(
+            invoke = invoke_agent(
+                agent = lambda ctx: agent_spec(ctx.builder, read_only = True, cwd = ctx.cwd or None),
+                prompt = "Inspect repo",
+                on_done = S.gate,
+                on_error = S.failed,
+            ),
+        ),
+        S.gate: state(
+            invoke = invoke_decision(
+                provider = lambda ctx: ctx.decision_model,
+                evidence = {"ok": True},
+                questions = {"ship": noul("Ship it?")},
+                on_done = [
+                    outcome(target = S.done, guard = lambda _c, ev: is_yes(ev, "ship")),
+                    outcome(target = S.failed),
+                ],
+                on_error = S.failed,
+            ),
+        ),
+        S.done: final_state(),
+        S.failed: final_state(),
+    },
+)
+"#;
+        let compiled = compile_starlark_str("dynamic_agents_and_decide.star", src, None)
+            .expect("dynamic agent_spec and provider-neutral decide should typecheck and compile");
+        assert_eq!(compiled.ir.id, "dynamic_agents_and_decide");
+        // Both invoke_agent and invoke_decision should have registered dynamic input callables.
+        assert!(compiled.inputs.len() >= 2);
+    }
 }
