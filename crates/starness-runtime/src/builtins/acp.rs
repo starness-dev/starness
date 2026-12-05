@@ -388,8 +388,11 @@ async fn execute_codex_cli_turn(
     ));
 
     let mut cmd = Command::new(command_prog);
-    cmd.arg("exec")
-        .arg("-o")
+    cmd.arg("exec");
+    if !extra_args.iter().any(|a| a == "--json") {
+        cmd.arg("--json");
+    }
+    cmd.arg("-o")
         .arg(&last_msg_file)
         .args(extra_args)
         .current_dir(cwd)
@@ -458,7 +461,9 @@ async fn execute_codex_cli_turn(
         "session_id": "",
         "stop_reason": "end_turn",
         "text": text,
-        "result": {},
+        "result": {
+            "stdout": stdout_str,
+        },
     }))
 }
 

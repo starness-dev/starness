@@ -18,12 +18,14 @@ use starness_runtime::builtins::secrets::{
 };
 use starness_runtime::{
     HostCallbacks, McpServerOptions, ServeDefinition, ServeOptions, StarnessActor,
-    StarnessSyncRunner, TestSuiteReport, TraceReceiver, active_states_have_autonomous_work,
-    bind_serve_listener, render_mermaid, run_test_suite, serve_chart_as_mcp_stdio,
-    serve_charts_http,
+    StarnessSyncRunner, TestSuiteReport, TraceEvent, TraceReceiver, TraceRecord,
+    active_states_have_autonomous_work, bind_serve_listener, render_mermaid, run_test_suite,
+    serve_chart_as_mcp_stdio, serve_charts_http,
 };
 use starness_starlark::{
-    CompiledArtifact, CompiledChart, chart_dialect, chart_globals, compile_starlark_artifact_file,
+    BUILTIN_ACP_SERVICE, BUILTIN_BATCH_SERVICE, BUILTIN_DECIDE_SERVICE, BUILTIN_EXEC_SERVICE,
+    BUILTIN_HTTP_SERVICE, BUILTIN_LLM_SERVICE, BUILTIN_MCP_SERVICE, CompiledArtifact,
+    CompiledChart, chart_dialect, chart_globals, compile_starlark_artifact_file,
     compile_starlark_file, compile_test_suite_file, inspect_compiled_chart, is_builtin_service,
     resolve_builtin_module,
 };
@@ -1480,7 +1482,7 @@ fn run_execute_async(
         }
     };
 
-    rt.block_on(async move {
+    let code = rt.block_on(async move {
         let mut callbacks = build_cli_callbacks(action_names, service_names, true);
         if let Some(budget) = cli_budget {
             callbacks = callbacks.with_budget(budget);
@@ -1531,7 +1533,9 @@ fn run_execute_async(
             }
         }
         code
-    })
+    });
+    rt.shutdown_timeout(Duration::from_millis(250));
+    code
 }
 
 /// Spawns a detached OS thread reading lines from `stdin` so an open TTY/pipe never blocks Tokio shutdown.
@@ -1548,6 +1552,207 @@ fn spawn_stdin_line_reader() -> tokio::sync::mpsc::UnboundedReceiver<std::io::Re
     rx
 }
 
+fn truncate_preview(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    let count = trimmed.chars().count();
+    if count <= max_chars {
+        trimmed.to_owned()
+    } else {
+        let prefix: String = trimmed.chars().take(max_chars).collect();
+        format!("{prefix}... ({count} chars)")
+    }
+}
+
+fn format_duration_ms(ms: u64) -> String {
+    if ms < 1000 {
+        format!("{ms}ms")
+    } else {
+        format!("{:.1}s", ms as f64 / 1000.0)
+    }
+}
+
+fn service_display_kind(src: &str) -> &str {
+    match src {
+        BUILTIN_LLM_SERVICE => "llm",
+        BUILTIN_DECIDE_SERVICE => "decide",
+        BUILTIN_ACP_SERVICE => "acp",
+        BUILTIN_EXEC_SERVICE => "exec",
+        BUILTIN_HTTP_SERVICE => "http",
+        BUILTIN_MCP_SERVICE => "mcp",
+        BUILTIN_BATCH_SERVICE => "batch",
+        other => other,
+    }
+}
+
+fn summarize_service_output(kind: &str, output: &Value) -> String {
+    let Some(obj) = output.as_object() else {
+        return truncate_preview(&output.to_string(), 200);
+    };
+    match kind {
+        "decide" => {
+            if let Some(answers) = obj.get("answers").and_then(Value::as_object) {
+                let mut parts = Vec::with_capacity(answers.len());
+                for (q, ans) in answers {
+                    let refused = ans.get("refused").and_then(Value::as_bool).unwrap_or(false);
+                    if refused {
+                        parts.push(format!("{q}=REFUSED"));
+                    } else {
+                        let val = ans
+                            .get("selected")
+                            .or_else(|| ans.get("level"))
+                            .or_else(|| ans.get("answer"))
+                            .map(|v| match v {
+                                Value::String(s) => s.clone(),
+                                other => other.to_string(),
+                            })
+                            .unwrap_or_else(|| "?".to_owned());
+                        if let Some(p) = ans.get("prob").and_then(Value::as_f64) {
+                            parts.push(format!("{q}={val} (p={p:.2})"));
+                        } else {
+                            parts.push(format!("{q}={val}"));
+                        }
+                    }
+                }
+                return parts.join(", ");
+            }
+            truncate_preview(&output.to_string(), 240)
+        }
+        "llm" => {
+            let mut parts = Vec::new();
+            if let Some(text) = obj
+                .get("text")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                parts.push(truncate_preview(text, 600));
+            } else if let Some(structured) = obj.get("structured").filter(|v| !v.is_null()) {
+                parts.push(truncate_preview(&structured.to_string(), 400));
+            }
+            if let Some(calls) = obj.get("tool_calls").and_then(Value::as_array)
+                && !calls.is_empty()
+            {
+                let names: Vec<&str> = calls
+                    .iter()
+                    .filter_map(|c| c.get("name").and_then(Value::as_str))
+                    .collect();
+                parts.push(format!("tool_calls=[{}]", names.join(", ")));
+            }
+            if parts.is_empty() {
+                "ok".to_owned()
+            } else {
+                parts.join(" | ")
+            }
+        }
+        "acp" => {
+            let mut parts = Vec::new();
+            if let Some(arts) = obj.get("artifacts").and_then(Value::as_object)
+                && !arts.is_empty()
+            {
+                let keys: Vec<&str> = arts.keys().map(String::as_str).collect();
+                parts.push(format!("artifacts=[{}]", keys.join(", ")));
+            }
+            if let Some(text) = obj
+                .get("text")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                parts.push(truncate_preview(text, 600));
+            }
+            if parts.is_empty() {
+                "ok".to_owned()
+            } else {
+                parts.join(" | ")
+            }
+        }
+        "exec" => {
+            let code = obj.get("code").and_then(Value::as_i64).unwrap_or(0);
+            let preview = obj
+                .get("stdout")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    obj.get("stderr")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                });
+            match preview {
+                Some(p) => format!("exit={code} | {}", truncate_preview(p, 200)),
+                None => format!("exit={code}"),
+            }
+        }
+        "http" => {
+            let status = obj.get("status").and_then(Value::as_u64).unwrap_or(0);
+            format!("status={status}")
+        }
+        "mcp" => {
+            let is_err = obj.get("is_error").and_then(Value::as_bool).unwrap_or(false);
+            if let Some(text) = obj
+                .get("text")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let prefix = if is_err { "is_error=true | " } else { "" };
+                format!("{prefix}{}", truncate_preview(text, 240))
+            } else if is_err {
+                "is_error=true".to_owned()
+            } else {
+                "ok".to_owned()
+            }
+        }
+        "batch" => {
+            let ok_count = obj.get("ok_count").and_then(Value::as_u64).unwrap_or(0);
+            let err_count = obj.get("error_count").and_then(Value::as_u64).unwrap_or(0);
+            let total = ok_count + err_count;
+            if err_count > 0 {
+                format!("ok={ok_count}/{total}, errors={err_count}")
+            } else {
+                format!("ok={ok_count}/{total}")
+            }
+        }
+        _ => truncate_preview(&output.to_string(), 200),
+    }
+}
+
+fn print_service_finished_record(rec: &TraceRecord) {
+    if let TraceEvent::ServiceFinished {
+        state,
+        src,
+        ok,
+        output,
+        error,
+        duration_ms,
+        ..
+    } = &rec.event
+    {
+        let kind = service_display_kind(src);
+        let dur = format_duration_ms(*duration_ms);
+        if *ok {
+            let summary = output
+                .as_ref()
+                .map(|o| summarize_service_output(kind, o))
+                .unwrap_or_else(|| "ok".to_owned());
+            say!("[{kind}] {state} ({dur}) -> {summary}");
+        } else {
+            let err_msg = error
+                .as_deref()
+                .map(|e| truncate_preview(e, 300))
+                .unwrap_or_else(|| "failed".to_owned());
+            say!("[{kind}] {state} ({dur}) ERROR -> {err_msg}");
+        }
+    }
+}
+
+fn drain_service_finished(trace_rx: &mut TraceReceiver) {
+    for rec in trace_rx.drain() {
+        print_service_finished_record(&rec);
+    }
+}
+
 async fn drive_async(
     compiled: &CompiledChart,
     actor: &StarnessActor,
@@ -1556,6 +1761,7 @@ async fn drive_async(
     interactive: bool,
     ui_sheet: Option<&UiViewSheet>,
 ) -> ExitCode {
+    let mut trace_rx = actor.subscribe_traces();
     let init_ctx = actor.context().await.unwrap_or(Value::Null);
     say!(
         "[init] machine=`{}` active={:?} context={}",
@@ -1563,6 +1769,7 @@ async fn drive_async(
         actor.active_states(),
         init_ctx
     );
+    drain_service_finished(&mut trace_rx);
 
     let mut step_num: usize = 0;
     for raw in raw_events {
@@ -1616,6 +1823,7 @@ async fn drive_async(
         let mut prev_states = actor.active_states();
 
         loop {
+            drain_service_finished(&mut trace_rx);
             let view = rx.borrow_and_update().clone();
             let current_states = actor.active_states();
             if current_states != prev_states {
@@ -1715,6 +1923,15 @@ async fn drive_async(
             }
 
             tokio::select! {
+                _ = tokio::signal::ctrl_c() => {
+                    eprintln!("\nInterrupted (Ctrl-C); stopping `{}`...", compiled.ir.id);
+                    return ExitCode::from(130);
+                }
+                maybe_trace = trace_rx.recv() => {
+                    if let Some(rec) = maybe_trace {
+                        print_service_finished_record(&rec);
+                    }
+                }
                 changed = rx.changed() => {
                     if changed.is_err() {
                         break;
@@ -1786,6 +2003,7 @@ async fn drive_async(
         }
     }
 
+    drain_service_finished(&mut trace_rx);
     let final_ctx = actor.context().await.unwrap_or(Value::Null);
     say!(
         "[done] machine=`{}` active={:?} done={} output={} context={}",
