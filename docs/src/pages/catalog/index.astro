@@ -231,8 +231,8 @@ const jsonLd = {
         transform: translateY(-2px);
       }
       .cat-card-top {
-        display: flex; align-items: center; justify-content: space-between;
-        gap: 0.5rem; margin-bottom: 0.65rem;
+        display: flex; align-items: center; justify-content: flex-start; flex-wrap: wrap;
+        gap: 0.45rem; margin-bottom: 0.7rem;
       }
       .cat-badge {
         display: inline-flex; align-items: center; gap: 0.35rem;
@@ -243,9 +243,9 @@ const jsonLd = {
         color: var(--sn-cyan-hi);
       }
       .cat-badge.acp {
-        background: rgba(251, 191, 36, 0.14);
-        border-color: rgba(251, 191, 36, 0.35);
-        color: #fde68a;
+        background: rgba(129, 140, 248, 0.16);
+        border-color: rgba(129, 140, 248, 0.38);
+        color: #c7d2fe;
       }
       .cat-badge.hitl {
         background: rgba(52, 211, 153, 0.12);
@@ -412,17 +412,9 @@ const jsonLd = {
                     ))}
                   </div>
                 </div>
-                <div>
-                  <div class="cat-meta">
-                    <span><strong>{w.inspection.state_stats?.total ?? 0}</strong> states</span>
-                    <span><strong>{w.lines}</strong> lines</span>
-                    <span><strong>{w.test_scenarios}</strong> tests</span>
-                    <span><strong>{w.inspection.secrets.length}</strong> secrets</span>
-                  </div>
-                  <div class="cat-actions">
-                    <button class="sn-btn ghost" type="button" data-copy={pullCmd}>Copy pull cmd</button>
-                    <a class="sn-btn" href={detailHref}>Inspect &amp; View →</a>
-                  </div>
+                <div class="cat-actions" style="padding-top: 0.85rem; border-top: 1px solid rgba(125, 211, 252, 0.1);">
+                  <button class="sn-btn ghost" type="button" data-copy={pullCmd}>Copy pull cmd</button>
+                  <a class="sn-btn" href={detailHref}>Inspect &amp; View →</a>
                 </div>
               </article>
             );
