@@ -17,6 +17,9 @@ permissions:
 jobs:
   release-please:
     if: github.event_name == 'push'
+    concurrency:
+      group: release-please-${{ github.ref }}
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     outputs:
       release_created: ${{ steps.release.outputs.release_created }}
@@ -115,6 +118,13 @@ jobs:
 
   publish:
     needs: [release-please, build]
+    if: >-
+      always() &&
+      needs.build.result == 'success' &&
+      (
+        (github.event_name == 'push' && needs.release-please.outputs.release_created == 'true') ||
+        (github.event_name == 'workflow_dispatch' && inputs.tag != '')
+      )
     runs-on: ubuntu-24.04
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
