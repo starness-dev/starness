@@ -1,8 +1,8 @@
 ---
-// Privacy-first cookie consent banner paired with PostHog's `cookieless_mode: "on_reject"`.
-// - Hidden by default until PostHog reports `get_explicit_consent_status() === "pending"`.
-// - Accept -> `posthog.opt_in_capturing()` (full cookie-backed analytics).
-// - Decline -> `posthog.opt_out_capturing()` (falls back to cookieless server-hash analytics).
+// Privacy-first cookie consent banner:
+// - By default (pending) and on Decline, PostHog runs in `cookieless_mode: "always"`
+//   (zero cookies/storage, immediate server-hash pageview counting).
+// - On Accept, persists consent and reloads to upgrade to full cookie-backed analytics.
 ---
 
 <aside
@@ -135,26 +135,17 @@
 
 <script is:inline>
   (function () {
+    const KEY = "sn_cookie_consent";
     const banner = document.getElementById("sn-cookie-banner");
     if (!banner) return;
 
-    const showIfPending = (ph) => {
-      if (!ph || typeof ph.get_explicit_consent_status !== "function") return;
-      try {
-        if (ph.get_explicit_consent_status() === "pending") {
-          banner.hidden = false;
-        }
-      } catch {}
-    };
+    let saved = null;
+    try {
+      saved = localStorage.getItem(KEY);
+    } catch {}
 
-    if (window.posthog && window.posthog.__loaded) {
-      showIfPending(window.posthog);
-    } else {
-      window.addEventListener(
-        "starness:posthog-loaded",
-        (ev) => showIfPending(ev.detail?.posthog || window.posthog),
-        { once: true },
-      );
+    if (saved !== "granted" && saved !== "denied") {
+      banner.hidden = false;
     }
 
     banner.addEventListener("click", (ev) => {
@@ -162,11 +153,16 @@
       if (!btn) return;
       const action = btn.getAttribute("data-cookie-action");
       banner.hidden = true;
-      if (!window.posthog) return;
+
       if (action === "accept") {
-        window.posthog.opt_in_capturing();
+        try {
+          localStorage.setItem(KEY, "granted");
+        } catch {}
+        window.location.reload();
       } else if (action === "decline") {
-        window.posthog.opt_out_capturing();
+        try {
+          localStorage.setItem(KEY, "denied");
+        } catch {}
       }
     });
   })();
