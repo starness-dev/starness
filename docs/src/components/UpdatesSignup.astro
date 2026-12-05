@@ -390,10 +390,7 @@ const honeypotId = `${uid}-company`;
 
       try {
         const ph = window.posthog;
-        const consent =
-          ph && typeof ph.get_explicit_consent_status === "function"
-            ? ph.get_explicit_consent_status()
-            : "pending";
+        const consent = window.__STARNESS_POSTHOG__?.consent;
 
         if (ph && ph.__loaded && consent === "granted") {
           ph.identify(email, {
