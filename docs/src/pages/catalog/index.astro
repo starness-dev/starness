@@ -1,4 +1,5 @@
 ---
+import BaseLayout from "../../layouts/BaseLayout.astro";
 import SpaceBackdrop from "../../components/SpaceBackdrop.astro";
 import { categoryLabel, loadCatalog } from "../../lib/catalog";
 
@@ -44,32 +45,13 @@ const jsonLd = {
 };
 ---
 
-<!doctype html>
-<html lang="en">
-  <head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>{pageTitle}</title>
-    <meta name="description" content={pageDescription} />
-    <link rel="canonical" href={canonicalUrl} />
-    <meta property="og:type" content="website" />
-    <meta property="og:title" content={pageTitle} />
-    <meta property="og:description" content={pageDescription} />
-    <meta property="og:url" content={canonicalUrl} />
-    <meta property="og:image" content="https://starness.dev/og-image.png" />
-    <meta name="twitter:card" content="summary_large_image" />
-    <meta name="twitter:title" content={pageTitle} />
-    <meta name="twitter:description" content={pageDescription} />
-    <meta name="twitter:image" content="https://starness.dev/og-image.png" />
-    <script type="application/ld+json" set:html={JSON.stringify(jsonLd)} />
-    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
-    <link rel="preconnect" href="https://fonts.googleapis.com" />
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link
-      href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Space+Grotesk:wght@500;600;700&display=swap"
-      rel="stylesheet"
-    />
-    <style is:global>
+<BaseLayout
+  title={pageTitle}
+  description={pageDescription}
+  canonical={canonicalUrl}
+  jsonLd={jsonLd}
+>
+    <style slot="head" is:global>
       :root {
         --sn-bg: #030712;
         --sn-surface: rgba(10, 17, 34, 0.78);
@@ -329,8 +311,6 @@ const jsonLd = {
         font-size: 0.85rem; color: var(--sn-muted);
       }
     </style>
-  </head>
-  <body>
     <SpaceBackdrop />
     <div class="sn-content">
       <nav class="sn-nav" aria-label="Primary">
@@ -509,5 +489,4 @@ const jsonLd = {
         });
       });
     </script>
-  </body>
-</html>
+</BaseLayout>
