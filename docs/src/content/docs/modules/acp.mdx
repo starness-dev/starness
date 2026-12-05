@@ -41,7 +41,7 @@ invoke_agent(
 | :--- | :--- | :--- |
 | `claude_agent(...)` | `id="claude"`, `command="claude"`, `args=[]`, `model=""`, `use_acp_adapter=False`, `permission_mode=""`, `cwd=None`, `env={}`, `config={}`, `timeout_ms=300000` | Runs native `claude` CLI by default (`AgentProtocol.CLAUDE_CLI`); set `use_acp_adapter = True` to run via `@agentclientprotocol/claude-agent-acp`. |
 | `codex_agent(...)` | `id="codex"`, `command="codex"`, `args=[]`, `model=""`, `use_acp_adapter=False`, `sandbox=""`, `cwd=None`, `env={}`, `config={}`, `timeout_ms=300000` | Runs native `codex` CLI by default (`AgentProtocol.CODEX_CLI`); set `use_acp_adapter = True` to run via `@agentclientprotocol/codex-acp`. |
-| `agy_agent(...)` | `id="agy"`, `command="agy"`, `args=["acp"]`, `model=""`, `cwd=None`, `env={}`, `config={}`, `timeout_ms=300000` | Runs Antigravity over native `AgentProtocol.ACP`. |
+| `agy_agent(...)` | `id="agy"`, `command="agy"`, `args=["acp"]` (`[]` when sandboxed), `model=""`, `sandbox=""`, `cwd=None`, `env={}`, `config={}`, `timeout_ms=300000` | Runs Antigravity over native `AgentProtocol.ACP`. Set `sandbox = "read-only"` to run headless `agy -p` instead (`AgentProtocol.AGY_CLI`: `--sandbox` plus a deny `write_file(*)`/`command(*)`/`mcp(*)` settings overlay); the turn must declare exactly one `artifact_tool`, whose schema is passed as `--json-schema` and filled from `structured_output` (missing or invalid output fails the invoke). |
 | `acp_agent(...)` | `id`, `command`, `args=[]`, `model=""`, `protocol="ACP"`, `cwd=None`, `env={}`, `config={}`, `timeout_ms=300000` | Generic constructor for any ACP v1 harness (OpenCode, Zed agents, or another `starness acp` workflow!). |
 
 - `AgentProtocol = enum("ACP", "CLAUDE_CLI", "CODEX_CLI")`

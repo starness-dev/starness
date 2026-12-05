@@ -279,6 +279,30 @@ impl TurnMcpServer {
         missing
     }
 
+    /// For CLIs that return schema-constrained JSON instead of calling MCP tools (`agy -p --json-schema`):
+    /// returns the single artifact tool's `(name, input_schema)`, rejecting turns that declare read tools
+    /// or more than one artifact tool.
+    pub fn structured_output_tool(&self) -> anyhow::Result<(String, Value)> {
+        match self.ctx.ordered_tools.as_slice() {
+            [tool @ CompiledAgentTool::Artifact { name, .. }] => {
+                Ok((name.clone(), tool.input_schema().clone()))
+            }
+            _ => bail!(
+                "structured-output agents support exactly one `artifact_tool(...)` and no `read_tool(...)`s"
+            ),
+        }
+    }
+
+    /// Validates and records `args` exactly as if the agent had called artifact tool `name` over MCP.
+    pub fn submit_artifact(&self, name: &str, args: &Value) -> anyhow::Result<()> {
+        let result = execute_mcp_tool_call(name, args, &self.ctx);
+        if result.get("isError").and_then(Value::as_bool) == Some(true) {
+            let msg = result["content"][0]["text"].as_str().unwrap_or("artifact rejected");
+            bail!("{msg}");
+        }
+        Ok(())
+    }
+
     /// Shuts down the listener, verifies all `required = True` artifact tools were submitted,
     /// and returns the collected `artifacts` object for `event["output"]["artifacts"]`.
     pub fn finalize(self) -> anyhow::Result<Map<String, Value>> {

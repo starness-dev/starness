@@ -128,14 +128,27 @@ async fn execute_acp_turn_inner(
     let bridge_spec = mcp_server.as_ref().map(|s| s.launch_spec().clone());
 
     match protocol {
-        "CLAUDE_CLI" | "CODEX_CLI" => {
+        "CLAUDE_CLI" | "CODEX_CLI" | "AGY_CLI" => {
             // These CLIs return the whole answer at the end, so report it as one chunk.
             report_progress(ProgressKind::Log, format!("running {command_prog} ({protocol})"));
             let combined_prompt = match &context_block {
                 Some(block) => format!("{block}\n\n{prompt_text}"),
                 None => prompt_text.to_owned(),
             };
-            let mut result = if protocol == "CLAUDE_CLI" {
+            let mut result = if protocol == "AGY_CLI" {
+                execute_agy_cli_turn(
+                    command_prog,
+                    &args,
+                    &canonical_cwd,
+                    model,
+                    &resolved_envs,
+                    config_map,
+                    mcp_server.as_ref(),
+                    timeout_ms,
+                    &combined_prompt,
+                )
+                .await
+            } else if protocol == "CLAUDE_CLI" {
                 execute_claude_cli_turn(
                     command_prog,
                     &args,
@@ -464,6 +477,94 @@ async fn execute_codex_cli_turn(
         "result": {
             "stdout": stdout_str,
         },
+    }))
+}
+
+/// `permissions.deny` overlay for `agy_agent(sandbox = "read-only")`: no file writes, shell, or MCP.
+const AGY_READ_ONLY_SETTINGS: &str =
+    r#"{"permissions":{"deny":["write_file(*)","command(*)","mcp(*)"]}}"#;
+
+/// Runs Antigravity headless (`agy -p --output-format json`). `agy` cannot reach the turn MCP bridge
+/// under the read-only deny list, so the sole `artifact_tool` schema is passed as `--json-schema` and
+/// `structured_output` is validated and recorded through the same artifact path as an MCP call.
+#[allow(clippy::too_many_arguments)]
+async fn execute_agy_cli_turn(
+    command_prog: &str,
+    extra_args: &[String],
+    cwd: &Path,
+    model: &str,
+    env_map: &indexmap::IndexMap<String, secrecy::SecretString>,
+    config_map: Option<&serde_json::Map<String, Value>>,
+    mcp_server: Option<&TurnMcpServer>,
+    timeout_ms: u64,
+    prompt_text: &str,
+) -> anyhow::Result<Value> {
+    let artifact_tool = mcp_server.map(TurnMcpServer::structured_output_tool).transpose()?;
+
+    let mut cmd = Command::new(command_prog);
+    let sandbox = config_map
+        .and_then(|cfg| cfg.get("sandbox"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if sandbox == "read-only" {
+        cmd.arg("--sandbox").arg("--settings").arg(AGY_READ_ONLY_SETTINGS);
+    }
+    cmd.arg("--disable-slash-commands").arg("--output-format").arg("json");
+    if let Some((_, schema)) = &artifact_tool {
+        cmd.arg("--json-schema").arg(schema.to_string());
+    }
+    if !model.is_empty() {
+        cmd.arg("--model").arg(model);
+    }
+    cmd.args(extra_args)
+        .arg(format!("-p={prompt_text}"))
+        .current_dir(cwd)
+        .kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (k, val_str) in env_map {
+        cmd.env(k, val_str.expose_secret());
+    }
+
+    let child = cmd
+        .spawn()
+        .with_context(|| format!("failed to spawn Antigravity CLI `{command_prog}`"))?;
+    let output = tokio::time::timeout(Duration::from_millis(timeout_ms), child.wait_with_output())
+        .await
+        .map_err(|_| anyhow::anyhow!("Antigravity CLI `{command_prog}` timed out after {timeout_ms}ms"))?
+        .with_context(|| format!("failed waiting on Antigravity CLI `{command_prog}`"))?;
+
+    let stdout_str = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr_str = String::from_utf8_lossy(&output.stderr).into_owned();
+    if !output.status.success() {
+        let detail = if !stderr_str.trim().is_empty() {
+            stderr_str.trim()
+        } else {
+            stdout_str.trim()
+        };
+        bail!("Antigravity CLI exited with {}: {detail}", output.status);
+    }
+
+    let parsed: Value = serde_json::from_str(stdout_str.trim())
+        .context("Antigravity CLI did not print a JSON result (`--output-format json`)")?;
+    let status = parsed.get("status").and_then(Value::as_str).unwrap_or("");
+    if status != "SUCCESS" {
+        let err_msg = parsed.get("error").and_then(Value::as_str).unwrap_or("no error message");
+        bail!("Antigravity CLI status `{status}`: {err_msg}");
+    }
+    if let (Some(server), Some((name, _))) = (mcp_server, &artifact_tool) {
+        let structured = parsed
+            .get("structured_output")
+            .filter(|v| v.is_object())
+            .ok_or_else(|| anyhow::anyhow!("Antigravity CLI returned no `structured_output` object for `{name}`"))?;
+        server.submit_artifact(name, structured)?;
+    }
+    Ok(json!({
+        "session_id": parsed.get("conversation_id").and_then(Value::as_str).unwrap_or(""),
+        "stop_reason": "end_turn",
+        "text": parsed.get("response").and_then(Value::as_str).unwrap_or("").trim(),
+        "result": parsed,
     }))
 }
 
@@ -832,6 +933,7 @@ fn extract_and_report_acp_usage(
     let (provider, model, tokens, reported_cost_usd) = match protocol {
         "CLAUDE_CLI" => extract_claude_cli_usage(result, configured_model),
         "CODEX_CLI" => extract_codex_cli_usage(result, configured_model),
+        "AGY_CLI" => extract_agy_cli_usage(result, configured_model),
         _ => extract_acp_protocol_usage(result, command_prog, configured_model),
     };
 
@@ -970,6 +1072,27 @@ fn extract_codex_cli_usage(
         configured_model.to_owned()
     };
     ("openai".to_owned(), model, tokens, None)
+}
+
+fn extract_agy_cli_usage(
+    result: &Value,
+    configured_model: &str,
+) -> (String, String, TokenUsage, Option<f64>) {
+    let usage = result.get("result").and_then(|r| r.get("usage"));
+    let field = |k: &str| usage.and_then(|u| u.get(k)).and_then(Value::as_u64);
+    let inp = field("input_tokens").unwrap_or(0);
+    let out = field("output_tokens").unwrap_or(0);
+    let tokens = TokenUsage {
+        input_tokens: inp,
+        output_tokens: out,
+        cache_read_tokens: field("cache_read_tokens"),
+        cache_write_tokens: None,
+        reasoning_tokens: field("thinking_tokens"),
+        total_tokens: field("total_tokens").unwrap_or(inp.saturating_add(out)),
+    }
+    .normalized();
+    let model = if configured_model.is_empty() { "agy" } else { configured_model };
+    ("google".to_owned(), model.to_owned(), tokens, None)
 }
 
 fn extract_acp_protocol_usage(

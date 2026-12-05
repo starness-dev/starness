@@ -3001,6 +3001,91 @@ chart = machine(
         assert_eq!(usage.totals.tokens.total_tokens, 2075);
     }
 
+    #[tokio::test]
+    async fn agy_read_only_cli_driver_maps_structured_output_to_artifact_or_error() {
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("starness_agy_cli_{uniq}"));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let mock_agy = dir.join("mock_agy.sh");
+        let args_log = dir.join("args.log");
+        std::fs::write(
+            &mock_agy,
+            format!(
+                "#!/bin/sh\nfor a; do printf '%s\\n' \"$a\" >> {log:?}; last=\"$a\"; done\ncase \"$last\" in\n  *ok*) printf '{{\"conversation_id\":\"c1\",\"status\":\"SUCCESS\",\"response\":\"done\",\"structured_output\":{{\"position\":\"pg\",\"confidence\":0.9}},\"usage\":{{\"input_tokens\":100,\"output_tokens\":20,\"thinking_tokens\":5,\"total_tokens\":120}}}}\\n' ;;\n  *garbage*) printf '{{not json\\n' ;;\n  *errstatus*) printf '{{\"status\":\"ERROR\",\"error\":\"quota exhausted\",\"response\":\"\"}}\\n' ;;\n  *partial*) printf '{{\"status\":\"SUCCESS\",\"response\":\"\",\"structured_output\":{{\"position\":\"pg\"}}}}\\n' ;;\nesac\n",
+                log = args_log.to_string_lossy(),
+            ),
+        )
+        .expect("write mock agy");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&mock_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let src = format!(
+            r#"
+load("@starness/acp", "ArtifactMode", "agy_agent", "artifact", "artifact_tool", "invoke_agent")
+
+Opinion = record(position = str, confidence = float)
+Ctx = record(out = field(dict[str, str], {{}}))
+S = state_space("council", "done")
+
+def member(mode: str):
+    return invoke_agent(
+        agent = agy_agent(id = mode, command = {agy:?}, sandbox = "read-only"),
+        prompt = "case " + mode,
+        tools = [artifact_tool("submit_opinion", schema = Opinion, mode = ArtifactMode.once, required = True)],
+        on_done = outcome(assign = lambda ctx, ev: update(ctx, out = dict(ctx.out, **{{mode: artifact(ev, "submit_opinion", Opinion).position}}))),
+        on_error = outcome(assign = lambda ctx, ev: update(ctx, out = dict(ctx.out, **{{mode: "ERR " + str(ev.get("error", ""))}}))),
+    )
+
+chart = statechart(
+    id = "agy_cli",
+    initial = S.council,
+    context = Ctx(),
+    states = {{
+        S.council: parallel_state(
+            branches = {{m: member(m) for m in ["ok", "garbage", "errstatus", "partial"]}},
+            on_done = S.done,
+        ),
+        S.done: final_state(),
+    }},
+)
+"#,
+            agy = mock_agy.to_string_lossy(),
+        );
+
+        let chart = compile_starlark_str("agy_cli.star", &src, None).expect("compile");
+        let actor = StarnessActor::spawn_with_builtins(&chart).expect("spawn");
+        actor.wait_done().await.expect("wait done");
+        let args = std::fs::read_to_string(&args_log).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(actor.is_in("done"));
+        let ctx = actor.context().await.expect("context");
+        let out = |k: &str| ctx["out"][k].as_str().unwrap_or("").to_owned();
+        assert_eq!(out("ok"), "pg");
+        assert!(out("garbage").contains("did not print a JSON result"), "{ctx}");
+        assert!(out("errstatus").contains("status `ERROR`: quota exhausted"), "{ctx}");
+        assert!(out("partial").contains("Validation failed for `submit_opinion`"), "{ctx}");
+
+        for expected in [
+            "--sandbox",
+            "--disable-slash-commands",
+            r#"{"permissions":{"deny":["write_file(*)","command(*)","mcp(*)"]}}"#,
+            "--json-schema",
+            "-p=case ok",
+        ] {
+            assert!(args.lines().any(|l| l == expected), "missing `{expected}` in agy args:\n{args}");
+        }
+        assert!(!args.lines().any(|l| l == "acp"), "read-only agy must not use `agy acp`");
+        assert_eq!(actor.usage_report().totals.tokens.total_tokens, 120);
+    }
+
     // ---------------------------------------------------------------------------------------
     // Trace stream
     // ---------------------------------------------------------------------------------------

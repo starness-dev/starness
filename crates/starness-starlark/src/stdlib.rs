@@ -169,7 +169,7 @@ def invoke_cmd(
 /// Virtual Starlark module source for `@starness/acp` (also aliased as `@starness/agents`).
 pub const ACP_MODULE_ID: &str = "@starness/acp.star";
 pub const ACP_MODULE_SOURCE: &str = r#"
-AgentProtocol = enum("ACP", "CLAUDE_CLI", "CODEX_CLI")
+AgentProtocol = enum("ACP", "CLAUDE_CLI", "CODEX_CLI", "AGY_CLI")
 ArtifactMode = enum("replace", "append", "once")
 BillingMode = enum("auto", "api", "subscription", "local")
 
@@ -268,8 +268,9 @@ def agy_agent(
     *,
     id: str = "agy",
     command: str = "agy",
-    args: list[str] = ["acp"],
+    args: list[str] | None = None,
     model: str = "",
+    sandbox: str = "",
     cwd: str | None = None,
     env: dict[str, str | Secret] = {},
     config: dict[str, str] = {},
@@ -277,15 +278,22 @@ def agy_agent(
     billing: BillingMode | str = "auto",
     pricing: ModelPricing | dict | None = None,
 ) -> AcpAgent:
+    # `sandbox = "read-only"` runs headless `agy -p` (OS sandbox + deny writes/shell/MCP) instead of
+    # `agy acp`; the single `artifact_tool` is filled from `--json-schema` structured output.
+    if sandbox not in ["", "read-only"]:
+        fail("agy_agent `sandbox` must be \"\" or \"read-only\", got `" + sandbox + "`")
+    merged_cfg = dict(config)
+    if sandbox != "":
+        merged_cfg["sandbox"] = sandbox
     return acp_agent(
         id = id,
-        protocol = AgentProtocol.ACP,
+        protocol = AgentProtocol.AGY_CLI if sandbox != "" else AgentProtocol.ACP,
         command = command,
-        args = args,
+        args = args if args != None else ([] if sandbox != "" else ["acp"]),
         model = model,
         cwd = cwd,
         env = env,
-        config = config,
+        config = merged_cfg,
         timeout_ms = timeout_ms,
         billing = billing,
         pricing = pricing,
@@ -383,9 +391,67 @@ def codex_agent(
         pricing = pricing,
     )
 
+def agent_spec(
+    name: str,
+    *,
+    id: str | None = None,
+    read_only: bool = False,
+    model: str = "",
+    cwd: str | None = None,
+    env: dict[str, str | Secret] = {},
+    config: dict[str, str] = {},
+    timeout_ms: int = 300000,
+    billing: BillingMode | str = "auto",
+    pricing: ModelPricing | dict | None = None,
+) -> AcpAgent:
+    norm = name.strip().lower()
+    if norm in ["claude", "claude-code"]:
+        return claude_agent(
+            id = id if id != None else "claude",
+            model = model,
+            permission_mode = "plan" if read_only else "acceptEdits",
+            cwd = cwd,
+            env = env,
+            config = config,
+            timeout_ms = timeout_ms,
+            billing = billing,
+            pricing = pricing,
+        )
+    if norm == "codex":
+        return codex_agent(
+            id = id if id != None else "codex",
+            model = model,
+            sandbox = "read-only" if read_only else "",
+            cwd = cwd,
+            env = env,
+            config = config,
+            timeout_ms = timeout_ms,
+            billing = billing,
+            pricing = pricing,
+        )
+    if norm in ["agy", "antigravity"]:
+        return agy_agent(
+            id = id if id != None else "agy",
+            args = None if read_only else ["acp", "--dangerously-skip-permissions"],
+            model = model,
+            sandbox = "read-only" if read_only else "",
+            cwd = cwd,
+            env = env,
+            config = config,
+            timeout_ms = timeout_ms,
+            billing = billing,
+            pricing = pricing,
+        )
+    fail("agent_spec: unknown agent `" + name + "` (expected `claude`, `codex`, or `agy`; or construct an explicit `acp_agent(...)`)")
+
+def _normalize_agent(a):
+    if type(a) == "string":
+        return agent_spec(a)
+    return a
+
 def invoke_agent(
     *,
-    agent: AcpAgent,
+    agent: AcpAgent | str | typing.Callable[[typing.Any], AcpAgent | str],
     prompt: str | typing.Callable[[typing.Any], str],
     context: dict | typing.Callable[[typing.Any], dict] | None = None,
     tools: list[AgentTool] = [],
@@ -398,11 +464,22 @@ def invoke_agent(
         if t.name in seen_tools:
             fail("duplicate MCP tool name `" + t.name + "` in invoke_agent(...)")
         seen_tools[t.name] = True
+    resolved_id = id
+    if type(agent) == "string":
+        resolved_agent = agent_spec(agent)
+        if resolved_id == None:
+            resolved_id = resolved_agent.id
+    elif type(agent) == "record":
+        resolved_agent = agent
+        if resolved_id == None:
+            resolved_id = agent.id
+    else:
+        resolved_agent = lambda ctx: _normalize_agent(agent(ctx))
     return invoke(
         src = "__starness_builtin_acp__",
-        id = id if id != None else agent.id,
+        id = resolved_id,
         input = {
-            "agent": agent,
+            "agent": resolved_agent,
             "prompt": prompt,
             "context": context,
             "tools": tools,
@@ -855,9 +932,49 @@ def cloudflare_decision(
         pricing = pricing,
     )
 
+def decision_model(
+    model: str,
+    *,
+    api_key = None,
+    endpoint: str | None = None,
+    billing: BillingMode | str = "auto",
+    pricing: ModelPricing | dict | None = None,
+) -> DecisionProvider:
+    lower = model.strip().lower()
+    if lower == "":
+        fail("decision_model `model` must not be empty")
+    if lower.startswith("gemini"):
+        return gemini_decision(
+            model = model,
+            api_key = api_key,
+            endpoint = endpoint,
+            billing = billing,
+            pricing = pricing,
+        )
+    if "/" in lower:
+        return openrouter_decision(
+            model = model,
+            api_key = api_key,
+            endpoint = endpoint,
+            billing = billing,
+            pricing = pricing,
+        )
+    return openai_decision(
+        model = model,
+        api_key = api_key,
+        endpoint = endpoint,
+        billing = billing,
+        pricing = pricing,
+    )
+
+def _normalize_decision_provider(p):
+    if type(p) == "string":
+        return decision_model(p)
+    return p
+
 def invoke_decision(
     *,
-    provider: DecisionProvider | typing.Callable[[typing.Any], DecisionProvider],
+    provider: DecisionProvider | str | typing.Callable[[typing.Any], DecisionProvider | str],
     evidence: dict | str | typing.Callable[[typing.Any], typing.Any],
     questions: dict[str, DecisionQuestion],
     images = None,
@@ -871,13 +988,21 @@ def invoke_decision(
     if timeout_ms <= 0 or timeout_ms > 120000:
         fail("invoke_decision `timeout_ms` must be in 1..=120000")
     resolved_id = id
-    if resolved_id == None and type(provider) == "record":
-        resolved_id = provider.provider + "_decision"
+    if type(provider) == "string":
+        resolved_provider = decision_model(provider)
+        if resolved_id == None:
+            resolved_id = resolved_provider.provider + "_decision"
+    elif type(provider) == "record":
+        resolved_provider = provider
+        if resolved_id == None:
+            resolved_id = provider.provider + "_decision"
+    else:
+        resolved_provider = lambda ctx: _normalize_decision_provider(provider(ctx))
     return invoke(
         src = "__starness_builtin_decide__",
         id = resolved_id,
         input = {
-            "provider": provider,
+            "provider": resolved_provider,
             "evidence": evidence,
             "questions": questions,
             "images": images,
