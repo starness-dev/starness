@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.1.5](https://github.com/starness-dev/starness/compare/v0.1.4...v0.1.5) (2026-12-05)
+
+
+### Features
+
+* add starness inspect and run pre-flight secret checks ([#9](https://github.com/starness-dev/starness/issues/9)) ([29e5ea2](https://github.com/starness-dev/starness/commit/29e5ea2d45632037c698fb576b54eb52510f34f6))
+* **dsl,runtime:** add dynamic agent_spec, provider-neutral decision_model, and agy read-only sandbox ([#13](https://github.com/starness-dev/starness/issues/13)) ([d163ea4](https://github.com/starness-dev/starness/commit/d163ea40c9769a34a75ea0dd86d8f9a2abc1a724))
+* enable Starlark json global, fix Codex usage & LLM keychain fallback, and improve CLI/TUI UX ([#15](https://github.com/starness-dev/starness/issues/15)) ([08840df](https://github.com/starness-dev/starness/commit/08840dfb3191839791597e8618116c9717e0bca1))
+
+
+### Bug Fixes
+
+* **ci:** serialize release-please runs and allow publish on workflow_dispatch ([#16](https://github.com/starness-dev/starness/issues/16)) ([3c48a26](https://github.com/starness-dev/starness/commit/3c48a26d992924c604420f76efbec99e3daa7528))
+
 ## [0.1.4](https://github.com/starness-dev/starness/compare/v0.1.3...v0.1.4) (2026-12-04)
 
 
