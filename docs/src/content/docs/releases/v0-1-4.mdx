@@ -1,0 +1,99 @@
+---
+title: "Starness v0.1.4: Offline Testing & Cost Budgeting"
+description: "Starness v0.1.4 introduces deterministic offline testing with @starness/test and starness test, plus always-on token and USD cost reporting, a cached models.dev pricing catalog, and optional execution budgets."
+sidebar:
+  label: "v0.1.4 — 2026-12-04"
+  order: 999896
+---
+
+import { Tabs, TabItem } from "@astrojs/starlight/components";
+
+**Released:** 2026-12-04 · **Version:** `v0.1.4` · [GitHub Release](https://github.com/starness-dev/starness/releases/tag/v0.1.4) · [Full Diff (v0.1.3...v0.1.4)](https://github.com/starness-dev/starness/compare/v0.1.3...v0.1.4)
+
+### Install or upgrade Starness v0.1.4
+
+<Tabs>
+  <TabItem label="Homebrew">
+    ```bash
+    brew upgrade starness-dev/tap/starness
+    ```
+  </TabItem>
+  <TabItem label="Shell">
+    ```bash
+    curl -fsSL https://starness.dev/install.sh | sh
+    ```
+  </TabItem>
+  <TabItem label="Cargo">
+    ```bash
+    cargo install --git https://github.com/starness-dev/starness starness-cli
+    ```
+  </TabItem>
+</Tabs>
+
+See [Install & Agent Skill](/getting-started/install/) for checksum verification and coding-agent skill setup.
+
+Starness v0.1.4 ships two major building blocks for running AI statecharts reliably in production: deterministic offline testing via [@starness/test](/modules/test/) and `starness test`, and always-on token and USD cost reporting with optional execution budgets.
+
+## Deterministic Offline Testing (`@starness/test`)
+
+Testing agent workflows shouldn't require live API keys, flaky network calls, or burning tokens in CI. Starness v0.1.4 introduces a first-class testing framework built directly into the Starlark DSL, static checker, runtime, and CLI.
+
+### `@starness/test` DSL and Static Validation
+
+Test suites are authored in `.star` files using the new [@starness/test](/modules/test/) module and compiled into a `TestSuite` IR that is statically verified ahead of time. `starness check` now validates test suites alongside statechart machines, catching mismatched effect types, invalid states, and schema errors before a single scenario runs.
+
+### Offline Scenario Runner & Virtual Clock
+
+Under the hood, the runtime includes a deterministic `StubInvoker` and offline scenario runner with:
+
+- **Structural stubs for all 6 effect domains** (`llm`, `acp`, `decide`, `mcp`, `exec`, and `http`) plus parallel `invoke_all` batches.
+- **A virtual clock** so timer transitions and timeouts execute deterministically without real-time sleeps.
+- **Recorded invocation inspection** to assert on exact prompts, tool calls, commands, and payloads emitted during a run.
+
+### `starness test` CLI Subcommand
+
+Run individual test files or full suites directly from the terminal or CI:
+
+```bash
+# Static typecheck and validate a test suite
+starness check examples/02_coding_harness_test.star
+
+# Execute offline test scenarios deterministically
+starness test examples/02_coding_harness_test.star
+```
+
+Every workflow in the [Curated Examples Walkthrough](/examples/) now ships with a matching `*_test.star` suite (`01_chat_harness_test.star` through `05_budget_fallback_test.star` plus `ui_showcase_test.star`). See the [@starness/test](/modules/test/) reference and [CLI Reference & Agent LSP](/operations/cli-and-lsp/) for full usage details.
+
+## Token & Cost Reporting, Pricing Catalog, and Budgeting
+
+Starness now tracks canonical token counts and estimated USD spend out of the box across [@starness/llm](/modules/llm/), [@starness/acp](/modules/acp/), and [@starness/decide](/modules/decide/) invocations—without requiring any changes to existing workflows.
+
+### Built-in `models.dev` Pricing Catalog
+
+Pricing metadata is bundled from `models.dev` and automatically refreshed into a local 24-hour cache so cost estimates stay current while remaining fast and resilient offline. You can inspect pricing directly from the CLI or override model rates and billing modes (such as ACP subscriptions) from Starlark via `model_pricing()`:
+
+```bash
+# Inspect cached model pricing from the CLI
+starness pricing
+```
+
+### Live TUI Ticker, Usage Breakdown, and `serve /usage`
+
+- **CLI & Ratatui TUI**: Watch token and cost totals update live in the TUI ticker, with a per-provider and per-model usage breakdown printed at the end of every run.
+- **Traces & Persistence**: Usage records are persisted in the SQLite run store and emitted in execution traces.
+- **Hosted Workflows**: [Durable Hosting (starness serve)](/operations/serve/) now exposes a `/usage` endpoint for inspecting instance-level token and cost accounting.
+
+### Optional Token & Cost Budgets
+
+Enforce soft and hard spend limits on any workflow using `budget()` in your [Statechart DSL](/core/statecharts/) definition or via CLI budget flags:
+
+- **Soft budget warnings** let a statechart transition cleanly to a cheaper fallback model or wrap-up state.
+- **Hard budget limits** halt execution immediately with zero extra model calls once exceeded.
+
+Check out the new `examples/05_budget_fallback.star` example (and its offline test suite `examples/05_budget_fallback_test.star`) alongside the [Costs, Usage & Budgeting](/operations/costs-and-budgeting/) guide to see budget warnings, model fallback, and hard stops in action.
+
+## Improvements & Fixes
+
+- **TUI Conversation auto-scroll**: Fixed the Ratatui TUI so the Conversation pane automatically scrolls to the bottom as new messages arrive.
+- **Consistent usage summaries**: Always print the per-provider and per-model usage breakdown when a CLI run finishes.
+- **Documentation & Agent Skill**: Added dedicated guides for [@starness/test](/modules/test/) and [Costs, Usage & Budgeting](/operations/costs-and-budgeting/), updated the built-in Agent Skill references, and added OpenGraph social preview metadata and SEO schema for starness.dev.

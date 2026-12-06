@@ -216,3 +216,101 @@ jobs:
             git commit -m "starness ${VERSION}"
             git push
           fi
+
+  release-post:
+    needs: [release-please, build, publish]
+    if: >-
+      always() &&
+      needs.publish.result == 'success' &&
+      (
+        (github.event_name == 'push' && needs.release-please.outputs.release_created == 'true') ||
+        (github.event_name == 'workflow_dispatch' && inputs.tag != '')
+      )
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || needs.release-please.outputs.tag_name }}
+    steps:
+      - name: Check Gemini API key
+        id: check_key
+        run: |
+          if [ -z "${GEMINI_API_KEY:-}" ]; then
+            echo "GEMINI_API_KEY secret is not configured; skipping release post generation."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v4
+        if: steps.check_key.outputs.enabled == 'true'
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v4
+        if: steps.check_key.outputs.enabled == 'true'
+        with:
+          name: starness-x86_64-unknown-linux-gnu
+          path: ${{ runner.temp }}/starness-dist
+
+      - name: Generate release post with Starness
+        if: steps.check_key.outputs.enabled == 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/bin"
+          tar -xzf "$RUNNER_TEMP/starness-dist/starness-x86_64-unknown-linux-gnu.tar.gz" -C "$RUNNER_TEMP/bin" starness
+          chmod +x "$RUNNER_TEMP/bin/starness"
+
+          VERSION="${TAG#v}"
+          RELEASE_DATE="$(git log -1 --format=%cs "$TAG" 2>/dev/null || date -u +%Y-%m-%d)"
+          PREVIOUS_TAG="$(git describe --tags --abbrev=0 "${TAG}^" 2>/dev/null || true)"
+
+          CTX_JSON="$(jq -nc \
+            --arg tag "$TAG" \
+            --arg version "$VERSION" \
+            --arg release_date "$RELEASE_DATE" \
+            --arg previous_tag "$PREVIOUS_TAG" \
+            '{tag: $tag, version: $version, release_date: $release_date, previous_tag: $previous_tag, post_to_discord: false}')"
+
+          "$RUNNER_TEMP/bin/starness" run catalog/content/release-post-generator.star --context "$CTX_JSON"
+
+      - name: Open or update release post pull request
+        if: steps.check_key.outputs.enabled == 'true'
+        run: |
+          set -euo pipefail
+          SLUG="${TAG//./-}"
+          POST_FILE="docs/src/content/docs/releases/${SLUG}.mdx"
+          if [ ! -f "$POST_FILE" ]; then
+            echo "Expected generated release post at $POST_FILE" >&2
+            exit 1
+          fi
+
+          if git diff --quiet -- "$POST_FILE" && git ls-files --error-unmatch "$POST_FILE" >/dev/null 2>&1; then
+            echo "Release post $POST_FILE is already up to date."
+            exit 0
+          fi
+
+          BRANCH="automation/release-post-${TAG}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$BRANCH"
+          git add "$POST_FILE"
+          git commit -m "docs(releases): add release post for ${TAG}"
+          git push --force-with-lease origin "$BRANCH"
+
+          if ! gh pr list --head "$BRANCH" --state open --json number --jq 'length' | grep -qx '[1-9][0-9]*'; then
+            PR_BODY="$(printf '%s\n' \
+              "Automatically generated release post for **Starness ${TAG}** via [\`catalog/content/release-post-generator.star\`](https://github.com/starness-dev/starness/blob/main/catalog/content/release-post-generator.star)." \
+              "" \
+              "- **File:** \`${POST_FILE}\`" \
+              "- **Live URL after merge:** https://starness.dev/releases/${SLUG}/" \
+              "- **GitHub Release:** https://github.com/starness-dev/starness/releases/tag/${TAG}" \
+              "" \
+              "Merging this PR triggers \`.github/workflows/docs.yml\` to deploy the updated site to **starness.dev**.")"
+            gh pr create \
+              --base main \
+              --head "$BRANCH" \
+              --title "docs(releases): add release post for ${TAG}" \
+              --body "$PR_BODY"
+          fi

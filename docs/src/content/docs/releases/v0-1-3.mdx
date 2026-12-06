@@ -1,0 +1,69 @@
+---
+title: "Starness v0.1.3: StateChart, Auto-Discovery, and starness.dev Docs"
+description: "Starness v0.1.3 introduces the StateChart type and statechart() constructor with single-export auto-discovery, alongside the launch of the starness.dev documentation site and llms.txt output."
+sidebar:
+  label: "v0.1.3 — 2026-12-01"
+  order: 999897
+---
+
+import { Tabs, TabItem } from "@astrojs/starlight/components";
+
+**Released:** 2026-12-01 · **Version:** `v0.1.3` · [GitHub Release](https://github.com/starness-dev/starness/releases/tag/v0.1.3) · [Full Diff (v0.1.2...v0.1.3)](https://github.com/starness-dev/starness/compare/v0.1.2...v0.1.3)
+
+### Install or upgrade Starness v0.1.3
+
+<Tabs>
+  <TabItem label="Homebrew">
+    ```bash
+    brew upgrade starness-dev/tap/starness
+    ```
+  </TabItem>
+  <TabItem label="Shell">
+    ```bash
+    curl -fsSL https://starness.dev/install.sh | sh
+    ```
+  </TabItem>
+  <TabItem label="Cargo">
+    ```bash
+    cargo install --git https://github.com/starness-dev/starness starness-cli
+    ```
+  </TabItem>
+</Tabs>
+
+See [Install & Agent Skill](/getting-started/install/) for checksum verification and coding-agent skill setup.
+
+Starness v0.1.3 introduces the typed `StateChart` value and `statechart()` DSL constructor with single-export auto-discovery across the Starlark loader and CLI. This release also launches the new `starness.dev` documentation site with expanded module references and build-time `llms.txt` generation.
+
+## `StateChart` and `statechart()`
+
+Workflows are now constructed with `statechart()` and represented by a first-class `StateChart` type in the Starlark runtime. This gives statechart definitions a clear, statically checked representation from authoring through loading and execution.
+
+```python
+# chat_harness.star
+chat_harness = statechart(
+    initial = "idle",
+    states = [
+        state("idle", ...),
+    ],
+)
+```
+
+See the [Statechart DSL](/core/statecharts/) and [Types, Context & Modules](/core/types-and-modules/) guides for the full syntax and typing model.
+
+## Single-Export Auto-Discovery
+
+Both the Starlark loader and the CLI now auto-discover a module's statechart when a `.star` file exports a single `StateChart` value. You can give your workflow a descriptive top-level name and run or typecheck it directly without conforming to a hardcoded export identifier:
+
+```bash
+starness check chat_harness.star
+starness run chat_harness.star
+```
+
+All curated examples (`01_chat_harness.star` through `04_coding_review_acp.star` and `ui_showcase.star`), the project `README.md`, and the built-in Agent Skill have been updated to use `StateChart` and `statechart()`. Explore the updated workflows in the [Curated Examples Walkthrough](/examples/) and see [CLI Reference & Agent LSP](/operations/cli-and-lsp/) for command details.
+
+## Documentation & Ecosystem Updates
+
+- **Launched the `starness.dev` docs site**: Added an Astro Starlight documentation site with a dark space theme covering [Quickstart](/getting-started/quickstart/), [Why Statecharts?](/getting-started/why-statecharts/), [Starlark Language](/core/starlark/), [Secrets & Hygiene](/core/secrets/), [Install & Agent Skill](/getting-started/install/), [Durable Hosting (starness serve)](/operations/serve/), [External UI View-Sheets (*.ui.json)](/operations/ui-view-sheets/), and [Gratitude](/gratitude/).
+- **Expanded module references**: Published deeper reference guides for [@starness/llm](/modules/llm/), [@starness/acp](/modules/acp/), [@starness/mcp](/modules/mcp/), and [@starness/decide](/modules/decide/), and split HTTP and Exec into dedicated [@starness/http](/modules/http/) and [@starness/exec](/modules/exec/) pages.
+- **Build-time `llms.txt` and `llms-full.txt`**: The docs build now generates `llms.txt` and `llms-full.txt` automatically so coding agents and LLMs can consume up-to-date Starness documentation.
+- **Workspace metadata**: Aligned `README.md` and Cargo workspace crate homepages with `starness.dev`.

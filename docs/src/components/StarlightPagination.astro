@@ -1,0 +1,45 @@
+---
+import Default from "@astrojs/starlight/components/Pagination.astro";
+import { getCollection } from "astro:content";
+
+const route = Astro.locals.starlightRoute;
+const normalizedId = route.id.replace(/\.(md|mdx)$/, "").replace(/\/index$/, "");
+
+if (normalizedId === "releases") {
+  route.pagination = { prev: undefined, next: undefined };
+} else if (normalizedId.startsWith("releases/")) {
+  const entries = await getCollection("docs", (entry) => {
+    const id = entry.id.replace(/\.(md|mdx)$/, "").replace(/\/index$/, "");
+    return id.startsWith("releases/") && id !== "releases";
+  });
+
+  // Sorted newest-first (ascending sidebar.order)
+  const releases = entries
+    .map((entry) => {
+      const slug = entry.id.replace(/\.(md|mdx)$/, "");
+      return {
+        slug,
+        href: `/${slug}/`,
+        label: entry.data.sidebar?.label ?? entry.data.title,
+        order: entry.data.sidebar?.order ?? 999999,
+      };
+    })
+    .sort((a, b) => a.order - b.order);
+
+  const idx = releases.findIndex((r) => r.slug === normalizedId);
+  if (idx !== -1) {
+    const older = releases[idx + 1];
+    const newer = releases[idx - 1];
+    route.pagination = {
+      prev: older
+        ? { type: "link", label: older.label, href: older.href, isCurrent: false, badge: undefined, attrs: {} }
+        : undefined,
+      next: newer
+        ? { type: "link", label: newer.label, href: newer.href, isCurrent: false, badge: undefined, attrs: {} }
+        : undefined,
+    };
+  }
+}
+---
+
+<Default {...Astro.props} />

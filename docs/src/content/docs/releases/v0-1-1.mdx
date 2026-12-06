@@ -1,0 +1,45 @@
+---
+title: "Starness v0.1.1"
+description: "Patch release fixing headless Linux keyring handling for MCP authentication and updating the macOS release runner to macos-15."
+sidebar:
+  label: "v0.1.1 — 2026-11-27"
+  order: 999899
+---
+
+import { Tabs, TabItem } from "@astrojs/starlight/components";
+
+**Released:** 2026-11-27 · **Version:** `v0.1.1` · [GitHub Release](https://github.com/starness-dev/starness/releases/tag/v0.1.1) · [Full Diff (v0.1.0...v0.1.1)](https://github.com/starness-dev/starness/compare/v0.1.0...v0.1.1)
+
+### Install or upgrade Starness v0.1.1
+
+<Tabs>
+  <TabItem label="Homebrew">
+    ```bash
+    brew upgrade starness-dev/tap/starness
+    ```
+  </TabItem>
+  <TabItem label="Shell">
+    ```bash
+    curl -fsSL https://starness.dev/install.sh | sh
+    ```
+  </TabItem>
+  <TabItem label="Cargo">
+    ```bash
+    cargo install --git https://github.com/starness-dev/starness starness-cli
+    ```
+  </TabItem>
+</Tabs>
+
+See [Install & Agent Skill](/getting-started/install/) for checksum verification and coding-agent skill setup.
+
+Starness v0.1.1 is a focused patch release that fixes headless Linux keyring handling during MCP authentication and updates the macOS release pipeline to `macos-15`.
+
+## Bug Fixes
+
+### Graceful headless Linux keyring handling in MCP auth
+
+On headless Linux environments without a desktop Secret Service daemon—such as containers, remote servers, and CI runners—OS keyring access during MCP authentication could fail abruptly. Starness now handles unavailable Linux keyrings gracefully when authenticating with remote servers via [@starness/mcp](/modules/mcp/).
+
+### Updated macOS release runner
+
+Switched the release workflow from the previous macOS runner image to `macos-15`, keeping prebuilt macOS binaries shipping reliably across all supported [install channels](/getting-started/install/).

@@ -1,0 +1,125 @@
+---
+title: "Starness v0.1.0"
+description: "Introducing Starness v0.1.0: a Rust runtime and statically typechecked Starlark statechart engine for AI agents, with LLM, MCP, and ACP drivers, a fullscreen Ratatui TUI, and an embedded Web Studio."
+sidebar:
+  label: "v0.1.0 — 2026-11-27"
+  order: 999900
+---
+
+import { Tabs, TabItem } from "@astrojs/starlight/components";
+
+**Released:** 2026-11-27 · **Version:** `v0.1.0` · [GitHub Release](https://github.com/starness-dev/starness/releases/tag/v0.1.0)
+
+### Install or upgrade Starness v0.1.0
+
+<Tabs>
+  <TabItem label="Homebrew">
+    ```bash
+    brew upgrade starness-dev/tap/starness
+    ```
+  </TabItem>
+  <TabItem label="Shell">
+    ```bash
+    curl -fsSL https://starness.dev/install.sh | sh
+    ```
+  </TabItem>
+  <TabItem label="Cargo">
+    ```bash
+    cargo install --git https://github.com/starness-dev/starness starness-cli
+    ```
+  </TabItem>
+</Tabs>
+
+See [Install & Agent Skill](/getting-started/install/) for checksum verification and coding-agent skill setup.
+
+Starness v0.1.0 is our first public release: a fast Rust runtime and statically typechecked Starlark statechart engine built for deterministic control flow around non-deterministic AI agents, harnesses, and workflows. Define your agent as a single `.star` statechart, wire it to LLMs, MCP tools, and ACP coding agents, and run it headlessly, in a fullscreen terminal TUI, or through an embedded Web Studio backed by SQLite.
+
+## Statically Typechecked Starlark Statecharts
+
+Starness models agent loops as Harel statecharts written in deterministic [Starlark](/core/starlark/) and verified ahead of time before a single token is spent. See [Why Statecharts?](/getting-started/why-statecharts/) for the full design rationale.
+
+- **Complete statechart primitives**: Supports atomic, compound, and parallel states alongside `invoke`, `always`, `after` timers, `history`, `on_done`, `state_in`, dynamic invoke input builders, and built-in actions. Read the [Statechart DSL](/core/statecharts/) reference.
+- **Bounded-concurrency fan-out**: Run parallel effect batches natively with `invoke_all` and `batch_item` without writing ad-hoc async orchestration.
+- **Strong static checking**: Typed records, enums, nested context records, JSON schema derivation, record rehydration, strict `invoke` callback and tool-call field typechecking, plus static validation of UI events. See [Types, Context & Modules](/core/types-and-modules/).
+
+## Built-in Drivers for AI & Systems Effects
+
+Workflows declare side effects through typed `@starness/*` virtual modules executed by native Rust drivers:
+
+### [@starness/llm](/modules/llm/) — Provider-Neutral LLM Driver
+
+Powered by `genai`, `@starness/llm` supports streaming responses, multi-turn `LlmMessage` histories, native tool calling, prompt caching, typed `LlmAttachment` / `attachments_from` file handling, and automatic structured extraction into typed Starlark records.
+
+### [@starness/mcp](/modules/mcp/) — MCP Client, Server & OAuth 2.1
+
+Built on `rmcp 3.11`, Starness connects to local `stdio` and remote Streamable HTTP MCP servers with first-class OAuth 2.1 PKCE keychain authentication (`starness auth`). You can also define MCP tools in Starlark, attach turn-scoped MCP servers to agent turns, bridge workflows with `mcp-bridge`, or expose machines through a stateless MCP server (`starness mcp`).
+
+### [@starness/acp](/modules/acp/) — Multi-Agent Coding Orchestration
+
+Drive external ACP v1 coding agents with session follow-ups and turn-scoped MCP tools, or expose any Starness statechart itself as an ACP agent using `starness acp`.
+
+### [@starness/decide](/modules/decide/), [@starness/http](/modules/http/) & [@starness/exec](/modules/exec/)
+
+- **Calibrated decisions**: Integrate `decision-rs` via `@starness/decide` with provider configuration and guard helpers for probabilistic routing.
+- **Deterministic HTTP & subprocesses**: Call REST APIs with `@starness/http` and run local commands with `@starness/exec`, both supporting cancellation and `invoke_all` batches.
+
+### [Secrets & Hygiene](/core/secrets/) — Zero-Leak Credentials
+
+Late-bound credentials resolve from environment variables, files, or the OS keychain (`starness secrets` with `--machine` scoping). An IR context guard prevents secrets from entering statechart context, and the runtime automatically redacts secret values across traces, errors, LLM calls, and decision logs.
+
+```bash
+# Store a machine-scoped secret in the OS keychain (with hidden TTY echo)
+starness secrets set OPENAI_API_KEY --machine coding_harness
+
+# Authenticate with an OAuth 2.1 MCP server
+starness auth login
+```
+
+## Dual-Target UI: Fullscreen Ratatui TUI & Embedded Web Studio
+
+Keep your `.star` logic 100% headless while attaching an optional [External UI View-Sheet (`*.ui.json`)](/operations/ui-view-sheets/) or using `@starness/ui`. View-sheets are statically validated against your machine's allowed events—including `PromptInput` submit and interrupt triggers—and render natively across both terminal and browser.
+
+### Fullscreen Terminal TUI
+
+Launch any workflow interactively with `starness run -i`:
+
+```bash
+starness run -i examples/02_coding_harness.star --ui examples/02_coding_harness.ui.json
+```
+
+- **Live streaming Conversation**: Real-time streaming Markdown rendering with preserved scroll position and structured `TraceHub` progress streams.
+- **AI Elements parity**: Interactive tables with focus persistence and clickable links, `Button` keyboard shortcuts, drag-and-drop file attachments, and an automatic fallback event picker when no view-sheet is attached.
+
+### Embedded Web Studio
+
+`starness serve` bundles the Starness Web Studio directly into the binary via `rust-embed`—no Node.js runtime or separate frontend deploy required:
+
+- **15-widget catalog & shadcn AI Elements**: Includes per-line `MarkdownReview`, `DiffReview`, live streaming turns with preserved scroll, `Button` shortcuts, and drag-and-drop file attachments.
+- **Unified Inspector pane**: Live Mermaid statechart diagrams (with active-state highlighting, zoom, pan, and expand), structured Trace stream, and Context inspector aligned with the TUI layout.
+
+## Durable Hosting, Persistence & Tracing
+
+Run workflows locally from the CLI or host them as long-lived services with [Durable Hosting (`starness serve`)](/operations/serve/).
+
+```bash
+# Host multiple machines on one port with SQLite persistence and Web Studio
+starness serve examples/01_chat_harness.star examples/02_coding_harness.star
+
+# Run headlessly with JSONL trace streaming and live event ingress
+starness run workflow.star --trace --events-stdin
+```
+
+- **Multi-machine HTTP + SSE server**: Route multiple statechart machines and concurrent instances on a single port backed by SQLite instance and trace persistence, plus resumable `--state-file` snapshots for single runs.
+- **Sanitized file uploads**: Upload attachments per instance through the HTTP API with filename sanitization and automatic purge cleanup.
+- **Lossless observability**: Built-in `TraceHub` observer streams instance-scoped actor traces, service progress events, `--trace` JSONL output, and leaf `final_state` summaries.
+
+## Curated Examples & CLI Reference
+
+Four progressive, walkthrough-commented examples ship in `examples/`—from a minimal streaming chat harness (`01_chat_harness.star`) to parallel safe-first tool execution with approval gates (`02_coding_harness.star`), MCP tooling (`03_coding_harness_mcp.star`), and multi-agent ACP peer review (`04_coding_review_acp.star`). Explore them in the [Curated Examples Walkthrough](/examples/), get running in minutes with the [Quickstart](/getting-started/quickstart/), or browse all subcommands in the [CLI Reference & Agent LSP](/operations/cli-and-lsp/).
+
+## Bug Fixes & Polish
+
+- **Secrets UX**: Hidden TTY echo during `starness secrets set` and automatic fallback from environment variables to the OS keychain.
+- **TUI layout**: Flexible height sizing for display tables and clean wrapping for multi-button `ActionBar` layouts.
+- **Streamlined UI actions**: Removed the redundant `Confirm` widget in favor of explicit `Button` actions with keyboard shortcuts across both TUI and Web Studio.
+- **Test coverage & licensing**: Added Vitest component tests for the Web Studio, Rust CLI/E2E test suites, and Apache-2.0 open-source licensing.
