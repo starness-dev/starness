@@ -161,6 +161,7 @@ export default defineConfig({
             { label: "@starness/http", slug: "modules/http" },
             { label: "@starness/exec", slug: "modules/exec" },
             { label: "@starness/test", slug: "modules/test" },
+            { label: "@starness/eval", slug: "modules/eval" },
           ],
         },
         {

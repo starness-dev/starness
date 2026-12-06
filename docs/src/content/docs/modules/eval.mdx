@@ -1,0 +1,120 @@
+---
+title: "@starness/eval"
+description: Live, budgeted workflow evaluations with Harbor-compatible ATIF trajectories, reward.json grading, and baseline comparisons.
+---
+
+`@starness/eval` is the live, stochastic evaluation layer that sits above `starness check` (static verification) and [`@starness/test`](/modules/test/) (deterministic offline unit tests).
+
+Use `@starness/eval` when you want to measure real model, decision, or agent quality across a dataset with:
+- Multi-attempt runs (`trials` / `pass@k`) and bounded concurrency,
+- Hard suite-level and per-trial USD cost caps (`max_cost_usd`, `trial_max_cost_usd`),
+- Multi-tier graders (deterministic Starlark, calibrated `@starness/decide`, and structured `@starness/llm` rubric judges),
+- **Harbor-compatible** output artifacts (`reward.json`, `feedback.json`, and **ATIF `trajectory.json`**),
+- Baseline diffing (`--compare`) and context overrides (`--context`) for model A/B tests and optimizers like GEPA.
+
+---
+
+## Quick Example (`*_eval.star`)
+
+```python
+load("05_budget_fallback.star", "S", "budget_fallback")
+load(
+    "@starness/eval",
+    "eval_case",
+    "eval_suite",
+    "grade_final_state",
+    "grade_fn",
+    "grade_result",
+)
+
+evals = eval_suite(
+    name = "budget_fallback_eval",
+    machine = budget_fallback,
+    trials = 2,
+    concurrency = 4,
+    max_cost_usd = 0.50,
+    trial_max_cost_usd = 0.05,
+    dataset = [
+        eval_case(
+            name = "statechart_verification",
+            context = {"topic": "statechart verification", "max_steps": 2},
+            expected = {"state": "completed"},
+            tags = ["smoke"],
+        ),
+    ],
+    graders = [
+        grade_final_state(target = S.completed),
+        grade_fn(
+            "non_empty_summary",
+            lambda run: grade_result(
+                score = 1.0 if len(str(run["context"].get("summary", "")).strip()) > 0 else 0.0,
+                feedback = "summary was empty",
+            ),
+        ),
+    ],
+)
+```
+
+Validate statically (zero I/O, zero token spend) and run:
+
+```bash
+# Static typecheck + state target validation
+starness check examples/05_budget_fallback_eval.star
+
+# Run live with Harbor-compatible artifact output
+starness eval examples/05_budget_fallback_eval.star --out .starness/evals/baseline
+
+# Compare a new model or prompt override against the baseline
+starness eval examples/05_budget_fallback_eval.star \
+  --context '{"topic": "statechart verification"}' \
+  --compare .starness/evals/baseline/summary.json
+```
+
+---
+
+## Datasets
+
+`eval_suite(dataset = ...)` accepts three dataset forms:
+
+| Source | Helper | Notes |
+| :--- | :--- | :--- |
+| **Inline cases** | `[eval_case(name, context = {}, events = [], expected = {}, tags = []), ...]` | Best for small curated suites or interactive workflows using `send_event(...)` |
+| **JSONL file** | `jsonl_dataset("cases.jsonl", instruction_key = None)` | Relative to the `*_eval.star` file; each row is a JSON object with optional `name`, `context`, `events`, `expected`, `tags` |
+| **Harbor task dir** | `harbor_dataset("tasks/", context_key = "instruction", event = None, event_field = "text")` | Loads a single Harbor task dir or a directory of Harbor tasks (`task.toml` + `instruction.md`) |
+
+---
+
+## Graders
+
+Every grader emits a numeric score in `[0.0, 1.0]` (written to `verifier/reward.json`) plus optional diagnostic feedback (written to `verifier/feedback.json`):
+
+- **`grade_final_state(name = "final_state", target = None, weight = 1.0)`** — Checks `run["final_state"]` against `target` (validated statically against `machine` during `starness check`) or `run["expected"]["state"]`.
+- **`grade_fn(name, fn, weight = 1.0)`** — Deterministic Starlark function `fn(run)` returning `bool`, `float`, or `grade_result(score, feedback)`. `run` is a dict containing `case_name`, `attempt`, `final_state`, `final_states`, `status`, `context`, `output`, `error`, `expected`, `duration_ms`, `cost_usd`, and `tokens`.
+- **`grade_decide(name, question, provider = None, evidence = None, threshold = 0.5, weight = 1.0)`** — Calibrated `@starness/decide` judge over `evidence(run)`.
+- **`grade_llm(name, prompt, model = "claude-haiku-5-5", system = None, weight = 1.0)`** — Structured `@starness/llm` rubric judge returning `{score, feedback}`.
+
+---
+
+## Harbor-Compatible Output Layout & ATIF
+
+When `--out <DIR>` is passed, `starness eval` writes a Harbor-compatible directory tree:
+
+```text
+<DIR>/
+├── summary.json                  # Aggregate mean score, pass rate, cost, latency, per-case stats
+└── <case_name>/
+    └── attempt_<k>/
+        ├── result.json           # Trial outcome, usage totals, grader breakdown
+        ├── agent/
+        │   ├── trajectory.json   # ATIF-v1.6 trajectory (secret-scrubbed)
+        │   └── trace.jsonl       # Native Starness lossless JSONL trace
+        └── verifier/
+            ├── reward.json       # Multi-metric Harbor reward map
+            └── feedback.json     # Per-grader diagnostic feedback
+```
+
+You can also export an ATIF trajectory from any single `starness run` invocation with `--atif`:
+
+```bash
+starness run examples/05_budget_fallback.star --atif trajectory.json
+```

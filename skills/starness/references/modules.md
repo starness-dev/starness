@@ -301,3 +301,26 @@ starness check examples/04_coding_review_acp_test.star
 starness test examples/ --json
 starness test examples/04_coding_review_acp_test.star --filter missing_required
 ```
+
+---
+
+## 9. `@starness/eval` — Live Budgeted Evals & Harbor ATIF Output
+
+Use `@starness/eval` in `*_eval.star` files to evaluate live workflow quality (`pass@k`, grader scores, latency, and USD cost) with Harbor-compatible `reward.json` and ATIF `trajectory.json` artifacts.
+
+- **Suite container:** `eval_suite(machine = chart, dataset = ..., trials = 1, concurrency = 4, max_cost_usd = None, trial_max_cost_usd = None, graders = [...], name = None)`
+- **Datasets:**
+  - Inline: `[eval_case(name, context = {}, events = [], expected = {}, tags = []), ...]` (use `send_event(ev, payload)` for interactive workflows)
+  - JSONL: `jsonl_dataset("cases.jsonl", instruction_key = None)`
+  - Harbor task directory: `harbor_dataset("tasks/", context_key = "instruction", event = None, event_field = "text")`
+- **Graders:**
+  - `grade_final_state(name = "final_state", target = S.done, weight = 1.0)` — statically validated against `machine` during `starness check`
+  - `grade_fn(name, lambda run: grade_result(score, feedback), weight = 1.0)` — deterministic Starlark grader (also accepts `bool` or `float`)
+  - `grade_decide(name, question, provider = jev(), evidence = lambda run: ..., threshold = 0.5, weight = 1.0)` — calibrated `@starness/decide` judge
+  - `grade_llm(name, prompt = lambda run: ..., model = "claude-haiku-5-5", system = None, weight = 1.0)` — structured `{score, feedback}` LLM rubric judge
+
+```bash
+starness check examples/05_budget_fallback_eval.star
+starness eval examples/05_budget_fallback_eval.star --out .starness/evals/baseline --json
+starness eval examples/05_budget_fallback_eval.star --context '{"model":"gpt-6-luna"}' --compare .starness/evals/baseline/summary.json
+```
