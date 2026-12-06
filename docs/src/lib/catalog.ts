@@ -112,3 +112,105 @@ export const CATEGORY_LABELS: Record<string, string> = {
 export function categoryLabel(cat: string): string {
   return CATEGORY_LABELS[cat] ?? cat.charAt(0).toUpperCase() + cat.slice(1);
 }
+
+function escapeHtml(s: string): string {
+  return s.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+}
+
+function renderInline(raw: string): string {
+  // Split on inline code first so markdown inside backticks is preserved verbatim.
+  const parts = raw.split(/(`[^`]+`)/g);
+  return parts
+    .map((part) => {
+      if (part.startsWith("`") && part.endsWith("`")) {
+        return `<code>${escapeHtml(part.slice(1, -1))}</code>`;
+      }
+      let out = escapeHtml(part);
+      out = out.replace(
+        /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g,
+        '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>',
+      );
+      out = out.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+      out = out.replace(/\*([^*]+)\*/g, "<em>$1</em>");
+      return out;
+    })
+    .join("");
+}
+
+/** Lightweight static Markdown -> HTML renderer for trusted repo `<slug>.md` setup guides. */
+export function renderSetupMarkdown(md: string): string {
+  const lines = md.replace(/\r\n/g, "\n").split("\n");
+  const out: string[] = [];
+  let inCode = false;
+  let codeBuf: string[] = [];
+  let listTag: "ul" | "ol" | null = null;
+
+  const closeList = () => {
+    if (listTag) {
+      out.push(`</${listTag}>`);
+      listTag = null;
+    }
+  };
+
+  for (const line of lines) {
+    if (line.trim().startsWith("```")) {
+      closeList();
+      if (!inCode) {
+        inCode = true;
+        codeBuf = [];
+      } else {
+        out.push(`<pre><code>${escapeHtml(codeBuf.join("\n"))}</code></pre>`);
+        inCode = false;
+      }
+      continue;
+    }
+    if (inCode) {
+      codeBuf.push(line);
+      continue;
+    }
+    const trimmed = line.trim();
+    if (!trimmed) {
+      closeList();
+      continue;
+    }
+    if (trimmed.startsWith("# ")) {
+      // Skip top-level H1; the panel header already titles the section.
+      closeList();
+      continue;
+    }
+    if (trimmed.startsWith("### ")) {
+      closeList();
+      out.push(`<h4>${renderInline(trimmed.slice(4))}</h4>`);
+      continue;
+    }
+    if (trimmed.startsWith("## ")) {
+      closeList();
+      out.push(`<h3>${renderInline(trimmed.slice(3))}</h3>`);
+      continue;
+    }
+    const olMatch = trimmed.match(/^\d+\.\s+(.*)$/);
+    if (olMatch) {
+      if (listTag !== "ol") {
+        closeList();
+        listTag = "ol";
+        out.push("<ol>");
+      }
+      out.push(`<li>${renderInline(olMatch[1])}</li>`);
+      continue;
+    }
+    const ulMatch = trimmed.match(/^[-*]\s+(.*)$/);
+    if (ulMatch) {
+      if (listTag !== "ul") {
+        closeList();
+        listTag = "ul";
+        out.push("<ul>");
+      }
+      out.push(`<li>${renderInline(ulMatch[1])}</li>`);
+      continue;
+    }
+    closeList();
+    out.push(`<p>${renderInline(trimmed)}</p>`);
+  }
+  closeList();
+  return out.join("\n");
+}

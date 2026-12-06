@@ -1,75 +1,52 @@
 {
   "machine": "gmail_draft_responder",
   "views": {
-    "assess": {
-      "root": "root",
-      "elements": {
-        "root": { "type": "Stack", "props": { "direction": "vertical", "gap": "sm" }, "children": ["status", "meta"] },
-        "status": { "type": "Badge", "props": { "label": "Checking whether this email needs a reply…", "variant": "info" } },
-        "meta": { "type": "KeyValue", "props": { "items": { "From": { "$state": "/sender" }, "Subject": { "$state": "/subject" } } } }
-      }
-    },
-    "draft_reply": {
-      "root": "status",
-      "elements": { "status": { "type": "Badge", "props": { "label": "Drafting reply…", "variant": "info" } } }
-    },
     "awaiting_human": {
       "root": "root",
       "elements": {
         "root": {
           "type": "Stack",
           "props": { "direction": "vertical", "gap": "md" },
-          "children": ["meta", "original", "reply", "actions"]
+          "children": ["review", "actions"]
         },
-        "meta": {
-          "type": "KeyValue",
-          "props": {
-            "items": {
-              "To": { "$state": "/sender" },
-              "Subject": { "$state": "/reply_subject" },
-              "Draft": { "$state": "/draft_receipt" }
-            }
-          }
+        "review": {
+          "type": "Markdown",
+          "props": { "content": { "$state": "/review_md" } }
         },
-        "original": { "type": "Markdown", "props": { "content": { "$state": "/body" } } },
-        "reply": { "type": "Textarea", "props": { "label": "Reply (edit before sending)", "bind": "/reply_body", "rows": 12 } },
         "actions": {
           "type": "Stack",
           "props": { "direction": "horizontal", "gap": "sm" },
-          "children": ["btn_send", "btn_reject"]
+          "children": ["btn_send", "btn_discard"]
         },
-        "btn_send": { "type": "Button", "props": { "label": "Send reply", "event": "APPROVE", "variant": "primary" } },
-        "btn_reject": { "type": "Button", "props": { "label": "Don't send", "event": "REJECT", "variant": "secondary", "shortcut": "Esc" } }
+        "btn_send": {
+          "type": "Button",
+          "props": { "label": "Approve & Send All", "event": "APPROVE", "variant": "primary" }
+        },
+        "btn_discard": {
+          "type": "Button",
+          "props": { "label": "Discard (Keep Drafts)", "event": "REJECT", "variant": "danger" }
+        }
       }
     },
-    "send_reply": {
-      "root": "status",
-      "elements": { "status": { "type": "Badge", "props": { "label": "Sending reply…", "variant": "info" } } }
-    },
     "completed": {
-      "root": "root",
+      "root": "done_card",
       "elements": {
-        "root": { "type": "Stack", "props": { "direction": "vertical", "gap": "sm" }, "children": ["status", "meta"] },
-        "status": { "type": "Badge", "props": { "label": "Done", "variant": "success" } },
-        "meta": {
+        "done_card": {
           "type": "KeyValue",
           "props": {
-            "items": {
-              "Outcome": { "$state": "/outcome" },
-              "Reason": { "$state": "/reason" },
-              "Subject": { "$state": "/subject" },
-              "Receipt": { "$state": "/send_receipt" }
-            }
+            "items": [
+              { "label": "Outcome", "value": { "$state": "/outcome" } }
+            ]
           }
         }
       }
     },
     "failed": {
-      "root": "error_alert",
+      "root": "err",
       "elements": {
-        "error_alert": {
+        "err": {
           "type": "Alert",
-          "props": { "variant": "danger", "title": "Gmail draft responder failed", "message": { "$state": "/error" } }
+          "props": { "variant": "danger", "title": "Gmail Draft Responder Failed", "message": { "$state": "/error" } }
         }
       }
     }

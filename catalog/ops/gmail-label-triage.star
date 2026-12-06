@@ -1,17 +1,16 @@
-# Confidence-Gated Gmail Inbox Labeling.
+# Confidence-Gated Gmail Inbox Labeling (via workspace-mcp).
 # Lists recent inbox mail that has no AI/* label yet, classifies each message with @starness/decide, and adds the
 # label automatically only above `confidence_threshold`; anything else waits in `awaiting_human` before any Gmail change.
-# Labels are only added (`addLabelIds`), never removed, and message content is never modified.
-#   starness run -i catalog/ops/gmail-label-triage.star --ui catalog/ops/gmail-label-triage.ui.json
-# Needs GMAIL_ACCESS_TOKEN (gmail.modify scope) and OPENAI_API_KEY in the environment; see gmail-label-triage.md.
+# Labels are only added (`add_label_ids`), never removed, and message content is never modified.
+#   starness run -i catalog/ops/gmail-label-triage.star --ui catalog/ops/gmail-label-triage.ui.json \
+#     --context '{"user_google_email": "me@gmail.com"}'
+# Setup (Google Desktop OAuth client + workspace-mcp): gmail-label-triage.md.
 
 load("@starness/decide", "choice", "invoke_decision", "is_yes", "noul", "prob", "refused", "selected")
-load("@starness/http", "HttpMethod", "http_request", "invoke_http")
+load("@starness/mcp", "invoke_mcp", "mcp_result", "mcp_stdio_server")
 load("@starness/secrets", "secret")
 
 ReviewEvent = enum("APPROVE_LABEL", "SKIP_MESSAGE", "CANCEL")
-
-GMAIL = "https://gmail.googleapis.com/gmail/v1/users/me"
 
 # Managed labels: Gmail label names and decision options (the .ui.json Select lists the same names).
 LABELS = {
@@ -22,12 +21,18 @@ LABELS = {
     "AI/Notification": "Automated alerts from apps, services, and security systems.",
 }
 
-# Fixed, pre-encoded Gmail search: `in:inbox newer_than:2d -label:ai-action -label:ai-fyi ...`. Excluding the managed
-# labels means each run lists untriaged mail instead of re-listing the batch it already labeled.
-QUERY = "%20".join(["in%3Ainbox", "newer_than%3A2d"] + ["-label%3A" + n.lower().replace("/", "-") for n in LABELS])
+QUERY = " ".join(["in:inbox", "newer_than:2d"] + ["-label:" + n.lower().replace("/", "-") for n in LABELS])
+
+GMAIL = mcp_stdio_server(
+    id = "gmail",
+    command = "uvx",
+    args = ["workspace-mcp@2.8.0", "--tools", "gmail", "--single-user"],
+    env = {k: secret(k) for k in ["GOOGLE_OAUTH_CLIENT_ID", "GOOGLE_OAUTH_CLIENT_SECRET"]},
+)
 
 Ctx = record(
     model = field(str, "gpt-6-luna"),
+    user_google_email = field(str, ""),
     confidence_threshold = field(float, 0.85),
     max_messages = field(int, 25),
     label_map = field(dict[str, str], {}),  # managed label name -> Gmail label id
@@ -53,19 +58,24 @@ def build_chart() -> StateChart:
         initial = S.load_labels,
         context = Ctx(),
         states = {
-            S.load_labels: state(invoke = gmail(lambda _ctx: gmail_request("/labels"), S.list_messages, save_labels)),
+            S.load_labels: state(invoke = gmail(
+                "list_gmail_labels",
+                lambda _ctx: {"compact": True, "include_system": False},
+                [outcome(target = S.list_messages, assign = save_labels)],
+            )),
             S.list_messages: state(invoke = gmail(
-                lambda ctx: gmail_request("/messages?maxResults=%d&q=%s" % (ctx.max_messages, QUERY)),
-                S.next_message, save_queue,
+                "search_gmail_messages",
+                lambda ctx: {"query": QUERY, "page_size": ctx.max_messages},
+                [outcome(target = S.next_message, assign = save_queue)],
             )),
             S.next_message: state(always = [
                 outcome(target = S.done, guard = queue_empty),
                 outcome(target = S.fetch_message, assign = take_next),
             ]),
             S.fetch_message: state(invoke = gmail(
-                lambda ctx: gmail_request("/messages/%s?format=metadata&metadataHeaders=From&metadataHeaders=Subject" % ctx.message_id),
-                S.classify_message, save_message,
-                skip = outcome(target = S.next_message, guard = already_triaged),
+                "get_gmail_message_content",
+                lambda ctx: {"message_id": ctx.message_id},
+                [outcome(target = S.classify_message, assign = save_message)],
             )),
             S.classify_message: state(invoke = invoke_decision(
                 provider = lambda ctx: ctx.model,
@@ -100,52 +110,56 @@ def build_chart() -> StateChart:
                 transition(event = ReviewEvent.CANCEL, target = S.done),
             ]),
             S.create_label: state(invoke = gmail(
-                lambda ctx: gmail_request("/labels", HttpMethod.POST, {
-                    "name": ctx.label, "labelListVisibility": "labelShow", "messageListVisibility": "show",
-                }),
-                S.apply_label, save_created_label,
+                "manage_gmail_label",
+                lambda ctx: {
+                    "action": "create",
+                    "name": ctx.label,
+                    "label_list_visibility": "labelShow",
+                    "message_list_visibility": "show",
+                },
+                [outcome(target = S.apply_label, assign = save_created_label)],
             )),
             S.apply_label: state(invoke = gmail(
-                lambda ctx: gmail_request("/messages/%s/modify" % ctx.message_id, HttpMethod.POST, {"addLabelIds": [ctx.label_map[ctx.label]]}),
-                S.next_message, record_label,
+                "modify_gmail_message_labels",
+                lambda ctx: {"message_id": ctx.message_id, "add_label_ids": [ctx.label_map[ctx.label]]},
+                [outcome(target = S.next_message, assign = record_label)],
             )),
             S.done: final_state(output = {"status": "done"}),
             S.failed: final_state(output = {"status": "failed"}),
         },
     )
 
-def gmail_request(path: str, method = HttpMethod.GET, payload = None):
-    return http_request(
-        method = method,
-        url = GMAIL + path,
-        headers = {"Authorization": secret("GMAIL_ACCESS_TOKEN", prefix = "Bearer ")},
-        json = payload,
-        timeout_ms = 20000,
-    )
-
-def gmail(request, target, assign, skip = None):
-    """Gmail call: 2xx goes to `target` (after an optional `skip` outcome); HTTP and transport errors go to `failed`."""
-    return invoke_http(
-        request = request,
-        on_done = ([skip] if skip else []) + [
-            outcome(target = target, guard = http_ok, assign = assign),
-            outcome(target = S.failed, assign = capture_error),
-        ],
+def gmail(tool: str, arguments, on_ok: list):
+    return invoke_mcp(
+        server = GMAIL,
+        tool = tool,
+        arguments = lambda ctx: dict(arguments(ctx), user_google_email = ctx.user_google_email),
+        check_tool_error = True,
+        on_done = on_ok,
         on_error = outcome(target = S.failed, assign = capture_error),
     )
 
-def http_ok(_ctx: Ctx, ev: dict) -> bool:
-    return bool(ev["output"].get("ok", False))
-
-def body(ev: dict) -> dict:
-    out = ev["output"].get("body")  # the http driver parses JSON responses into `body`
-    return out if type(out) == "dict" else {}
+def field_after(text: str, label: str) -> str:
+    for line in text.split("\n"):
+        s = line.strip()
+        if s.startswith(label + ":"):
+            return s[len(label) + 1:].strip()
+    return ""
 
 def save_labels(ctx: Ctx, ev: dict) -> Ctx:
-    return update(ctx, label_map = {l["name"]: l["id"] for l in body(ev).get("labels") or [] if l.get("name") in LABELS})
+    data = json.decode(mcp_result(ev).text)
+    items = data.get("labels", []) if type(data) == "dict" else []
+    return update(ctx, label_map = {l["name"]: l["id"] for l in items if l.get("name") in LABELS})
 
 def save_queue(ctx: Ctx, ev: dict) -> Ctx:
-    return update(ctx, queue = [m["id"] for m in body(ev).get("messages") or []])
+    ids = []
+    for raw in mcp_result(ev).text.split("\n"):
+        line = raw.strip()
+        if ". Message ID:" in line:
+            mid = line.split(". Message ID:", 1)[1].strip()
+            if mid not in ("", "unknown"):
+                ids.append(mid)
+    return update(ctx, queue = ids)
 
 def queue_empty(ctx: Ctx, _ev: dict) -> bool:
     return len(ctx.queue) == 0
@@ -153,14 +167,10 @@ def queue_empty(ctx: Ctx, _ev: dict) -> bool:
 def take_next(ctx: Ctx, _ev: dict) -> Ctx:
     return update(ctx, message_id = ctx.queue[0], queue = ctx.queue[1:], sender = "", subject = "", snippet = "", label = "", confidence = 0.0)
 
-def already_triaged(ctx: Ctx, ev: dict) -> bool:
-    # Gmail search can lag behind a label change, so re-check the fetched labels before spending an OpenAI call.
-    return http_ok(ctx, ev) and len([l for l in body(ev).get("labelIds") or [] if l in ctx.label_map.values()]) > 0
-
 def save_message(ctx: Ctx, ev: dict) -> Ctx:
-    msg = body(ev)
-    headers = {h["name"].lower(): h["value"] for h in (msg.get("payload") or {}).get("headers") or []}
-    return update(ctx, sender = headers.get("from", ""), subject = headers.get("subject", ""), snippet = msg.get("snippet", ""))
+    head, _, rest = mcp_result(ev).text.partition("--- BODY ---")
+    body = rest.partition("\n--- ATTACHMENTS ---")[0].strip()
+    return update(ctx, sender = field_after(head, "From"), subject = field_after(head, "Subject"), snippet = body[:500])
 
 def confident(ctx: Ctx, ev: dict) -> bool:
     return (not refused(ev, "label") and selected(ev, "label") in LABELS and
@@ -175,7 +185,7 @@ def save_suggestion(ctx: Ctx, ev: dict) -> Ctx:
     return update(ctx, label = pick, confidence = prob(ev, "label") if pick else 0.0)
 
 def chosen(ctx: Ctx, ev: dict) -> str:
-    return str(ev.get("label", ctx.label))  # the UI sends `label` only when the reviewer changes the suggestion
+    return str(ev.get("label", ctx.label))
 
 def existing_choice(ctx: Ctx, ev: dict) -> bool:
     return chosen(ctx, ev) in ctx.label_map
@@ -187,16 +197,12 @@ def take_choice(ctx: Ctx, ev: dict) -> Ctx:
     return update(ctx, label = chosen(ctx, ev))
 
 def save_created_label(ctx: Ctx, ev: dict) -> Ctx:
-    return update(ctx, label_map = dict(ctx.label_map, **{ctx.label: body(ev)["id"]}))
+    return update(ctx, label_map = dict(ctx.label_map, **{ctx.label: field_after(mcp_result(ev).text, "ID")}))
 
 def record_label(ctx: Ctx, _ev: dict) -> Ctx:
     return update(ctx, labeled = dict(ctx.labeled, **{ctx.message_id: ctx.label}))
 
 def capture_error(ctx: Ctx, ev: dict) -> Ctx:
-    if "error" in ev:
-        return update(ctx, error = str(ev["error"]))
-    err = body(ev).get("error") or {}
-    detail = err.get("message", "") if type(err) == "dict" else str(err)
-    return update(ctx, error = "Gmail API HTTP %d: %s" % (ev["output"].get("status", 0), detail or str(ev["output"].get("body", ""))[:300]))
+    return update(ctx, error = str(ev.get("error", "Gmail MCP request failed")))
 
 chart: StateChart = build_chart()

@@ -430,6 +430,7 @@ def build_author_prompt(ctx: Ctx) -> str:
         + "- CONFIGURABLE MODELS & AGENTS: Put defaults in `Ctx` (`model`, `decision_model`, agent names) and pass `model = lambda ctx: ctx.model` to `invoke_llm`, `provider = lambda ctx: ctx.decision_model` to `invoke_decision`, and `agent = lambda ctx: agent_spec(ctx.<role>, read_only = ...)` to `invoke_agent` so callers can swap models/providers/harnesses via `--context`.\n"
         + "- REAL INTEGRATIONS ONLY: Zero `example.com` or invented APIs. Use real public APIs or real MCP servers.\n"
         + "- NEVER MENTION N8N: Never reference `n8n` (or any template ID) in `.star` comments, `.md` docs, `.ui.json`, or `_test.star` files — every workflow must read as a native Starness workflow.\n"
+        + "- NO STARNESS USER-AGENT: Never set a `User-Agent` header containing `starness` (workflows are run by end users, not an official Starness bot).\n"
         + "- Always capture `on_error` into `ctx.error` and never place `secret(...)` in `context`.\n"
         + "- Run `./target/debug/starness check` (with `--ui` if HITL) and `test` locally before calling `submit_workflow_files`."
         + feedback_block
@@ -454,6 +455,8 @@ def build_verify_cmd(ctx: Ctx):
         + "echo 'ERROR: placeholder example.com URL found in " + ctx.star_path + "' >&2; exit 1; fi; "
         + "if grep -qi 'n8n' " + ctx.star_path + "; then "
         + "echo 'ERROR: n8n reference found in " + ctx.star_path + " (never reference n8n in catalog workflows or docs)' >&2; exit 1; fi; "
+        + "if grep -qiE 'user-agent.*starness|starness-[a-z0-9_-]+/' " + ctx.star_path + "; then "
+        + "echo 'ERROR: starness User-Agent found in " + ctx.star_path + "' >&2; exit 1; fi; "
         + "LINES=$(wc -l < " + ctx.star_path + " | tr -d ' '); "
         + "if [ \"$LINES\" -gt " + str(cap) + " ]; then "
         + "echo \"ERROR: " + ctx.star_path + " is $LINES lines (hard cap " + str(cap) + "). Trim boilerplate and hand-rolled parsers.\" >&2; exit 1; fi; "

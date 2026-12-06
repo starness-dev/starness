@@ -61,8 +61,7 @@ S = state_space(
     "confidence_gate", "deliver_email", "sent", "failed",
 )
 
-UA = "starness-market-brief/1.0"
-RSS_SH = ('curl -fsSL --max-time 15 -A "%s" "$1" | yq -p xml -o json -I 0 ' % UA +
+RSS_SH = ('curl -fsSL --max-time 15 "$1" | yq -p xml -o json -I 0 ' +
           '\'[.rss.channel.item] | flatten | map(select(. != null) | ' +
           '{"title": .title, "link": .link, "pub_date": .pubDate, "source": .source."+content"})\'')
 DISCLAIMER = "Informational only. Not investment advice or a recommendation to buy or sell any security."
@@ -128,7 +127,7 @@ def build_chart() -> StateChart:
                 request = lambda ctx: http_request(
                     method = HttpMethod.POST,
                     url = "https://api.resend.com/emails",
-                    headers = {"Authorization": secret("RESEND_API_KEY", prefix = "Bearer "), "Content-Type": "application/json", "User-Agent": UA},
+                    headers = {"Authorization": secret("RESEND_API_KEY", prefix = "Bearer "), "Content-Type": "application/json"},
                     json = {"from": ctx.from_email, "to": [ctx.recipient_email], "text": ctx.report_text,
                             "subject": "Stock brief: " + ", ".join(ctx.watchlist[:5]) + (" (interpretation omitted)" if ctx.omitted_conclusions else "")},
                     timeout_ms = 20000,
@@ -164,7 +163,7 @@ def market_items(ctx: Ctx) -> list:
     return [batch_item(id = "market_" + s, spec = http_request(
         method = HttpMethod.GET,
         url = "https://api.twelvedata.com/time_series?symbol=%s&interval=1day&outputsize=%d" % (s, ctx.bars),
-        headers = {"Authorization": secret("TWELVEDATA_API_KEY", prefix = "apikey "), "User-Agent": UA},
+        headers = {"Authorization": secret("TWELVEDATA_API_KEY", prefix = "apikey ")},
         timeout_ms = 15000,
     )) for s in ctx.watchlist]
 
