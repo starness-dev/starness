@@ -1,4 +1,4 @@
-# Summarize a Webpage and Its Linked Reading (inspired by n8n #1951 "Scrape and summarize webpages with AI").
+# Summarize a Webpage and Its Linked Reading.
 #
 # Fetches one public http(s) page (with exponential-backoff retries), lets the LLM extract its main text and
 # same-topic links, fetches up to `max_links` of those links concurrently, then makes one structured LLM call that

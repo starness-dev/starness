@@ -1,4 +1,4 @@
-# Read-Only Natural-Language Database Analyst (n8n #2090 "Chat with a database using AI").
+# Read-Only Natural-Language Database Analyst.
 #
 # Plug-and-play against any existing PostgreSQL database via `psql` (`@starness/exec`):
 #   1. On startup (`query_schema`), discovers the live table/column schema from `information_schema`.

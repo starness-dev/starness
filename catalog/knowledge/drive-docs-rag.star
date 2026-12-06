@@ -1,5 +1,5 @@
-# Grounded Answers from Company Drive Documents (n8n #2753 "RAG chatbot for company documents using Google Drive
-# and Gemini"). Setup, index provisioning, and sample events: drive-docs-rag.md.
+# Grounded Answers from Company Drive Documents.
+# Setup, index provisioning, and sample events: drive-docs-rag.md.
 #
 # DRIVE_FILE_CHANGED {file_id, file_name, mime_type}: download text from Drive -> chunk -> embed with Gemini ->
 #   delete the file's old Pinecone vectors -> upsert the new ones. Oversized files are rejected before anything is deleted.

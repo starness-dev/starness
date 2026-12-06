@@ -1,4 +1,4 @@
-# Landing Page Conversion & Usability Audit (inspired by n8n #3100).
+# Landing Page Conversion & Usability Audit.
 #
 # Fetches one caller-supplied http(s) URL, then runs three parallel structured LLM analyses (messaging, CTAs,
 # trust/friction) and consolidates them into page-grounded recommendations. Non-HTML or unreachable pages end in

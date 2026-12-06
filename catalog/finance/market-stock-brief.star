@@ -1,5 +1,4 @@
-# Stock Snapshot and News-Sentiment Brief (inspired by n8n #3790 "Automated stock analysis reports with technical &
-# news sentiment using GPT-4o").
+# Stock Snapshot and News-Sentiment Brief.
 #
 # Per watchlist symbol, concurrently fetches Twelve Data daily closes (JSON) and last-week Google News RSS headlines.
 # Indicators are computed deterministically in Starlark; the LLM writes only the sentiment narrative, which a calibrated

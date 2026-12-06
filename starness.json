@@ -1326,7 +1326,7 @@
         {
           "path": "catalog/content/webpage-digest.star",
           "role": "chart",
-          "sha256": "9903a9f04cdc8e6e26f50d0d1e8c9f87f086e3b5a411e80bb3c0ed644a411c37"
+          "sha256": "24b174f741a9149576ff16b9a35bdf9d0e993227835dc5e1480b4fd505ba071f"
         },
         {
           "path": "catalog/content/webpage-digest.ui.json",
@@ -1626,7 +1626,7 @@
         {
           "path": "catalog/data/postgres-natural-language-analyst.star",
           "role": "chart",
-          "sha256": "f965a5b1621784f9d054774a7a53e1614ff562a8448dbf151b7daa89d0ea2a6a"
+          "sha256": "8ee63dee66e57305c4c582d1235945f3b569c818cabed2c5c928011b7abf43e8"
         },
         {
           "path": "catalog/data/postgres-natural-language-analyst.ui.json",
@@ -1811,7 +1811,7 @@
       "title": "Stock Snapshot and News-Sentiment Brief",
       "description": "Create a periodic stock analysis brief from live market data and related news, clearly separating computed indicators from model-generated interpretation.",
       "pull": "github.com/starness-dev/starness/catalog/finance/market-stock-brief",
-      "lines": 270,
+      "lines": 269,
       "tags": [
         "decide",
         "email",
@@ -1829,7 +1829,7 @@
         {
           "path": "catalog/finance/market-stock-brief.star",
           "role": "chart",
-          "sha256": "05b29a21a71e95aa6cc6ef997450690ac5b16ec4001b5a085455cd2d003407e7"
+          "sha256": "21be21c944f5c11ac050a20e57ecbbf9465004a920b7f1a58e60075a5b19ac04"
         },
         {
           "path": "catalog/finance/market-stock-brief_test.star",
@@ -2232,7 +2232,7 @@
         {
           "path": "catalog/knowledge/drive-docs-rag.star",
           "role": "chart",
-          "sha256": "f2c9634804f0b0cca470618cc6a26c09ac35852ee438443d59a60b3606aa8da0"
+          "sha256": "7967d916035081e06adc2b67f3662c511b80a64158e23d0d377db43feb3496f6"
         },
         {
           "path": "catalog/knowledge/drive-docs-rag.ui.json",
@@ -2479,7 +2479,7 @@
         {
           "path": "catalog/marketing/landing-page-conversion-audit.star",
           "role": "chart",
-          "sha256": "cb723922cc2960a082c8ccbf6da2b887432151e5929b44a1902692d4f1dd594e"
+          "sha256": "b4267b7555a44e513df8392bf4600e5726001e365d948ae075d3fe861f12e3f3"
         },
         {
           "path": "catalog/marketing/landing-page-conversion-audit.ui.json",
@@ -2737,7 +2737,7 @@
         {
           "path": "catalog/ops/gmail-label-triage.star",
           "role": "chart",
-          "sha256": "163f53c912329c0743814f03b44282738b6f4f45693166b18f60266ef916aa51"
+          "sha256": "7a567df6ca4ab5576f8fc8fda46f0813bd512b6a94f37284faf13eec8ebdd38d"
         },
         {
           "path": "catalog/ops/gmail-label-triage.ui.json",
@@ -2920,7 +2920,7 @@
         {
           "path": "catalog/personal/telegram-personal-assistant.star",
           "role": "chart",
-          "sha256": "58e2c06cebcaad22124788e3ed7c0ecb83295681db5fcd0b01f88d5167d1d576"
+          "sha256": "f87b0800386959fd674001513ad59f4c9df7ac0d77b8e8ed9e7219b042d76afa"
         },
         {
           "path": "catalog/personal/telegram-personal-assistant.ui.json",
@@ -3273,7 +3273,7 @@
         {
           "path": "catalog/research/web-research-chat.star",
           "role": "chart",
-          "sha256": "500599c16ac89058642996e46bc4a22027c3ea641be51560c8267bb5eb7ac1d3"
+          "sha256": "7b06ec85c3f15dfb9da1db8db3a975c74641b7c591c44e1ce2d738d0a7ffbe7f"
         },
         {
           "path": "catalog/research/web-research-chat.ui.json",
@@ -3636,7 +3636,7 @@
         {
           "path": "catalog/scheduling/meeting-slot-proposals.star",
           "role": "chart",
-          "sha256": "dce39b2d997c6e2ae850123c4bbbb4021bf89c89fd221442a4db8f8d58b96f33"
+          "sha256": "c23829d8ff8ef10b40f8016756392b2b6de39c70a4a5d256c7b7ca7147e3d995"
         },
         {
           "path": "catalog/scheduling/meeting-slot-proposals.ui.json",
@@ -3962,7 +3962,7 @@
         {
           "path": "catalog/support/whatsapp-docs-support.star",
           "role": "chart",
-          "sha256": "82dface76239854077674d48e30b691894508ee746eb69b8c9a439fbd8046700"
+          "sha256": "3af2a486046a0c921bd8df7c90e201577dfaa54363c92b8b3ce34f37aaed25ad"
         },
         {
           "path": "catalog/support/whatsapp-docs-support_test.star",
