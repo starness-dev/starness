@@ -1,0 +1,71 @@
+{
+  "machine": "website_scrape_csv_delivery",
+  "views": {
+    "load_queue": {
+      "root": "status",
+      "elements": {
+        "status": { "type": "Badge", "props": { "label": "Reading the URL queue…", "variant": "info" } }
+      }
+    },
+    "fetching": {
+      "root": "root",
+      "elements": {
+        "root": { "type": "Stack", "props": { "direction": "horizontal", "gap": "sm" }, "children": ["status", "cancel"] },
+        "status": { "type": "Badge", "props": { "label": "Fetching pages…", "variant": "info" } },
+        "cancel": { "type": "Button", "props": { "label": "Cancel", "event": "CANCEL", "variant": "danger", "shortcut": "Esc" } }
+      }
+    },
+    "extracting": {
+      "root": "root",
+      "elements": {
+        "root": { "type": "Stack", "props": { "direction": "horizontal", "gap": "sm" }, "children": ["status", "cancel"] },
+        "status": { "type": "Badge", "props": { "label": "Extracting fields with htmlq…", "variant": "info" } },
+        "cancel": { "type": "Button", "props": { "label": "Cancel", "event": "CANCEL", "variant": "danger", "shortcut": "Esc" } }
+      }
+    },
+    "backing_off": {
+      "root": "status",
+      "elements": {
+        "status": { "type": "Alert", "props": { "variant": "warning", "title": "Retrying after backoff", "message": { "$state": "/error" } } }
+      }
+    },
+    "exporting": {
+      "root": "status",
+      "elements": {
+        "status": { "type": "Badge", "props": { "label": "Delivering to Sheets, Excel and Gmail…", "variant": "info" } }
+      }
+    },
+    "committing": {
+      "root": "status",
+      "elements": {
+        "status": { "type": "Badge", "props": { "label": "Marking queue rows…", "variant": "info" } }
+      }
+    },
+    "awaiting_reconcile": {
+      "root": "root",
+      "elements": {
+        "root": { "type": "Stack", "props": { "direction": "vertical", "gap": "md" }, "children": ["alert", "meta", "actions"] },
+        "alert": { "type": "Alert", "props": { "variant": "warning", "title": "Partial delivery: queue not marked yet", "message": "If Gmail is pending, search Sent for the run ID in the subject before choosing." } },
+        "meta": { "type": "KeyValue", "props": { "items": { "Run ID": { "$state": "/run_id" }, "Reason": { "$state": "/error" }, "Pending sinks": { "$state": "/pending_sinks" }, "Delivered": { "$state": "/delivered" } } } },
+        "actions": { "type": "Stack", "props": { "direction": "horizontal", "gap": "sm" }, "children": ["btn_retry", "btn_confirm", "btn_abandon"] },
+        "btn_retry": { "type": "Button", "props": { "label": "Retry undelivered", "event": "RETRY", "variant": "primary" } },
+        "btn_confirm": { "type": "Button", "props": { "label": "Email found in Sent", "event": "CONFIRM_SENT", "variant": "secondary" } },
+        "btn_abandon": { "type": "Button", "props": { "label": "Abandon (rows stay pending)", "event": "ABANDON", "variant": "danger" } }
+      }
+    },
+    "done": {
+      "root": "root",
+      "elements": {
+        "root": { "type": "Stack", "props": { "direction": "vertical", "gap": "sm" }, "children": ["status", "meta"] },
+        "status": { "type": "Badge", "props": { "label": "Delivered and queue updated", "variant": "success" } },
+        "meta": { "type": "KeyValue", "props": { "items": { "Run ID": { "$state": "/run_id" }, "Delivered": { "$state": "/delivered" } } } }
+      }
+    },
+    "failed": {
+      "root": "error_alert",
+      "elements": {
+        "error_alert": { "type": "Alert", "props": { "variant": "danger", "title": "Scrape run failed", "message": { "$state": "/error" } } }
+      }
+    }
+  }
+}

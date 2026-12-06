@@ -1,0 +1,77 @@
+{
+  "machine": "gmail_draft_responder",
+  "views": {
+    "assess": {
+      "root": "root",
+      "elements": {
+        "root": { "type": "Stack", "props": { "direction": "vertical", "gap": "sm" }, "children": ["status", "meta"] },
+        "status": { "type": "Badge", "props": { "label": "Checking whether this email needs a reply…", "variant": "info" } },
+        "meta": { "type": "KeyValue", "props": { "items": { "From": { "$state": "/sender" }, "Subject": { "$state": "/subject" } } } }
+      }
+    },
+    "draft_reply": {
+      "root": "status",
+      "elements": { "status": { "type": "Badge", "props": { "label": "Drafting reply…", "variant": "info" } } }
+    },
+    "awaiting_human": {
+      "root": "root",
+      "elements": {
+        "root": {
+          "type": "Stack",
+          "props": { "direction": "vertical", "gap": "md" },
+          "children": ["meta", "original", "reply", "actions"]
+        },
+        "meta": {
+          "type": "KeyValue",
+          "props": {
+            "items": {
+              "To": { "$state": "/sender" },
+              "Subject": { "$state": "/reply_subject" },
+              "Draft": { "$state": "/draft_receipt" }
+            }
+          }
+        },
+        "original": { "type": "Markdown", "props": { "content": { "$state": "/body" } } },
+        "reply": { "type": "Textarea", "props": { "label": "Reply (edit before sending)", "bind": "/reply_body", "rows": 12 } },
+        "actions": {
+          "type": "Stack",
+          "props": { "direction": "horizontal", "gap": "sm" },
+          "children": ["btn_send", "btn_reject"]
+        },
+        "btn_send": { "type": "Button", "props": { "label": "Send reply", "event": "APPROVE", "variant": "primary" } },
+        "btn_reject": { "type": "Button", "props": { "label": "Don't send", "event": "REJECT", "variant": "secondary", "shortcut": "Esc" } }
+      }
+    },
+    "send_reply": {
+      "root": "status",
+      "elements": { "status": { "type": "Badge", "props": { "label": "Sending reply…", "variant": "info" } } }
+    },
+    "completed": {
+      "root": "root",
+      "elements": {
+        "root": { "type": "Stack", "props": { "direction": "vertical", "gap": "sm" }, "children": ["status", "meta"] },
+        "status": { "type": "Badge", "props": { "label": "Done", "variant": "success" } },
+        "meta": {
+          "type": "KeyValue",
+          "props": {
+            "items": {
+              "Outcome": { "$state": "/outcome" },
+              "Reason": { "$state": "/reason" },
+              "Subject": { "$state": "/subject" },
+              "Receipt": { "$state": "/send_receipt" }
+            }
+          }
+        }
+      }
+    },
+    "failed": {
+      "root": "error_alert",
+      "elements": {
+        "error_alert": {
+          "type": "Alert",
+          "props": { "variant": "danger", "title": "Gmail draft responder failed", "message": { "$state": "/error" } }
+        }
+      }
+    }
+  }
+}

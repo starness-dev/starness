@@ -1,0 +1,85 @@
+{
+  "machine": "keyword_to_wordpress_draft",
+  "views": {
+    "researching": {
+      "root": "status",
+      "elements": { "status": { "type": "Badge", "props": { "label": "Researching keywords on Wikipedia…", "variant": "info" } } }
+    },
+    "writing": {
+      "root": "status",
+      "elements": { "status": { "type": "Badge", "props": { "label": "Writing the article…", "variant": "info" } } }
+    },
+    "illustrating": {
+      "root": "status",
+      "elements": { "status": { "type": "Badge", "props": { "label": "Generating featured image…", "variant": "info" } } }
+    },
+    "uploading_media": {
+      "root": "status",
+      "elements": { "status": { "type": "Badge", "props": { "label": "Uploading featured image to WordPress…", "variant": "info" } } }
+    },
+    "saving_draft": {
+      "root": "status",
+      "elements": { "status": { "type": "Badge", "props": { "label": "Saving WordPress draft…", "variant": "info" } } }
+    },
+    "wp_backoff": {
+      "root": "root",
+      "elements": {
+        "root": { "type": "Stack", "props": { "direction": "vertical", "gap": "sm" }, "children": ["warn", "cancel"] },
+        "warn": { "type": "Alert", "props": { "variant": "warning", "title": "WordPress unavailable — retrying with backoff", "message": { "$state": "/error" } } },
+        "cancel": { "type": "Button", "props": { "label": "Stop run", "event": "CANCEL", "variant": "danger", "shortcut": "Esc" } }
+      }
+    },
+    "needs_sourcing": {
+      "root": "root",
+      "elements": {
+        "root": { "type": "Stack", "props": { "direction": "vertical", "gap": "md" }, "children": ["gaps", "keywords", "notes", "actions"] },
+        "gaps": { "type": "Alert", "props": { "variant": "warning", "title": "Not enough reliable sources", "message": { "$state": "/error" } } },
+        "keywords": { "type": "TextInput", "props": { "label": "Search keywords (refine or add terms)", "bind": "/keywords" } },
+        "notes": { "type": "Textarea", "props": { "label": "Facts or source notes to ground the article", "bind": "/notes", "rows": 6 } },
+        "actions": { "type": "Stack", "props": { "direction": "horizontal", "gap": "sm" }, "children": ["btn_add", "btn_cancel"] },
+        "btn_add": { "type": "Button", "props": { "label": "Research again", "event": "ADD_SOURCES", "variant": "primary" } },
+        "btn_cancel": { "type": "Button", "props": { "label": "Cancel", "event": "CANCEL", "variant": "danger", "shortcut": "Esc" } }
+      }
+    },
+    "awaiting_review": {
+      "root": "root",
+      "elements": {
+        "root": { "type": "Stack", "props": { "direction": "vertical", "gap": "md" }, "children": ["meta", "review", "reject"] },
+        "meta": { "type": "KeyValue", "props": { "items": { "Title": { "$state": "/title" }, "Draft preview": { "$state": "/link" }, "Excerpt": { "$state": "/excerpt" } } } },
+        "review": {
+          "type": "MarkdownReview",
+          "props": {
+            "title": "Article draft (saved in WordPress as a draft)",
+            "markdown": { "$state": "/html" },
+            "comments_path": "/review_comments",
+            "approve_event": "APPROVE",
+            "revise_event": "REVISE",
+            "approve_label": "Publish",
+            "revise_label": "Request revision"
+          }
+        },
+        "reject": { "type": "Button", "props": { "label": "Reject (keep as draft)", "event": "REJECT", "variant": "danger" } }
+      }
+    },
+    "publishing": {
+      "root": "status",
+      "elements": { "status": { "type": "Badge", "props": { "label": "Publishing post…", "variant": "info" } } }
+    },
+    "published": {
+      "root": "root",
+      "elements": {
+        "root": { "type": "Stack", "props": { "direction": "vertical", "gap": "sm" }, "children": ["status", "meta"] },
+        "status": { "type": "Badge", "props": { "label": "Published", "variant": "success" } },
+        "meta": { "type": "KeyValue", "props": { "items": { "Title": { "$state": "/title" }, "Link": { "$state": "/link" } } } }
+      }
+    },
+    "rejected": {
+      "root": "status",
+      "elements": { "status": { "type": "Alert", "props": { "variant": "info", "title": "Not published", "message": { "$state": "/reason" } } } }
+    },
+    "failed": {
+      "root": "error_alert",
+      "elements": { "error_alert": { "type": "Alert", "props": { "variant": "danger", "title": "Workflow failed", "message": { "$state": "/error" } } } }
+    }
+  }
+}

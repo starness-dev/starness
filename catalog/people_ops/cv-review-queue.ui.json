@@ -1,0 +1,71 @@
+{
+  "machine": "cv_review_queue",
+  "views": {
+    "fetch_cv_meta": {
+      "root": "status",
+      "elements": {
+        "status": { "type": "Badge", "props": { "label": "Reading CV from Google Drive…", "variant": "info" } }
+      }
+    },
+    "fetch_cv_text": {
+      "root": "status",
+      "elements": {
+        "status": { "type": "Badge", "props": { "label": "Downloading CV text…", "variant": "info" } }
+      }
+    },
+    "analyze_cv": {
+      "root": "status",
+      "elements": {
+        "status": { "type": "Badge", "props": { "label": "Extracting facts and assessing role criteria…", "variant": "info" } }
+      }
+    },
+    "synthesize_review": {
+      "root": "status",
+      "elements": {
+        "status": { "type": "Badge", "props": { "label": "Writing candidate review…", "variant": "info" } }
+      }
+    },
+    "recruiter_review": {
+      "root": "root",
+      "elements": {
+        "root": { "type": "Stack", "props": { "direction": "vertical", "gap": "md" }, "children": ["notice", "meta", "summary", "criteria", "notes", "actions"] },
+        "notice": { "type": "Markdown", "props": { "content": { "$state": "/notice" } } },
+        "meta": { "type": "KeyValue", "props": { "items": { "Role": { "$state": "/role_title" }, "CV": { "$state": "/file_name" }, "Link": { "$state": "/cv_link" }, "Candidate": { "$state": "/facts/full_name" }, "Email": { "$state": "/facts/email" }, "Parse status": { "$state": "/parse_status" }, "Fit score": { "$state": "/review/fit_score" } } } },
+        "summary": { "type": "Markdown", "props": { "content": { "$state": "/review/summary" } } },
+        "criteria": { "type": "Table", "props": { "title": "Role criteria", "columns": ["Criterion", "Status", "CV evidence", "Note"], "rows": { "$state": "/criteria_rows" } } },
+        "notes": { "type": "Textarea", "props": { "label": "Recruiter notes", "bind": "/recruiter_notes", "rows": 3 } },
+        "actions": { "type": "Stack", "props": { "direction": "horizontal", "gap": "sm" }, "children": ["btn_advance", "btn_hold", "btn_decline", "btn_cancel"] },
+        "btn_advance": { "type": "Button", "props": { "label": "Advance", "event": "ADVANCE", "variant": "primary" } },
+        "btn_hold": { "type": "Button", "props": { "label": "Hold", "event": "HOLD", "variant": "secondary" } },
+        "btn_decline": { "type": "Button", "props": { "label": "Decline", "event": "DECLINE", "variant": "secondary" } },
+        "btn_cancel": { "type": "Button", "props": { "label": "Cancel (no sheet update)", "event": "CANCEL", "variant": "danger", "shortcut": "Esc" } }
+      }
+    },
+    "append_row": {
+      "root": "status",
+      "elements": {
+        "status": { "type": "Badge", "props": { "label": "Appending review to Google Sheets…", "variant": "info" } }
+      }
+    },
+    "reviewed": {
+      "root": "root",
+      "elements": {
+        "root": { "type": "Stack", "props": { "direction": "vertical", "gap": "sm" }, "children": ["status", "meta"] },
+        "status": { "type": "Badge", "props": { "label": "Review recorded", "variant": "success" } },
+        "meta": { "type": "KeyValue", "props": { "items": { "CV": { "$state": "/file_name" }, "Decision": { "$state": "/decision" }, "Fit score": { "$state": "/review/fit_score" } } } }
+      }
+    },
+    "cancelled": {
+      "root": "status",
+      "elements": {
+        "status": { "type": "Badge", "props": { "label": "Cancelled; sheet not updated", "variant": "warning" } }
+      }
+    },
+    "failed": {
+      "root": "error_alert",
+      "elements": {
+        "error_alert": { "type": "Alert", "props": { "variant": "danger", "title": "CV review failed", "message": { "$state": "/error" } } }
+      }
+    }
+  }
+}

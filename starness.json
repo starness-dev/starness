@@ -1306,6 +1306,606 @@
       }
     },
     {
+      "id": "analytics/cross-channel-marketing-report",
+      "slug": "cross-channel-marketing-report",
+      "category": "analytics",
+      "title": "Cross-Channel Marketing Performance Report",
+      "description": "Cross-Channel Marketing Performance Report. Fetches GA4, Google Ads, and Meta Ads totals for explicit current/prior windows in one bounded fan-out; each source is fetched and normalized in isolation (error, empty, or malformed responses mark only that source unavailable). Thin",
+      "pull": "github.com/starness-dev/starness/catalog/analytics/cross-channel-marketing-report",
+      "lines": 303,
+      "tags": [
+        "analytics",
+        "decide",
+        "exec",
+        "http",
+        "llm"
+      ],
+      "test_scenarios": 14,
+      "files": [
+        {
+          "path": "catalog/analytics/cross-channel-marketing-report.star",
+          "role": "chart",
+          "sha256": "45d78f99e42ef38220fd44f8bd0800f594d882b179b33b611b2f426f9fbcd08e"
+        },
+        {
+          "path": "catalog/analytics/cross-channel-marketing-report_test.star",
+          "role": "test",
+          "sha256": "a355d444c2abd98532277917fdf205c8c649386717da38a7d41e45bc9b9fbe54"
+        },
+        {
+          "path": "catalog/analytics/cross-channel-marketing-report.md",
+          "role": "readme",
+          "sha256": "34460c2c16d71350d0063cfae9d29d2d11eb5131e79dc55314f7700017d6fd4c"
+        }
+      ],
+      "inspection": {
+        "machine_id": "cross_channel_marketing_report",
+        "initial": "validating",
+        "modules": [
+          "@starness/decide",
+          "@starness/exec",
+          "@starness/http",
+          "@starness/llm",
+          "@starness/secrets"
+        ],
+        "capabilities": [
+          {
+            "kind": "batch",
+            "service": "__starness_builtin_batch__",
+            "states": [
+              "delivering",
+              "fetching"
+            ],
+            "details": [
+              "exec:sh"
+            ]
+          },
+          {
+            "kind": "decide",
+            "service": "__starness_builtin_decide__",
+            "states": [
+              "assessing"
+            ],
+            "details": []
+          },
+          {
+            "kind": "llm",
+            "service": "__starness_builtin_llm__",
+            "states": [
+              "writing"
+            ],
+            "details": []
+          }
+        ],
+        "secrets": [
+          {
+            "name": "GOOGLE_ACCESS_TOKEN",
+            "source": "env",
+            "service": "starness",
+            "optional": true
+          },
+          {
+            "name": "GOOGLE_ADS_DEVELOPER_TOKEN",
+            "source": "env",
+            "service": "starness",
+            "optional": true
+          },
+          {
+            "name": "META_ACCESS_TOKEN",
+            "source": "env",
+            "service": "starness",
+            "optional": true
+          },
+          {
+            "name": "SMTP_PASSWORD",
+            "source": "env",
+            "service": "starness",
+            "optional": true
+          },
+          {
+            "name": "SMTP_USER",
+            "source": "env",
+            "service": "starness",
+            "optional": true
+          },
+          {
+            "name": "TELEGRAM_BOT_TOKEN",
+            "source": "env",
+            "service": "starness",
+            "optional": true
+          }
+        ],
+        "context_schema": {
+          "type": "object",
+          "properties": {
+            "current_start": {
+              "type": "string"
+            },
+            "current_end": {
+              "type": "string"
+            },
+            "prior_start": {
+              "type": "string"
+            },
+            "prior_end": {
+              "type": "string"
+            },
+            "ga4_property_id": {
+              "type": "string"
+            },
+            "google_ads_customer_id": {
+              "type": "string"
+            },
+            "meta_ad_account_id": {
+              "type": "string"
+            },
+            "google_ads_login_customer_id": {
+              "type": "string"
+            },
+            "recipient_email": {
+              "type": "string"
+            },
+            "from_email": {
+              "type": "string"
+            },
+            "smtp_host": {
+              "type": "string"
+            },
+            "telegram_chat_id": {
+              "type": "string"
+            },
+            "google_ads_api_version": {
+              "type": "string"
+            },
+            "graph_api_version": {
+              "type": "string"
+            },
+            "model": {
+              "type": "string"
+            },
+            "decision_model": {
+              "type": "string"
+            },
+            "min_sources": {
+              "type": "integer"
+            },
+            "min_comparable": {
+              "type": "integer"
+            },
+            "sources": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "source": {
+                    "type": "string"
+                  },
+                  "status": {
+                    "type": "string"
+                  },
+                  "reason": {
+                    "type": "string"
+                  },
+                  "current": {
+                    "type": "object",
+                    "additionalProperties": {
+                      "type": "number"
+                    }
+                  },
+                  "prior": {
+                    "type": "object",
+                    "additionalProperties": {
+                      "type": "number"
+                    }
+                  }
+                },
+                "required": [
+                  "source",
+                  "status",
+                  "reason"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "rows": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "source": {
+                    "type": "string"
+                  },
+                  "metric": {
+                    "type": "string"
+                  },
+                  "current": {
+                    "type": [
+                      "number",
+                      "null"
+                    ]
+                  },
+                  "prior": {
+                    "type": [
+                      "number",
+                      "null"
+                    ]
+                  },
+                  "delta_pct": {
+                    "type": [
+                      "number",
+                      "null"
+                    ]
+                  },
+                  "comparable": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "source",
+                  "metric",
+                  "comparable"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "missing_sources": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "narrative_mode": {
+              "type": "string"
+            },
+            "narrative": {
+              "type": [
+                "object",
+                "null"
+              ],
+              "properties": {
+                "headline": {
+                  "type": "string"
+                },
+                "findings": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "caveats": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              },
+              "required": [
+                "headline",
+                "findings",
+                "caveats"
+              ],
+              "additionalProperties": false
+            },
+            "report_text": {
+              "type": "string"
+            },
+            "telegram_text": {
+              "type": "string"
+            },
+            "channels": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "error": {
+              "type": "string"
+            }
+          },
+          "required": [],
+          "additionalProperties": false
+        },
+        "context_defaults": {
+          "current_start": "",
+          "current_end": "",
+          "prior_start": "",
+          "prior_end": "",
+          "ga4_property_id": "",
+          "google_ads_customer_id": "",
+          "meta_ad_account_id": "",
+          "google_ads_login_customer_id": "",
+          "recipient_email": "",
+          "from_email": "",
+          "smtp_host": "smtp.gmail.com",
+          "telegram_chat_id": "",
+          "google_ads_api_version": "v25",
+          "graph_api_version": "v25.0",
+          "model": "gpt-6-luna",
+          "decision_model": "gpt-6-luna",
+          "min_sources": 2,
+          "min_comparable": 3,
+          "sources": [],
+          "rows": [],
+          "missing_sources": [],
+          "narrative_mode": "",
+          "narrative": null,
+          "report_text": "",
+          "telegram_text": "",
+          "channels": [],
+          "error": ""
+        },
+        "external_events": [],
+        "has_human_in_the_loop": false,
+        "state_stats": {
+          "total": 7,
+          "atomic": 5,
+          "compound": 0,
+          "parallel": 0,
+          "final_states": 2,
+          "history": 0,
+          "ids": [
+            "validating",
+            "fetching",
+            "assessing",
+            "writing",
+            "delivering",
+            "delivered",
+            "failed"
+          ],
+          "final_ids": [
+            "delivered",
+            "failed"
+          ]
+        },
+        "diagram": "stateDiagram-v2\n    [*] --> validating\n    fetching : invoke / __starness_builtin_batch__\n    assessing : invoke / decide decide\n    writing : invoke / llm\n    delivering : invoke / __starness_builtin_batch__\n\n    validating --> fetching : always [lambda]\n    validating --> failed : always / assign lambda\n    fetching --> assessing : done.invoke.fetch_sources [enough_evidence] / assign reconcile\n    fetching --> writing : done.invoke.fetch_sources [any_source_ok] / assign lambda\n    fetching --> failed : done.invoke.fetch_sources / assign no_sources\n    fetching --> failed : error.invoke.fetch_sources / assign capture_error\n    assessing --> writing : done.invoke.decide [supported] / assign lambda\n    assessing --> writing : done.invoke.decide / assign lambda\n    assessing --> failed : error.invoke.decide / assign capture_error\n    writing --> delivering : done.invoke.llm / assign compose\n    writing --> failed : error.invoke.llm / assign capture_error\n    delivering --> delivered : done.invoke.deliver [lambda] / assign lambda\n    delivering --> failed : done.invoke.deliver / assign delivery_failed\n    delivering --> failed : error.invoke.deliver / assign capture_error\n    delivered --> [*]\n    failed --> [*]"
+      }
+    },
+    {
+      "id": "content/keyword-to-wordpress-draft",
+      "slug": "keyword-to-wordpress-draft",
+      "category": "content",
+      "title": "Research Keywords and Prepare WordPress Drafts",
+      "description": "Research Keywords and Prepare WordPress Drafts. Searches Wikipedia for the submitted keywords, writes a WordPress-ready article grounded only in those extracts (plus any editor notes), generates a best-effort featured image, and saves everything as a WordPress *draft*. An editor then",
+      "pull": "github.com/starness-dev/starness/catalog/content/keyword-to-wordpress-draft",
+      "lines": 286,
+      "tags": [
+        "content",
+        "exec",
+        "http",
+        "human-in-the-loop",
+        "llm"
+      ],
+      "test_scenarios": 6,
+      "files": [
+        {
+          "path": "catalog/content/keyword-to-wordpress-draft.star",
+          "role": "chart",
+          "sha256": "9b5aedd77ef5c244c198488b81e3a59922fb269add3739c1cc9be9801985ead5"
+        },
+        {
+          "path": "catalog/content/keyword-to-wordpress-draft.ui.json",
+          "role": "ui",
+          "sha256": "a1d8b62961fabe2b002ce56cd362f1d24864e648ad99b71b4b8f4f3a86ba5a65"
+        },
+        {
+          "path": "catalog/content/keyword-to-wordpress-draft_test.star",
+          "role": "test",
+          "sha256": "8bf67800cba6eddb2001802674eed40f3ecde3dcf5409baaf3b62b686021cd6e"
+        },
+        {
+          "path": "catalog/content/keyword-to-wordpress-draft.md",
+          "role": "readme",
+          "sha256": "9d4e792a80eeb66aae210eb9c7664d7bbda934818c30d4d46df2f58f9db1d8d6"
+        }
+      ],
+      "inspection": {
+        "machine_id": "keyword_to_wordpress_draft",
+        "initial": "drafting",
+        "modules": [
+          "@starness/exec",
+          "@starness/http",
+          "@starness/llm",
+          "@starness/secrets"
+        ],
+        "capabilities": [
+          {
+            "kind": "exec",
+            "service": "__starness_builtin_exec__",
+            "states": [
+              "uploading_media"
+            ],
+            "details": [
+              "sh"
+            ]
+          },
+          {
+            "kind": "http",
+            "service": "__starness_builtin_http__",
+            "states": [
+              "illustrating",
+              "publishing",
+              "researching",
+              "saving_draft"
+            ],
+            "details": [
+              "api.openai.com"
+            ]
+          },
+          {
+            "kind": "llm",
+            "service": "__starness_builtin_llm__",
+            "states": [
+              "writing"
+            ],
+            "details": []
+          }
+        ],
+        "secrets": [
+          {
+            "name": "OPENAI_API_KEY",
+            "source": "env",
+            "service": "starness",
+            "optional": false
+          },
+          {
+            "name": "WP_APP_PASSWORD",
+            "source": "env",
+            "service": "starness",
+            "optional": false
+          },
+          {
+            "name": "WP_BASIC_AUTH",
+            "source": "env",
+            "service": "starness",
+            "optional": false
+          },
+          {
+            "name": "WP_USER",
+            "source": "env",
+            "service": "starness",
+            "optional": false
+          }
+        ],
+        "context_schema": {
+          "type": "object",
+          "properties": {
+            "keywords": {
+              "type": "string"
+            },
+            "wp_url": {
+              "type": "string"
+            },
+            "target_words": {
+              "type": "integer"
+            },
+            "model": {
+              "type": "string"
+            },
+            "image_model": {
+              "type": "string"
+            },
+            "sources": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": {}
+              }
+            },
+            "title": {
+              "type": "string"
+            },
+            "html": {
+              "type": "string"
+            },
+            "excerpt": {
+              "type": "string"
+            },
+            "image_prompt": {
+              "type": "string"
+            },
+            "gaps": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "editor_notes": {
+              "type": "string"
+            },
+            "image_url": {
+              "type": "string"
+            },
+            "media_id": {
+              "type": "integer"
+            },
+            "post_id": {
+              "type": "integer"
+            },
+            "link": {
+              "type": "string"
+            },
+            "phase": {
+              "type": "string"
+            },
+            "attempt": {
+              "type": "integer"
+            },
+            "max_attempts": {
+              "type": "integer"
+            },
+            "reason": {
+              "type": "string"
+            },
+            "error": {
+              "type": "string"
+            }
+          },
+          "required": [],
+          "additionalProperties": false
+        },
+        "context_defaults": {
+          "keywords": "",
+          "wp_url": "",
+          "target_words": 1200,
+          "model": "gpt-6-luna",
+          "image_model": "dall-e-3",
+          "sources": [],
+          "title": "",
+          "html": "",
+          "excerpt": "",
+          "image_prompt": "",
+          "gaps": [],
+          "editor_notes": "",
+          "image_url": "",
+          "media_id": 0,
+          "post_id": 0,
+          "link": "",
+          "phase": "draft",
+          "attempt": 0,
+          "max_attempts": 4,
+          "reason": "",
+          "error": ""
+        },
+        "external_events": [
+          "ADD_SOURCES",
+          "APPROVE",
+          "CANCEL",
+          "REJECT",
+          "REVISE"
+        ],
+        "has_human_in_the_loop": true,
+        "state_stats": {
+          "total": 13,
+          "atomic": 9,
+          "compound": 1,
+          "parallel": 0,
+          "final_states": 3,
+          "history": 0,
+          "ids": [
+            "drafting",
+            "researching",
+            "writing",
+            "illustrating",
+            "uploading_media",
+            "saving_draft",
+            "wp_backoff",
+            "needs_sourcing",
+            "awaiting_review",
+            "publishing",
+            "published",
+            "rejected",
+            "failed"
+          ],
+          "final_ids": [
+            "published",
+            "rejected",
+            "failed"
+          ]
+        },
+        "diagram": "stateDiagram-v2\n    [*] --> drafting\n    state drafting {\n        [*] --> researching\n        researching : invoke / http\n        writing : invoke / llm\n        illustrating : invoke / http\n        uploading_media : invoke / exec\n        saving_draft : invoke / http\n    }\n    publishing : invoke / http\n\n    researching --> writing : done.invoke.http [http_ok] / assign save_sources\n    researching --> failed : done.invoke.http / assign http_problem\n    researching --> failed : error.invoke.http / assign capture_error\n    writing --> needs_sourcing : done.invoke.llm [lambda] / assign save_gaps\n    writing --> saving_draft : done.invoke.llm [lambda] / assign save_article\n    writing --> illustrating : done.invoke.llm / assign save_article\n    writing --> failed : error.invoke.llm / assign capture_error\n    illustrating --> uploading_media : done.invoke.http [lambda] / assign lambda\n    illustrating --> saving_draft : done.invoke.http / assign http_problem\n    illustrating --> saving_draft : error.invoke.http / assign capture_error\n    uploading_media --> saving_draft : done.invoke.exec / assign save_media\n    uploading_media --> saving_draft : error.invoke.exec / assign capture_error\n    saving_draft --> awaiting_review : done.invoke.http [http_ok] / assign save_post\n    saving_draft --> wp_backoff : done.invoke.http [retryable_status] / assign draft_problem\n    saving_draft --> failed : done.invoke.http / assign http_problem\n    saving_draft --> wp_backoff : error.invoke.http [can_retry] / assign lambda\n    saving_draft --> failed : error.invoke.http / assign capture_error\n    drafting --> rejected : CANCEL / assign cancelled\n    wp_backoff --> publishing : after backoff_ms [lambda] / assign next_attempt\n    wp_backoff --> saving_draft : after backoff_ms / assign next_attempt\n    wp_backoff --> rejected : CANCEL / assign cancelled\n    needs_sourcing --> researching : ADD_SOURCES / assign add_sources\n    needs_sourcing --> rejected : CANCEL / assign cancelled\n    awaiting_review --> publishing : APPROVE / assign lambda\n    awaiting_review --> writing : REVISE / assign save_feedback\n    awaiting_review --> rejected : REJECT / assign lambda\n    publishing --> published : done.invoke.http [http_ok] / assign save_post\n    publishing --> wp_backoff : done.invoke.http [retryable_status] / assign lambda\n    publishing --> failed : done.invoke.http / assign http_problem\n    publishing --> wp_backoff : error.invoke.http [can_retry] / assign lambda\n    publishing --> failed : error.invoke.http / assign capture_error\n    published --> [*]\n    rejected --> [*]\n    failed --> [*]"
+      }
+    },
+    {
       "id": "content/release-post-generator",
       "slug": "release-post-generator",
       "category": "content",
@@ -1824,6 +2424,187 @@
       }
     },
     {
+      "id": "content/youtube-upload-metadata-review",
+      "slug": "youtube-upload-metadata-review",
+      "category": "content",
+      "title": "Prepare and Schedule a YouTube Upload with AI Metadata",
+      "description": "Prepare and Schedule a YouTube Upload with AI Metadata. Loads one private, unscheduled video, drafts a title, description and tags with one typed LLM call, and waits for a reviewer to edit them and pick a UTC publish time. Right before every write (including retries) the local clock is",
+      "pull": "github.com/starness-dev/starness/catalog/content/youtube-upload-metadata-review",
+      "lines": 204,
+      "tags": [
+        "content",
+        "exec",
+        "http",
+        "human-in-the-loop",
+        "llm"
+      ],
+      "test_scenarios": 13,
+      "files": [
+        {
+          "path": "catalog/content/youtube-upload-metadata-review.star",
+          "role": "chart",
+          "sha256": "7afec89e256fa7ae7cc1b7189c644efec7b263836eab4bfb0a2d55b1e0c90001"
+        },
+        {
+          "path": "catalog/content/youtube-upload-metadata-review.ui.json",
+          "role": "ui",
+          "sha256": "949b959f981a0de79d4e98bfc53670858118edcc8dea3600b31eb3b08aaafb7d"
+        },
+        {
+          "path": "catalog/content/youtube-upload-metadata-review_test.star",
+          "role": "test",
+          "sha256": "8bc6b91864fed91b66739a1bb5b71a53ecd4481764b1fb8043e8b7941e758391"
+        },
+        {
+          "path": "catalog/content/youtube-upload-metadata-review.md",
+          "role": "readme",
+          "sha256": "b97eab77e88d70301a26e7f2f0698866d1ff29b1858eba2c201b5668be076e5b"
+        }
+      ],
+      "inspection": {
+        "machine_id": "youtube_upload_metadata_review",
+        "initial": "processing",
+        "modules": [
+          "@starness/exec",
+          "@starness/http",
+          "@starness/llm",
+          "@starness/secrets"
+        ],
+        "capabilities": [
+          {
+            "kind": "exec",
+            "service": "__starness_builtin_exec__",
+            "states": [
+              "checking_clock"
+            ],
+            "details": [
+              "date"
+            ]
+          },
+          {
+            "kind": "http",
+            "service": "__starness_builtin_http__",
+            "states": [
+              "loading_video",
+              "updating"
+            ],
+            "details": []
+          },
+          {
+            "kind": "llm",
+            "service": "__starness_builtin_llm__",
+            "states": [
+              "drafting"
+            ],
+            "details": []
+          }
+        ],
+        "secrets": [
+          {
+            "name": "YOUTUBE_ACCESS_TOKEN",
+            "source": "env",
+            "service": "starness",
+            "optional": false
+          }
+        ],
+        "context_schema": {
+          "type": "object",
+          "properties": {
+            "video_id": {
+              "type": "string"
+            },
+            "model": {
+              "type": "string"
+            },
+            "token_file": {
+              "type": "string"
+            },
+            "max_attempts": {
+              "type": "integer"
+            },
+            "snippet": {
+              "type": "object",
+              "additionalProperties": {}
+            },
+            "status": {
+              "type": "object",
+              "additionalProperties": {}
+            },
+            "title": {
+              "type": "string"
+            },
+            "description": {
+              "type": "string"
+            },
+            "tags_text": {
+              "type": "string"
+            },
+            "publish_at": {
+              "type": "string"
+            },
+            "attempt": {
+              "type": "integer"
+            },
+            "reason": {
+              "type": "string"
+            },
+            "error": {
+              "type": "string"
+            }
+          },
+          "required": [],
+          "additionalProperties": false
+        },
+        "context_defaults": {
+          "video_id": "",
+          "model": "gpt-6-luna",
+          "token_file": "",
+          "max_attempts": 4,
+          "snippet": {},
+          "status": {},
+          "title": "",
+          "description": "",
+          "tags_text": "",
+          "publish_at": "",
+          "attempt": 0,
+          "reason": "",
+          "error": ""
+        },
+        "external_events": [
+          "APPROVE",
+          "CANCEL",
+          "REJECT"
+        ],
+        "has_human_in_the_loop": true,
+        "state_stats": {
+          "total": 10,
+          "atomic": 6,
+          "compound": 1,
+          "parallel": 0,
+          "final_states": 3,
+          "history": 0,
+          "ids": [
+            "processing",
+            "loading_video",
+            "drafting",
+            "awaiting_review",
+            "checking_clock",
+            "updating",
+            "retry_wait",
+            "scheduled",
+            "skipped",
+            "failed"
+          ],
+          "final_ids": [
+            "scheduled",
+            "skipped",
+            "failed"
+          ]
+        },
+        "diagram": "stateDiagram-v2\n    [*] --> processing\n    state processing {\n        [*] --> loading_video\n        loading_video : invoke / http\n        drafting : invoke / llm\n        checking_clock : invoke / exec\n        updating : invoke / http\n    }\n\n    loading_video --> failed : done.invoke.http [not_ok] / assign http_problem\n    loading_video --> failed : done.invoke.http [lambda] / assign lambda\n    loading_video --> skipped : done.invoke.http [not_schedulable] / assign lambda\n    loading_video --> drafting : done.invoke.http / assign save_video\n    loading_video --> failed : error.invoke.http / assign capture_error\n    drafting --> awaiting_review : done.invoke.llm / assign save_draft\n    drafting --> failed : error.invoke.llm / assign capture_error\n    awaiting_review --> checking_clock : APPROVE [valid_approval] / assign apply_review\n    awaiting_review --> skipped : REJECT / assign lambda\n    checking_clock --> updating : done.invoke.exec [still_future]\n    checking_clock --> awaiting_review : done.invoke.exec / assign time_passed\n    checking_clock --> failed : error.invoke.exec / assign capture_error\n    updating --> scheduled : done.invoke.http [lambda] / assign lambda\n    updating --> retry_wait : done.invoke.http [retryable_status] / assign http_problem\n    updating --> failed : done.invoke.http / assign http_problem\n    updating --> retry_wait : error.invoke.http [can_retry] / assign capture_error\n    updating --> failed : error.invoke.http / assign capture_error\n    retry_wait --> checking_clock : after lambda / assign next_attempt\n    processing --> failed : CANCEL / assign lambda\n    scheduled --> [*]\n    skipped --> [*]\n    failed --> [*]"
+      }
+    },
+    {
       "id": "data/postgres-natural-language-analyst",
       "slug": "postgres-natural-language-analyst",
       "category": "data",
@@ -2021,6 +2802,365 @@
           ]
         },
         "diagram": "stateDiagram-v2\n    [*] --> query_schema\n    query_schema : invoke / exec\n    state analyzing {\n        [*] --> draft_query\n        draft_query : invoke / llm\n        safety_decision : invoke / decide decide\n        execute_read_only : invoke / exec\n        explain_results : invoke / llm\n    }\n\n    query_schema --> receive_request : done.invoke.exec / assign save_schema\n    query_schema --> failed : error.invoke.exec / assign record_fatal_error\n    receive_request --> analyzing : QUESTION [has_text] / assign take_question\n    receive_request --> closed : END\n    draft_query --> safety_decision : done.invoke.llm / assign lambda\n    draft_query --> receive_request : error.invoke.llm / assign not_run\n    safety_decision --> execute_read_only : done.invoke.decide [approved] / assign bound_sql\n    safety_decision --> receive_request : done.invoke.decide [needs_clarification] / assign ask_clarification\n    safety_decision --> receive_request : done.invoke.decide / assign reject\n    safety_decision --> receive_request : error.invoke.decide / assign not_run\n    execute_read_only --> explain_results : done.invoke.exec / assign save_rows\n    execute_read_only --> receive_request : error.invoke.exec / assign not_run\n    explain_results --> receive_request : done.invoke.llm / assign lambda\n    explain_results --> receive_request : error.invoke.llm / assign lambda\n    analyzing --> receive_request : CANCEL / assign lambda\n    closed --> [*]\n    failed --> [*]"
+      }
+    },
+    {
+      "id": "data/website-scrape-csv-delivery",
+      "slug": "website-scrape-csv-delivery",
+      "category": "data",
+      "title": "Scrape queued websites -> CSV email + Google Sheets + Excel (OneDrive) snapshot",
+      "description": "Scrape queued websites -> CSV email + Google Sheets + Excel (OneDrive) snapshot. Reads pending URLs from a Google Sheets queue, fetches each page, extracts the configured CSS-selector fields with `htmlq` (page on stdin, no shell), sorts the rows, and delivers the batch to three sinks: a fixed-range overwrite of",
+      "pull": "github.com/starness-dev/starness/catalog/data/website-scrape-csv-delivery",
+      "lines": 317,
+      "tags": [
+        "data",
+        "exec",
+        "http",
+        "human-in-the-loop"
+      ],
+      "test_scenarios": 6,
+      "files": [
+        {
+          "path": "catalog/data/website-scrape-csv-delivery.star",
+          "role": "chart",
+          "sha256": "bfaf5c6888e088b017570749e8772202f1ff3deb85fb0d08c920ec1c83a82481"
+        },
+        {
+          "path": "catalog/data/website-scrape-csv-delivery.ui.json",
+          "role": "ui",
+          "sha256": "004e8614af34d09df1957acf74866a43ccd92e54f8f8c18ce860e286535ae2dd"
+        },
+        {
+          "path": "catalog/data/website-scrape-csv-delivery_test.star",
+          "role": "test",
+          "sha256": "70243cb779ef139eb689469ad001e044a24dc29378737e09f96128ead7f826c0"
+        },
+        {
+          "path": "catalog/data/website-scrape-csv-delivery.md",
+          "role": "readme",
+          "sha256": "c3a9b00e657730e1280a7aeb2d6f208464f21bf8cd2c49ed7b1bb8e8b84cee38"
+        }
+      ],
+      "inspection": {
+        "machine_id": "website_scrape_csv_delivery",
+        "initial": "load_queue",
+        "modules": [
+          "@starness/exec",
+          "@starness/http",
+          "@starness/secrets"
+        ],
+        "capabilities": [
+          {
+            "kind": "batch",
+            "service": "__starness_builtin_batch__",
+            "states": [
+              "exporting",
+              "extracting",
+              "fetching"
+            ],
+            "details": []
+          },
+          {
+            "kind": "http",
+            "service": "__starness_builtin_http__",
+            "states": [
+              "committing",
+              "load_queue"
+            ],
+            "details": []
+          }
+        ],
+        "secrets": [
+          {
+            "name": "GOOGLE_OAUTH_TOKEN",
+            "source": "env",
+            "service": "starness",
+            "optional": false
+          },
+          {
+            "name": "MS_GRAPH_TOKEN",
+            "source": "env",
+            "service": "starness",
+            "optional": false
+          }
+        ],
+        "context_schema": {
+          "type": "object",
+          "properties": {
+            "spreadsheet_id": {
+              "type": "string"
+            },
+            "queue_range": {
+              "type": "string"
+            },
+            "results_tab": {
+              "type": "string"
+            },
+            "excel_item_id": {
+              "type": "string"
+            },
+            "excel_sheet": {
+              "type": "string"
+            },
+            "email_to": {
+              "type": "string"
+            },
+            "run_id": {
+              "type": "string"
+            },
+            "run_at": {
+              "type": "string"
+            },
+            "fields": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "selector": {
+                    "type": "string"
+                  },
+                  "attribute": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "name",
+                  "selector"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "sort_field": {
+              "type": "string"
+            },
+            "batch_size": {
+              "type": "integer"
+            },
+            "output_row_cap": {
+              "type": "integer"
+            },
+            "max_fetch_attempts": {
+              "type": "integer"
+            },
+            "max_export_attempts": {
+              "type": "integer"
+            },
+            "base_delay_ms": {
+              "type": "integer"
+            },
+            "max_delay_ms": {
+              "type": "integer"
+            },
+            "to_fetch": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "row": {
+                    "type": "integer"
+                  },
+                  "url": {
+                    "type": "string"
+                  },
+                  "status": {
+                    "type": "string"
+                  },
+                  "detail": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "row",
+                  "url"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "pages": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "row": {
+                    "type": "integer"
+                  },
+                  "url": {
+                    "type": "string"
+                  },
+                  "body": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "row",
+                  "url",
+                  "body"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "retry_urls": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "row": {
+                    "type": "integer"
+                  },
+                  "url": {
+                    "type": "string"
+                  },
+                  "status": {
+                    "type": "string"
+                  },
+                  "detail": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "row",
+                  "url"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "marks": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "row": {
+                    "type": "integer"
+                  },
+                  "url": {
+                    "type": "string"
+                  },
+                  "status": {
+                    "type": "string"
+                  },
+                  "detail": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "row",
+                  "url"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "rows": {
+              "type": "array",
+              "items": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            },
+            "delivered": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "pending_sinks": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "phase": {
+              "type": "string"
+            },
+            "fetch_attempt": {
+              "type": "integer"
+            },
+            "export_attempt": {
+              "type": "integer"
+            },
+            "error": {
+              "type": "string"
+            }
+          },
+          "required": [],
+          "additionalProperties": false
+        },
+        "context_defaults": {
+          "spreadsheet_id": "",
+          "queue_range": "Queue!A2:D",
+          "results_tab": "Results",
+          "excel_item_id": "",
+          "excel_sheet": "Results",
+          "email_to": "",
+          "run_id": "",
+          "run_at": "",
+          "fields": [
+            {
+              "name": "title",
+              "selector": "article.product_pod h3 a",
+              "attribute": "title"
+            },
+            {
+              "name": "price",
+              "selector": "article.product_pod .price_color",
+              "attribute": ""
+            }
+          ],
+          "sort_field": "price",
+          "batch_size": 20,
+          "output_row_cap": 500,
+          "max_fetch_attempts": 3,
+          "max_export_attempts": 4,
+          "base_delay_ms": 2000,
+          "max_delay_ms": 60000,
+          "to_fetch": [],
+          "pages": [],
+          "retry_urls": [],
+          "marks": [],
+          "rows": [],
+          "delivered": [],
+          "pending_sinks": [],
+          "phase": "fetch",
+          "fetch_attempt": 0,
+          "export_attempt": 0,
+          "error": ""
+        },
+        "external_events": [
+          "ABANDON",
+          "CANCEL",
+          "CONFIRM_SENT",
+          "RETRY"
+        ],
+        "has_human_in_the_loop": true,
+        "state_stats": {
+          "total": 10,
+          "atomic": 7,
+          "compound": 1,
+          "parallel": 0,
+          "final_states": 2,
+          "history": 0,
+          "ids": [
+            "load_queue",
+            "scraping",
+            "fetching",
+            "extracting",
+            "backing_off",
+            "exporting",
+            "committing",
+            "awaiting_reconcile",
+            "done",
+            "failed"
+          ],
+          "final_ids": [
+            "done",
+            "failed"
+          ]
+        },
+        "diagram": "stateDiagram-v2\n    [*] --> load_queue\n    load_queue : invoke / http\n    state scraping {\n        [*] --> fetching\n        fetching : invoke / __starness_builtin_batch__\n        extracting : invoke / __starness_builtin_batch__\n    }\n    exporting : invoke / __starness_builtin_batch__\n    committing : invoke / http\n\n    load_queue --> failed : done.invoke.http [not_ok] / assign save_http_error\n    load_queue --> done : done.invoke.http [lambda]\n    load_queue --> scraping : done.invoke.http / assign load_batch\n    load_queue --> failed : error.invoke.http / assign capture_error\n    fetching --> extracting : done.invoke.pages / assign classify_pages\n    fetching --> failed : error.invoke.pages / assign capture_error\n    extracting --> failed : done.invoke.fields [lambda] / assign extracted\n    extracting --> backing_off : done.invoke.fields [lambda] / assign extracted\n    extracting --> exporting : done.invoke.fields / assign extracted\n    extracting --> failed : error.invoke.fields / assign capture_error\n    scraping --> failed : CANCEL / assign lambda\n    backing_off --> fetching : after backoff_ms [lambda] / assign lambda\n    backing_off --> exporting : after backoff_ms / assign lambda\n    exporting --> committing : done.invoke.sinks [lambda] / assign exported\n    exporting --> backing_off : done.invoke.sinks [lambda] / assign exported\n    exporting --> awaiting_reconcile : done.invoke.sinks / assign exported\n    exporting --> failed : error.invoke.sinks / assign capture_error\n    exporting --> committing : always [lambda]\n    committing --> awaiting_reconcile : done.invoke.http [not_ok] / assign commit_failed\n    committing --> done : done.invoke.http\n    committing --> awaiting_reconcile : error.invoke.http / assign commit_failed\n    awaiting_reconcile --> exporting : RETRY / assign lambda\n    awaiting_reconcile --> exporting : CONFIRM_SENT [lambda] / assign lambda\n    awaiting_reconcile --> failed : ABANDON / assign lambda\n    done --> [*]\n    failed --> [*]"
       }
     },
     {
@@ -2936,6 +4076,385 @@
       }
     },
     {
+      "id": "media/telegram-prompt-image-maker",
+      "slug": "telegram-prompt-image-maker",
+      "category": "media",
+      "title": "Telegram Prompt -> Gemini Image Maker",
+      "description": "Telegram Prompt -> Gemini Image Maker. Anyone who messages the bot gets an image back: one @starness/decide gate checks the prompt is safe and concrete, Gemini renders it to `out_dir/<update_id>.png`, and sendPhoto replies with that file (retries never regenerate).",
+      "pull": "github.com/starness-dev/starness/catalog/media/telegram-prompt-image-maker",
+      "lines": 190,
+      "tags": [
+        "decide",
+        "exec",
+        "media"
+      ],
+      "test_scenarios": 13,
+      "files": [
+        {
+          "path": "catalog/media/telegram-prompt-image-maker.star",
+          "role": "chart",
+          "sha256": "66894b100fd685a6c12da442b6cc57ab7b10f3c349314cea084f73adc55db086"
+        },
+        {
+          "path": "catalog/media/telegram-prompt-image-maker_test.star",
+          "role": "test",
+          "sha256": "1ae4aa1f502b6c9e8018d6b5da8ca6eac4d06eaeb223eb1971314c8a33f1ab60"
+        },
+        {
+          "path": "catalog/media/telegram-prompt-image-maker.md",
+          "role": "readme",
+          "sha256": "a6514c0128cf61a49c67b4bab516298961f62972c5f29133a38a94f5110646fd"
+        }
+      ],
+      "inspection": {
+        "machine_id": "telegram_prompt_image_maker",
+        "initial": "listening",
+        "modules": [
+          "@starness/decide",
+          "@starness/exec",
+          "@starness/secrets"
+        ],
+        "capabilities": [
+          {
+            "kind": "decide",
+            "service": "__starness_builtin_decide__",
+            "states": [
+              "screening"
+            ],
+            "details": []
+          },
+          {
+            "kind": "exec",
+            "service": "__starness_builtin_exec__",
+            "states": [
+              "delivering",
+              "generating",
+              "polling",
+              "replying"
+            ],
+            "details": [
+              "sh"
+            ]
+          }
+        ],
+        "secrets": [
+          {
+            "name": "GEMINI_API_KEY",
+            "source": "env",
+            "service": "starness",
+            "optional": false
+          },
+          {
+            "name": "TELEGRAM_BOT_TOKEN",
+            "source": "env",
+            "service": "starness",
+            "optional": false
+          }
+        ],
+        "context_schema": {
+          "type": "object",
+          "properties": {
+            "decision_model": {
+              "type": "string"
+            },
+            "image_model": {
+              "type": "string"
+            },
+            "out_dir": {
+              "type": "string"
+            },
+            "max_attempts": {
+              "type": "integer"
+            },
+            "update_offset": {
+              "type": "integer"
+            },
+            "chat_id": {
+              "type": "integer"
+            },
+            "message_id": {
+              "type": "integer"
+            },
+            "prompt": {
+              "type": "string"
+            },
+            "image_path": {
+              "type": "string"
+            },
+            "reply_text": {
+              "type": "string"
+            },
+            "attempts": {
+              "type": "integer"
+            },
+            "error": {
+              "type": "string"
+            }
+          },
+          "required": [],
+          "additionalProperties": false
+        },
+        "context_defaults": {
+          "decision_model": "gpt-6-luna",
+          "image_model": "gemini-2.5-flash-image",
+          "out_dir": "/tmp/starness-telegram-images",
+          "max_attempts": 3,
+          "update_offset": 0,
+          "chat_id": 0,
+          "message_id": 0,
+          "prompt": "",
+          "image_path": "",
+          "reply_text": "",
+          "attempts": 0,
+          "error": ""
+        },
+        "external_events": [
+          "CANCEL"
+        ],
+        "has_human_in_the_loop": false,
+        "state_stats": {
+          "total": 10,
+          "atomic": 8,
+          "compound": 1,
+          "parallel": 0,
+          "final_states": 1,
+          "history": 0,
+          "ids": [
+            "listening",
+            "polling",
+            "handling",
+            "screening",
+            "generating",
+            "gen_backoff",
+            "delivering",
+            "delivery_backoff",
+            "replying",
+            "failed"
+          ],
+          "final_ids": [
+            "failed"
+          ]
+        },
+        "diagram": "stateDiagram-v2\n    [*] --> listening\n    polling : invoke / exec\n    state handling {\n        [*] --> screening\n        screening : invoke / decide decide\n        generating : invoke / exec\n        delivering : invoke / exec\n        replying : invoke / exec\n    }\n\n    listening --> polling : after 1000ms\n    polling --> replying : done.invoke.exec [is_too_short] / assign lambda\n    polling --> handling : done.invoke.exec [has_text] / assign begin_turn\n    polling --> listening : done.invoke.exec / assign lambda\n    polling --> listening : error.invoke.exec / assign save_error\n    screening --> replying : done.invoke.decide [lambda] / assign lambda\n    screening --> replying : done.invoke.decide [lambda] / assign lambda\n    screening --> generating : done.invoke.decide\n    screening --> replying : error.invoke.decide / assign lambda\n    generating --> delivering : done.invoke.exec / assign lambda\n    generating --> gen_backoff : error.invoke.exec [can_retry] / assign count_failure\n    generating --> replying : error.invoke.exec / assign lambda\n    gen_backoff --> generating : after backoff_ms\n    delivering --> listening : done.invoke.exec\n    delivering --> delivery_backoff : error.invoke.exec [can_retry] / assign count_failure\n    delivering --> failed : error.invoke.exec / assign save_error\n    delivery_backoff --> delivering : after backoff_ms\n    replying --> listening : done.invoke.exec\n    replying --> failed : error.invoke.exec / assign save_error\n    handling --> failed : CANCEL / assign lambda\n    failed --> [*]"
+      }
+    },
+    {
+      "id": "ops/gmail-draft-responder",
+      "slug": "gmail-draft-responder",
+      "category": "ops",
+      "title": "Draft AI Replies to Incoming Gmail",
+      "description": "Draft AI Replies to Incoming Gmail. Takes the newest unread inbox message matching `query`, skips newsletters, automated or no-reply mail, and mail that needs no answer, drafts a reply with the configured LLM, and saves it as a threaded Gmail draft. With `review` (the",
+      "pull": "github.com/starness-dev/starness/catalog/ops/gmail-draft-responder",
+      "lines": 225,
+      "tags": [
+        "decide",
+        "human-in-the-loop",
+        "llm",
+        "mcp",
+        "ops"
+      ],
+      "test_scenarios": 7,
+      "files": [
+        {
+          "path": "catalog/ops/gmail-draft-responder.star",
+          "role": "chart",
+          "sha256": "fe98c0d12cd998a68bdca0d588eb4b1b9a8d5603d90eac4d6b131e4a2959cac4"
+        },
+        {
+          "path": "catalog/ops/gmail-draft-responder.ui.json",
+          "role": "ui",
+          "sha256": "0e99778e3bb5b0979eb280af148b52e51b8570c7c706fe5ec69553063bf6cf04"
+        },
+        {
+          "path": "catalog/ops/gmail-draft-responder_test.star",
+          "role": "test",
+          "sha256": "26482a758c37d759bfbae15691eb88a93c21a6d4455979615909f011212eab46"
+        },
+        {
+          "path": "catalog/ops/gmail-draft-responder.md",
+          "role": "readme",
+          "sha256": "76b63089c617b32e2f388a78662dbebed249e5c5793f173a539b17fb1074b6a7"
+        }
+      ],
+      "inspection": {
+        "machine_id": "gmail_draft_responder",
+        "initial": "find_message",
+        "modules": [
+          "@starness/decide",
+          "@starness/llm",
+          "@starness/mcp",
+          "@starness/secrets"
+        ],
+        "capabilities": [
+          {
+            "kind": "decide",
+            "service": "__starness_builtin_decide__",
+            "states": [
+              "assess"
+            ],
+            "details": []
+          },
+          {
+            "kind": "llm",
+            "service": "__starness_builtin_llm__",
+            "states": [
+              "draft_reply"
+            ],
+            "details": []
+          },
+          {
+            "kind": "mcp",
+            "service": "__starness_builtin_mcp__",
+            "states": [
+              "find_message",
+              "load_message",
+              "save_draft",
+              "send_reply"
+            ],
+            "details": [
+              "uvx"
+            ]
+          }
+        ],
+        "secrets": [
+          {
+            "name": "GOOGLE_OAUTH_CLIENT_ID",
+            "source": "env",
+            "service": "starness",
+            "optional": false
+          },
+          {
+            "name": "GOOGLE_OAUTH_CLIENT_SECRET",
+            "source": "env",
+            "service": "starness",
+            "optional": false
+          }
+        ],
+        "context_schema": {
+          "type": "object",
+          "properties": {
+            "model": {
+              "type": "string"
+            },
+            "decision_model": {
+              "type": "string"
+            },
+            "user_google_email": {
+              "type": "string"
+            },
+            "query": {
+              "type": "string"
+            },
+            "review": {
+              "type": "boolean"
+            },
+            "tone": {
+              "type": "string"
+            },
+            "signature": {
+              "type": "string"
+            },
+            "message_id": {
+              "type": "string"
+            },
+            "thread_id": {
+              "type": "string"
+            },
+            "rfc_message_id": {
+              "type": "string"
+            },
+            "sender": {
+              "type": "string"
+            },
+            "subject": {
+              "type": "string"
+            },
+            "headers": {
+              "type": "string"
+            },
+            "body": {
+              "type": "string"
+            },
+            "reply_subject": {
+              "type": "string"
+            },
+            "reply_body": {
+              "type": "string"
+            },
+            "draft_receipt": {
+              "type": "string"
+            },
+            "send_receipt": {
+              "type": "string"
+            },
+            "outcome": {
+              "type": "string"
+            },
+            "reason": {
+              "type": "string"
+            },
+            "error": {
+              "type": "string"
+            }
+          },
+          "required": [],
+          "additionalProperties": false
+        },
+        "context_defaults": {
+          "model": "gpt-6-luna",
+          "decision_model": "gpt-6-luna",
+          "user_google_email": "",
+          "query": "in:inbox is:unread -from:me newer_than:1h",
+          "review": true,
+          "tone": "friendly and professional",
+          "signature": "",
+          "message_id": "",
+          "thread_id": "",
+          "rfc_message_id": "",
+          "sender": "",
+          "subject": "",
+          "headers": "",
+          "body": "",
+          "reply_subject": "",
+          "reply_body": "",
+          "draft_receipt": "",
+          "send_receipt": "",
+          "outcome": "",
+          "reason": "",
+          "error": ""
+        },
+        "external_events": [
+          "APPROVE",
+          "REJECT"
+        ],
+        "has_human_in_the_loop": true,
+        "state_stats": {
+          "total": 9,
+          "atomic": 7,
+          "compound": 0,
+          "parallel": 0,
+          "final_states": 2,
+          "history": 0,
+          "ids": [
+            "find_message",
+            "load_message",
+            "assess",
+            "draft_reply",
+            "save_draft",
+            "awaiting_human",
+            "send_reply",
+            "completed",
+            "failed"
+          ],
+          "final_ids": [
+            "completed",
+            "failed"
+          ]
+        },
+        "diagram": "stateDiagram-v2\n    [*] --> find_message\n    find_message : invoke / mcp gmail.search_gmail_messages\n    load_message : invoke / mcp gmail.get_gmail_message_content\n    assess : invoke / decide decide\n    draft_reply : invoke / llm\n    save_draft : invoke / mcp gmail.draft_gmail_message\n    send_reply : invoke / mcp gmail.send_gmail_message\n\n    find_message --> completed : done.invoke.gmail_search_gmail_messages [no_match] / assign lambda\n    find_message --> load_message : done.invoke.gmail_search_gmail_messages / assign save_ids\n    find_message --> failed : error.invoke.gmail_search_gmail_messages / assign capture_error\n    load_message --> assess : done.invoke.gmail_get_gmail_message_content / assign save_message\n    load_message --> failed : error.invoke.gmail_get_gmail_message_content / assign capture_error\n    assess --> draft_reply : done.invoke.decide [should_draft]\n    assess --> completed : done.invoke.decide / assign skip_reason\n    assess --> failed : error.invoke.decide / assign capture_error\n    draft_reply --> save_draft : done.invoke.llm [reply_ok] / assign save_reply\n    draft_reply --> failed : done.invoke.llm / assign lambda\n    draft_reply --> failed : error.invoke.llm / assign capture_error\n    save_draft --> awaiting_human : done.invoke.gmail_draft_gmail_message [needs_review] / assign save_draft_receipt\n    save_draft --> completed : done.invoke.gmail_draft_gmail_message / assign drafted\n    save_draft --> failed : error.invoke.gmail_draft_gmail_message / assign capture_error\n    awaiting_human --> send_reply : APPROVE [approved_body_ok] / assign take_body\n    awaiting_human --> completed : REJECT / assign lambda\n    send_reply --> completed : done.invoke.gmail_send_gmail_message / assign save_sent\n    send_reply --> failed : error.invoke.gmail_send_gmail_message / assign capture_error\n    completed --> [*]\n    failed --> [*]"
+      }
+    },
+    {
       "id": "ops/gmail-label-triage",
       "slug": "gmail-label-triage",
       "category": "ops",
@@ -3113,6 +4632,294 @@
           ]
         },
         "diagram": "stateDiagram-v2\n    [*] --> load_labels\n    load_labels : invoke / http\n    list_messages : invoke / http\n    fetch_message : invoke / http\n    classify_message : invoke / decide decide\n    create_label : invoke / http\n    apply_label : invoke / http\n\n    load_labels --> list_messages : done.invoke.http [http_ok] / assign save_labels\n    load_labels --> failed : done.invoke.http / assign capture_error\n    load_labels --> failed : error.invoke.http / assign capture_error\n    list_messages --> next_message : done.invoke.http [http_ok] / assign save_queue\n    list_messages --> failed : done.invoke.http / assign capture_error\n    list_messages --> failed : error.invoke.http / assign capture_error\n    next_message --> done : always [queue_empty]\n    next_message --> fetch_message : always / assign take_next\n    fetch_message --> next_message : done.invoke.http [already_triaged]\n    fetch_message --> classify_message : done.invoke.http [http_ok] / assign save_message\n    fetch_message --> failed : done.invoke.http / assign capture_error\n    fetch_message --> failed : error.invoke.http / assign capture_error\n    classify_message --> apply_label : done.invoke.decide [confident_existing] / assign save_suggestion\n    classify_message --> create_label : done.invoke.decide [confident] / assign save_suggestion\n    classify_message --> awaiting_human : done.invoke.decide / assign save_suggestion\n    classify_message --> failed : error.invoke.decide / assign capture_error\n    awaiting_human --> apply_label : APPROVE_LABEL [existing_choice] / assign take_choice\n    awaiting_human --> create_label : APPROVE_LABEL [valid_choice] / assign take_choice\n    awaiting_human --> next_message : SKIP_MESSAGE\n    awaiting_human --> done : CANCEL\n    create_label --> apply_label : done.invoke.http [http_ok] / assign save_created_label\n    create_label --> failed : done.invoke.http / assign capture_error\n    create_label --> failed : error.invoke.http / assign capture_error\n    apply_label --> next_message : done.invoke.http [http_ok] / assign record_label\n    apply_label --> failed : done.invoke.http / assign capture_error\n    apply_label --> failed : error.invoke.http / assign capture_error\n    done --> [*]\n    failed --> [*]"
+      }
+    },
+    {
+      "id": "people_ops/cv-review-queue",
+      "slug": "cv-review-queue",
+      "category": "people_ops",
+      "title": "Review one CV with recruiter oversight",
+      "description": "Review one CV with recruiter oversight. Reads the CV identified by `file_id` (a Google Doc, or a plain-text/Markdown file) from Google Drive, then extracts candidate facts and assesses every role criterion in parallel. A synthesis step writes an evidence-linked review; a",
+      "pull": "github.com/starness-dev/starness/catalog/people_ops/cv-review-queue",
+      "lines": 235,
+      "tags": [
+        "http",
+        "human-in-the-loop",
+        "llm",
+        "parallel",
+        "people_ops"
+      ],
+      "test_scenarios": 13,
+      "files": [
+        {
+          "path": "catalog/people_ops/cv-review-queue.star",
+          "role": "chart",
+          "sha256": "3ac62b588a88d210332695e02b026ab5b3e095d2bccd4daefeff0990723a8b18"
+        },
+        {
+          "path": "catalog/people_ops/cv-review-queue.ui.json",
+          "role": "ui",
+          "sha256": "8da8e081b32741a2c99d02223226682358f2873f3071d8e1bdb7e06909a045a4"
+        },
+        {
+          "path": "catalog/people_ops/cv-review-queue_test.star",
+          "role": "test",
+          "sha256": "faba7f27aee043f5491ef7b92749518023e714a3f186952f04bc23d52ade0406"
+        },
+        {
+          "path": "catalog/people_ops/cv-review-queue.md",
+          "role": "readme",
+          "sha256": "9dfe1cf620502d4f7d5bc09fd560a20e1e02ecf689e12ff4a8193b6920b63b34"
+        }
+      ],
+      "inspection": {
+        "machine_id": "cv_review_queue",
+        "initial": "fetch_cv_meta",
+        "modules": [
+          "@starness/http",
+          "@starness/llm",
+          "@starness/secrets"
+        ],
+        "capabilities": [
+          {
+            "kind": "http",
+            "service": "__starness_builtin_http__",
+            "states": [
+              "append_row",
+              "fetch_cv_meta",
+              "fetch_cv_text"
+            ],
+            "details": []
+          },
+          {
+            "kind": "llm",
+            "service": "__starness_builtin_llm__",
+            "states": [
+              "assess_criteria_run",
+              "extract_facts_run",
+              "synthesize_review"
+            ],
+            "details": []
+          }
+        ],
+        "secrets": [
+          {
+            "name": "GOOGLE_ACCESS_TOKEN",
+            "source": "env",
+            "service": "starness",
+            "optional": false
+          }
+        ],
+        "context_schema": {
+          "type": "object",
+          "properties": {
+            "model": {
+              "type": "string"
+            },
+            "file_id": {
+              "type": "string"
+            },
+            "role_title": {
+              "type": "string"
+            },
+            "criteria": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "spreadsheet_id": {
+              "type": "string"
+            },
+            "sheet_range": {
+              "type": "string"
+            },
+            "max_chars": {
+              "type": "integer"
+            },
+            "file_name": {
+              "type": "string"
+            },
+            "mime_type": {
+              "type": "string"
+            },
+            "cv_link": {
+              "type": "string"
+            },
+            "cv_text": {
+              "type": "string"
+            },
+            "parse_status": {
+              "type": "string"
+            },
+            "facts": {
+              "type": [
+                "object",
+                "null"
+              ],
+              "properties": {
+                "full_name": {
+                  "type": "string"
+                },
+                "email": {
+                  "type": "string"
+                },
+                "phone": {
+                  "type": "string"
+                },
+                "location": {
+                  "type": "string"
+                },
+                "current_title": {
+                  "type": "string"
+                },
+                "years_experience": {
+                  "type": "string"
+                },
+                "education": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "skills": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              },
+              "required": [
+                "full_name",
+                "email",
+                "phone",
+                "location",
+                "current_title",
+                "years_experience",
+                "education",
+                "skills"
+              ],
+              "additionalProperties": false
+            },
+            "criteria_rows": {
+              "type": "array",
+              "items": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            },
+            "review": {
+              "type": [
+                "object",
+                "null"
+              ],
+              "properties": {
+                "summary": {
+                  "type": "string"
+                },
+                "strengths": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "concerns": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "fit_score": {
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "summary",
+                "strengths",
+                "concerns",
+                "fit_score"
+              ],
+              "additionalProperties": false
+            },
+            "notice": {
+              "type": "string"
+            },
+            "decision": {
+              "type": "string"
+            },
+            "recruiter_notes": {
+              "type": "string"
+            },
+            "error": {
+              "type": "string"
+            }
+          },
+          "required": [],
+          "additionalProperties": false
+        },
+        "context_defaults": {
+          "model": "gpt-6-luna",
+          "file_id": "",
+          "role_title": "",
+          "criteria": [],
+          "spreadsheet_id": "",
+          "sheet_range": "Candidates!A:I",
+          "max_chars": 60000,
+          "file_name": "",
+          "mime_type": "",
+          "cv_link": "",
+          "cv_text": "",
+          "parse_status": "pending",
+          "facts": null,
+          "criteria_rows": [],
+          "review": null,
+          "notice": "",
+          "decision": "",
+          "recruiter_notes": "",
+          "error": ""
+        },
+        "external_events": [
+          "ADVANCE",
+          "CANCEL",
+          "DECLINE",
+          "HOLD"
+        ],
+        "has_human_in_the_loop": true,
+        "state_stats": {
+          "total": 15,
+          "atomic": 7,
+          "compound": 2,
+          "parallel": 1,
+          "final_states": 5,
+          "history": 0,
+          "ids": [
+            "fetch_cv_meta",
+            "fetch_cv_text",
+            "analyze_cv",
+            "extract_facts",
+            "extract_facts_run",
+            "extract_facts_done",
+            "assess_criteria",
+            "assess_criteria_run",
+            "assess_criteria_done",
+            "synthesize_review",
+            "recruiter_review",
+            "append_row",
+            "reviewed",
+            "cancelled",
+            "failed"
+          ],
+          "final_ids": [
+            "extract_facts_done",
+            "assess_criteria_done",
+            "reviewed",
+            "cancelled",
+            "failed"
+          ]
+        },
+        "diagram": "stateDiagram-v2\n    [*] --> fetch_cv_meta\n    fetch_cv_meta : invoke / http\n    fetch_cv_text : invoke / http\n    state analyze_cv {\n        [*] --> extract_facts\n        state extract_facts {\n            [*] --> extract_facts_run\n            extract_facts_run : invoke / llm\n        }\n        --\n        [*] --> assess_criteria\n        state assess_criteria {\n            [*] --> assess_criteria_run\n            assess_criteria_run : invoke / llm\n        }\n    }\n    synthesize_review : invoke / llm\n    append_row : invoke / http\n\n    fetch_cv_meta --> failed : done.invoke.http [http_failed] / assign lambda\n    fetch_cv_meta --> fetch_cv_text : done.invoke.http [lambda] / assign save_meta\n    fetch_cv_meta --> recruiter_review : done.invoke.http / assign lambda\n    fetch_cv_meta --> failed : error.invoke.http / assign capture_error\n    fetch_cv_text --> analyze_cv : done.invoke.http [has_text] / assign save_text\n    fetch_cv_text --> recruiter_review : done.invoke.http / assign lambda\n    fetch_cv_text --> recruiter_review : error.invoke.http / assign lambda\n    extract_facts_run --> extract_facts_done : done.invoke.llm / assign lambda\n    extract_facts_run --> extract_facts_done : error.invoke.llm / assign lambda\n    extract_facts_done --> [*]\n    assess_criteria_run --> assess_criteria_done : done.invoke.llm / assign save_criteria\n    assess_criteria_run --> assess_criteria_done : error.invoke.llm / assign lambda\n    assess_criteria_done --> [*]\n    analyze_cv --> synthesize_review : onDone [lambda]\n    analyze_cv --> recruiter_review : onDone / assign lambda\n    synthesize_review --> recruiter_review : done.invoke.llm / assign save_review\n    synthesize_review --> recruiter_review : error.invoke.llm / assign lambda\n    recruiter_review --> append_row : ADVANCE / assign lambda\n    recruiter_review --> append_row : HOLD / assign lambda\n    recruiter_review --> append_row : DECLINE / assign lambda\n    recruiter_review --> cancelled : CANCEL\n    append_row --> reviewed : done.invoke.http [lambda]\n    append_row --> failed : done.invoke.http / assign lambda\n    append_row --> failed : error.invoke.http / assign capture_error\n    reviewed --> [*]\n    cancelled --> [*]\n    failed --> [*]"
       }
     },
     {
@@ -3468,6 +5275,704 @@
           ]
         },
         "diagram": "stateDiagram-v2\n    [*] --> listening\n    polling : invoke / exec\n    state handling {\n        [*] --> stamping\n        stamping : invoke / exec\n        fetch_voice_path : invoke / exec\n        transcribe_voice : invoke / exec\n        planning : invoke / llm\n        calling_mcp : invoke / mcp mcp.call\n        replying : invoke / exec\n    }\n\n    listening --> polling : after 1000ms [should_poll]\n    listening --> handling : MESSAGE [is_owner_request] / assign begin_turn\n    polling --> handling : done.invoke.exec [is_owner_request] / assign begin_turn\n    polling --> listening : done.invoke.exec / assign lambda\n    polling --> failed : error.invoke.exec / assign lambda\n    stamping --> fetch_voice_path : done.invoke.exec [lambda] / assign save_now\n    stamping --> planning : done.invoke.exec / assign save_now\n    stamping --> failed : error.invoke.exec / assign lambda\n    fetch_voice_path --> transcribe_voice : done.invoke.exec [lambda] / assign lambda\n    fetch_voice_path --> failed : done.invoke.exec / assign lambda\n    fetch_voice_path --> failed : error.invoke.exec / assign lambda\n    transcribe_voice --> planning : done.invoke.exec [lambda] / assign lambda\n    transcribe_voice --> replying : done.invoke.exec / assign lambda\n    transcribe_voice --> failed : error.invoke.exec / assign lambda\n    planning --> awaiting_approval : done.invoke.llm [lambda] / assign save_pending\n    planning --> calling_mcp : done.invoke.llm [needs_lookup] / assign lambda\n    planning --> replying : done.invoke.llm / assign lambda\n    planning --> failed : error.invoke.llm / assign lambda\n    calling_mcp --> replying : done.invoke.mcp [lambda] / assign lambda\n    calling_mcp --> planning : done.invoke.mcp / assign lambda\n    calling_mcp --> failed : error.invoke.mcp / assign lambda\n    awaiting_approval --> calling_mcp : APPROVE / assign lambda\n    awaiting_approval --> listening : REJECT / assign reset_turn\n    replying --> listening : done.invoke.exec / assign commit_turn\n    replying --> failed : error.invoke.exec / assign lambda\n    handling --> listening : CANCEL / assign reset_turn\n    failed --> [*]"
+      }
+    },
+    {
+      "id": "research/deep-research-agent",
+      "slug": "deep-research-agent",
+      "category": "research",
+      "title": "Deep Research Agent with Citations",
+      "description": "Deep Research Agent with Citations. Plans focused sub-queries, runs Tavily searches in parallel (page text arrives via `include_raw_content`), numbers each unique source for [n] citations, and lets a `@starness/decide` gate allow at most `max_rounds` follow-up rounds",
+      "pull": "github.com/starness-dev/starness/catalog/research/deep-research-agent",
+      "lines": 199,
+      "tags": [
+        "decide",
+        "http",
+        "human-in-the-loop",
+        "llm",
+        "research"
+      ],
+      "test_scenarios": 13,
+      "files": [
+        {
+          "path": "catalog/research/deep-research-agent.star",
+          "role": "chart",
+          "sha256": "78d70f9010e6e1d0ad93f764bca89ac90561195b4b739f97b27acc9b40589160"
+        },
+        {
+          "path": "catalog/research/deep-research-agent.ui.json",
+          "role": "ui",
+          "sha256": "56910a6bffbc5510e55c21e610ce102f6fdd778ab31ae827d8535bcb88e4622e"
+        },
+        {
+          "path": "catalog/research/deep-research-agent_test.star",
+          "role": "test",
+          "sha256": "874ac0dab4e86a1653bda96aef9c9480f66550e171d49028acdf547545bd71d8"
+        }
+      ],
+      "inspection": {
+        "machine_id": "deep_research_agent",
+        "initial": "awaiting_question",
+        "modules": [
+          "@starness/decide",
+          "@starness/http",
+          "@starness/llm",
+          "@starness/secrets"
+        ],
+        "capabilities": [
+          {
+            "kind": "batch",
+            "service": "__starness_builtin_batch__",
+            "states": [
+              "searching"
+            ],
+            "details": [
+              "http:api.tavily.com"
+            ]
+          },
+          {
+            "kind": "decide",
+            "service": "__starness_builtin_decide__",
+            "states": [
+              "assessing"
+            ],
+            "details": []
+          },
+          {
+            "kind": "llm",
+            "service": "__starness_builtin_llm__",
+            "states": [
+              "decomposing",
+              "planning_followup",
+              "synthesizing"
+            ],
+            "details": []
+          }
+        ],
+        "secrets": [
+          {
+            "name": "TAVILY_API_KEY",
+            "source": "env",
+            "service": "starness",
+            "optional": false
+          }
+        ],
+        "context_schema": {
+          "type": "object",
+          "properties": {
+            "model": {
+              "type": "string"
+            },
+            "decision_model": {
+              "type": "string"
+            },
+            "breadth": {
+              "type": "integer"
+            },
+            "max_rounds": {
+              "type": "integer"
+            },
+            "question": {
+              "type": "string"
+            },
+            "pending_queries": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "sources": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "integer"
+                  },
+                  "title": {
+                    "type": "string"
+                  },
+                  "url": {
+                    "type": "string"
+                  },
+                  "content": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "id",
+                  "title",
+                  "url",
+                  "content"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "gaps": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "query": {
+                    "type": "string"
+                  },
+                  "error": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "query",
+                  "error"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "round": {
+              "type": "integer"
+            },
+            "search_retries": {
+              "type": "integer"
+            },
+            "report": {
+              "type": "string"
+            },
+            "error": {
+              "type": "string"
+            }
+          },
+          "required": [],
+          "additionalProperties": false
+        },
+        "context_defaults": {
+          "model": "gpt-6-luna",
+          "decision_model": "gpt-6-luna",
+          "breadth": 4,
+          "max_rounds": 1,
+          "question": "",
+          "pending_queries": [],
+          "sources": [],
+          "gaps": [],
+          "round": 0,
+          "search_retries": 0,
+          "report": "",
+          "error": ""
+        },
+        "external_events": [
+          "RESEARCH"
+        ],
+        "has_human_in_the_loop": true,
+        "state_stats": {
+          "total": 9,
+          "atomic": 7,
+          "compound": 0,
+          "parallel": 0,
+          "final_states": 2,
+          "history": 0,
+          "ids": [
+            "awaiting_question",
+            "decomposing",
+            "searching",
+            "retry_wait",
+            "assessing",
+            "planning_followup",
+            "synthesizing",
+            "reported",
+            "failed"
+          ],
+          "final_ids": [
+            "reported",
+            "failed"
+          ]
+        },
+        "diagram": "stateDiagram-v2\n    [*] --> awaiting_question\n    decomposing : invoke / llm\n    searching : invoke / __starness_builtin_batch__\n    assessing : invoke / decide decide\n    planning_followup : invoke / llm\n    synthesizing : invoke / llm\n\n    awaiting_question --> decomposing : RESEARCH [has_question] / assign start_research\n    decomposing --> searching : done.invoke.llm / assign set_queries\n    decomposing --> failed : error.invoke.llm / assign capture_error\n    searching --> retry_wait : done.invoke.searching [retryable] / assign lambda\n    searching --> assessing : done.invoke.searching [has_sources] / assign merge\n    searching --> planning_followup : done.invoke.searching [can_follow_up] / assign merge\n    searching --> failed : done.invoke.searching / assign no_evidence\n    searching --> failed : error.invoke.searching / assign capture_error\n    retry_wait --> searching : after 2000ms\n    assessing --> synthesizing : done.invoke.decide [done_researching]\n    assessing --> planning_followup : done.invoke.decide\n    assessing --> synthesizing : error.invoke.decide / assign capture_error\n    planning_followup --> searching : done.invoke.llm / assign next_round\n    planning_followup --> synthesizing : error.invoke.llm [has_prior_sources] / assign capture_error\n    planning_followup --> failed : error.invoke.llm / assign capture_error\n    synthesizing --> reported : done.invoke.llm / assign lambda\n    synthesizing --> failed : error.invoke.llm / assign capture_error\n    reported --> [*]\n    failed --> [*]"
+      }
+    },
+    {
+      "id": "research/drive-audio-to-notion",
+      "slug": "drive-audio-to-notion",
+      "category": "research",
+      "title": "Transcribe and summarize new Drive audio into Notion",
+      "description": "Transcribe and summarize new Drive audio into Notion. One run per new Google Drive audio file: check its metadata, download and transcribe it (OpenAI Audio Transcriptions API), summarize the transcript with an LLM, and create a Notion page holding the summary, key points,",
+      "pull": "github.com/starness-dev/starness/catalog/research/drive-audio-to-notion",
+      "lines": 267,
+      "tags": [
+        "exec",
+        "http",
+        "llm",
+        "research"
+      ],
+      "test_scenarios": 13,
+      "files": [
+        {
+          "path": "catalog/research/drive-audio-to-notion.star",
+          "role": "chart",
+          "sha256": "3f6283c8032d3db76b7c566b49be31d4a6501a3e52cbfa4391a8c0f214f4e519"
+        },
+        {
+          "path": "catalog/research/drive-audio-to-notion_test.star",
+          "role": "test",
+          "sha256": "6c980690263475bb8042a6f55aaf2a21b7851a91bd55ab9cfb7bed8cfc8cede4"
+        },
+        {
+          "path": "catalog/research/drive-audio-to-notion.md",
+          "role": "readme",
+          "sha256": "1ef3e9ebeb5c7d6ef8ce0e169073a6293893b65066ec29c34e03e0a012334ddb"
+        }
+      ],
+      "inspection": {
+        "machine_id": "drive_audio_to_notion",
+        "initial": "validating",
+        "modules": [
+          "@starness/exec",
+          "@starness/http",
+          "@starness/llm",
+          "@starness/secrets"
+        ],
+        "capabilities": [
+          {
+            "kind": "exec",
+            "service": "__starness_builtin_exec__",
+            "states": [
+              "transcribing"
+            ],
+            "details": [
+              "sh"
+            ]
+          },
+          {
+            "kind": "http",
+            "service": "__starness_builtin_http__",
+            "states": [
+              "creating_page",
+              "finding_page",
+              "inspecting"
+            ],
+            "details": [
+              "api.notion.com"
+            ]
+          },
+          {
+            "kind": "llm",
+            "service": "__starness_builtin_llm__",
+            "states": [
+              "summarizing"
+            ],
+            "details": []
+          }
+        ],
+        "secrets": [
+          {
+            "name": "GOOGLE_DRIVE_ACCESS_TOKEN",
+            "source": "env",
+            "service": "starness",
+            "optional": false
+          },
+          {
+            "name": "NOTION_TOKEN",
+            "source": "env",
+            "service": "starness",
+            "optional": false
+          },
+          {
+            "name": "OPENAI_API_KEY",
+            "source": "env",
+            "service": "starness",
+            "optional": false
+          }
+        ],
+        "context_schema": {
+          "type": "object",
+          "properties": {
+            "file_id": {
+              "type": "string"
+            },
+            "data_source_id": {
+              "type": "string"
+            },
+            "model": {
+              "type": "string"
+            },
+            "transcribe_model": {
+              "type": "string"
+            },
+            "max_attempts": {
+              "type": "integer"
+            },
+            "stage": {
+              "type": "string"
+            },
+            "attempt": {
+              "type": "integer"
+            },
+            "file_name": {
+              "type": "string"
+            },
+            "audio_ext": {
+              "type": "string"
+            },
+            "transcript": {
+              "type": "string"
+            },
+            "summary": {
+              "type": [
+                "object",
+                "null"
+              ],
+              "properties": {
+                "title": {
+                  "type": "string"
+                },
+                "summary": {
+                  "type": "string"
+                },
+                "key_points": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              },
+              "required": [
+                "title",
+                "summary",
+                "key_points"
+              ],
+              "additionalProperties": false
+            },
+            "children": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": {}
+              }
+            },
+            "page_id": {
+              "type": "string"
+            },
+            "url": {
+              "type": "string"
+            },
+            "reused": {
+              "type": "boolean"
+            },
+            "reason": {
+              "type": "string"
+            },
+            "error": {
+              "type": "string"
+            }
+          },
+          "required": [],
+          "additionalProperties": false
+        },
+        "context_defaults": {
+          "file_id": "",
+          "data_source_id": "",
+          "model": "gpt-6-luna",
+          "transcribe_model": "whisper-1",
+          "max_attempts": 6,
+          "stage": "inspect",
+          "attempt": 0,
+          "file_name": "",
+          "audio_ext": "",
+          "transcript": "",
+          "summary": null,
+          "children": [],
+          "page_id": "",
+          "url": "",
+          "reused": false,
+          "reason": "",
+          "error": ""
+        },
+        "external_events": [
+          "CANCEL"
+        ],
+        "has_human_in_the_loop": false,
+        "state_stats": {
+          "total": 10,
+          "atomic": 7,
+          "compound": 1,
+          "parallel": 0,
+          "final_states": 2,
+          "history": 0,
+          "ids": [
+            "validating",
+            "processing",
+            "inspecting",
+            "transcribing",
+            "summarizing",
+            "finding_page",
+            "creating_page",
+            "backing_off",
+            "done",
+            "failed"
+          ],
+          "final_ids": [
+            "done",
+            "failed"
+          ]
+        },
+        "diagram": "stateDiagram-v2\n    [*] --> validating\n    state processing {\n        [*] --> inspecting\n        inspecting : invoke / http\n        transcribing : invoke / exec\n        summarizing : invoke / llm\n        finding_page : invoke / http\n        creating_page : invoke / http\n    }\n\n    validating --> processing : always [lambda]\n    validating --> failed : always / assign lambda\n    inspecting --> backing_off : done.invoke.http [is_retryable] / assign record_retry\n    inspecting --> failed : done.invoke.http [lambda] / assign record_failure\n    inspecting --> failed : done.invoke.http [lambda] / assign lambda\n    inspecting --> failed : done.invoke.http [lambda] / assign lambda\n    inspecting --> failed : done.invoke.http [lambda] / assign too_large\n    inspecting --> transcribing : done.invoke.http / assign lambda\n    inspecting --> backing_off : error.invoke.http / assign record_retry\n    transcribing --> failed : done.invoke.exec [lambda] / assign too_large\n    transcribing --> backing_off : done.invoke.exec [lambda] / assign record_retry\n    transcribing --> failed : done.invoke.exec [lambda] / assign lambda\n    transcribing --> failed : done.invoke.exec [lambda] / assign lambda\n    transcribing --> summarizing : done.invoke.exec / assign lambda\n    transcribing --> backing_off : error.invoke.exec / assign record_retry\n    summarizing --> finding_page : done.invoke.llm [lambda] / assign lambda\n    summarizing --> failed : done.invoke.llm / assign lambda\n    summarizing --> backing_off : error.invoke.llm / assign record_retry\n    finding_page --> done : done.invoke.http [lambda] / assign lambda\n    finding_page --> creating_page : done.invoke.http [lambda]\n    finding_page --> backing_off : done.invoke.http [is_retryable] / assign record_retry\n    finding_page --> failed : done.invoke.http / assign record_failure\n    finding_page --> backing_off : error.invoke.http / assign record_retry\n    creating_page --> done : done.invoke.http [lambda] / assign lambda\n    creating_page --> backing_off : done.invoke.http [lambda] / assign record_retry\n    creating_page --> failed : done.invoke.http / assign record_failure\n    creating_page --> backing_off : error.invoke.http / assign record_retry\n    backing_off --> failed : after lambda [lambda] / assign lambda\n    backing_off --> inspecting : after lambda [lambda] / assign lambda\n    backing_off --> transcribing : after lambda [lambda] / assign lambda\n    backing_off --> summarizing : after lambda [lambda] / assign lambda\n    backing_off --> finding_page : after lambda [lambda] / assign lambda\n    processing --> failed : CANCEL / assign lambda\n    done --> [*]\n    failed --> [*]"
+      }
+    },
+    {
+      "id": "research/rss-weekly-brief",
+      "slug": "rss-weekly-brief",
+      "category": "research",
+      "title": "Weekly RSS/Atom AI Newsletter",
+      "description": "Weekly RSS/Atom AI Newsletter. Fetches the newest items from each configured feed concurrently (one dead feed never blocks the others; failed feeds are retried with exponential backoff, then the run continues with what it has), drops duplicate links across feeds,",
+      "pull": "github.com/starness-dev/starness/catalog/research/rss-weekly-brief",
+      "lines": 211,
+      "tags": [
+        "decide",
+        "http",
+        "llm",
+        "mcp",
+        "research"
+      ],
+      "test_scenarios": 10,
+      "files": [
+        {
+          "path": "catalog/research/rss-weekly-brief.star",
+          "role": "chart",
+          "sha256": "2958d518d0fa608ae85bc4ca4a2506a45bfa27d9d0a30311fd6e63b47dfb0fac"
+        },
+        {
+          "path": "catalog/research/rss-weekly-brief_test.star",
+          "role": "test",
+          "sha256": "d17a73bbe817313124b36ecbfb278c5cb0dc41632cba2288c5fcf2a8e51738da"
+        }
+      ],
+      "inspection": {
+        "machine_id": "rss_weekly_brief",
+        "initial": "fetch_feeds",
+        "modules": [
+          "@starness/decide",
+          "@starness/http",
+          "@starness/llm",
+          "@starness/mcp",
+          "@starness/secrets"
+        ],
+        "capabilities": [
+          {
+            "kind": "batch",
+            "service": "__starness_builtin_batch__",
+            "states": [
+              "fetch_feeds"
+            ],
+            "details": []
+          },
+          {
+            "kind": "decide",
+            "service": "__starness_builtin_decide__",
+            "states": [
+              "screen_item"
+            ],
+            "details": []
+          },
+          {
+            "kind": "llm",
+            "service": "__starness_builtin_llm__",
+            "states": [
+              "compose_digest"
+            ],
+            "details": []
+          },
+          {
+            "kind": "mcp",
+            "service": "__starness_builtin_mcp__",
+            "states": [
+              "send_digest"
+            ],
+            "details": [
+              "uvx"
+            ]
+          }
+        ],
+        "secrets": [
+          {
+            "name": "GOOGLE_OAUTH_CLIENT_ID",
+            "source": "env",
+            "service": "starness",
+            "optional": false
+          },
+          {
+            "name": "GOOGLE_OAUTH_CLIENT_SECRET",
+            "source": "env",
+            "service": "starness",
+            "optional": false
+          }
+        ],
+        "context_schema": {
+          "type": "object",
+          "properties": {
+            "feeds": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "interests": {
+              "type": "string"
+            },
+            "recipient_email": {
+              "type": "string"
+            },
+            "user_google_email": {
+              "type": "string"
+            },
+            "model": {
+              "type": "string"
+            },
+            "decision_model": {
+              "type": "string"
+            },
+            "relevance_threshold": {
+              "type": "number"
+            },
+            "max_items_per_feed": {
+              "type": "integer"
+            },
+            "max_items": {
+              "type": "integer"
+            },
+            "max_attempts": {
+              "type": "integer"
+            },
+            "items": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "title": {
+                    "type": "string"
+                  },
+                  "link": {
+                    "type": "string"
+                  },
+                  "summary": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "title",
+                  "link",
+                  "summary"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "kept": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "title": {
+                    "type": "string"
+                  },
+                  "link": {
+                    "type": "string"
+                  },
+                  "summary": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "title",
+                  "link",
+                  "summary"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "index": {
+              "type": "integer"
+            },
+            "attempt": {
+              "type": "integer"
+            },
+            "failed_feeds": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "digest": {
+              "type": [
+                "object",
+                "null"
+              ],
+              "properties": {
+                "subject": {
+                  "type": "string"
+                },
+                "body": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "subject",
+                "body"
+              ],
+              "additionalProperties": false
+            },
+            "send_receipt": {
+              "type": "string"
+            },
+            "error": {
+              "type": "string"
+            }
+          },
+          "required": [],
+          "additionalProperties": false
+        },
+        "context_defaults": {
+          "feeds": [],
+          "interests": "",
+          "recipient_email": "",
+          "user_google_email": "",
+          "model": "gpt-6-luna",
+          "decision_model": "gpt-6-luna",
+          "relevance_threshold": 0.7,
+          "max_items_per_feed": 10,
+          "max_items": 40,
+          "max_attempts": 3,
+          "items": [],
+          "kept": [],
+          "index": 0,
+          "attempt": 0,
+          "failed_feeds": [],
+          "digest": null,
+          "send_receipt": "",
+          "error": ""
+        },
+        "external_events": [],
+        "has_human_in_the_loop": false,
+        "state_stats": {
+          "total": 9,
+          "atomic": 6,
+          "compound": 0,
+          "parallel": 0,
+          "final_states": 3,
+          "history": 0,
+          "ids": [
+            "fetch_feeds",
+            "triage",
+            "retry_wait",
+            "screen_item",
+            "compose_digest",
+            "send_digest",
+            "sent",
+            "no_news",
+            "failed"
+          ],
+          "final_ids": [
+            "sent",
+            "no_news",
+            "failed"
+          ]
+        },
+        "diagram": "stateDiagram-v2\n    [*] --> fetch_feeds\n    fetch_feeds : invoke / __starness_builtin_batch__\n    screen_item : invoke / decide decide\n    compose_digest : invoke / llm\n    send_digest : invoke / mcp gmail.send_gmail_message\n\n    fetch_feeds --> triage : done.invoke.fetch_feeds / assign merge_feeds\n    fetch_feeds --> failed : error.invoke.fetch_feeds / assign capture_error\n    triage --> failed : always [no_feeds] / assign lambda\n    triage --> retry_wait : always [can_retry]\n    triage --> screen_item : always [has_items]\n    triage --> failed : always [all_feeds_down] / assign feeds_down\n    triage --> no_news : always\n    retry_wait --> fetch_feeds : after lambda / assign lambda\n    screen_item --> screen_item : done.invoke.decide [more_items] / assign screen\n    screen_item --> compose_digest : done.invoke.decide [any_kept] / assign screen\n    screen_item --> no_news : done.invoke.decide / assign screen\n    screen_item --> failed : error.invoke.decide / assign capture_error\n    compose_digest --> send_digest : done.invoke.llm / assign lambda\n    compose_digest --> failed : error.invoke.llm / assign capture_error\n    send_digest --> sent : done.invoke.gmail_send_gmail_message / assign lambda\n    send_digest --> failed : error.invoke.gmail_send_gmail_message / assign capture_error\n    sent --> [*]\n    no_news --> [*]\n    failed --> [*]"
       }
     },
     {
@@ -3829,6 +6334,497 @@
           ]
         },
         "diagram": "stateDiagram-v2\n    [*] --> idle\n    state turn {\n        [*] --> responding\n        responding : invoke / llm\n        searching : invoke / mcp serpapi.search\n        verifying : invoke / decide decide\n        clarifying : invoke / llm\n    }\n\n    idle --> done : PROMPT [is_exit]\n    idle --> turn : PROMPT [has_text] / assign begin_turn\n    responding --> searching : done.invoke.llm [can_search] / assign request_search\n    responding --> clarifying : done.invoke.llm [lambda]\n    responding --> verifying : done.invoke.llm / assign lambda\n    responding --> failed : error.invoke.llm / assign record_error\n    searching --> responding : done.invoke.serpapi_search / assign save_results\n    searching --> failed : error.invoke.serpapi_search / assign record_error\n    verifying --> idle : done.invoke.decide [lambda] / assign commit_reply\n    verifying --> responding : done.invoke.decide [should_search_more] / assign set_retry_note\n    verifying --> clarifying : done.invoke.decide\n    verifying --> failed : error.invoke.decide / assign record_error\n    clarifying --> idle : done.invoke.llm / assign lambda\n    clarifying --> failed : error.invoke.llm / assign record_error\n    turn --> idle : INTERRUPT / assign cancel_turn\n    done --> [*]\n    failed --> [*]"
+      }
+    },
+    {
+      "id": "research/youtube-video-summarizer",
+      "slug": "youtube-video-summarizer",
+      "category": "research",
+      "title": "Summarize and Analyze a YouTube Video",
+      "description": "Summarize and Analyze a YouTube Video. Given a video ID, concurrently fetches the video's metadata from the YouTube Data API v3 and its English captions (manual or auto-generated) via yt-dlp, retries transient failures with exponential backoff (1s, 2s, 4s), then makes",
+      "pull": "github.com/starness-dev/starness/catalog/research/youtube-video-summarizer",
+      "lines": 213,
+      "tags": [
+        "exec",
+        "http",
+        "llm",
+        "research"
+      ],
+      "test_scenarios": 12,
+      "files": [
+        {
+          "path": "catalog/research/youtube-video-summarizer.star",
+          "role": "chart",
+          "sha256": "e3766ca02cd4efa89915d611e39c52f19fef7b1eebef69cd5afd8d723a9eb0d2"
+        },
+        {
+          "path": "catalog/research/youtube-video-summarizer_test.star",
+          "role": "test",
+          "sha256": "637034ba6146e96de77d704fbf3c59021d7bcd95b869b945622911adc2cc9eff"
+        }
+      ],
+      "inspection": {
+        "machine_id": "youtube_video_summarizer",
+        "initial": "validating",
+        "modules": [
+          "@starness/exec",
+          "@starness/http",
+          "@starness/llm",
+          "@starness/secrets"
+        ],
+        "capabilities": [
+          {
+            "kind": "batch",
+            "service": "__starness_builtin_batch__",
+            "states": [
+              "fetching"
+            ],
+            "details": [
+              "exec:sh"
+            ]
+          },
+          {
+            "kind": "llm",
+            "service": "__starness_builtin_llm__",
+            "states": [
+              "analyzing"
+            ],
+            "details": []
+          }
+        ],
+        "secrets": [
+          {
+            "name": "YOUTUBE_API_KEY",
+            "source": "env",
+            "service": "starness",
+            "optional": false
+          }
+        ],
+        "context_schema": {
+          "type": "object",
+          "properties": {
+            "video_id": {
+              "type": "string"
+            },
+            "model": {
+              "type": "string"
+            },
+            "max_transcript_chars": {
+              "type": "integer"
+            },
+            "max_retries": {
+              "type": "integer"
+            },
+            "attempt": {
+              "type": "integer"
+            },
+            "title": {
+              "type": "string"
+            },
+            "channel": {
+              "type": "string"
+            },
+            "published_at": {
+              "type": "string"
+            },
+            "duration": {
+              "type": "string"
+            },
+            "description": {
+              "type": "string"
+            },
+            "transcript": {
+              "type": "string"
+            },
+            "last_caption_s": {
+              "type": "integer"
+            },
+            "analysis": {
+              "type": [
+                "object",
+                "null"
+              ],
+              "properties": {
+                "summary": {
+                  "type": "string"
+                },
+                "key_takeaways": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "highlights": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "timestamp": {
+                        "type": "string"
+                      },
+                      "seconds": {
+                        "type": "integer"
+                      },
+                      "title": {
+                        "type": "string"
+                      },
+                      "summary": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "timestamp",
+                      "seconds",
+                      "title",
+                      "summary"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "open_questions": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              },
+              "required": [
+                "summary",
+                "key_takeaways",
+                "highlights",
+                "open_questions"
+              ],
+              "additionalProperties": false
+            },
+            "error_kind": {
+              "type": "string"
+            },
+            "error": {
+              "type": "string"
+            }
+          },
+          "required": [],
+          "additionalProperties": false
+        },
+        "context_defaults": {
+          "video_id": "",
+          "model": "gpt-6-luna",
+          "max_transcript_chars": 60000,
+          "max_retries": 3,
+          "attempt": 0,
+          "title": "",
+          "channel": "",
+          "published_at": "",
+          "duration": "",
+          "description": "",
+          "transcript": "",
+          "last_caption_s": 0,
+          "analysis": null,
+          "error_kind": "",
+          "error": ""
+        },
+        "external_events": [],
+        "has_human_in_the_loop": false,
+        "state_stats": {
+          "total": 6,
+          "atomic": 4,
+          "compound": 0,
+          "parallel": 0,
+          "final_states": 2,
+          "history": 0,
+          "ids": [
+            "validating",
+            "fetching",
+            "backing_off",
+            "analyzing",
+            "done",
+            "failed"
+          ],
+          "final_ids": [
+            "done",
+            "failed"
+          ]
+        },
+        "diagram": "stateDiagram-v2\n    [*] --> validating\n    fetching : invoke / __starness_builtin_batch__\n    analyzing : invoke / llm\n\n    validating --> fetching : always [valid_video_id]\n    validating --> failed : always / assign lambda\n    fetching --> backing_off : done.invoke.fetch_video [should_retry]\n    fetching --> failed : done.invoke.fetch_video [fetch_failed] / assign save_fetch_error\n    fetching --> analyzing : done.invoke.fetch_video / assign save_video\n    fetching --> backing_off : error.invoke.fetch_video [lambda]\n    fetching --> failed : error.invoke.fetch_video / assign lambda\n    backing_off --> fetching : after lambda / assign lambda\n    analyzing --> done : done.invoke.llm / assign save_analysis\n    analyzing --> failed : error.invoke.llm / assign lambda\n    done --> [*]\n    failed --> [*]"
+      }
+    },
+    {
+      "id": "sales/maps-place-lead-queue",
+      "slug": "maps-place-lead-queue",
+      "category": "sales",
+      "title": "Google Maps prospect queue -> Google Sheets lead list. Setup, sheet layout, and scheduling:",
+      "description": "Google Maps prospect queue -> Google Sheets lead list. Setup, sheet layout, and scheduling: see maps-place-lead-queue.md. load_queue -> searching -> appending -> marking -> (backing_off -> searching)* -> done | failed",
+      "pull": "github.com/starness-dev/starness/catalog/sales/maps-place-lead-queue",
+      "lines": 237,
+      "tags": [
+        "http",
+        "sales"
+      ],
+      "test_scenarios": 13,
+      "files": [
+        {
+          "path": "catalog/sales/maps-place-lead-queue.star",
+          "role": "chart",
+          "sha256": "ec59a29a93325fed34b597bf0b3813caa9929411332650713441877184d1684b"
+        },
+        {
+          "path": "catalog/sales/maps-place-lead-queue_test.star",
+          "role": "test",
+          "sha256": "4808a98e3a46436e434b111702a8d4507e3beb26a748f159a4cfde85d85920ab"
+        },
+        {
+          "path": "catalog/sales/maps-place-lead-queue.md",
+          "role": "readme",
+          "sha256": "e36e5cacc099ce10f4d968e50dd1adef5222fdb8494400e91a69f332647c599d"
+        }
+      ],
+      "inspection": {
+        "machine_id": "maps_place_lead_queue",
+        "initial": "load_queue",
+        "modules": [
+          "@starness/http",
+          "@starness/secrets"
+        ],
+        "capabilities": [
+          {
+            "kind": "batch",
+            "service": "__starness_builtin_batch__",
+            "states": [
+              "searching"
+            ],
+            "details": []
+          },
+          {
+            "kind": "http",
+            "service": "__starness_builtin_http__",
+            "states": [
+              "appending",
+              "load_queue",
+              "marking"
+            ],
+            "details": []
+          }
+        ],
+        "secrets": [
+          {
+            "name": "GOOGLE_MAPS_API_KEY",
+            "source": "env",
+            "service": "starness",
+            "optional": false
+          },
+          {
+            "name": "GOOGLE_SHEETS_TOKEN",
+            "source": "env",
+            "service": "starness",
+            "optional": false
+          }
+        ],
+        "context_schema": {
+          "type": "object",
+          "properties": {
+            "spreadsheet_id": {
+              "type": "string"
+            },
+            "queue_sheet": {
+              "type": "string"
+            },
+            "results_sheet": {
+              "type": "string"
+            },
+            "run_at": {
+              "type": "string"
+            },
+            "batch_size": {
+              "type": "integer"
+            },
+            "max_retries": {
+              "type": "integer"
+            },
+            "base_delay_ms": {
+              "type": "integer"
+            },
+            "max_delay_ms": {
+              "type": "integer"
+            },
+            "jobs": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "row": {
+                    "type": "integer"
+                  },
+                  "term": {
+                    "type": "string"
+                  },
+                  "location": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "row",
+                  "term",
+                  "location"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "batch": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "row": {
+                    "type": "integer"
+                  },
+                  "term": {
+                    "type": "string"
+                  },
+                  "location": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "row",
+                  "term",
+                  "location"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "known_ids": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "retry_jobs": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "row": {
+                    "type": "integer"
+                  },
+                  "term": {
+                    "type": "string"
+                  },
+                  "location": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "row",
+                  "term",
+                  "location"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "done_rows": {
+              "type": "array",
+              "items": {
+                "type": "integer"
+              }
+            },
+            "error_rows": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "row": {
+                    "type": "integer"
+                  },
+                  "status": {
+                    "type": "string"
+                  },
+                  "detail": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "row",
+                  "status"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "new_rows": {
+              "type": "array",
+              "items": {
+                "type": "array",
+                "items": {}
+              }
+            },
+            "attempt": {
+              "type": "integer"
+            },
+            "processed": {
+              "type": "integer"
+            },
+            "appended": {
+              "type": "integer"
+            },
+            "errored": {
+              "type": "integer"
+            },
+            "retried_exhausted": {
+              "type": "integer"
+            },
+            "error": {
+              "type": "string"
+            }
+          },
+          "required": [],
+          "additionalProperties": false
+        },
+        "context_defaults": {
+          "spreadsheet_id": "",
+          "queue_sheet": "Queue",
+          "results_sheet": "Results",
+          "run_at": "",
+          "batch_size": 10,
+          "max_retries": 3,
+          "base_delay_ms": 2000,
+          "max_delay_ms": 60000,
+          "jobs": [],
+          "batch": [],
+          "known_ids": [],
+          "retry_jobs": [],
+          "done_rows": [],
+          "error_rows": [],
+          "new_rows": [],
+          "attempt": 0,
+          "processed": 0,
+          "appended": 0,
+          "errored": 0,
+          "retried_exhausted": 0,
+          "error": ""
+        },
+        "external_events": [],
+        "has_human_in_the_loop": false,
+        "state_stats": {
+          "total": 7,
+          "atomic": 5,
+          "compound": 0,
+          "parallel": 0,
+          "final_states": 2,
+          "history": 0,
+          "ids": [
+            "load_queue",
+            "searching",
+            "appending",
+            "marking",
+            "backing_off",
+            "done",
+            "failed"
+          ],
+          "final_ids": [
+            "done",
+            "failed"
+          ]
+        },
+        "diagram": "stateDiagram-v2\n    [*] --> load_queue\n    load_queue : invoke / http\n    searching : invoke / __starness_builtin_batch__\n    appending : invoke / http\n    marking : invoke / http\n\n    load_queue --> failed : done.invoke.http [not_ok] / assign save_http_error\n    load_queue --> done : done.invoke.http [queue_empty]\n    load_queue --> searching : done.invoke.http / assign load_jobs\n    load_queue --> failed : error.invoke.http / assign capture_error\n    load_queue --> failed : always [bad_config] / assign config_error\n    searching --> appending : done.invoke.places_batch / assign classify_batch\n    searching --> failed : error.invoke.places_batch / assign capture_error\n    appending --> failed : done.invoke.http [not_ok] / assign save_http_error\n    appending --> marking : done.invoke.http / assign record_append\n    appending --> failed : error.invoke.http / assign capture_error\n    appending --> marking : always [no_new_rows]\n    marking --> failed : done.invoke.http [not_ok] / assign save_http_error\n    marking --> backing_off : done.invoke.http [has_retry_jobs]\n    marking --> searching : done.invoke.http [has_more_jobs] / assign next_batch\n    marking --> done : done.invoke.http\n    marking --> failed : error.invoke.http / assign capture_error\n    marking --> backing_off : always [nothing_to_mark]\n    backing_off --> searching : after lambda / assign retry_batch\n    done --> [*]\n    failed --> [*]"
       }
     },
     {

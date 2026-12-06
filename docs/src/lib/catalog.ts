@@ -93,14 +93,18 @@ export function loadWorkflowFiles(workflow: CatalogWorkflow): LoadedWorkflowFile
 
 export const CATEGORY_LABELS: Record<string, string> = {
   acp: "ACP Meta-Harnesses",
+  analytics: "Analytics",
   content: "Content",
   data: "Data & SQL",
   finance: "Finance",
   knowledge: "Knowledge & RAG",
   marketing: "Marketing",
+  media: "Media",
   ops: "Ops & Inbox",
+  people_ops: "People Ops",
   personal: "Personal Assistant",
   research: "Research",
+  sales: "Sales",
   scheduling: "Scheduling",
   support: "Support",
 };
