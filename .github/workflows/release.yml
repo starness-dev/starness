@@ -48,10 +48,12 @@ jobs:
             os: macos-15
           - target: x86_64-apple-darwin
             os: macos-15
+          # Build Linux binaries on Ubuntu 22.04 (glibc 2.35) so release tarballs run cleanly
+          # inside Debian 12 Bookworm (glibc 2.36), Ubuntu 22.04, and Ubuntu 24.04 containers.
           - target: x86_64-unknown-linux-gnu
-            os: ubuntu-24.04
+            os: ubuntu-22.04
           - target: aarch64-unknown-linux-gnu
-            os: ubuntu-24.04-arm
+            os: ubuntu-22.04-arm
     runs-on: ${{ matrix.os }}
     env:
       TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || needs.release-please.outputs.tag_name }}
