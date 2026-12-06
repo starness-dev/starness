@@ -529,6 +529,15 @@ const roleLabel: Record<string, string> = {
           </section>
         )}
 
+        {setupHtml && (
+          <section class="wf-panel" aria-label="Overview and setup">
+            <div class="wf-panel-head">
+              <h2>Overview &amp; Setup</h2>
+            </div>
+            <div class="wf-setup" set:html={setupHtml} />
+          </section>
+        )}
+
         <div class="wf-grid-2">
           <section class="wf-panel" aria-label="Static capability audit">
             <div class="wf-panel-head">
@@ -596,15 +605,6 @@ const roleLabel: Record<string, string> = {
             )}
           </section>
         </div>
-
-        {setupHtml && (
-          <section class="wf-panel" aria-label="Setup and credentials">
-            <div class="wf-panel-head">
-              <h2>Setup &amp; Credentials</h2>
-            </div>
-            <div class="wf-setup" set:html={setupHtml} />
-          </section>
-        )}
 
         <section class="wf-panel" aria-label="Source files">
           <div class="wf-panel-head">
