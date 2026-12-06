@@ -178,7 +178,7 @@ See [`examples/05_budget_fallback.star`](https://github.com/starness-dev/starnes
 
 ## Bounding Eval & Benchmark Spend (`starness eval`)
 
-When running live `@starness/eval` suites or containerized benchmarks (such as Harbor / Terminal-Bench), two caps protect against runaway retry loops:
+When running live `@starness/eval` suites or containerized Harbor evaluations, two caps protect against runaway retry loops:
 
 - **Per-trial cap (`trial_max_cost_usd` / `--trial-max-cost-usd`):** Bounds individual outlier tasks so a single stuck trial cannot blow up the suite's mean cost.
 - **Suite-level cap (`max_cost_usd` / `--max-cost-usd`):** Stops scheduling new trials once cumulative suite spend reaches the cap, marking remaining queued trials as `skipped_budget` in `summary.json`.

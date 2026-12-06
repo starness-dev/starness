@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "starness-harbor"
 version = "0.1.0"
-description = "Harbor agent adapter for running Starness (.star) workflows and coding harnesses on Terminal-Bench and custom Harbor benchmarks."
+description = "Harbor agent adapter for running Starness (.star) workflows and coding harnesses inside containerized Harbor sandboxes."
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "Apache-2.0" }
