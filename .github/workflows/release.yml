@@ -13,6 +13,7 @@ on:
 permissions:
   contents: write
   pull-requests: write
+  actions: write
 
 jobs:
   release-please:
@@ -275,7 +276,7 @@ jobs:
 
           "$RUNNER_TEMP/bin/starness" run catalog/content/release-post-generator.star --context "$CTX_JSON"
 
-      - name: Open or update release post pull request
+      - name: Commit release post to main and trigger docs deploy
         if: steps.check_key.outputs.enabled == 'true'
         run: |
           set -euo pipefail
@@ -291,26 +292,10 @@ jobs:
             exit 0
           fi
 
-          BRANCH="automation/release-post-${TAG}"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git checkout -B "$BRANCH"
           git add "$POST_FILE"
           git commit -m "docs(releases): add release post for ${TAG}"
-          git push --force-with-lease origin "$BRANCH"
-
-          if ! gh pr list --head "$BRANCH" --state open --json number --jq 'length' | grep -qx '[1-9][0-9]*'; then
-            PR_BODY="$(printf '%s\n' \
-              "Automatically generated release post for **Starness ${TAG}** via [\`catalog/content/release-post-generator.star\`](https://github.com/starness-dev/starness/blob/main/catalog/content/release-post-generator.star)." \
-              "" \
-              "- **File:** \`${POST_FILE}\`" \
-              "- **Live URL after merge:** https://starness.dev/releases/${SLUG}/" \
-              "- **GitHub Release:** https://github.com/starness-dev/starness/releases/tag/${TAG}" \
-              "" \
-              "Merging this PR triggers \`.github/workflows/docs.yml\` to deploy the updated site to **starness.dev**.")"
-            gh pr create \
-              --base main \
-              --head "$BRANCH" \
-              --title "docs(releases): add release post for ${TAG}" \
-              --body "$PR_BODY"
-          fi
+          git pull --rebase origin main
+          git push origin HEAD:main
+          gh workflow run docs.yml --ref main

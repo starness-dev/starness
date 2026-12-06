@@ -10,6 +10,6 @@ import ReleaseList from "../../../components/ReleaseList.astro";
 
 Release notes highlighting new features, ergonomics improvements, and fixes across Starness releases.
 
-Every new release post is drafted automatically by Starness itself via [`catalog/content/release-post-generator.star`](https://github.com/starness-dev/starness/blob/main/catalog/content/release-post-generator.star) ([view in Catalog](/catalog/content/release-post-generator/)) when `release-please` cuts a tag, and opened as a pull request for review before deploying to **starness.dev**.
+Every new release post is drafted and published automatically by Starness itself via [`catalog/content/release-post-generator.star`](https://github.com/starness-dev/starness/blob/main/catalog/content/release-post-generator.star) ([view in Catalog](/catalog/content/release-post-generator/)) whenever `release-please` cuts a tag.
 
 <ReleaseList />
