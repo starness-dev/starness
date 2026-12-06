@@ -2,21 +2,25 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import os
 import shlex
 from pathlib import Path
 from typing import Any
 
 try:
+    from harbor.agents.base import BaseAgent
     from harbor.agents.installed.base import BaseInstalledAgent
     from harbor.environments.base import BaseEnvironment
     from harbor.models.agent.context import AgentContext
 except ImportError:  # pragma: no cover - allows offline unit testing without harbor installed
-    class BaseInstalledAgent:  # type: ignore[no-redef]
+    class BaseAgent:  # type: ignore[no-redef]
         def __init__(self, logs_dir: Path | None = None, model_name: str | None = None, **kwargs: Any) -> None:
             self.logs_dir = logs_dir or Path(".")
             self.model_name = model_name
 
+    class BaseInstalledAgent(BaseAgent):  # type: ignore[no-redef]
         async def exec_as_agent(self, environment: Any, command: str, env: dict[str, str] | None = None) -> Any:
             return await environment.exec(command=command, env=env)
 
@@ -115,9 +119,9 @@ class StarnessInstalledAgent(BaseInstalledAgent):
 
         harbor run \\
           -d terminal-bench@2.0 -l 5 \\
-          --agent-import-path starness_harbor:StarnessInstalledAgent \\
-          --agent-kwarg chart=examples/06_harbor_coding_harness.star \\
-          --agent-kwarg max_cost_usd=1.50 \\
+          -a starness_harbor:StarnessInstalledAgent \\
+          --ak chart=examples/06_harbor_coding_harness.star \\
+          --ak max_cost_usd=1.50 \\
           -m anthropic/claude-sonnet-4-6 -e docker
     """
 
@@ -147,7 +151,11 @@ class StarnessInstalledAgent(BaseInstalledAgent):
         self.export = export
         self.context_key = context_key
         self.model_key = model_key
-        self.extra_context = extra_context or {}
+        self.extra_context = (
+            json.loads(extra_context)
+            if isinstance(extra_context, str)
+            else dict(extra_context or {})
+        )
         self.event = event
         self.event_field = event_field
         self.max_cost_usd = float(max_cost_usd) if max_cost_usd is not None else None
@@ -215,7 +223,12 @@ class StarnessInstalledAgent(BaseInstalledAgent):
             max_tokens=self.max_tokens,
         )
         full_cmd = f'export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"; {run_cmd}'
-        await self.exec_as_agent(environment, command=full_cmd)
+        provider_env = {
+            k: v
+            for k in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "XAI_API_KEY", "GROQ_API_KEY", "DEEPSEEK_API_KEY")
+            if (v := os.environ.get(k))
+        }
+        await self.exec_as_agent(environment, command=full_cmd, env=provider_env or None)
 
         # Populate Harbor AgentContext usage metrics from the exported ATIF trajectory.
         await self._populate_context_from_atif(environment, context)
@@ -255,3 +268,136 @@ class StarnessInstalledAgent(BaseInstalledAgent):
             context.n_cache_tokens = metrics["n_cache_tokens"]
         if hasattr(context, "cost_usd"):
             context.cost_usd = metrics["cost_usd"]
+
+
+class StarnessHostAgent(BaseAgent):
+    """Harbor ``BaseAgent`` that runs ``starness`` on the host and proxies shell commands
+    into the Harbor Docker container via ``docker_container`` in ``--context``.
+
+    Ideal for local macOS/Linux development: uses your local (signed) ``starness`` binary
+    and OS Keychain secrets directly without needing to build/upload a Linux binary into
+    each container.
+    """
+
+    def __init__(
+        self,
+        logs_dir: Path | None = None,
+        model_name: str | None = None,
+        *,
+        chart: str,
+        starness_bin: str = "starness",
+        export: str | None = None,
+        context_key: str = "instruction",
+        model_key: str = "model",
+        docker_container_key: str = "docker_container",
+        extra_context: dict[str, Any] | None = None,
+        max_cost_usd: float | None = None,
+        max_tokens: int | None = None,
+        strip_provider_prefix: bool = True,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(logs_dir=logs_dir, model_name=model_name, **kwargs)
+        self.chart_local_path = Path(chart).expanduser().resolve()
+        self.starness_bin = starness_bin
+        self.export = export
+        self.context_key = context_key
+        self.model_key = model_key
+        self.docker_container_key = docker_container_key
+        self.extra_context = (
+            json.loads(extra_context)
+            if isinstance(extra_context, str)
+            else dict(extra_context or {})
+        )
+        self.max_cost_usd = float(max_cost_usd) if max_cost_usd is not None else None
+        self.max_tokens = int(max_tokens) if max_tokens is not None else None
+        self.strip_provider_prefix = strip_provider_prefix
+
+    @staticmethod
+    def name() -> str:
+        return "starness-host"
+
+    def version(self) -> str:
+        return "0.1.0"
+
+    async def setup(self, environment: BaseEnvironment) -> None:
+        return None
+
+    async def _discover_container_id(self, environment: BaseEnvironment) -> str:
+        # Harbor's DockerEnvironment exposes container name/id via attributes or `hostname`.
+        for attr in ("container_name", "container_id", "_container_name"):
+            val = getattr(environment, attr, None)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+        res = await environment.exec("hostname")
+        stdout = getattr(res, "stdout", None) or (res.get("stdout") if isinstance(res, dict) else "")
+        cid = (stdout or "").strip().splitlines()[0].strip() if stdout else ""
+        if not cid:
+            raise RuntimeError("Could not determine Harbor Docker container ID via `hostname`")
+        return cid
+
+    async def run(
+        self,
+        instruction: str,
+        environment: BaseEnvironment,
+        context: AgentContext,
+    ) -> None:
+        container_id = await self._discover_container_id(environment)
+        resolved_model = normalize_model_name(
+            self.model_name,
+            strip_provider_prefix=self.strip_provider_prefix,
+        )
+
+        self.logs_dir.mkdir(parents=True, exist_ok=True)
+        atif_path = self.logs_dir / "trajectory.json"
+        trace_path = self.logs_dir / "trace.jsonl"
+        stdout_path = self.logs_dir / "starness.stdout.log"
+        stderr_path = self.logs_dir / "starness.stderr.log"
+
+        ctx: dict[str, Any] = dict(self.extra_context)
+        ctx[self.context_key] = instruction
+        ctx[self.docker_container_key] = container_id
+        if resolved_model:
+            ctx[self.model_key] = resolved_model
+
+        argv: list[str] = [
+            self.starness_bin,
+            "run",
+            "--async",
+            str(self.chart_local_path),
+            "--atif",
+            str(atif_path),
+            "--trace",
+            str(trace_path),
+            "--context",
+            json.dumps(ctx, ensure_ascii=False),
+        ]
+        if self.export:
+            argv.extend(["--export", self.export])
+        if self.max_cost_usd is not None:
+            argv.extend(["--max-cost-usd", f"{self.max_cost_usd}"])
+        if self.max_tokens is not None:
+            argv.extend(["--max-tokens", str(self.max_tokens)])
+
+        proc = await asyncio.create_subprocess_exec(
+            *argv,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        out_bytes, err_bytes = await proc.communicate()
+        stdout_path.write_bytes(out_bytes)
+        stderr_path.write_bytes(err_bytes)
+
+        if atif_path.is_file():
+            try:
+                metrics = parse_atif_final_metrics(atif_path.read_text(encoding="utf-8"))
+                if hasattr(context, "n_input_tokens"):
+                    context.n_input_tokens = metrics["n_input_tokens"]
+                if hasattr(context, "n_output_tokens"):
+                    context.n_output_tokens = metrics["n_output_tokens"]
+                if hasattr(context, "n_cache_tokens"):
+                    context.n_cache_tokens = metrics["n_cache_tokens"]
+                if hasattr(context, "cost_usd"):
+                    context.cost_usd = metrics["cost_usd"]
+            except Exception:
+                pass
+

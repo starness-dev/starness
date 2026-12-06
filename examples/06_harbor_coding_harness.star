@@ -14,9 +14,9 @@
 #
 # Run on Terminal-Bench via Harbor:
 #   harbor run -d terminal-bench@2.0 -l 5 \
-#     --agent-import-path starness_harbor:StarnessInstalledAgent \
-#     --agent-kwarg chart=examples/06_harbor_coding_harness.star \
-#     --agent-kwarg max_cost_usd=1.50 -m anthropic/claude-sonnet-4-6 -e docker
+#     -a starness_harbor:StarnessInstalledAgent \
+#     --ak chart=examples/06_harbor_coding_harness.star \
+#     --ak max_cost_usd=1.50 -m anthropic/claude-sonnet-4-6 -e docker
 
 load("@starness/exec", "exec_result", "exec_spec")
 load(
@@ -47,6 +47,7 @@ HarborCtx = record(
     instruction = field(str, ""),
     model = field(str, "claude-sonnet-4-6"),
     system_prompt = field(str, DEFAULT_SYSTEM_PROMPT),
+    docker_container = field(str, ""),
     max_turns = field(int, 30),
     turn = field(int, 0),
     messages = field(list[LlmMessage], []),
@@ -168,10 +169,15 @@ def build_bash_batch(ctx: HarborCtx) -> list[dict]:
     items = []
     for call in ctx.pending_calls:
         cmd = str(call.args.get("command", ""))
+        exec_argv = (
+            ["docker", "exec", ctx.docker_container, "sh", "-lc", cmd]
+            if len(ctx.docker_container) > 0
+            else ["sh", "-lc", cmd]
+        )
         items.append(
             batch_item(
                 id = call.id,
-                spec = exec_spec(cmd = ["sh", "-lc", cmd], check = False),
+                spec = exec_spec(cmd = exec_argv, check = False),
             ),
         )
     return items
@@ -182,9 +188,12 @@ def _truncate(text: str) -> str:
     return text[:MAX_OUTPUT_CHARS] + "\n...[truncated]..."
 
 def record_tool_outputs(ctx: HarborCtx, ev: dict) -> HarborCtx:
+    batch = ev.get("output", {})
+    results = batch.get("results", []) if type(batch) == "dict" else []
     by_id = {}
-    for item in ev.get("results", []):
-        by_id[str(item.get("id", ""))] = item
+    for item in results:
+        if type(item) == "dict" and "id" in item:
+            by_id[str(item.get("id", ""))] = item
 
     tool_msgs = []
     for call in ctx.pending_calls:

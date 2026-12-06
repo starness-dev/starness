@@ -40,8 +40,10 @@ tests = suite(
                 assert_visited([S.thinking, S.acting, S.thinking, S.done]),
                 assert_not_visited([S.failed]),
                 assert_context_where(
-                    lambda ctx: ctx.summary == "Workspace checked and verified." and ctx.turn == 2,
-                    label = "summary and turn count recorded",
+                    lambda ctx: ctx.summary == "Workspace checked and verified."
+                    and ctx.turn == 2
+                    and any(["Cargo.toml" in str(m.content) for m in ctx.messages]),
+                    label = "summary, turn count, and bash tool stdout recorded",
                 ),
                 assert_invoked(S.thinking, times = 2),
                 assert_invoked(S.acting, times = 1),

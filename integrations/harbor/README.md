@@ -20,9 +20,9 @@ export ANTHROPIC_API_KEY="sk-ant-..."
 harbor run \
   -d terminal-bench@2.0 \
   -l 5 \
-  --agent-import-path starness_harbor:StarnessInstalledAgent \
-  --agent-kwarg chart=examples/06_harbor_coding_harness.star \
-  --agent-kwarg max_cost_usd=1.50 \
+  -a starness_harbor:StarnessInstalledAgent \
+  --ak chart=examples/06_harbor_coding_harness.star \
+  --ak max_cost_usd=1.50 \
   -m anthropic/claude-sonnet-4-6 \
   -e docker \
   -n 4
