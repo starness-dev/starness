@@ -1,0 +1,108 @@
+---
+title: Multi-Channel Bridge (starness-channels)
+description: Connect Telegram, Slack, Discord, WhatsApp, iMessage, Matrix, Email, and Webhooks to any channel-agnostic Starness workflow hosted by starness serve.
+---
+
+`starness-channels` (`integrations/channels`) is a standalone multi-channel messaging bridge powered by [`zeroclaw-channels`](https://crates.io/crates/zeroclaw-channels). It connects messaging platforms directly to [`starness serve`](/operations/serve/) over HTTP + SSE so your `.star` workflows stay **100% channel-agnostic**, statically verifiable, and testable offline with `starness test`.
+
+:::caution[Security, Prompt Injection & Sandboxing]
+Connecting external chat channels to AI agents that can run shell commands (`@starness/exec`), call MCP tools, or write files exposes your workflows to **prompt injection** and unauthorized callers.
+
+- **Lock down sender allowlists:** Always set explicit `allowed_users`, `allowed_numbers`, `allowed_contacts`, or `allowed_senders` — avoid `["*"]` in production.
+- **Never give unsandboxed host access lightly:** Run code-executing agents inside isolated containers/sandboxes with least-privilege API tokens and hard [`budget(...)`](/operations/costs-and-budgeting/) USD caps.
+- **Filter inbound messages & gate destructive actions with `@starness/decide`:** Use calibrated [Decision Models](/modules/decide/) to screen incoming messages for injection/relevance and gate risky tool calls (`ALLOW` / `ASK_HUMAN` / `DENY`), paired with explicit human-in-the-loop approval states (`/approve` / `/reject`). Decision models meaningfully reduce risk, **but no classifier or guardrail is foolproof** — always treat them as one layer of defense in depth alongside allowlists and sandboxing.
+:::
+
+```mermaid
+flowchart LR
+    Chat["Telegram · Slack · Discord · WhatsApp<br/>iMessage · Matrix · Email · Webhook"] <--> Bridge["starness-channels<br/>(integrations/channels)"]
+    Bridge -->|"POST /machines/:m/instances (idempotent)<br/>POST /instances/:id/events"| Serve["starness serve<br/>(HTTP + SSE + SQLite)"]
+    Serve -->|"GET /instances/:id/trace (SSE)<br/>service_started + transition"| Bridge
+```
+
+## Quickstart
+
+1. **Host your workflow** with `starness serve`:
+
+   ```bash
+   starness serve workflow.star --bind 127.0.0.1:8080 --db starness.db
+   ```
+
+2. **Create `channels.toml`** (start from `integrations/channels/channels.example.toml`) and enable one or more channels.
+
+3. **Store channel tokens safely** in the OS Keychain (never commit plaintext tokens):
+
+   ```bash
+   starness secrets set TELEGRAM_BOT_TOKEN
+   ```
+
+4. **Validate config & start the bridge:**
+
+   ```bash
+   cd integrations/channels
+   cargo run -- check --config channels.toml
+   cargo run -- run --config channels.toml
+   ```
+
+## Semantic Events Contract
+
+`starness-channels` translates between platform APIs and a small, platform-agnostic set of Starness events so an orchestrator (like `starness-claw`) can adapt its behavior based on **which channels are connected** and **what each channel supports**. See [Semantic Events & Channel Capabilities](/channels/semantic-events/) for full JSON schemas, the platform fallback matrix, and an end-to-end orchestrator example.
+
+### Inbound Events (`starness-channels` → `starness serve`)
+
+| Event | Trigger | Key Payload Fields |
+| :--- | :--- | :--- |
+| **`MESSAGE`** *(configurable)* | Any ordinary chat message, email, or webhook | `channel`, `sender`, `chat_id`, `thread_id`, `message_id`, `subject`, `text`, `channel_caps` (`name`, `draft_updates`, `native_polls`, `outbound_send`), `connected_channels` (list of enabled channel names) |
+| **`APPROVE`** | `/approve` | `channel`, `sender`, `chat_id`, `thread_id` |
+| **`REJECT`** | `/reject [reason]` | `reason`, `feedback`, `channel`, `sender`, `chat_id`, `thread_id` |
+| **`CANCEL`** | `/cancel` | `channel`, `sender`, `chat_id`, `thread_id` |
+
+### Outbound Semantic Events (`emit_event(...)` → `starness-channels`)
+
+| Event | Payload | Platform Behavior |
+| :--- | :--- | :--- |
+| **`REPLY`** *(configurable)* | `{"text": "..."}` or `"..."` | Sends a threaded reply (`SendMessage::reply_to`) on the originating channel (preserving Slack/Discord `thread_ts` and Email `Re:` / `References`). |
+| **`TYPING`** | `{"active": true \| false}` | Calls `start_typing` / `stop_typing` where supported (`ServiceStarted` also triggers `start_typing` automatically when `typing_indicators = true`). |
+| **`REACT`** | `{"emoji": "👀"}` | Calls `add_reaction` on the triggering message where supported; graceful no-op elsewhere. |
+| **`CHOICE`** / **`APPROVAL_PROMPT`** | `{"prompt": "...", "options": [{"id": "approve", "label": "Approve"}, ...]}` | Calls `send_choice` — interactive buttons on WhatsApp/Telegram/Slack, native polls on Signal, numbered text list fallback on Email/Matrix/iMessage. |
+| **`CHANNEL_SEND`** | `{"channel": "telegram", "to": "123456", "text": "...", "subject"?, "thread_id"?}` | Proactive outbound message to **any** connected channel (e.g., escalating an Email approval prompt to Telegram or notifying `#ops` on Slack). |
+
+*(Legacy fallback: if a workflow writes to `ctx.reply` / `ctx.reply_text` instead of calling `emit_event(event = "REPLY", ...)`, `routing.reply_fields` still delivers it.)*
+
+## Secrets Syntax in `channels.toml`
+
+Every token/password field supports three reference forms (use `keychain:...` by default on workstations, and `${ENV_VAR}` or `env:...` in headless CI/containers):
+- `"keychain:TELEGRAM_BOT_TOKEN"` *(recommended)* — reads strictly from the Starness OS Keychain (`starness secrets set TELEGRAM_BOT_TOKEN`).
+- `"${TELEGRAM_BOT_TOKEN}"` — reads from the environment first, then falls back to the Starness OS Keychain.
+- `"env:TELEGRAM_BOT_TOKEN"` — reads strictly from the process environment.
+
+## Writing a Channel-Agnostic `.star` Workflow
+
+Workflows stay completely decoupled from platform APIs by handling inbound `MESSAGE` events (inspecting `ev["channel"]`, `ev["channel_caps"]`, and `ev["connected_channels"]`) and emitting semantic outbound events with `emit_event(...)`:
+
+```python
+actions = [
+    emit_event(event = "REACT", payload = {"emoji": "👀"}),
+    emit_event(event = "TYPING", payload = {"active": True}),
+]
+
+# Reply on the originating channel:
+on_done = outcome(
+    target = S.listening,
+    actions = [emit_event(event = "REPLY", payload = lambda ctx, ev: {"text": llm_text(ev)})],
+)
+
+# Or escalate an approval prompt to another connected channel:
+actions = [
+    emit_event(
+        event = "CHANNEL_SEND",
+        payload = lambda ctx, _ev: {
+            "channel": "telegram",
+            "to": ctx.owner_telegram_id,
+            "text": "Approval needed for workflow: " + ctx.pending_summary,
+        },
+    ),
+]
+```
+
+The exact same `.star` file runs across all 8 messaging channels via `starness-channels`, in the Ratatui TUI (`starness run -i --ui`), and in Web Studio (`starness serve --ui`).

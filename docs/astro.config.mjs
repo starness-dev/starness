@@ -176,6 +176,21 @@ export default defineConfig({
           ],
         },
         {
+          label: "Channels",
+          items: [
+            { label: "Overview & Architecture", slug: "channels/overview" },
+            { label: "Semantic Events & Capabilities", slug: "channels/semantic-events" },
+            { label: "Telegram", slug: "channels/telegram" },
+            { label: "Slack", slug: "channels/slack" },
+            { label: "Discord", slug: "channels/discord" },
+            { label: "WhatsApp Cloud", slug: "channels/whatsapp" },
+            { label: "iMessage (macOS)", slug: "channels/imessage" },
+            { label: "Matrix", slug: "channels/matrix" },
+            { label: "Email (IMAP / SMTP)", slug: "channels/email" },
+            { label: "Generic Webhooks", slug: "channels/webhook" },
+          ],
+        },
+        {
           label: "Examples & Community",
           items: [
             { label: "Curated Examples Walkthrough", slug: "examples" },

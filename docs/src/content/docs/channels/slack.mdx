@@ -1,0 +1,50 @@
+---
+title: Slack Setup
+description: Connect a Slack app to starness serve using Socket Mode (no public webhook URL required).
+---
+
+Slack connects over **Socket Mode** (`xapp-...` + `xoxb-...`), so you can run `starness-channels` behind a firewall or on your laptop without exposing a public URL.
+
+## 1. Create a Slack App
+
+1. Go to [api.slack.com/apps](https://api.slack.com/apps) and click **Create New App → From scratch**.
+2. Under **Settings → Socket Mode**, enable Socket Mode and generate an **App-Level Token** (`xapp-...`) with the `connections:write` scope.
+3. Under **Features → OAuth & Permissions → Bot Token Scopes**, add:
+   - `app_mentions:read`
+   - `chat:write`
+   - `im:history`, `im:read`, `im:write`
+   - `channels:history`, `groups:history` (for public/private channels you invite the bot into)
+4. Under **Features → Event Subscriptions**, enable events and subscribe to bot events:
+   - `app_mention`
+   - `message.im`
+   - `message.channels` / `message.groups` (optional)
+5. Install the app to your workspace and copy the **Bot User OAuth Token** (`xoxb-...`).
+
+## 2. Store Tokens in the OS Keychain
+
+```bash
+starness secrets set SLACK_BOT_TOKEN
+starness secrets set SLACK_APP_TOKEN
+```
+
+## 3. Configure `channels.toml`
+
+```toml
+[channels.slack]
+enabled = true
+alias = "default"
+bot_token = "keychain:SLACK_BOT_TOKEN"
+app_token = "keychain:SLACK_APP_TOKEN"
+channel_ids = []       # Empty = all channels the bot is invited to
+allowed_users = ["U012AB3CD"]  # Restrict to explicit Slack member IDs in production
+```
+
+Replies automatically stay in the originating Slack thread (`thread_ts`), and with `routing.thread_sessions = true` each thread gets its own durable Starness instance.
+
+## 4. Verify & Run
+
+```bash
+cd integrations/channels
+cargo run -- check --config channels.toml
+cargo run -- run --config channels.toml
+```

@@ -1,0 +1,32 @@
+---
+title: iMessage Setup (macOS)
+description: Connect local macOS Messages (iMessage) to starness serve via starness-channels.
+---
+
+The iMessage adapter runs **locally on macOS**, polling `~/Library/Messages/chat.db` for inbound messages and sending replies via AppleScript to **Messages.app**.
+
+## 1. Grant macOS Permissions
+
+1. Open **System Settings → Privacy & Security → Full Disk Access** and grant access to the terminal app (or launchd binary) running `starness-channels` so it can read `~/Library/Messages/chat.db`.
+2. On first outbound reply, macOS will prompt for **Automation** permission to control **Messages.app** — click **Allow**.
+3. Ensure **Messages.app** is signed in to your Apple ID and running.
+
+## 2. Configure `channels.toml`
+
+```toml
+[channels.imessage]
+enabled = true
+alias = "default"
+# Restrict to explicit phone numbers (E.164) or Apple ID emails.
+allowed_contacts = ["+15551234567", "you@icloud.com"]
+```
+
+> **Tip:** Always set an explicit `allowed_contacts` list for iMessage so random SMS/group threads never trigger your Starness workflows.
+
+## 3. Verify & Run
+
+```bash
+cd integrations/channels
+cargo run -- check --config channels.toml
+cargo run -- run --config channels.toml
+```

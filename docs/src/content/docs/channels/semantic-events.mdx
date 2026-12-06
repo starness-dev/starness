@@ -1,0 +1,171 @@
+---
+title: Semantic Events & Channel Capabilities
+description: Complete reference for inbound/outbound semantic events, capability discovery, cross-channel escalation, and platform fallbacks in starness-channels.
+---
+
+`starness-channels` separates **workflow policy** (in `.star`) from **platform transport** (in Rust). Workflows never import Telegram, Slack, or Email APIs — instead, they receive normalized inbound events carrying capability metadata and emit semantic outbound events via `emit_event(...)`.
+
+---
+
+## Inbound Event Schemas (`starness-channels` → `starness serve`)
+
+### `MESSAGE` *(configurable via `routing.message_event`)*
+
+Sent for every ordinary inbound chat message, email, or webhook:
+
+```json
+{
+  "type": "MESSAGE",
+  "channel": "slack",
+  "sender": "alice",
+  "platform_sender_id": "U012AB3CD",
+  "chat_id": "C089XYZ",
+  "thread_id": "1733500000.000100",
+  "message_id": "1733500000.000100",
+  "subject": null,
+  "text": "Summarize today's alerts and deploy the fix if low risk.",
+  "channel_caps": {
+    "name": "slack",
+    "draft_updates": true,
+    "native_polls": false,
+    "outbound_send": true
+  },
+  "connected_channels": ["slack", "telegram", "email"]
+}
+```
+
+- **`channel_caps`**: Reports what the originating channel supports so workflows can adapt formatting or streaming behavior.
+- **`connected_channels`**: Lists every channel currently enabled in `channels.toml` so an orchestrator (like `starness-claw`) can decide whether cross-channel escalation (e.g., Email → Telegram) is available.
+
+### Built-in Slash Commands *(when `routing.slash_commands = true`)*
+
+| User sends | Dispatched Starness Event | Payload |
+| :--- | :--- | :--- |
+| `/approve` | `APPROVE` | `channel`, `sender`, `chat_id`, `thread_id` |
+| `/reject too risky` | `REJECT` | `reason: "too risky"`, `feedback: "too risky"`, `channel`, `sender`, `chat_id`, `thread_id` |
+| `/cancel` | `CANCEL` | `channel`, `sender`, `chat_id`, `thread_id` |
+
+---
+
+## Outbound Semantic Events (`emit_event(...)` → `starness-channels`)
+
+`emit_event(event = ..., payload = ...)` accepts either a static JSON literal or a dynamic callback `lambda ctx, ev: ...` (or 1-arg `lambda ctx: ...`). Every emitted event is streamed as `{"kind": "event_emitted", "event": "...", "payload": ...}` on `starness serve`'s SSE `/trace` endpoint.
+
+### 1. `REPLY` *(configurable via `routing.reply_event`)*
+
+Sends a final threaded reply back to the originating chat/thread via `SendMessage::reply_to`:
+
+```python
+emit_event(
+    event = "REPLY",
+    payload = lambda ctx, ev: {"text": llm_text(ev)},
+)
+```
+
+Also accepts a bare string payload (`payload = lambda ctx, _ev: ctx.reply`) or any of the keys `text`, `content`, `reply`, `message`.
+
+### 2. `TYPING`
+
+Explicitly toggles a typing indicator on platforms that support it (`ServiceStarted` also triggers `start_typing` automatically when `routing.typing_indicators = true`):
+
+```python
+emit_event(event = "TYPING", payload = {"active": True})
+emit_event(event = "TYPING", payload = {"active": False})
+```
+
+### 3. `REACT`
+
+Adds an emoji reaction to the triggering inbound message where supported; gracefully ignored on channels without reactions:
+
+```python
+emit_event(event = "REACT", payload = {"emoji": "👀"})
+```
+
+### 4. `CHOICE` / `APPROVAL_PROMPT`
+
+Prompts the user with discrete choices via `Channel::send_choice`:
+
+```python
+emit_event(
+    event = "APPROVAL_PROMPT",
+    payload = lambda ctx, _ev: {
+        "prompt": "Run `git push` on repo " + ctx.repo + "?",
+        "options": [
+            {"id": "approve", "label": "Approve (/approve)"},
+            {"id": "reject", "label": "Reject (/reject)"},
+        ],
+    },
+)
+```
+
+String-only options (`"options": ["Approve", "Reject"]`) are also accepted.
+
+### 5. `CHANNEL_SEND`
+
+Sends a proactive outbound message to **any** connected channel by name (not just the originating chat):
+
+```python
+emit_event(
+    event = "CHANNEL_SEND",
+    payload = lambda ctx, _ev: {
+        "channel": "telegram",
+        "to": ctx.owner_telegram_id,
+        "text": "Approval needed for email request: " + ctx.pending_summary,
+        # Optional:
+        # "subject": "Workflow Alert",
+        # "thread_id": "1733500000.000100",
+    },
+)
+```
+
+If `channel` is omitted, it defaults to the originating channel; if `to` is omitted, it defaults to the originating `chat_id`. If the target channel is not connected or reports `supports_outbound_send() == false`, the bridge logs a warning and drops the message safely.
+
+---
+
+## Platform Capability & Fallback Matrix
+
+| Platform | Threaded `REPLY` | `TYPING` | `REACT` | `CHOICE` / `APPROVAL_PROMPT` | `CHANNEL_SEND` |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Telegram** | Reply-to message | Native | Native | Interactive buttons / text fallback | Yes |
+| **Slack** | Native `thread_ts` | Native | Native | Interactive / text fallback | Yes |
+| **Discord** | Native thread / reply | Native | Native | Interactive / text fallback | Yes |
+| **WhatsApp Cloud** | Reply context | No-op | No-op | Native interactive buttons/lists | Yes |
+| **iMessage (macOS)** | Chat target | No-op | No-op | Numbered text list | Yes |
+| **Matrix** | Room / reply | Native | Native | Numbered text list | Yes |
+| **Email (IMAP/SMTP)** | `Re:` + `References` | No-op | No-op | Numbered text list | Yes *(when `smtp_host` set)* |
+| **Webhook** | Outbound `send_url` | No-op | No-op | JSON payload to `send_url` | Yes *(when `send_url` set)* |
+
+---
+
+## End-to-End Pattern: Channel-Aware Orchestrator
+
+An orchestrator workflow can inspect `ev["channel"]` and `ev["connected_channels"]` to adapt trust checks, formatting, and escalation without any channel SDK code:
+
+```python
+load("@starness/decide", "invoke_decision", "is_yes", "jev", "noul")
+load("@starness/llm", "invoke_llm", "llm_text")
+
+Ctx = record(
+    channel = field(str, ""),
+    connected = field(list[str], []),
+    owner_telegram_id = field(str, ""),
+    user_text = field(str, ""),
+    draft = field(str, ""),
+)
+
+S = state_space("listening", "screening", "thinking", "awaiting_approval")
+
+def capture_inbound(ctx: Ctx, ev: dict) -> Ctx:
+    return update(
+        ctx,
+        channel = str(ev.get("channel", "")),
+        connected = ev.get("connected_channels", []),
+        user_text = str(ev.get("text", "")),
+    )
+
+def needs_escalation(ctx: Ctx, _ev: dict) -> bool:
+    return ctx.channel in ["email", "webhook"] and "telegram" in ctx.connected
+```
+
+- **Untrusted channel (`email`, `webhook`)** → screen with `@starness/decide` first, and if approval is required while `"telegram"` is in `ctx.connected`, emit `CHANNEL_SEND` to notify the owner on Telegram instead of waiting on an email reply.
+- **High-trust DM (`telegram`, `imessage`)** → acknowledge with `REACT` (`👀`), emit `TYPING`, and send `REPLY` directly in-thread.
