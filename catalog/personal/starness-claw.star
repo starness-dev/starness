@@ -1,0 +1,337 @@
+# Starness Claw — Minimal Self-Orchestrating Workflow Assistant
+#
+# A channel-agnostic personal assistant built to test `starness-channels` and
+# demonstrate semantic events (`REACT`, `TYPING`, `APPROVAL_PROMPT`, `REPLY`):
+# - Receives `MESSAGE` events from any connected channel (Telegram, Slack, Discord,
+#   WhatsApp, iMessage, Matrix, Email, Webhook) or from the built-in TUI / Web Studio.
+# - Can list, verify (`starness check`), offline-test (`starness test`), and execute
+#   (`starness run`) `.star` workflows inside `workflows_dir`.
+# - Read-only / $0 tools (`list_workflows`, `check_workflow`, `test_workflow`) run
+#   automatically; live execution (`run_workflow`) pauses in `awaiting_approval` and
+#   emits an `APPROVAL_PROMPT` until the user sends `/approve` or `/reject`.
+#
+# Run locally in TUI:
+#   starness run -i catalog/personal/starness-claw.star --ui catalog/personal/starness-claw.ui.json
+#
+# Host for `starness-channels`:
+#   starness serve catalog/personal/starness-claw.star --ui catalog/personal/starness-claw.ui.json \
+#     --bind 127.0.0.1:8080 --db starness.db
+
+load("@starness/exec", "ExecSpec", "exec_spec", "invoke_cmd")
+load(
+    "@starness/llm",
+    "LlmMessage",
+    "ToolCall",
+    "assistant_msg",
+    "attachments_from",
+    "invoke_llm",
+    "llm_model",
+    "llm_text",
+    "llm_tool_calls",
+    "tool_def",
+    "tool_result",
+    "user_msg",
+)
+load("@starness/secrets", "secret")
+
+ClawEvent = enum("MESSAGE", "APPROVE", "REJECT", "CANCEL")
+
+ListWorkflowsArgs = record()
+WorkflowFileArgs = record(file = str)
+RunWorkflowArgs = record(file = str, context_json = field(str, ""))
+
+TOOLS = [
+    tool_def(
+        "list_workflows",
+        description = "List .star workflow files in the configured workflows directory.",
+        schema = ListWorkflowsArgs,
+    ),
+    tool_def(
+        "check_workflow",
+        description = "Statically typecheck and graph-verify a .star workflow at $0.",
+        schema = WorkflowFileArgs,
+    ),
+    tool_def(
+        "test_workflow",
+        description = "Run a deterministic offline @starness/test suite at $0.",
+        schema = WorkflowFileArgs,
+    ),
+    tool_def(
+        "run_workflow",
+        description = "Execute a verified .star workflow (requires human approval first).",
+        schema = RunWorkflowArgs,
+    ),
+]
+
+ClawCtx = record(
+    model = field(str, "gpt-6-luna"),
+    workflows_dir = field(str, "examples"),
+    channel = field(str, "ui"),
+    connected_channels = field(list[str], []),
+    messages = field(list[LlmMessage], []),
+    pending_calls = field(list[ToolCall], []),
+    approval_summary = field(str, ""),
+    reply = field(str, ""),
+    error = field(str, ""),
+)
+
+S = state_space(
+    "listening",
+    "working",
+    "thinking",
+    "awaiting_approval",
+    "running_tool",
+    "failed",
+)
+
+def build_chart() -> StateChart:
+    return statechart(
+        id = "starness_claw",
+        description = "Minimal channel-agnostic Starness Claw assistant with workflow tools and semantic events",
+        initial = S.listening,
+        context = ClawCtx(),
+        states = {
+            S.listening: state(
+                on = [
+                    transition(
+                        event = ClawEvent.MESSAGE,
+                        guard = has_message_content,
+                        target = S.working,
+                        assign = record_inbound_message,
+                        actions = [
+                            emit_event(event = "REACT", payload = {"emoji": "👀"}),
+                            emit_event(event = "TYPING", payload = {"active": True}),
+                        ],
+                    ),
+                ],
+            ),
+            S.working: compound_state(
+                initial = S.thinking,
+                on = [
+                    transition(
+                        event = ClawEvent.CANCEL,
+                        target = S.listening,
+                        assign = clear_pending,
+                        actions = [
+                            emit_event(event = "REPLY", payload = {"text": "Cancelled."}),
+                        ],
+                    ),
+                ],
+                states = {
+                    S.thinking: state(
+                        invoke = invoke_llm(
+                            id = "claw_llm",
+                            model = lambda ctx: llm_model(
+                                ctx.model,
+                                api_key = secret("OPENAI_API_KEY", optional = True),
+                            ),
+                            system = build_system_prompt,
+                            messages = lambda ctx: ctx.messages,
+                            tools = TOOLS,
+                            stream = True,
+                            on_done = [
+                                outcome(
+                                    target = S.awaiting_approval,
+                                    guard = needs_approval,
+                                    assign = stage_tool_call,
+                                    actions = [
+                                        emit_event(
+                                            event = "APPROVAL_PROMPT",
+                                            payload = build_approval_prompt,
+                                        ),
+                                    ],
+                                ),
+                                outcome(
+                                    target = S.running_tool,
+                                    guard = has_tool_call,
+                                    assign = stage_tool_call,
+                                ),
+                                outcome(
+                                    target = S.listening,
+                                    assign = finish_reply,
+                                    actions = [
+                                        emit_event(
+                                            event = "REPLY",
+                                            payload = lambda _ctx, ev: {"text": llm_text(ev)},
+                                        ),
+                                    ],
+                                ),
+                            ],
+                            on_error = outcome(
+                                target = S.failed,
+                                assign = record_error,
+                                actions = [
+                                    emit_event(
+                                        event = "REPLY",
+                                        payload = lambda _ctx, ev: {
+                                            "text": "Error: " + str(ev.get("error", "unknown error")),
+                                        },
+                                    ),
+                                ],
+                            ),
+                        ),
+                    ),
+                    S.awaiting_approval: state(
+                        on = [
+                            transition(
+                                event = ClawEvent.APPROVE,
+                                target = S.running_tool,
+                            ),
+                            transition(
+                                event = ClawEvent.REJECT,
+                                target = S.thinking,
+                                assign = reject_tool_call,
+                            ),
+                        ],
+                    ),
+                    S.running_tool: state(
+                        invoke = invoke_cmd(
+                            id = "claw_tool",
+                            cmd = build_tool_cmd,
+                            on_done = outcome(
+                                target = S.thinking,
+                                assign = record_tool_output,
+                            ),
+                            on_error = outcome(
+                                target = S.thinking,
+                                assign = record_tool_error,
+                            ),
+                        ),
+                    ),
+                },
+            ),
+            S.failed: state(
+                on = [
+                    transition(
+                        event = ClawEvent.MESSAGE,
+                        guard = has_message_content,
+                        target = S.working,
+                        assign = record_inbound_message,
+                    ),
+                ],
+            ),
+        },
+    )
+
+def has_message_content(_ctx: ClawCtx, ev: dict) -> bool:
+    return str(ev.get("text", "")).strip() != "" or len(ev.get("files", [])) > 0
+
+def record_inbound_message(ctx: ClawCtx, ev: dict) -> ClawCtx:
+    text = str(ev.get("text", "")).strip()
+    channel = str(ev.get("channel", ctx.channel or "ui"))
+    connected = ev.get("connected_channels", ctx.connected_channels)
+    return update(
+        ctx,
+        channel = channel,
+        connected_channels = connected,
+        error = "",
+        messages = ctx.messages + [
+            user_msg(text, attachments = attachments_from(ev.get("files", []))),
+        ],
+    )
+
+def build_system_prompt(ctx: ClawCtx) -> str:
+    style = "Be concise and conversational."
+    if ctx.channel in ["slack", "discord"]:
+        style = "Use concise Markdown with fenced code blocks where helpful."
+    elif ctx.channel == "email":
+        style = "Write a clear, structured email response."
+    return (
+        "You are Starness Claw, an assistant that inspects, tests, and runs Starness (.star) workflows "
+        + "in `"
+        + ctx.workflows_dir
+        + "`. Always prefer `check_workflow` and `test_workflow` ($0) before `run_workflow`. "
+        + style
+    )
+
+def has_tool_call(_ctx: ClawCtx, ev: dict) -> bool:
+    return len(llm_tool_calls(ev)) > 0
+
+def needs_approval(_ctx: ClawCtx, ev: dict) -> bool:
+    calls = llm_tool_calls(ev)
+    return len(calls) > 0 and calls[0].name == "run_workflow"
+
+def stage_tool_call(ctx: ClawCtx, ev: dict) -> ClawCtx:
+    calls = llm_tool_calls(ev)
+    if len(calls) == 0:
+        return ctx
+    call = calls[0]
+    file = str(call.args.get("file", ""))
+    summary = call.name + "(" + file + ")"
+    return update(
+        ctx,
+        messages = ctx.messages + [assistant_msg(ev)],
+        pending_calls = [call],
+        approval_summary = summary,
+    )
+
+def build_approval_prompt(_ctx: ClawCtx, ev: dict) -> dict:
+    calls = llm_tool_calls(ev)
+    file = str(calls[0].args.get("file", "")) if len(calls) > 0 else ""
+    return {
+        "prompt": "Approve running workflow `" + file + "`?",
+        "options": [
+            {"id": "approve", "label": "Approve (/approve)"},
+            {"id": "reject", "label": "Reject (/reject)"},
+        ],
+    }
+
+def build_tool_cmd(ctx: ClawCtx) -> ExecSpec:
+    if len(ctx.pending_calls) == 0:
+        return exec_spec(cmd = ["true"])
+    call = ctx.pending_calls[0]
+    if call.name == "list_workflows":
+        return exec_spec(cmd = ["ls", "-1", ctx.workflows_dir])
+    file = str(call.args.get("file", ""))
+    if call.name == "check_workflow":
+        return exec_spec(cmd = ["starness", "check", file])
+    if call.name == "test_workflow":
+        return exec_spec(cmd = ["starness", "test", file])
+    cmd = ["starness", "run", file]
+    ctx_json = str(call.args.get("context_json", "")).strip()
+    if ctx_json != "":
+        cmd = cmd + ["--context", ctx_json]
+    return exec_spec(cmd = cmd)
+
+def record_tool_output(ctx: ClawCtx, ev: dict) -> ClawCtx:
+    out = ev.get("output", {})
+    stdout = str(out.get("stdout", "")) if type(out) == "dict" else str(out)
+    stderr = str(out.get("stderr", "")) if type(out) == "dict" else ""
+    body = stdout if stderr == "" else stdout + "\nSTDERR:\n" + stderr
+    msgs = ctx.messages + ([tool_result(ctx.pending_calls[0], body)] if len(ctx.pending_calls) > 0 else [])
+    return update(ctx, messages = msgs, pending_calls = [], approval_summary = "")
+
+def record_tool_error(ctx: ClawCtx, ev: dict) -> ClawCtx:
+    err = str(ev.get("error", "command failed"))
+    msgs = ctx.messages + ([tool_result(ctx.pending_calls[0], "ERROR: " + err)] if len(ctx.pending_calls) > 0 else [])
+    return update(ctx, messages = msgs, pending_calls = [], approval_summary = "")
+
+def reject_tool_call(ctx: ClawCtx, ev: dict) -> ClawCtx:
+    reason = str(ev.get("reason", ev.get("feedback", "Rejected by user."))).strip()
+    if reason == "":
+        reason = "Rejected by user."
+    msgs = ctx.messages + ([tool_result(ctx.pending_calls[0], "DENIED BY USER: " + reason)] if len(ctx.pending_calls) > 0 else [])
+    return update(ctx, messages = msgs, pending_calls = [], approval_summary = "")
+
+def finish_reply(ctx: ClawCtx, ev: dict) -> ClawCtx:
+    text = llm_text(ev)
+    return update(
+        ctx,
+        messages = ctx.messages + [assistant_msg(ev)],
+        pending_calls = [],
+        approval_summary = "",
+        reply = text,
+    )
+
+def clear_pending(ctx: ClawCtx, _ev: dict) -> ClawCtx:
+    return update(ctx, pending_calls = [], approval_summary = "", reply = "Cancelled.")
+
+def record_error(ctx: ClawCtx, ev: dict) -> ClawCtx:
+    return update(
+        ctx,
+        pending_calls = [],
+        approval_summary = "",
+        error = str(ev.get("error", "unknown error")),
+    )
+
+chart: StateChart = build_chart()

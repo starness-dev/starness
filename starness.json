@@ -3116,6 +3116,258 @@
       }
     },
     {
+      "id": "personal/starness-claw",
+      "slug": "starness-claw",
+      "category": "personal",
+      "title": "Starness Claw",
+      "description": "Starness Claw — Minimal Self-Orchestrating Workflow Assistant A channel-agnostic personal assistant built to test `starness-channels` and demonstrate semantic events (`REACT`, `TYPING`, `APPROVAL_PROMPT`, `REPLY`):",
+      "pull": "github.com/starness-dev/starness/catalog/personal/starness-claw",
+      "lines": 337,
+      "tags": [
+        "exec",
+        "human-in-the-loop",
+        "llm",
+        "personal"
+      ],
+      "test_scenarios": 5,
+      "files": [
+        {
+          "path": "catalog/personal/starness-claw.star",
+          "role": "chart",
+          "sha256": "fee4cf7a6aeb29186c8c380a1fecb77bd782664387c984b5daa51ba2df9416ce"
+        },
+        {
+          "path": "catalog/personal/starness-claw.ui.json",
+          "role": "ui",
+          "sha256": "cbb4ad13f2a0a909ff8000288408f368c84c1a4221444990d9d6dc63058d29bd"
+        },
+        {
+          "path": "catalog/personal/starness-claw_test.star",
+          "role": "test",
+          "sha256": "bfdeeefad97a6d2bee9b3bed7b3f7a4e61b3759931c41c0e9e20ca0f636115e3"
+        }
+      ],
+      "inspection": {
+        "machine_id": "starness_claw",
+        "initial": "listening",
+        "modules": [
+          "@starness/exec",
+          "@starness/llm",
+          "@starness/secrets"
+        ],
+        "capabilities": [
+          {
+            "kind": "exec",
+            "service": "__starness_builtin_exec__",
+            "states": [
+              "running_tool"
+            ],
+            "details": [
+              "ls",
+              "starness",
+              "true"
+            ]
+          },
+          {
+            "kind": "llm",
+            "service": "__starness_builtin_llm__",
+            "states": [
+              "thinking"
+            ],
+            "details": []
+          }
+        ],
+        "secrets": [
+          {
+            "name": "OPENAI_API_KEY",
+            "source": "env",
+            "service": "starness",
+            "optional": true
+          }
+        ],
+        "context_schema": {
+          "type": "object",
+          "properties": {
+            "model": {
+              "type": "string"
+            },
+            "workflows_dir": {
+              "type": "string"
+            },
+            "channel": {
+              "type": "string"
+            },
+            "connected_channels": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "messages": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "role": {
+                    "type": "string"
+                  },
+                  "text": {
+                    "type": "string"
+                  },
+                  "attachments": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "path": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "base64": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "url": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "mime": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "name": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        }
+                      },
+                      "required": [],
+                      "additionalProperties": false
+                    }
+                  },
+                  "call_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "fn_name": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "content": {},
+                  "results": {
+                    "type": [
+                      "array",
+                      "null"
+                    ],
+                    "items": {}
+                  },
+                  "cache": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "raw": {
+                    "type": [
+                      "object",
+                      "null"
+                    ],
+                    "additionalProperties": {}
+                  }
+                },
+                "required": [],
+                "additionalProperties": false
+              }
+            },
+            "pending_calls": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "args": {
+                    "type": "object",
+                    "additionalProperties": {}
+                  }
+                },
+                "required": [
+                  "id",
+                  "name",
+                  "args"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "approval_summary": {
+              "type": "string"
+            },
+            "reply": {
+              "type": "string"
+            },
+            "error": {
+              "type": "string"
+            }
+          },
+          "required": [],
+          "additionalProperties": false
+        },
+        "context_defaults": {
+          "model": "gpt-6-luna",
+          "workflows_dir": "examples",
+          "channel": "ui",
+          "connected_channels": [],
+          "messages": [],
+          "pending_calls": [],
+          "approval_summary": "",
+          "reply": "",
+          "error": ""
+        },
+        "external_events": [
+          "APPROVE",
+          "CANCEL",
+          "MESSAGE",
+          "REJECT"
+        ],
+        "has_human_in_the_loop": true,
+        "state_stats": {
+          "total": 6,
+          "atomic": 5,
+          "compound": 1,
+          "parallel": 0,
+          "final_states": 0,
+          "history": 0,
+          "ids": [
+            "listening",
+            "working",
+            "thinking",
+            "awaiting_approval",
+            "running_tool",
+            "failed"
+          ],
+          "final_ids": []
+        },
+        "diagram": "stateDiagram-v2\n    [*] --> listening\n    state working {\n        [*] --> thinking\n        thinking : invoke / llm\n        running_tool : invoke / exec\n    }\n\n    listening --> working : MESSAGE [has_message_content] / assign record_inbound_message, emit REACT, emit TYPING\n    thinking --> awaiting_approval : done.invoke.claw_llm [needs_approval] / assign stage_tool_call, emit APPROVAL_PROMPT\n    thinking --> running_tool : done.invoke.claw_llm [has_tool_call] / assign stage_tool_call\n    thinking --> listening : done.invoke.claw_llm / assign finish_reply, emit REPLY\n    thinking --> failed : error.invoke.claw_llm / assign record_error, emit REPLY\n    awaiting_approval --> running_tool : APPROVE\n    awaiting_approval --> thinking : REJECT / assign reject_tool_call\n    running_tool --> thinking : done.invoke.claw_tool / assign record_tool_output\n    running_tool --> thinking : error.invoke.claw_tool / assign record_tool_error\n    working --> listening : CANCEL / assign clear_pending, emit REPLY\n    failed --> working : MESSAGE [has_message_content] / assign record_inbound_message"
+      }
+    },
+    {
       "id": "personal/telegram-personal-assistant",
       "slug": "telegram-personal-assistant",
       "category": "personal",
