@@ -79,6 +79,7 @@ S = state_space(
     "listening",
     "working",
     "thinking",
+    "dispatching",
     "awaiting_approval",
     "running_tool",
     "failed",
@@ -131,20 +132,9 @@ def build_chart() -> StateChart:
                             stream = True,
                             on_done = [
                                 outcome(
-                                    target = S.awaiting_approval,
-                                    guard = needs_approval,
-                                    assign = stage_tool_call,
-                                    actions = [
-                                        emit_event(
-                                            event = "APPROVAL_PROMPT",
-                                            payload = build_approval_prompt,
-                                        ),
-                                    ],
-                                ),
-                                outcome(
-                                    target = S.running_tool,
+                                    target = S.dispatching,
                                     guard = has_tool_call,
-                                    assign = stage_tool_call,
+                                    assign = stage_tool_calls,
                                 ),
                                 outcome(
                                     target = S.listening,
@@ -171,6 +161,27 @@ def build_chart() -> StateChart:
                             ),
                         ),
                     ),
+                    # Routes queued tool calls one by one so every ToolCall in an LLM turn gets a tool_result.
+                    S.dispatching: state(
+                        always = [
+                            outcome(
+                                target = S.awaiting_approval,
+                                guard = next_call_needs_approval,
+                                assign = set_approval_summary,
+                                actions = [
+                                    emit_event(
+                                        event = "APPROVAL_PROMPT",
+                                        payload = build_approval_prompt,
+                                    ),
+                                ],
+                            ),
+                            outcome(
+                                target = S.running_tool,
+                                guard = has_pending_calls,
+                            ),
+                            outcome(target = S.thinking),
+                        ],
+                    ),
                     S.awaiting_approval: state(
                         on = [
                             transition(
@@ -179,7 +190,7 @@ def build_chart() -> StateChart:
                             ),
                             transition(
                                 event = ClawEvent.REJECT,
-                                target = S.thinking,
+                                target = S.dispatching,
                                 assign = reject_tool_call,
                             ),
                         ],
@@ -189,11 +200,11 @@ def build_chart() -> StateChart:
                             id = "claw_tool",
                             cmd = build_tool_cmd,
                             on_done = outcome(
-                                target = S.thinking,
+                                target = S.dispatching,
                                 assign = record_tool_output,
                             ),
                             on_error = outcome(
-                                target = S.thinking,
+                                target = S.dispatching,
                                 assign = record_tool_error,
                             ),
                         ),
@@ -247,27 +258,30 @@ def build_system_prompt(ctx: ClawCtx) -> str:
 def has_tool_call(_ctx: ClawCtx, ev: dict) -> bool:
     return len(llm_tool_calls(ev)) > 0
 
-def needs_approval(_ctx: ClawCtx, ev: dict) -> bool:
-    calls = llm_tool_calls(ev)
-    return len(calls) > 0 and calls[0].name == "run_workflow"
+def has_pending_calls(ctx: ClawCtx, _ev: dict) -> bool:
+    return len(ctx.pending_calls) > 0
 
-def stage_tool_call(ctx: ClawCtx, ev: dict) -> ClawCtx:
+def next_call_needs_approval(ctx: ClawCtx, _ev: dict) -> bool:
+    return len(ctx.pending_calls) > 0 and ctx.pending_calls[0].name == "run_workflow"
+
+def stage_tool_calls(ctx: ClawCtx, ev: dict) -> ClawCtx:
     calls = llm_tool_calls(ev)
-    if len(calls) == 0:
-        return ctx
-    call = calls[0]
-    file = str(call.args.get("file", ""))
-    summary = call.name + "(" + file + ")"
     return update(
         ctx,
         messages = ctx.messages + [assistant_msg(ev)],
-        pending_calls = [call],
-        approval_summary = summary,
+        pending_calls = calls,
+        approval_summary = "",
     )
 
-def build_approval_prompt(_ctx: ClawCtx, ev: dict) -> dict:
-    calls = llm_tool_calls(ev)
-    file = str(calls[0].args.get("file", "")) if len(calls) > 0 else ""
+def set_approval_summary(ctx: ClawCtx, _ev: dict) -> ClawCtx:
+    if len(ctx.pending_calls) == 0:
+        return ctx
+    call = ctx.pending_calls[0]
+    file = str(call.args.get("file", ""))
+    return update(ctx, approval_summary = call.name + "(" + file + ")")
+
+def build_approval_prompt(ctx: ClawCtx, _ev: dict) -> dict:
+    file = str(ctx.pending_calls[0].args.get("file", "")) if len(ctx.pending_calls) > 0 else ""
     return {
         "prompt": "Approve running workflow `" + file + "`?",
         "options": [
@@ -299,19 +313,22 @@ def record_tool_output(ctx: ClawCtx, ev: dict) -> ClawCtx:
     stderr = str(out.get("stderr", "")) if type(out) == "dict" else ""
     body = stdout if stderr == "" else stdout + "\nSTDERR:\n" + stderr
     msgs = ctx.messages + ([tool_result(ctx.pending_calls[0], body)] if len(ctx.pending_calls) > 0 else [])
-    return update(ctx, messages = msgs, pending_calls = [], approval_summary = "")
+    rest = ctx.pending_calls[1:] if len(ctx.pending_calls) > 0 else []
+    return update(ctx, messages = msgs, pending_calls = rest, approval_summary = "")
 
 def record_tool_error(ctx: ClawCtx, ev: dict) -> ClawCtx:
     err = str(ev.get("error", "command failed"))
     msgs = ctx.messages + ([tool_result(ctx.pending_calls[0], "ERROR: " + err)] if len(ctx.pending_calls) > 0 else [])
-    return update(ctx, messages = msgs, pending_calls = [], approval_summary = "")
+    rest = ctx.pending_calls[1:] if len(ctx.pending_calls) > 0 else []
+    return update(ctx, messages = msgs, pending_calls = rest, approval_summary = "")
 
 def reject_tool_call(ctx: ClawCtx, ev: dict) -> ClawCtx:
     reason = str(ev.get("reason", ev.get("feedback", "Rejected by user."))).strip()
     if reason == "":
         reason = "Rejected by user."
     msgs = ctx.messages + ([tool_result(ctx.pending_calls[0], "DENIED BY USER: " + reason)] if len(ctx.pending_calls) > 0 else [])
-    return update(ctx, messages = msgs, pending_calls = [], approval_summary = "")
+    rest = ctx.pending_calls[1:] if len(ctx.pending_calls) > 0 else []
+    return update(ctx, messages = msgs, pending_calls = rest, approval_summary = "")
 
 def finish_reply(ctx: ClawCtx, ev: dict) -> ClawCtx:
     text = llm_text(ev)
@@ -324,7 +341,14 @@ def finish_reply(ctx: ClawCtx, ev: dict) -> ClawCtx:
     )
 
 def clear_pending(ctx: ClawCtx, _ev: dict) -> ClawCtx:
-    return update(ctx, pending_calls = [], approval_summary = "", reply = "Cancelled.")
+    cancelled_results = [tool_result(c, "CANCELLED BY USER") for c in ctx.pending_calls]
+    return update(
+        ctx,
+        messages = ctx.messages + cancelled_results,
+        pending_calls = [],
+        approval_summary = "",
+        reply = "Cancelled.",
+    )
 
 def record_error(ctx: ClawCtx, ev: dict) -> ClawCtx:
     return update(

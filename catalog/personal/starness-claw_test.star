@@ -140,6 +140,35 @@ tests = suite(
             ],
         ),
         scenario(
+            name = "multiple_tool_calls_in_one_turn_all_receive_results",
+            stubs = [
+                stub_sequence(
+                    S.thinking,
+                    items = [
+                        stub_llm(
+                            tool_calls = [
+                                {"id": "call_list", "name": "list_workflows", "args": {}},
+                                {"id": "call_check", "name": "check_workflow", "args": {"file": "examples/01_chat_harness.star"}},
+                            ],
+                        ),
+                        stub_llm(text = "Listed workflows and checked 01_chat_harness.star!"),
+                    ],
+                ),
+            ],
+            steps = [
+                send_event(ClawEvent.MESSAGE, {"channel": "webhook", "text": "List workflows and check 01_chat_harness"}),
+            ],
+            expect = [
+                assert_quiescent(S.listening),
+                assert_not_visited([S.awaiting_approval, S.failed]),
+                assert_invoked(S.running_tool, times = 2),
+                assert_context_where(
+                    lambda ctx: len(ctx.messages) == 5 and "Listed workflows" in ctx.reply,
+                    label = "both tool calls executed with tool_result messages before second LLM turn",
+                ),
+            ],
+        ),
+        scenario(
             name = "llm_error_transitions_to_failed",
             stubs = [
                 stub_llm(S.thinking, error = "provider unavailable"),
