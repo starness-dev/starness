@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.1.5](https://github.com/starness-dev/starness/compare/v0.1.4...v0.1.5) (2026-12-06)
+
+
+### Features
+
+* add starness inspect and run pre-flight secret checks ([#9](https://github.com/starness-dev/starness/issues/9)) ([29e5ea2](https://github.com/starness-dev/starness/commit/29e5ea2d45632037c698fb576b54eb52510f34f6))
+* **catalog:** add 16 verified workflows, starness.json manifest, and CI verification ([#18](https://github.com/starness-dev/starness/issues/18)) ([6d0d805](https://github.com/starness-dev/starness/commit/6d0d805c2b2abaadaf42f668804d834c9c2daefe))
+* **cli:** add starness pull subcommand for Git-native workflow distribution ([#19](https://github.com/starness-dev/starness/issues/19)) ([a074cf9](https://github.com/starness-dev/starness/commit/a074cf90d04386000d11e6dc1aaa95070e5323b3))
+* **docs:** add PostHog analytics, cookie consent, BaseLayout, and updates signup ([#21](https://github.com/starness-dev/starness/issues/21)) ([d3c67c4](https://github.com/starness-dev/starness/commit/d3c67c42fae8a309c5388f6352b4c50154adf275))
+* **docs:** default PostHog to cookieless always until cookies are accepted ([#22](https://github.com/starness-dev/starness/issues/22)) ([75e96bf](https://github.com/starness-dev/starness/commit/75e96bf55f5bb559cbfdff242fa3fec5c41c2f36))
+* **dsl,runtime:** add dynamic agent_spec, provider-neutral decision_model, and agy read-only sandbox ([#13](https://github.com/starness-dev/starness/issues/13)) ([d163ea4](https://github.com/starness-dev/starness/commit/d163ea40c9769a34a75ea0dd86d8f9a2abc1a724))
+* enable Starlark json global, fix Codex usage & LLM keychain fallback, and improve CLI/TUI UX ([#15](https://github.com/starness-dev/starness/issues/15)) ([08840df](https://github.com/starness-dev/starness/commit/08840dfb3191839791597e8618116c9717e0bca1))
+* **releases:** add Starness release post generator, docs Releases section, and CI automation ([#24](https://github.com/starness-dev/starness/issues/24)) ([f73518b](https://github.com/starness-dev/starness/commit/f73518b37327bfd4c1a9b4a89a81b31358fc06a1))
+* **site:** add standalone starness.dev/catalog gallery with Mermaid diagrams, SEO, and GEO ([#20](https://github.com/starness-dev/starness/issues/20)) ([56c1914](https://github.com/starness-dev/starness/commit/56c19149c4006023abdf27b7a39b8bb9f5b19dbb))
+
+
+### Bug Fixes
+
+* **ci:** serialize release-please runs and allow publish on workflow_dispatch ([#16](https://github.com/starness-dev/starness/issues/16)) ([3c48a26](https://github.com/starness-dev/starness/commit/3c48a26d992924c604420f76efbec99e3daa7528))
+* **site:** wrap catalog pages in BaseLayout for PostHog and CookieBanner ([#23](https://github.com/starness-dev/starness/issues/23)) ([64934f9](https://github.com/starness-dev/starness/commit/64934f90d3fb101ecd675acad8bd20426c650b50))
+
 ## [0.1.4](https://github.com/starness-dev/starness/compare/v0.1.3...v0.1.4) (2026-12-04)
 
 
