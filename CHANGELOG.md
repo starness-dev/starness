@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.1.6](https://github.com/starness-dev/starness/compare/v0.1.5...v0.1.6) (2026-12-06)
+
+
+### Features
+
+* add @starness/eval, starness eval, and Harbor ATIF trajectory export ([f2748d5](https://github.com/starness-dev/starness/commit/f2748d507d8cf8aa0f4441288f9b7e0bdc178b26))
+* **gepa:** add make_starness_reflection_lm for OS Keychain support and use uv in docs ([72bbd56](https://github.com/starness-dev/starness/commit/72bbd5695d15240330c9b5ed2508f42a9e8efa42))
+* **gepa:** add starness-gepa reflective optimization adapter and docs ([c9c5008](https://github.com/starness-dev/starness/commit/c9c50085ae238c5200ea3005f230101edbda6966))
+* **gepa:** add starness-gepa reflective optimization adapter and tests ([9c00376](https://github.com/starness-dev/starness/commit/9c00376d98decee05468f07e2c1a221d11d67225))
+* **gepa:** add StarnessHarborGepaAdapter for Harbor/Terminal-Bench optimization ([5651c8e](https://github.com/starness-dev/starness/commit/5651c8e89602737478df227544877294f6c745ab))
+* **harbor:** add starness-harbor adapter and headless Terminal-Bench harness ([c416f89](https://github.com/starness-dev/starness/commit/c416f8984d07eb8035e5ebc303c0cb392ba16d7e))
+
+
+### Bug Fixes
+
+* **harbor:** fix invoke_all batch result parsing, add StarnessHostAgent, and update Harbor 0.28 CLI flags ([47d3aaf](https://github.com/starness-dev/starness/commit/47d3aaf5a8a0cfa9efe279bde26630ac1d3776d2))
+
 ## [0.1.5](https://github.com/starness-dev/starness/compare/v0.1.4...v0.1.5) (2026-12-06)
 
 
