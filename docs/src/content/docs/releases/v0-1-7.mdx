@@ -1,0 +1,46 @@
+---
+title: "Starness v0.1.7"
+description: "Starness v0.1.7 builds prebuilt Linux tarballs on Ubuntu 22.04 for glibc 2.35+ compatibility and updates Harbor and GEPA documentation."
+sidebar:
+  label: "v0.1.7 — 2026-12-06"
+  order: 999893
+---
+
+import { Tabs, TabItem } from "@astrojs/starlight/components";
+
+**Released:** 2026-12-06 · **Version:** `v0.1.7` · [GitHub Release](https://github.com/starness-dev/starness/releases/tag/v0.1.7) · [Full Diff (v0.1.6...v0.1.7)](https://github.com/starness-dev/starness/compare/v0.1.6...v0.1.7)
+
+### Install or upgrade Starness v0.1.7
+
+<Tabs>
+  <TabItem label="Homebrew">
+    ```bash
+    brew upgrade starness-dev/tap/starness
+    ```
+  </TabItem>
+  <TabItem label="Shell">
+    ```bash
+    curl -fsSL https://starness.dev/install.sh | sh
+    ```
+  </TabItem>
+  <TabItem label="Cargo">
+    ```bash
+    cargo install --git https://github.com/starness-dev/starness starness-cli
+    ```
+  </TabItem>
+</Tabs>
+
+See [Install & Agent Skill](/getting-started/install/) for checksum verification and coding-agent skill setup.
+
+Starness v0.1.7 is a focused patch release improving Linux binary portability. Prebuilt Linux release tarballs are now compiled on Ubuntu 22.04 so they run out of the box on glibc 2.35+ hosts, CI runners, and sandbox containers.
+
+## Bug Fixes
+
+### Linux glibc 2.35+ compatibility
+
+Prebuilt Linux release tarballs are now built on Ubuntu 22.04 in the release workflow ([#31](https://github.com/starness-dev/starness/issues/31)). Targeting glibc 2.35+ prevents dynamic linker version mismatches on Ubuntu 22.04 LTS machines and container environments—including Docker images used with [Harbor Sandboxed Evals](/operations/harbor/). See [Install & Agent Skill](/getting-started/install/) for supported installation options.
+
+## Documentation & Examples
+
+- Reframed [Harbor Sandboxed Evals](/operations/harbor/), [Reflective Optimization (GEPA)](/operations/gepa-optimization/), [Costs, Usage & Budgeting](/operations/costs-and-budgeting/), the Harbor integration package, and `examples/06_harbor_coding_harness.star` around general-purpose workflow evaluations and optimization.
+- Replaced a LaTeX block with a standard fenced code block in the [Harbor Sandboxed Evals](/operations/harbor/) guide for clean MDX rendering.
