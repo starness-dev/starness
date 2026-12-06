@@ -6,9 +6,12 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from unittest import mock
+
 from starness_gepa import (
     StarnessEvalTask,
     StarnessGepaAdapter,
+    make_starness_reflection_lm,
     summarize_atif_trajectory,
 )
 
@@ -153,6 +156,28 @@ class TestStarnessGepaAdapter(unittest.TestCase):
 
             refl = adapter.make_reflective_dataset({"chart.star": "broken"}, res, ["chart.star"])
             self.assertIn("unknown StateId S.typo", refl["chart.star"][0]["Feedback"])
+
+    def test_starness_reflection_lm_extracts_reply_from_atif(self) -> None:
+        def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            atif_path = Path(cmd[cmd.index("--atif") + 1])
+            atif_path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": "ATIF-v1.6",
+                        "steps": [
+                            {"step_id": 1, "source": "user", "message": "Reflect"},
+                            {"step_id": 2, "source": "agent", "message": "Improved system prompt."},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        lm = make_starness_reflection_lm("gpt-4o", starness_bin="starness")
+        with mock.patch("starness_gepa.adapter.subprocess.run", side_effect=fake_run):
+            reply = lm([{"role": "user", "content": "Propose a better prompt"}])
+        self.assertEqual(reply, "Improved system prompt.")
 
 
 if __name__ == "__main__":

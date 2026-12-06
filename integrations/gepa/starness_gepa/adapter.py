@@ -109,6 +109,90 @@ def _coerce_param_value(raw: str) -> Any:
     return raw
 
 
+_REFLECTION_CHART_SOURCE = """load("@starness/llm", "invoke_llm", "llm_text")
+
+Ctx = record(
+    model = field(str, "gpt-4o-mini"),
+    prompt = field(str, ""),
+    reply = field(str, ""),
+    error = field(str, ""),
+)
+
+S = state_space("reflecting", "done", "failed")
+
+chart: StateChart = statechart(
+    id = "gepa_reflection_lm",
+    initial = S.reflecting,
+    context = Ctx(),
+    states = {
+        S.reflecting: state(
+            invoke = invoke_llm(
+                id = "reflect",
+                model = lambda ctx: ctx.model,
+                prompt = lambda ctx: ctx.prompt,
+                on_done = outcome(target = S.done, assign = lambda ctx, ev: update(ctx, reply = llm_text(ev))),
+                on_error = outcome(target = S.failed, assign = lambda ctx, ev: update(ctx, error = str(ev.get("error", "")))),
+            ),
+        ),
+        S.done: final_state(output = {"status": "done"}),
+        S.failed: final_state(output = {"status": "failed"}),
+    },
+)
+"""
+
+
+def make_starness_reflection_lm(
+    model: str = "gpt-4o",
+    *,
+    starness_bin: str = "starness",
+) -> Callable[[str | list[dict[str, Any]]], str]:
+    """Returns a GEPA ``LanguageModel`` callable backed by ``starness run``.
+
+    Routes reflection calls through Starness's native ``@starness/llm`` driver so
+    credentials stored in the OS Keychain (``starness secrets set ...``) work
+    automatically without exporting raw API keys into Python or ``litellm``.
+    """
+
+    def _call(prompt: str | list[dict[str, Any]]) -> str:
+        if isinstance(prompt, list):
+            rendered = "\n\n".join(
+                f"[{m.get('role', 'user')}]\n{m.get('content', '')}" for m in prompt
+            )
+        else:
+            rendered = str(prompt)
+
+        with tempfile.TemporaryDirectory(prefix="starness_gepa_refl_") as tmp:
+            tmp_dir = Path(tmp)
+            chart_path = tmp_dir / "reflect.star"
+            atif_path = tmp_dir / "trajectory.json"
+            chart_path.write_text(_REFLECTION_CHART_SOURCE, encoding="utf-8")
+
+            cmd = [
+                starness_bin,
+                "run",
+                "--async",
+                str(chart_path),
+                "--context",
+                json.dumps({"model": model, "prompt": rendered}, ensure_ascii=False),
+                "--atif",
+                str(atif_path),
+                "--no-usage-summary",
+            ]
+            proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            if proc.returncode != 0:
+                err = (proc.stderr or proc.stdout).strip()
+                raise RuntimeError(f"starness reflection LM failed (exit {proc.returncode}): {err}")
+
+            if atif_path.is_file():
+                atif = json.loads(atif_path.read_text(encoding="utf-8"))
+                for step in reversed(atif.get("steps") or []):
+                    if step.get("source") == "agent" and step.get("message"):
+                        return str(step["message"])
+            raise RuntimeError("starness reflection LM produced no agent reply in ATIF trajectory")
+
+    return _call
+
+
 class StarnessGepaAdapter(GEPAAdapter):
     """GEPA adapter bridging ``starness check``, ``starness test``, and ``starness eval``."""
 

@@ -9,10 +9,13 @@ Unlike RL methods that only see scalar pass/fail scores, GEPA reads Starness's *
 
 ---
 
-## Install
+## Install & Run (with `uv`)
 
 ```bash
-pip install -e integrations/gepa
+uv pip install -e integrations/gepa
+
+# Or run ephemerally with `uv run` (GEPA requires Python >= 3.10):
+uv run --python 3.12 --with gepa --with-editable integrations/gepa python3 optimize.py
 ```
 
 ---
@@ -32,7 +35,11 @@ In `mode="chart"`, any mutated `.star` file that fails static typechecking, grap
 
 ```python
 import gepa
-from starness_gepa import StarnessEvalTask, StarnessGepaAdapter
+from starness_gepa import (
+    StarnessEvalTask,
+    StarnessGepaAdapter,
+    make_starness_reflection_lm,
+)
 
 adapter = StarnessGepaAdapter(
     eval_file="examples/05_budget_fallback_eval.star",
@@ -47,7 +54,7 @@ result = gepa.optimize(
     trainset=[StarnessEvalTask("statechart_verification")],
     valset=[StarnessEvalTask("harbor_atif_format")],
     adapter=adapter,
-    reflection_lm="openai/gpt-5",
+    reflection_lm=make_starness_reflection_lm("gpt-4o"),  # Uses Starness OS Keychain secrets
     max_metric_calls=40,
 )
 print(result.best_candidate)

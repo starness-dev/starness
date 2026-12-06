@@ -2,19 +2,26 @@
 
 Optimize Starness (`.star`) prompts, `@starness/decide` thresholds, or entire statechart graphs using [**GEPA**](https://github.com/gepa-ai/gepa) (Genetic-Pareto reflective evolution) — powered by Starness's state-attributed ATIF trajectories and `$0` `starness check` + `starness test` safety gates.
 
-## Install
+## Install & Run (with `uv`)
 
 ```bash
-pip install -e integrations/gepa
+uv pip install -e integrations/gepa
+
+# Or run a script directly without a persistent virtualenv (GEPA requires Python >= 3.10):
+uv run --python 3.12 --with gepa --with-editable integrations/gepa python3 optimize.py
 ```
 
 ## Mode A: Optimize Prompts & Thresholds (`mode="params"`)
 
-Keep your `.star` statechart fixed and evolve `Ctx` parameters via `starness eval --context`:
+Keep your `.star` statechart fixed and evolve `Ctx` parameters via `starness eval --context`. Using `make_starness_reflection_lm(...)` routes GEPA reflection calls through `starness run`, so API keys stored in the OS Keychain (`starness secrets set ...`) work automatically with zero `litellm` setup:
 
 ```python
 import gepa
-from starness_gepa import StarnessEvalTask, StarnessGepaAdapter
+from starness_gepa import (
+    StarnessEvalTask,
+    StarnessGepaAdapter,
+    make_starness_reflection_lm,
+)
 
 adapter = StarnessGepaAdapter(
     eval_file="examples/05_budget_fallback_eval.star",
@@ -32,7 +39,7 @@ result = gepa.optimize(
     trainset=trainset,
     valset=valset,
     adapter=adapter,
-    reflection_lm="openai/gpt-5",
+    reflection_lm=make_starness_reflection_lm("gpt-4o"),
     max_metric_calls=40,
 )
 print("Best candidate:", result.best_candidate)
