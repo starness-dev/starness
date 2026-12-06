@@ -38,7 +38,9 @@ harbor run \
 ### Estimating Full-Suite Cost
 Use the pilot's **mean** per-task USD cost (not median, since long-horizon tasks have a heavy tail):
 
-$$\text{Estimated Cost} \approx \text{mean\_cost\_per\_task} \times 89 \times n_{\text{attempts}}$$
+```text
+Estimated Cost ≈ mean_cost_per_task × 89 × n_attempts
+```
 
 Combining `max_cost_usd` with a declarative `budget(max_cost_usd = ..., warn_at_ratio = 0.8, on_exceeded = "event")` in your `.star` chart (see [`06_harbor_coding_harness.star`](https://github.com/starness-dev/starness/blob/main/examples/06_harbor_coding_harness.star)) strictly bounds worst-case spend while giving the agent a graceful wrap-up turn at 80% budget.
 
@@ -46,7 +48,7 @@ Combining `max_cost_usd` with a declarative `budget(max_cost_usd = ..., warn_at_
 
 ## How `StarnessInstalledAgent` Works
 
-1. **`install(environment)`** installs the `starness` binary inside the sandbox (or uploads a local Linux build via `--agent-kwarg starness_bin_path=/path/to/starness`) and copies your `.star` chart (and optional `extra_files`) to `/opt/starness/`.
+1. **`install(environment)`** installs the `starness` binary inside the sandbox (or uploads a local Linux build via `--ak starness_bin_path=/path/to/starness`) and copies your `.star` chart (and optional `extra_files`) to `/opt/starness/`.
 2. **`run(instruction, environment, context)`** executes:
    ```bash
    starness run --async /opt/starness/<chart>.star \
