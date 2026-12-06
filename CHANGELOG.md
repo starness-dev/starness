@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.7](https://github.com/starness-dev/starness/compare/v0.1.6...v0.1.7) (2026-12-06)
+
+
+### Bug Fixes
+
+* **release:** build Linux tarballs on Ubuntu 22.04 for glibc 2.35+ compatibility ([#31](https://github.com/starness-dev/starness/issues/31)) ([c9b0364](https://github.com/starness-dev/starness/commit/c9b0364410177f346f53cf5e82acb1921e8468bb))
+
 ## [0.1.6](https://github.com/starness-dev/starness/compare/v0.1.5...v0.1.6) (2026-12-06)
 
 
