@@ -7,10 +7,12 @@ Starness interoperates natively with [**Harbor**](https://harborframework.com) s
 
 ---
 
-## Install the Harbor Adapter
+## Install the Harbor Adapter (with `uv`)
 
 ```bash
-pip install -e integrations/harbor
+uv pip install -e integrations/harbor
+# Or run ephemerally with `uv run`:
+# uv run --python 3.12 --with harbor --with-editable integrations/harbor harbor run ...
 ```
 
 ---

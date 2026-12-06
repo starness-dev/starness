@@ -2,10 +2,12 @@
 
 Run any Starness (`.star`) coding harness or workflow inside [**Harbor**](https://harborframework.com) sandboxes (Docker, Modal, Daytona, E2B, GKE) against **Terminal-Bench**, **SWE-bench**, or custom Harbor task directories.
 
-## Install
+## Install (with `uv`)
 
 ```bash
-pip install -e integrations/harbor
+uv pip install -e integrations/harbor
+# Or run directly without a persistent virtualenv:
+# uv run --python 3.12 --with harbor --with-editable integrations/harbor harbor run ...
 ```
 
 ## Quickstart: Terminal-Bench 5-Task Pilot
