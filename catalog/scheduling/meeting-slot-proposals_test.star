@@ -17,7 +17,6 @@ load(
     "scenario",
     "send_event",
     "stub_decision",
-    "stub_http",
     "stub_llm",
     "stub_mcp",
     "stub_sequence",
@@ -52,12 +51,23 @@ def classify(answer, p = 0.95):
     return stub_decision(S.classify_request, answers = {"is_meeting_request": decision_answer(answer, prob = p)})
 
 def calendar(*busy):
-    """Calendar API freeBusy response (https://developers.google.com/calendar/api/v3/reference/freebusy/query)."""
-    return {"kind": "calendar#freeBusy", "timeMin": WINDOW["timeMin"], "timeMax": WINDOW["timeMax"],
-            "calendars": {"primary": {"busy": list(busy)}}}
+    """workspace-mcp `query_freebusy` text response format."""
+    lines = [
+        "Free/Busy information for me@gmail.com:",
+        "Time range: %s to %s" % (WINDOW["timeMin"], WINDOW["timeMax"]),
+        "",
+        "Calendar: primary",
+    ]
+    if not busy:
+        lines.append("  Status: Free (no busy periods)")
+    else:
+        lines.append("  Busy periods: %d" % len(busy))
+        for b in busy:
+            lines.append("    - %s to %s" % (b["start"], b["end"]))
+    return "\n".join(lines)
 
 def freebusy(state, *busy):
-    return stub_http(state, json = calendar(*busy))
+    return stub_mcp(state, result = calendar(*busy))
 
 def reply(subject, *slots):
     return {"output": {"subject": subject, "reply_body": "Would any of these work? " + subject, "proposed_slots": list(slots)}}
@@ -77,15 +87,18 @@ def redraft_on_conflict(call):
     return reply("Re: v2", SLOT_B) if "now busy during 2026-12-08T14:00:00Z" in call.prompt else reply("Re: v1", SLOT_A)
 
 def sends(n):
-    return assert_invoked("gmail", tool = "send_gmail_message", times = n)
+    return assert_invoked("workspace", tool = "send_gmail_message", times = n)
 
 def queried_window(call):
-    return call.method == "POST" and call.url == "https://www.googleapis.com/calendar/v3/freeBusy" and call.json == {
-        "timeMin": WINDOW["timeMin"], "timeMax": WINDOW["timeMax"], "timeZone": "UTC", "items": [{"id": "primary"}],
+    return call.args == {
+        "user_google_email": "me@gmail.com",
+        "time_min": WINDOW["timeMin"],
+        "time_max": WINDOW["timeMax"],
+        "calendar_ids": ["primary"],
     }
 
 def sent(subject):
-    return assert_invoked("gmail", tool = "send_gmail_message", times = 1, check = lambda call: call.args == {
+    return assert_invoked("workspace", tool = "send_gmail_message", times = 1, check = lambda call: call.args == {
         "user_google_email": "me@gmail.com", "to": "Ana Ruiz <ana@acme.io>", "subject": subject,
         "body": "Would any of these work? " + subject, "thread_id": "18c4f2a9b1",
         "in_reply_to": "<CAF123@mail.gmail.com>", "references": "<CAF123@mail.gmail.com>",
@@ -109,7 +122,7 @@ tests = suite(
         freebusy(S.check_availability, BUSY),
         freebusy(S.recheck_availability, BUSY),
         stub_sequence(S.draft_proposal, items = [draft("Re: Quick sync", SLOT_A, SLOT_B)]),
-        stub_mcp("gmail", tool = "send_gmail_message", result = RECEIPT),
+        stub_mcp("workspace", tool = "send_gmail_message", result = RECEIPT),
     ],
     scenarios = [
         scenario(
@@ -175,11 +188,9 @@ tests = suite(
                 assert_context_where(lambda ctx: ctx.draft.subject == "Re: v2", label = "redrafted reply awaits approval"),
             ],
         ),
-        fails_closed("calendar_http_error", "HTTP 401", [stub_http(S.check_availability, status = 401, body = "Invalid Credentials")]),
-        fails_closed("per_calendar_error", "notFound", [stub_http(S.check_availability, json = {
-            "kind": "calendar#freeBusy", "calendars": {"primary": {"errors": [{"domain": "global", "reason": "notFound"}], "busy": []}},
-        })]),
-        fails_closed("requested_calendar_missing", "No free/busy data", [stub_http(S.check_availability, json = {"calendars": {}})]),
+        fails_closed("calendar_mcp_error", "Invalid Credentials", [stub_mcp(S.check_availability, error = "Invalid Credentials")]),
+        fails_closed("per_calendar_error", "notFound", [stub_mcp(S.check_availability, result = "Calendar: primary\n  Errors:\n    - global: notFound\n")]),
+        fails_closed("requested_calendar_missing", "No free/busy data", [stub_mcp(S.check_availability, result = "No free/busy information found.")]),
         fails_closed("noncanonical_busy_timestamp", "noncanonical", [freebusy(S.check_availability, {"start": "2026-12-08T15:00:00.000+01:00", "end": BUSY["end"]})]),
         fails_closed("impossible_calendar_date", "noncanonical", [freebusy(S.check_availability, {"start": "2026-02-31T10:00:00Z", "end": "2026-02-31T11:00:00Z"})]),
         fails_closed("wrong_duration_exhausts_draft_retries", "does not last exactly 30 minutes", [
@@ -188,11 +199,11 @@ tests = suite(
         fails_closed("repeated_calendar_conflicts_exhaust_budget", "kept conflicting", [
             freebusy(S.check_availability),
             stub_sequence(S.draft_proposal, items = [draft("Re: v%d" % i, s) for i, s in enumerate(SLOTS)]),
-            stub_sequence(S.recheck_availability, items = [stub_http(json = calendar(*SLOTS[:i + 1])) for i in range(4)]),
+            stub_sequence(S.recheck_availability, items = [stub_mcp(result = calendar(*SLOTS[:i + 1])) for i in range(4)]),
         ], steps = [send_event(ReviewEvent.APPROVE)] * 4),
         fails_closed("gmail_send_error", "Insufficient Permission", [
             # check_tool_error turns workspace-mcp's isError result into on_error with this message.
-            stub_mcp("gmail", tool = "send_gmail_message", error = "MCP tool `gmail.send_gmail_message` failed: HttpError 403: Insufficient Permission"),
+            stub_mcp("workspace", tool = "send_gmail_message", error = "MCP tool `workspace.send_gmail_message` failed: HttpError 403: Insufficient Permission"),
         ], steps = [send_event(ReviewEvent.APPROVE)], attempted_sends = 1),
     ],
 )

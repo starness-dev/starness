@@ -1,0 +1,40 @@
+{
+  "machine": "deep_research_agent",
+  "views": {
+    "awaiting_question": {
+      "root": "root",
+      "elements": {
+        "root": { "type": "Stack", "props": { "direction": "vertical", "gap": "md" }, "children": ["breadth", "prompt"] },
+        "breadth": { "type": "Select", "props": { "label": "Sub-queries per round", "bind": "/breadth", "options": ["3", "4", "5"] } },
+        "prompt": {
+          "type": "PromptInput",
+          "props": {
+            "label": "Research question",
+            "placeholder": "What do you want researched? Be specific about scope and timeframe…",
+            "submit_event": "RESEARCH",
+            "submit_label": "Research",
+            "field_name": "question"
+          }
+        }
+      }
+    },
+    "searching": {
+      "root": "status",
+      "elements": {
+        "status": { "type": "Badge", "props": { "label": "Searching the web…", "variant": "info" } }
+      }
+    },
+    "reported": {
+      "root": "report",
+      "elements": {
+        "report": { "type": "Markdown", "props": { "title": "Research Report", "content": { "$state": "/report" } } }
+      }
+    },
+    "failed": {
+      "root": "error",
+      "elements": {
+        "error": { "type": "Alert", "props": { "variant": "danger", "title": "Research failed", "message": { "$state": "/error" } } }
+      }
+    }
+  }
+}

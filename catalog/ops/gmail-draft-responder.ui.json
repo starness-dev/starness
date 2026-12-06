@@ -1,0 +1,54 @@
+{
+  "machine": "gmail_draft_responder",
+  "views": {
+    "awaiting_human": {
+      "root": "root",
+      "elements": {
+        "root": {
+          "type": "Stack",
+          "props": { "direction": "vertical", "gap": "md" },
+          "children": ["review", "actions"]
+        },
+        "review": {
+          "type": "Markdown",
+          "props": { "content": { "$state": "/review_md" } }
+        },
+        "actions": {
+          "type": "Stack",
+          "props": { "direction": "horizontal", "gap": "sm" },
+          "children": ["btn_send", "btn_discard"]
+        },
+        "btn_send": {
+          "type": "Button",
+          "props": { "label": "Approve & Send All", "event": "APPROVE", "variant": "primary" }
+        },
+        "btn_discard": {
+          "type": "Button",
+          "props": { "label": "Discard (Keep Drafts)", "event": "REJECT", "variant": "danger" }
+        }
+      }
+    },
+    "completed": {
+      "root": "done_card",
+      "elements": {
+        "done_card": {
+          "type": "KeyValue",
+          "props": {
+            "items": [
+              { "label": "Outcome", "value": { "$state": "/outcome" } }
+            ]
+          }
+        }
+      }
+    },
+    "failed": {
+      "root": "err",
+      "elements": {
+        "err": {
+          "type": "Alert",
+          "props": { "variant": "danger", "title": "Gmail Draft Responder Failed", "message": { "$state": "/error" } }
+        }
+      }
+    }
+  }
+}

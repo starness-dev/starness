@@ -93,18 +93,134 @@ export function loadWorkflowFiles(workflow: CatalogWorkflow): LoadedWorkflowFile
 
 export const CATEGORY_LABELS: Record<string, string> = {
   acp: "ACP Meta-Harnesses",
+  analytics: "Analytics",
   content: "Content",
   data: "Data & SQL",
   finance: "Finance",
   knowledge: "Knowledge & RAG",
   marketing: "Marketing",
+  media: "Media",
   ops: "Ops & Inbox",
+  people_ops: "People Ops",
   personal: "Personal Assistant",
   research: "Research",
+  sales: "Sales",
   scheduling: "Scheduling",
   support: "Support",
 };
 
 export function categoryLabel(cat: string): string {
   return CATEGORY_LABELS[cat] ?? cat.charAt(0).toUpperCase() + cat.slice(1);
+}
+
+function escapeHtml(s: string): string {
+  return s.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+}
+
+function renderInlineNoLinks(raw: string): string {
+  const parts = raw.split(/(`[^`]+`)/g);
+  return parts
+    .map((part) => {
+      if (part.startsWith("`") && part.endsWith("`")) {
+        return `<code>${escapeHtml(part.slice(1, -1))}</code>`;
+      }
+      let out = escapeHtml(part);
+      out = out.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+      out = out.replace(/\*([^*]+)\*/g, "<em>$1</em>");
+      return out;
+    })
+    .join("");
+}
+
+function renderInline(raw: string): string {
+  // Handle markdown links first so inline code inside link labels (e.g. [`uv`](https://...)) renders cleanly.
+  const linkRe = /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g;
+  let result = "";
+  let last = 0;
+  for (const m of raw.matchAll(linkRe)) {
+    const idx = m.index ?? 0;
+    result += renderInlineNoLinks(raw.slice(last, idx));
+    result += `<a href="${m[2]}" target="_blank" rel="noopener noreferrer">${renderInlineNoLinks(m[1])}</a>`;
+    last = idx + m[0].length;
+  }
+  result += renderInlineNoLinks(raw.slice(last));
+  return result;
+}
+
+/** Lightweight static Markdown -> HTML renderer for trusted repo `<slug>.md` setup guides. */
+export function renderSetupMarkdown(md: string): string {
+  const lines = md.replace(/\r\n/g, "\n").split("\n");
+  const out: string[] = [];
+  let inCode = false;
+  let codeBuf: string[] = [];
+  let listTag: "ul" | "ol" | null = null;
+
+  const closeList = () => {
+    if (listTag) {
+      out.push(`</${listTag}>`);
+      listTag = null;
+    }
+  };
+
+  for (const line of lines) {
+    if (line.trim().startsWith("```")) {
+      closeList();
+      if (!inCode) {
+        inCode = true;
+        codeBuf = [];
+      } else {
+        out.push(`<pre><code>${escapeHtml(codeBuf.join("\n"))}</code></pre>`);
+        inCode = false;
+      }
+      continue;
+    }
+    if (inCode) {
+      codeBuf.push(line);
+      continue;
+    }
+    const trimmed = line.trim();
+    if (!trimmed) {
+      closeList();
+      continue;
+    }
+    if (trimmed.startsWith("# ")) {
+      // Skip top-level H1; the panel header already titles the section.
+      closeList();
+      continue;
+    }
+    if (trimmed.startsWith("### ")) {
+      closeList();
+      out.push(`<h4>${renderInline(trimmed.slice(4))}</h4>`);
+      continue;
+    }
+    if (trimmed.startsWith("## ")) {
+      closeList();
+      out.push(`<h3>${renderInline(trimmed.slice(3))}</h3>`);
+      continue;
+    }
+    const olMatch = trimmed.match(/^\d+\.\s+(.*)$/);
+    if (olMatch) {
+      if (listTag !== "ol") {
+        closeList();
+        listTag = "ol";
+        out.push("<ol>");
+      }
+      out.push(`<li>${renderInline(olMatch[1])}</li>`);
+      continue;
+    }
+    const ulMatch = trimmed.match(/^[-*]\s+(.*)$/);
+    if (ulMatch) {
+      if (listTag !== "ul") {
+        closeList();
+        listTag = "ul";
+        out.push("<ul>");
+      }
+      out.push(`<li>${renderInline(ulMatch[1])}</li>`);
+      continue;
+    }
+    closeList();
+    out.push(`<p>${renderInline(trimmed)}</p>`);
+  }
+  closeList();
+  return out.join("\n");
 }

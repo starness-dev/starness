@@ -2,7 +2,7 @@
 import { Code } from "astro:components";
 import BaseLayout from "../../../layouts/BaseLayout.astro";
 import SpaceBackdrop from "../../../components/SpaceBackdrop.astro";
-import { categoryLabel, loadCatalog, loadWorkflowFiles, type CatalogWorkflow } from "../../../lib/catalog";
+import { categoryLabel, loadCatalog, loadWorkflowFiles, renderSetupMarkdown, type CatalogWorkflow } from "../../../lib/catalog";
 
 export function getStaticPaths() {
   const catalog = loadCatalog();
@@ -18,6 +18,8 @@ interface Props {
 
 const { workflow } = Astro.props;
 const files = loadWorkflowFiles(workflow);
+const readmeFile = files.find((f) => f.role === "readme");
+const setupHtml = readmeFile ? renderSetupMarkdown(readmeFile.content) : null;
 const hasUi = files.some((f) => f.role === "ui");
 const hasTest = files.some((f) => f.role === "test");
 
@@ -381,6 +383,53 @@ const roleLabel: Record<string, string> = {
         overflow-x: auto;
         max-height: 680px;
       }
+      .wf-setup {
+        color: #cbd5e1;
+        font-size: 0.94rem;
+        line-height: 1.65;
+      }
+      .wf-setup h3 {
+        font-family: "Space Grotesk", sans-serif;
+        font-size: 1rem;
+        color: var(--sn-text);
+        margin: 1.15rem 0 0.45rem;
+      }
+      .wf-setup h3:first-child { margin-top: 0; }
+      .wf-setup h4 {
+        font-size: 0.9rem;
+        color: var(--sn-cyan-hi);
+        margin: 0.9rem 0 0.35rem;
+      }
+      .wf-setup p { margin: 0 0 0.7rem; }
+      .wf-setup ul, .wf-setup ol { margin: 0 0 0.85rem; padding-left: 1.35rem; }
+      .wf-setup li { margin-bottom: 0.35rem; }
+      .wf-setup code {
+        font-family: "JetBrains Mono", monospace;
+        font-size: 0.82rem;
+        color: var(--sn-cyan-hi);
+        background: rgba(15, 23, 42, 0.85);
+        padding: 0.1rem 0.35rem;
+        border-radius: 0.3rem;
+      }
+      .wf-setup pre {
+        background: var(--sn-surface-strong);
+        border: 1px solid var(--sn-border);
+        border-radius: 0.65rem;
+        padding: 0.85rem 1rem;
+        overflow-x: auto;
+        margin: 0.65rem 0 0.9rem;
+      }
+      .wf-setup pre code {
+        background: transparent;
+        padding: 0;
+        font-size: 0.82rem;
+        line-height: 1.55;
+      }
+      .wf-setup a {
+        color: var(--sn-cyan);
+        text-decoration: underline;
+        text-underline-offset: 2px;
+      }
     </style>
     <SpaceBackdrop />
     <div class="sn-content">
@@ -477,6 +526,15 @@ const roleLabel: Record<string, string> = {
                 <pre class="mermaid">{workflow.inspection.diagram}</pre>
               </div>
             </div>
+          </section>
+        )}
+
+        {setupHtml && (
+          <section class="wf-panel" aria-label="Overview and setup">
+            <div class="wf-panel-head">
+              <h2>Overview &amp; Setup</h2>
+            </div>
+            <div class="wf-setup" set:html={setupHtml} />
           </section>
         )}
 
