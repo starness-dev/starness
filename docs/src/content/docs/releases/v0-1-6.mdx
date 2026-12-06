@@ -1,0 +1,91 @@
+---
+title: "Starness v0.1.6: Budgeted Evals, Harbor Benchmarks & GEPA Optimization"
+description: "Starness v0.1.6 introduces @starness/eval and Harbor ATIF trajectory exports, the starness-harbor Terminal-Bench adapter, and starness-gepa for reflective workflow optimization."
+sidebar:
+  label: "v0.1.6 — 2026-12-05"
+  order: 999894
+---
+
+import { Tabs, TabItem } from "@astrojs/starlight/components";
+
+**Released:** 2026-12-05 · **Version:** `v0.1.6` · [GitHub Release](https://github.com/starness-dev/starness/releases/tag/v0.1.6) · [Full Diff (v0.1.5...v0.1.6)](https://github.com/starness-dev/starness/compare/v0.1.5...v0.1.6)
+
+### Install or upgrade Starness v0.1.6
+
+<Tabs>
+  <TabItem label="Homebrew">
+    ```bash
+    brew upgrade starness-dev/tap/starness
+    ```
+  </TabItem>
+  <TabItem label="Shell">
+    ```bash
+    curl -fsSL https://starness.dev/install.sh | sh
+    ```
+  </TabItem>
+  <TabItem label="Cargo">
+    ```bash
+    cargo install --git https://github.com/starness-dev/starness starness-cli
+    ```
+  </TabItem>
+</Tabs>
+
+See [Install & Agent Skill](/getting-started/install/) for checksum verification and coding-agent skill setup.
+
+Starness v0.1.6 brings an end-to-end evaluation, benchmarking, and optimization loop to Starlark workflows. This release ships `@starness/eval` with live budgeted evals and Harbor ATIF trajectory export, a `starness-harbor` adapter for Terminal-Bench sandboxes, and `starness-gepa` for reflective optimization of prompts, thresholds, and statecharts.
+
+## Live Evals & ATIF Trajectories (`@starness/eval`)
+
+The new [`@starness/eval`](/modules/eval/) module adds live, budgeted workflow evaluations directly to Starness, complete with ahead-of-time static `EvalSuite` validation in the Starlark loader. Unlike offline unit tests in [`@starness/test`](/modules/test/), eval suites run real effect providers under explicit token and USD caps backed by [Costs, Usage & Budgeting](/operations/costs-and-budgeting/), produce `reward.json` grading outputs, and support baseline comparisons.
+
+The runtime also gains a Harbor-compatible ATIF trajectory exporter so every model turn and tool invocation can be inspected or fed into downstream benchmarks and optimizers.
+
+### New CLI Commands & Flags
+
+```bash
+# Run a live, budgeted evaluation suite
+starness eval examples/05_budget_fallback_eval.star
+
+# Execute a workflow and emit a Harbor-compatible ATIF trajectory
+starness run --atif examples/06_harbor_coding_harness.star
+
+# Typecheck workflows while selectively skipping test or eval suites
+starness check --no-tests --no-evals
+```
+
+Check out `examples/05_budget_fallback_eval.star` for a working example, and read the full [`@starness/eval`](/modules/eval/) and [CLI Reference & Agent LSP](/operations/cli-and-lsp/) documentation for details.
+
+## Harbor & Terminal-Bench Adapter (`starness-harbor`)
+
+`starness-harbor` integrates `.star` coding harnesses directly with Harbor and Terminal-Bench sandboxes (Docker, Modal, and Daytona), capturing ATIF trajectories and enforcing per-task USD spending caps.
+
+- **`BaseInstalledAgent` & `StarnessHostAgent`**: Run Starness agents either inside the sandbox container or from the host via `StarnessHostAgent`, updated for Harbor 0.28 CLI flags.
+- **Reference Coding Harness**: Includes a complete headless coding harness (`examples/06_harbor_coding_harness.star`) paired with a deterministic offline test suite (`examples/06_harbor_coding_harness_test.star`).
+
+```python
+from starness_harbor import StarnessHostAgent
+```
+
+See the [Harbor & Terminal-Bench](/operations/harbor/) guide and [Curated Examples Walkthrough](/examples/) to run benchmarks against your own `.star` harnesses.
+
+## Reflective Optimization with GEPA (`starness-gepa`)
+
+`starness-gepa` connects Starness workflows to GEPA reflective optimization so you can automatically iterate on prompts, decision thresholds, and statechart structure using ATIF execution traces while gating every candidate behind `$0` static typechecks and offline tests.
+
+- **`StarnessHarborGepaAdapter`**: Optimizes `.star` workflows directly against Harbor and Terminal-Bench evaluation tasks.
+- **`make_starness_reflection_lm`**: Bridges GEPA's reflection model with OS Keychain credentials managed by [Secrets & Hygiene](/core/secrets/), keeping plaintext API keys out of environment variables.
+
+```python
+from starness_gepa import (
+    StarnessHarborGepaAdapter,
+    make_starness_reflection_lm,
+)
+```
+
+Read the [Reflective Optimization (GEPA)](/operations/gepa-optimization/) guide for end-to-end workflows.
+
+## Bug Fixes & Improvements
+
+- **Harbor `invoke_all` batch parsing**: Fixed `invoke_all` batch result parsing in `examples/06_harbor_coding_harness.star` and aligned `starness-harbor` CLI flags with Harbor 0.28.
+- **ATIF built-in tool export**: Fixed `starness-runtime` ATIF trajectory generation to match actual `BUILTIN_*_SERVICE` names when exporting built-in tool calls.
+- **Docs & Agent Skill**: Added documentation for [`@starness/eval`](/modules/eval/), [Harbor & Terminal-Bench](/operations/harbor/), and [Reflective Optimization (GEPA)](/operations/gepa-optimization/), standardized Harbor and GEPA Python workflows on `uv`, and updated the built-in Agent Skill references.
