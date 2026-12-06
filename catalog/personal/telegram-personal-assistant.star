@@ -1,4 +1,4 @@
-# Telegram Voice and Text Personal Assistant ("Angie", inspired by n8n #2462).
+# Telegram Voice and Text Personal Assistant.
 # One owner chat talks to the assistant by text or voice note. Each turn is stamped with the local time, voice is
 # transcribed with OpenAI whisper-1, a structured LLM plan either answers, reads Gmail / Google Calendar over MCP and
 # summarizes, or proposes a write (send_email, calendar reminder). Writes ALWAYS stop in `awaiting_approval` and are

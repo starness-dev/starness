@@ -1,4 +1,4 @@
-# Email-Based Meeting Slot Proposals (inspired by n8n #1953 "Suggest meeting slots using AI").
+# Email-Based Meeting Slot Proposals.
 # Per incoming Gmail message: skip non-meeting mail, extract the window, read Calendar free/busy, draft candidate slots,
 # get human approval, re-check free/busy, then send the reply. Nothing is ever booked; the reply only proposes times.
 # Setup (OAuth consent, tokens, secrets) and run commands: meeting-slot-proposals.md.

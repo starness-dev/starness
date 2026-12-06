@@ -1,4 +1,4 @@
-# Confidence-Gated Gmail Inbox Labeling (inspired by n8n #2740).
+# Confidence-Gated Gmail Inbox Labeling.
 # Lists recent inbox mail that has no AI/* label yet, classifies each message with @starness/decide, and adds the
 # label automatically only above `confidence_threshold`; anything else waits in `awaiting_human` before any Gmail change.
 # Labels are only added (`addLabelIds`), never removed, and message content is never modified.

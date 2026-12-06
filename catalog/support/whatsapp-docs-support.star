@@ -1,5 +1,5 @@
-# WhatsApp Support Answers from Product Docs (n8n #4827 "AI-powered WhatsApp chatbot for text, voice, images, and PDF
-# with RAG"). Setup, credentials, webhook wiring, and supported attachment/model combinations: whatsapp-docs-support.md.
+# WhatsApp Support Answers from Product Docs.
+# Setup, credentials, webhook wiring, and supported attachment/model combinations: whatsapp-docs-support.md.
 #
 # One run per inbound WhatsApp message (`message` = the webhook's `entry[0].changes[0].value.messages[0]`).
 # text -> question. audio / image / PDF -> Graph media lookup -> authenticated download (base64, no temp files) ->

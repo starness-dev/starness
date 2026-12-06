@@ -1,4 +1,4 @@
-# Conversational Web Research Assistant (n8n #1954 "AI agent chat").
+# Conversational Web Research Assistant.
 #
 # Multi-turn chat that answers from conversation context when it can, calls a native `web_search`
 # tool backed by the official SerpApi MCP server when it needs current facts, and gates every draft
