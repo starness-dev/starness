@@ -117,8 +117,7 @@ function escapeHtml(s: string): string {
   return s.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
 }
 
-function renderInline(raw: string): string {
-  // Split on inline code first so markdown inside backticks is preserved verbatim.
+function renderInlineNoLinks(raw: string): string {
   const parts = raw.split(/(`[^`]+`)/g);
   return parts
     .map((part) => {
@@ -126,15 +125,26 @@ function renderInline(raw: string): string {
         return `<code>${escapeHtml(part.slice(1, -1))}</code>`;
       }
       let out = escapeHtml(part);
-      out = out.replace(
-        /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g,
-        '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>',
-      );
       out = out.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
       out = out.replace(/\*([^*]+)\*/g, "<em>$1</em>");
       return out;
     })
     .join("");
+}
+
+function renderInline(raw: string): string {
+  // Handle markdown links first so inline code inside link labels (e.g. [`uv`](https://...)) renders cleanly.
+  const linkRe = /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g;
+  let result = "";
+  let last = 0;
+  for (const m of raw.matchAll(linkRe)) {
+    const idx = m.index ?? 0;
+    result += renderInlineNoLinks(raw.slice(last, idx));
+    result += `<a href="${m[2]}" target="_blank" rel="noopener noreferrer">${renderInlineNoLinks(m[1])}</a>`;
+    last = idx + m[0].length;
+  }
+  result += renderInlineNoLinks(raw.slice(last));
+  return result;
 }
 
 /** Lightweight static Markdown -> HTML renderer for trusted repo `<slug>.md` setup guides. */

@@ -1310,7 +1310,7 @@
       "slug": "release-post-generator",
       "category": "content",
       "title": "Automated Release Post Generator",
-      "description": "Automated Release Post Generator — Powers the release posts on starness.dev. Concurrently gathers CHANGELOG.md entries, git commits, GitHub contributors, and the live docs catalog, then drafts a release post with Gemini 4 Neon, renders Starlight MDX with tabbed install commands, and optionally posts to Discord.",
+      "description": "Concurrently gathers CHANGELOG.md entries, git commits, GitHub contributors, and the live docs catalog, then drafts a release post with Gemini 4 Neon, renders Starlight MDX with tabbed install commands, and optionally posts to Discord.",
       "pull": "github.com/starness-dev/starness/catalog/content/release-post-generator",
       "lines": 573,
       "tags": [
@@ -2696,7 +2696,7 @@
       "slug": "gmail-draft-responder",
       "category": "ops",
       "title": "Batch AI Reply Drafter for Gmail (up to 5 messages in parallel)",
-      "description": "Batch AI Reply Drafter for Gmail (up to 5 messages in parallel). Finds up to `batch_size` (default 5) unread inbox messages via workspace-mcp, fetches their contents in parallel, skips newsletters/automated/no-reply/prompt-injection mail, drafts concise replies in one structured LLM pass, and",
+      "description": "Finds up to `batch_size` (default 5) unread inbox messages via workspace-mcp, fetches their contents in parallel, skips newsletters/automated/no-reply/prompt-injection mail, drafts concise replies in one structured LLM pass, and saves threa",
       "pull": "github.com/starness-dev/starness/catalog/ops/gmail-draft-responder",
       "lines": 308,
       "tags": [
@@ -3102,7 +3102,7 @@
       "slug": "deep-research-agent",
       "category": "research",
       "title": "Deep Research Agent with Citations",
-      "description": "Deep Research Agent with Citations. Plans focused sub-queries, runs Tavily searches in parallel (page text arrives via `include_raw_content`), numbers each unique source for [n] citations, and lets a `@starness/decide` gate allow at most `max_rounds` follow-up rounds",
+      "description": "Plans focused sub-queries, runs Tavily searches in parallel (page text arrives via `include_raw_content`), numbers each unique source for [n] citations, and lets a `@starness/decide` gate allow at most `max_rounds` follow-up rounds before a",
       "pull": "github.com/starness-dev/starness/catalog/research/deep-research-agent",
       "lines": 199,
       "tags": [
@@ -3317,7 +3317,7 @@
       "slug": "rss-weekly-brief",
       "category": "research",
       "title": "Weekly RSS/Atom AI Newsletter",
-      "description": "Weekly RSS/Atom AI Newsletter. Fetches the newest items from each configured feed concurrently (one dead feed never blocks the others; failed feeds are retried with exponential backoff, then the run continues with what it has), drops duplicate links across feeds,",
+      "description": "Fetches the newest items from each configured feed concurrently (one dead feed never blocks the others; failed feeds are retried with exponential backoff, then the run continues with what it has), drops duplicate links across feeds, keeps o",
       "pull": "github.com/starness-dev/starness/catalog/research/rss-weekly-brief",
       "lines": 211,
       "tags": [
@@ -3948,7 +3948,7 @@
       "slug": "youtube-video-summarizer",
       "category": "research",
       "title": "Summarize and Analyze a YouTube Video",
-      "description": "Summarize and Analyze a YouTube Video. Given a video ID, concurrently fetches the video's metadata from the YouTube Data API v3 and its English captions (manual or auto-generated) via yt-dlp, retries transient failures with exponential backoff (1s, 2s, 4s), then makes",
+      "description": "Given a video ID, concurrently fetches the video's metadata from the YouTube Data API v3 and its English captions (manual or auto-generated) via yt-dlp, retries transient failures with exponential backoff (1s, 2s, 4s), then makes one struct",
       "pull": "github.com/starness-dev/starness/catalog/research/youtube-video-summarizer",
       "lines": 213,
       "tags": [

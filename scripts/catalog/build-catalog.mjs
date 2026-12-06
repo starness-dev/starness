@@ -68,7 +68,17 @@ function extractHeaderSummary(starSrc, slug) {
   }
   const first = commentLines[0] || slug.replace(/-/g, " ");
   const title = first.split(/\s+[—–-]\s+/)[0].replace(/\.$/, "").trim();
-  const description = commentLines.slice(0, 3).join(" ");
+  const bodyLines = commentLines
+    .slice(1)
+    .filter((l) => !l.startsWith("starness ") && !l.startsWith("--") && !l.startsWith("Setup (") && !l.startsWith("Needs "));
+  const joined = (bodyLines.length > 0 ? bodyLines : commentLines).join(" ").replace(/\s+/g, " ").trim();
+  // Keep complete sentences up to ~240 chars so cards never truncate mid-sentence.
+  let description = joined;
+  if (description.length > 240) {
+    const cut = description.slice(0, 240);
+    const lastPeriod = Math.max(cut.lastIndexOf(". "), cut.lastIndexOf("."));
+    description = lastPeriod > 60 ? cut.slice(0, lastPeriod + 1).trim() : cut.trim();
+  }
   return { title, description };
 }
 
