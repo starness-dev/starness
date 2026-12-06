@@ -519,6 +519,7 @@ impl AppModel {
                     starness_runtime::format_count(tokens.total_tokens),
                 )
             }
+            TraceEvent::EventEmitted { event, .. } => format!("#{} emit {event}", rec.seq),
         };
         self.traces.push(line);
         if self.traces.len() > 300 {

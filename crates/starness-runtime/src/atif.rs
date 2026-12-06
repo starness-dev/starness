@@ -368,7 +368,7 @@ pub fn trace_records_to_atif(
                 final_states = states.clone();
                 final_status = Some(status.clone());
             }
-            TraceEvent::EventDropped { .. } => {}
+            TraceEvent::EventDropped { .. } | TraceEvent::EventEmitted { .. } => {}
         }
     }
 

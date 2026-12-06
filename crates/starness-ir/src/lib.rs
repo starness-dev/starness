@@ -144,10 +144,14 @@ pub enum ActionDef {
     },
     /// Cancels a pending delayed `raise_event` or `send_to` by its `id`.
     Cancel { send_id: String },
-    /// Emits an external event to observers / `take_emitted()`.
+    /// Emits an external event to observers / `take_emitted()` / `TraceEvent::EventEmitted`.
     Emit {
         event: String,
         payload: serde_json::Value,
+        /// Optional Starlark callback slot name (`__starlark_emit_N`) evaluated dynamically
+        /// at runtime with `(ctx, event)` (or `(ctx)`) to compute the emitted JSON payload.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        payload_fn: Option<String>,
     },
     /// Sends an event to another actor (`"parent"`, `"self"`, child id, or system id).
     SendTo {
@@ -167,6 +171,11 @@ pub enum ActionDef {
 }
 
 impl ActionDef {
+    /// Deterministic generated name for a Starlark `emit_event` dynamic payload slot.
+    pub fn emit_slot_name(slot: usize) -> String {
+        format!("__starlark_emit_{slot}")
+    }
+
     /// Short label for diagrams.
     pub fn diagram_label(&self) -> String {
         match self {

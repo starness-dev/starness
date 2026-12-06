@@ -160,6 +160,11 @@ pub enum TraceEvent {
         cost_source: CostSource,
         totals: UsageTotals,
     },
+    /// An external event emitted by an `emit_event(...)` action.
+    EventEmitted {
+        event: String,
+        payload: Value,
+    },
 }
 
 /// A sequenced, timestamped [`TraceEvent`].
@@ -274,6 +279,11 @@ impl TraceHub {
                 closed: false,
             }),
         })
+    }
+
+    /// Records an external event emitted by an `emit_event(...)` action.
+    pub fn record_emitted(&self, event: String, payload: Value) {
+        self.emit(TraceEvent::EventEmitted { event, payload });
     }
 
     /// Returns the run-level [`UsageTracker`] owned by this hub.

@@ -74,6 +74,7 @@ pub struct CompiledChart {
     pub reducers: HashMap<String, OwnedFrozenValue>,
     pub delays: HashMap<String, OwnedFrozenValue>,
     pub inputs: HashMap<String, OwnedFrozenValue>,
+    pub emit_payloads: HashMap<String, OwnedFrozenValue>,
     pub tools: HashMap<String, CompiledAgentTool>,
     pub type_registry: TypeRegistry,
     /// Optional frozen `RecordType` constructor if `machine(context = ...)` used a Starlark `record(...)`.
@@ -968,6 +969,13 @@ fn compile_frozen_machine(
         inputs.insert(name, owned);
     }
 
+    let mut emit_payloads = HashMap::with_capacity(machine.emit_slots.len());
+    for (slot, frozen_fn) in machine.emit_slots.iter().copied().enumerate() {
+        let name = starness_ir::ActionDef::emit_slot_name(slot);
+        let owned = unsafe { OwnedFrozenValue::new(heap.dupe(), frozen_fn) };
+        emit_payloads.insert(name, owned);
+    }
+
     let type_registry = TypeRegistry::from_frozen_modules(loaded_modules);
 
     let mut tools = HashMap::with_capacity(machine.tool_slots.len());
@@ -1039,6 +1047,7 @@ fn compile_frozen_machine(
         reducers,
         delays,
         inputs,
+        emit_payloads,
         tools,
         type_registry,
         context_record_type,

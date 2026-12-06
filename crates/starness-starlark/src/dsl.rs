@@ -244,19 +244,36 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
         })
     }
 
-    /// Built-in action that emits an external event to observers / `runner.take_emitted()`.
+    /// Built-in action that emits an external event to observers / `runner.take_emitted()` / SSE `/trace`.
+    /// `payload` may be a static JSON-serializable value or a callable `(ctx, event) -> Any` / `(ctx) -> Any`.
     fn emit_event<'v>(
         #[starlark(require = named)] event: SymbolOrEnum,
         #[starlark(require = named)] payload: Option<Value<'v>>,
     ) -> anyhow::Result<StarlarkAction<'v>> {
-        let payload_json = match payload {
-            Some(v) if !v.is_none() => v.to_json_value()?,
-            _ => serde_json::Value::Null,
+        let (payload_json, payload_fn) = match payload {
+            Some(v) if !v.is_none() => {
+                if starlark::values::record::Record::from_value(v).is_none()
+                    && starlark::values::enumeration::EnumValue::from_value(v).is_none()
+                    && <starlark::values::typing::StarlarkCallable<
+                        starlark::values::typing::StarlarkCallableParamAny,
+                        starlark::values::FrozenValue,
+                    > as starlark::values::UnpackValue>::unpack_value_impl(v)
+                    .ok()
+                    .flatten()
+                    .is_some()
+                {
+                    (serde_json::Value::Null, Some(v))
+                } else {
+                    (v.to_json_value()?, None)
+                }
+            }
+            _ => (serde_json::Value::Null, None),
         };
         Ok(StarlarkAction {
             data: ActionDataGen::Emit {
                 event: event.0,
                 payload: JsonHolder(payload_json),
+                payload_fn,
             },
         })
     }
