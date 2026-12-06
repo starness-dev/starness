@@ -1,7 +1,7 @@
-# 06 — Headless Coding Harness for Harbor / Terminal-Bench
+# 06 — Headless Coding Harness for Harbor Sandboxed Evals
 #
 # A single-file, non-interactive coding agent designed for containerized Harbor
-# benchmarks (e.g. `terminal-bench@2.0`):
+# evaluations (custom Harbor task directories or public Harbor datasets):
 # - Accepts `--context '{"instruction": "...", "model": "..."}'` directly (no UI/stdin required).
 # - Exposes `system_prompt` in `Ctx` so prompts can be A/B tested or evolved via GEPA.
 # - Runs parallel `bash` tool calls via `invoke_all` with truncated output protection.
@@ -12,11 +12,11 @@
 #     --context '{"instruction":"List files in the current directory and summarize them."}' \
 #     --atif trajectory.json
 #
-# Run on Terminal-Bench via Harbor:
-#   harbor run -d terminal-bench@2.0 -l 5 \
+# Run inside Harbor sandboxes:
+#   harbor run -p ./evals/harbor_tasks \
 #     -a starness_harbor:StarnessInstalledAgent \
 #     --ak chart=examples/06_harbor_coding_harness.star \
-#     --ak max_cost_usd=1.50 -m anthropic/claude-sonnet-4-6 -e docker
+#     --ak max_cost_usd=1.50 -m openai/gpt-5.4-mini -e docker
 
 load("@starness/exec", "exec_result", "exec_spec")
 load(
@@ -68,7 +68,7 @@ BASH_TOOL = tool_def(
 def build_chart() -> StateChart:
     return statechart(
         id = "harbor_coding_harness",
-        description = "Headless autonomous coding harness with invoke_all bash tool loop and budget guardrails for Harbor/Terminal-Bench.",
+        description = "Headless autonomous coding harness with invoke_all bash tool loop and budget guardrails for Harbor sandboxed evals.",
         initial = S.thinking,
         context = HarborCtx(),
         budget = budget(

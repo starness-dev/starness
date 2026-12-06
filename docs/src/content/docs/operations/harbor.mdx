@@ -1,60 +1,57 @@
 ---
-title: Harbor & Terminal-Bench
-description: Benchmark Starness (.star) coding harnesses inside Harbor sandboxes (Docker, Modal, Daytona) with ATIF trajectories and per-task USD caps.
+title: Harbor Sandboxed Evals
+description: Evaluate any Starness (.star) workflow or coding harness inside Harbor sandboxes (Docker, Modal, Daytona) with ATIF trajectories and per-task USD caps.
 ---
 
-Starness interoperates natively with [**Harbor**](https://harborframework.com) so you can benchmark any `.star` coding harness against **Terminal-Bench**, **SWE-bench**, or custom containerized Harbor task directories — while comparing harness architectures, models, and budget policies on the exact same tasks.
+Starness interoperates natively with [**Harbor**](https://harborframework.com) so you can evaluate any `.star` workflow or coding harness inside isolated container sandboxes (Docker, Modal, Daytona, E2B, GKE) — whether against **your own Harbor task directories** or any public Harbor dataset registry (such as SWE-bench, GAIA, or Terminal-Bench).
 
 ---
 
-## Install the Harbor Adapter (with `uv`)
+## Install the Harbor Adapter
 
 ```bash
 uv pip install -e integrations/harbor
-# Or run ephemerally with `uv run`:
-# uv run --python 3.12 --with harbor --with-editable integrations/harbor harbor run ...
 ```
 
 ---
 
-## Run a Terminal-Bench Pilot (5 Tasks, Bounded Spend)
+## Run Against Your Own Harbor Task Directory
 
-Terminal-Bench 2.0 has 89 containerized tasks. Before committing to a full pass, run a 5-task pilot with a per-task `--max-cost-usd` cap to measure mean cost and pass rate:
+Each Harbor task directory contains `task.toml`, `instruction.md`, `environment/Dockerfile`, and `tests/test.sh` (which writes `/logs/verifier/reward.txt` or `reward.json`).
+
+Run a `.star` harness against a local directory of tasks with a per-task USD cap:
 
 ```bash
-export ANTHROPIC_API_KEY="sk-ant-..."
+export OPENAI_API_KEY="sk-..."
 
-harbor run \
-  -d terminal-bench@2.0 \
-  -l 5 \
+uv run harbor run \
+  -p ./evals/harbor_tasks \
   -a starness_harbor:StarnessInstalledAgent \
   --ak chart=examples/06_harbor_coding_harness.star \
   --ak max_cost_usd=1.50 \
-  -m anthropic/claude-sonnet-4-6 \
+  -m openai/gpt-5.4-mini \
   -e docker \
   -n 4
 ```
 
-### Estimating Full-Suite Cost
-Use the pilot's **mean** per-task USD cost (not median, since long-horizon tasks have a heavy tail):
+You can also run against any dataset from a Harbor registry using `-d <dataset@version>` (for example, `-d swe-bench-verified@1.0 -l 5` or `-d terminal-bench@2.0 -l 5` to run a small pilot slice before scaling up).
+
+### Estimating Suite Cost
+Before running a large suite, run a small stratified pilot (`-l 5` or `-l 10`) and estimate from the **mean** per-task USD cost (not median, since long-horizon tasks have a heavy tail):
 
 ```text
-Estimated Cost ≈ mean_cost_per_task × 89 × n_attempts
+Estimated Cost ≈ mean_cost_per_task × total_tasks × n_samples
 ```
 
-Combining `max_cost_usd` with a declarative `budget(max_cost_usd = ..., warn_at_ratio = 0.8, on_exceeded = "event")` in your `.star` chart (see [`06_harbor_coding_harness.star`](https://github.com/starness-dev/starness/blob/main/examples/06_harbor_coding_harness.star)) strictly bounds worst-case spend while giving the agent a graceful wrap-up turn at 80% budget.
+Combining `--ak max_cost_usd=...` with a declarative `budget(max_cost_usd = ..., warn_at_ratio = 0.8, on_exceeded = "event")` in your `.star` chart (see [`06_harbor_coding_harness.star`](https://github.com/starness-dev/starness/blob/main/examples/06_harbor_coding_harness.star)) strictly bounds worst-case spend while giving the agent a graceful wrap-up turn at 80% budget.
 
 ---
 
-## How `StarnessInstalledAgent` Works
+## Two Execution Modes
 
-1. **`install(environment)`** installs the `starness` binary inside the sandbox (or uploads a local Linux build via `--ak starness_bin_path=/path/to/starness`) and copies your `.star` chart (and optional `extra_files`) to `/opt/starness/`.
-2. **`run(instruction, environment, context)`** executes:
-   ```bash
-   starness run --async /opt/starness/<chart>.star \
-     --context '{"instruction": "...", "model": "..."}' \
-     --atif /logs/agent/trajectory.json \
-     --trace /logs/agent/trace.jsonl \
-     --max-cost-usd <cap>
-   ```
-3. **ATIF & Metrics:** `StarnessInstalledAgent` parses `/logs/agent/trajectory.json` (`final_metrics`) to populate Harbor's `AgentContext` (`n_input_tokens`, `n_output_tokens`, `n_cache_tokens`, `cost_usd`).
+1. **`StarnessInstalledAgent` (`BaseInstalledAgent`, inside the container):**
+   - Installs `starness` inside the sandbox (or uploads a local Linux binary via `--ak starness_bin_path=/path/to/starness`) and uploads your `.star` chart (and optional `extra_files`) to `/opt/starness/`.
+   - Runs `starness run --async /opt/starness/<chart>.star --context ... --atif /logs/agent/trajectory.json --trace /logs/agent/trace.jsonl --max-cost-usd <cap>`.
+   - Parses `/logs/agent/trajectory.json` (`final_metrics`) to populate Harbor's `AgentContext` (`n_input_tokens`, `n_output_tokens`, `n_cache_tokens`, `cost_usd`).
+2. **`StarnessHostAgent` (`BaseAgent`, host-side):**
+   - Runs your local `starness` binary on the host (keeping OS Keychain secrets, `@starness/decide`, and host MCP servers isolated from the untrusted container) and passes `docker_container` into `--context` so tool calls execute inside the sandbox.

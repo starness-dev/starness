@@ -169,7 +169,7 @@ export default defineConfig({
           items: [
             { label: "External UI View-Sheets", slug: "operations/ui-view-sheets" },
             { label: "Costs, Usage & Budgeting", slug: "operations/costs-and-budgeting" },
-            { label: "Harbor & Terminal-Bench", slug: "operations/harbor" },
+            { label: "Harbor Sandboxed Evals", slug: "operations/harbor" },
             { label: "Reflective Optimization (GEPA)", slug: "operations/gepa-optimization" },
             { label: "Durable Hosting (serve)", slug: "operations/serve" },
             { label: "CLI Reference & Agent LSP", slug: "operations/cli-and-lsp" },
