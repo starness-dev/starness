@@ -1,0 +1,102 @@
+---
+title: "Starness v0.1.5"
+description: "Git-native workflow catalogs with starness pull, static chart inspection via starness inspect, pre-flight secret checks, dynamic agent specs, and Starlark's json global."
+sidebar:
+  label: "v0.1.5 — 2026-12-05"
+  order: 999895
+---
+
+import { Tabs, TabItem } from "@astrojs/starlight/components";
+
+**Released:** 2026-12-05 · **Version:** `v0.1.5` · [GitHub Release](https://github.com/starness-dev/starness/releases/tag/v0.1.5) · [Full Diff (v0.1.4...v0.1.5)](https://github.com/starness-dev/starness/compare/v0.1.4...v0.1.5)
+
+### Install or upgrade Starness v0.1.5
+
+<Tabs>
+  <TabItem label="Homebrew">
+    ```bash
+    brew upgrade starness-dev/tap/starness
+    ```
+  </TabItem>
+  <TabItem label="Shell">
+    ```bash
+    curl -fsSL https://starness.dev/install.sh | sh
+    ```
+  </TabItem>
+  <TabItem label="Cargo">
+    ```bash
+    cargo install --git https://github.com/starness-dev/starness starness-cli
+    ```
+  </TabItem>
+</Tabs>
+
+See [Install & Agent Skill](/getting-started/install/) for checksum verification and coding-agent skill setup.
+
+Starness v0.1.5 introduces Git-native workflow distribution with `starness pull` and 16 verified catalog workflows, alongside static chart inspection via `starness inspect` and pre-flight secret checks. It also adds dynamic `agent_spec` and provider-neutral `decision_model` support, enables Starlark's built-in `json` global, and improves runtime reliability and TUI ergonomics.
+
+## Git-native workflow catalogs & `starness pull`
+
+You can now discover, inspect, and pull single-file `.star` workflows directly from any public or private Git repository backed by a `starness.json` manifest using the new `starness pull` subcommand.
+
+```bash
+# Browse or search available workflows in the default catalog
+starness pull --search review
+starness pull --category acp --json
+
+# Pull a workflow (plus optional tests and UI view-sheet) into a local directory
+starness pull acp/pr-specialist-review --dir ./workflows
+
+# Pull only the .star file without companion assets
+starness pull acp/pr-specialist-review --minimal
+```
+
+To kick off the ecosystem, this release ships **16 verified workflows** in the official catalog—verified continuously in CI and browsable with interactive zoomable SVG Mermaid diagrams at `starness.dev/catalog`:
+
+- **ACP coding harnesses:** `best-of-n-eval`, `builder-verifier-loop`, `council-of-models`, `parallel-work-lanes`, `pr-specialist-review`, and `super-team-loop`.
+- **End-to-end automation:** `postgres-natural-language-analyst`, `drive-docs-rag`, `gmail-label-triage`, `meeting-slot-proposals`, `whatsapp-docs-support`, `telegram-personal-assistant`, `web-research-chat`, `webpage-digest`, `market-stock-brief`, and `landing-page-conversion-audit`.
+
+See [Catalogs & Sharing Workflows](/getting-started/catalogs-and-sharing/) to learn how to customize pulled workflows or publish your own team catalog with `starness.json`.
+
+## Static inspection (`starness inspect`) & pre-flight secret checks
+
+Starness now includes a static AST and IR chart inspector exposed through `starness inspect`. Without executing a workflow, you can extract its chart ID, state hierarchy, handled events, Mermaid state diagram, and declared requirements:
+
+```bash
+starness inspect ./workflow.star
+```
+
+The same static metadata powers **pre-flight secret checks** in `starness run`. Before starting a statechart, the runtime verifies that all required secrets are available in your environment or OS Keychain—failing fast before spending tokens or running side effects. Read more in [CLI Reference & Agent LSP](/operations/cli-and-lsp/) and [Secrets & Hygiene](/core/secrets/).
+
+## Dynamic `agent_spec`, provider-neutral `decision_model`, & `agy` sandbox
+
+Workflows that orchestrate coding harnesses and calibrated decisions are now easier to parameterize at start time:
+
+- **Dynamic `agent_spec`:** Configure ACP agent targets dynamically in your Starlark DSL instead of hardcoding a single harness inside the statechart.
+- **Provider-neutral `decision_model`:** Swap decision model providers cleanly in [@starness/decide](/modules/decide/) workflows without rewriting state logic.
+- **`agy` read-only sandbox:** Added read-only sandbox support for `agy` in [@starness/acp](/modules/acp/), complete with runtime testing stub support.
+
+## Starlark `json` global
+
+The standard Starlark `json` module is now enabled in `chart_globals`, allowing workflows to parse and serialize JSON natively in pure Starlark without shelling out to external CLI scripts:
+
+```python
+payload = json.decode(raw_text)
+body = json.encode({"status": "ok", "items": len(payload)})
+```
+
+See [Starlark Language](/core/starlark/) for details on the deterministic runtime environment.
+
+## Runtime, CLI, & TUI improvements
+
+- **LLM keychain fallback:** Default provider API keys in [@starness/llm](/modules/llm/) now automatically fall back to the OS Keychain when not set in environment variables ([Secrets & Hygiene](/core/secrets/)).
+- **Codex CLI usage tracking:** Fixed Codex token usage reporting by passing `--json` to `codex exec` and retaining stdout for usage extraction, alongside new test coverage for Claude CLI and ACP drivers ([Costs, Usage & Budgeting](/operations/costs-and-budgeting/)).
+- **Higher MCP default timeout:** Increased the default [@starness/mcp](/modules/mcp/) client `timeout_ms` from 30 seconds to 60 seconds to accommodate slower tool servers.
+- **Graceful `Ctrl-C` & run summaries:** `starness run` now handles `Ctrl-C` cleanly with a bounded runtime shutdown and prints uniform `service_finished` summaries.
+- **TUI view-sheet polish:** Resolved `KeyValue` `$state` entries properly and fixed empty `PromptInput` cursor placement so the cursor renders before placeholder text ([External UI View-Sheets (*.ui.json)](/operations/ui-view-sheets/)).
+- **Agent Skill discovery:** Symlinked `skills/starness` under `.agents/skills/starness` and `.claude/skills/starness` and refreshed the playbook recommendations ([Install & Agent Skill](/getting-started/install/)).
+
+## Docs, site, & release automation
+
+- **Automated release posts & Releases section:** Added the `release-post-generator` catalog workflow, a dedicated Releases section in the docs, and CI automation to generate and publish release notes.
+- **Privacy-first docs analytics & updates signup:** Added PostHog analytics defaulting to cookieless mode until cookies are accepted, a cookie consent banner, an updates signup form, and unified `BaseLayout` wrapping across docs and catalog pages.
+- **CI release reliability:** Serialized `release-please` workflow runs and enabled publishing via `workflow_dispatch`.
