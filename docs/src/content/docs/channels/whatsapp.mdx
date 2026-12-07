@@ -16,8 +16,8 @@ WhatsApp uses Meta's official **WhatsApp Business Cloud API** with E.164 phone-n
 ## 2. Store Tokens in the OS Keychain
 
 ```bash
-starness secrets set WHATSAPP_ACCESS_TOKEN
-starness secrets set WHATSAPP_VERIFY_TOKEN
+starness secrets set --machine starness_claw WHATSAPP_ACCESS_TOKEN
+starness secrets set --machine starness_claw WHATSAPP_VERIFY_TOKEN
 ```
 
 ## 3. Configure `channels.toml`

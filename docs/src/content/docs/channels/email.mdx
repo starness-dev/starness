@@ -10,7 +10,7 @@ The Email channel listens via IMAP IDLE (or polling) and replies via SMTP while 
 For Gmail, Fastmail, or iCloud Mail, generate a dedicated **App Password** rather than using your primary account password:
 
 ```bash
-starness secrets set EMAIL_APP_PASSWORD
+starness secrets set --machine starness_claw EMAIL_APP_PASSWORD
 ```
 
 ## 2. Configure `channels.toml`

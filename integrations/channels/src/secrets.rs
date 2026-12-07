@@ -22,8 +22,39 @@ pub trait SecretResolver: Send + Sync {
 }
 
 /// Default production resolver backed by `std::env` and the `starness` OS Keychain.
+/// When `machine_id` is set, Keychain lookups check `<machine_id>/<KEY>` first
+/// (matching `starness secrets set --machine <id> <KEY>`) before falling back to `<KEY>`.
 #[derive(Debug, Default)]
-pub struct SystemSecretResolver;
+pub struct SystemSecretResolver {
+    pub machine_id: Option<String>,
+}
+
+impl SystemSecretResolver {
+    pub fn for_machine(machine_id: impl Into<String>) -> Self {
+        let m = machine_id.into();
+        let trimmed = m.trim().to_owned();
+        Self {
+            machine_id: if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            },
+        }
+    }
+
+    fn read_keychain_entry(account: &str) -> Result<Option<SecretString>> {
+        let entry = keyring::Entry::new(KEYCHAIN_SERVICE, account).with_context(|| {
+            format!("failed opening OS keychain entry `{KEYCHAIN_SERVICE}/{account}`")
+        })?;
+        match entry.get_password() {
+            Ok(pw) if !pw.is_empty() => Ok(Some(SecretString::new(pw.into()))),
+            Ok(_) | Err(keyring::Error::NoEntry) => Ok(None),
+            Err(err) => Err(anyhow::anyhow!(
+                "failed reading secret `{account}` from OS keychain (`{KEYCHAIN_SERVICE}`): {err}"
+            )),
+        }
+    }
+}
 
 impl SecretResolver for SystemSecretResolver {
     fn get_env(&self, name: &str) -> Option<String> {
@@ -31,21 +62,22 @@ impl SecretResolver for SystemSecretResolver {
     }
 
     fn get_keychain(&self, name: &str) -> Result<Option<SecretString>> {
-        let entry = keyring::Entry::new(KEYCHAIN_SERVICE, name)
-            .with_context(|| format!("failed opening OS keychain entry `{KEYCHAIN_SERVICE}/{name}`"))?;
-        match entry.get_password() {
-            Ok(pw) if !pw.is_empty() => Ok(Some(SecretString::new(pw.into()))),
-            Ok(_) | Err(keyring::Error::NoEntry) => Ok(None),
-            Err(err) => Err(anyhow::anyhow!(
-                "failed reading secret `{name}` from OS keychain (`{KEYCHAIN_SERVICE}`): {err}"
-            )),
+        if let Some(machine) = self.machine_id.as_deref()
+            && !name.contains('/')
+        {
+            let scoped = format!("{machine}/{name}");
+            if let Some(val) = Self::read_keychain_entry(&scoped)? {
+                return Ok(Some(val));
+            }
         }
+        Self::read_keychain_entry(name)
     }
 }
 
 /// In-memory secret resolver for deterministic unit and integration tests.
 #[derive(Debug, Default)]
 pub struct MemorySecretResolver {
+    pub machine_id: Option<String>,
     pub env: HashMap<String, String>,
     pub keychain: HashMap<String, String>,
 }
@@ -56,6 +88,14 @@ impl SecretResolver for MemorySecretResolver {
     }
 
     fn get_keychain(&self, name: &str) -> Result<Option<SecretString>> {
+        if let Some(machine) = self.machine_id.as_deref()
+            && !name.contains('/')
+        {
+            let scoped = format!("{machine}/{name}");
+            if let Some(val) = self.keychain.get(&scoped).filter(|v| !v.is_empty()) {
+                return Ok(Some(SecretString::new(val.clone().into())));
+            }
+        }
         Ok(self
             .keychain
             .get(name)

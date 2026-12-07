@@ -75,10 +75,12 @@ emit_event(event = "TYPING", payload = {"active": False})
 
 ### 3. `REACT`
 
-Adds an emoji reaction to the triggering inbound message where supported; gracefully ignored on channels without reactions:
+Adds **any Unicode emoji** reaction to the triggering inbound message where supported (e.g. `"👀"` acknowledged, `"⏳"` working, `"✅"` succeeded, `"⚠️"` needs approval / blocked, `"❌"` failed); gracefully ignored on channels without reactions:
 
 ```python
 emit_event(event = "REACT", payload = {"emoji": "👀"})
+emit_event(event = "REACT", payload = {"emoji": "✅"})
+emit_event(event = "REACT", payload = {"emoji": "⚠️"})
 ```
 
 ### 4. `CHOICE` / `APPROVAL_PROMPT`
@@ -167,5 +169,5 @@ def needs_escalation(ctx: Ctx, _ev: dict) -> bool:
     return ctx.channel in ["email", "webhook"] and "telegram" in ctx.connected
 ```
 
-- **Untrusted channel (`email`, `webhook`)** → screen with `@starness/decide` first, and if approval is required while `"telegram"` is in `ctx.connected`, emit `CHANNEL_SEND` to notify the owner on Telegram instead of waiting on an email reply.
-- **High-trust DM (`telegram`, `imessage`)** → acknowledge with `REACT` (`👀`), emit `TYPING`, and send `REPLY` directly in-thread.
+- **Treat all channels as untrusted:** Screen **every** inbound message (including DMs on Telegram/iMessage as well as Slack, Discord, Email, and Webhooks) with `@starness/decide` before touching tools or executing workflows.
+- **Use `channel` & `connected_channels` for UX and escalation, not bypassing security:** Adapt formatting per channel, emit semantic reactions (`"👀"`, `"⏳"`, `"✅"`, `"⚠️"`), and if approval is required from an asynchronous channel (`email`, `webhook`) while an interactive channel (`telegram`, `slack`) is in `ctx.connected`, emit `CHANNEL_SEND` to notify the owner there.

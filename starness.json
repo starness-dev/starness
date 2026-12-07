@@ -3122,19 +3122,20 @@
       "title": "Starness Claw",
       "description": "Starness Claw — Minimal Self-Orchestrating Workflow Assistant A channel-agnostic personal assistant built to test `starness-channels` and demonstrate semantic events (`REACT`, `TYPING`, `APPROVAL_PROMPT`, `REPLY`):",
       "pull": "github.com/starness-dev/starness/catalog/personal/starness-claw",
-      "lines": 361,
+      "lines": 440,
       "tags": [
+        "decide",
         "exec",
         "human-in-the-loop",
         "llm",
         "personal"
       ],
-      "test_scenarios": 6,
+      "test_scenarios": 7,
       "files": [
         {
           "path": "catalog/personal/starness-claw.star",
           "role": "chart",
-          "sha256": "9aff7cd5cbd64496b3cae09dae30ddef411599990ca63dd1d46a8687b3f62898"
+          "sha256": "ffa18099ac82f8479b386dd12cd6a9d9a4fe79070495ca5e4500a3e682764ba7"
         },
         {
           "path": "catalog/personal/starness-claw.ui.json",
@@ -3144,18 +3145,26 @@
         {
           "path": "catalog/personal/starness-claw_test.star",
           "role": "test",
-          "sha256": "c426679dcef152fb45344a16bac0042c3bba4865bfd42900ccb5283131229e3a"
+          "sha256": "de00b7151ebcced01259a434fa7e17a76e27f07b04229a3db26e6f496f6ccebb"
         }
       ],
       "inspection": {
         "machine_id": "starness_claw",
         "initial": "listening",
         "modules": [
+          "@starness/decide",
           "@starness/exec",
-          "@starness/llm",
-          "@starness/secrets"
+          "@starness/llm"
         ],
         "capabilities": [
+          {
+            "kind": "decide",
+            "service": "__starness_builtin_decide__",
+            "states": [
+              "screening"
+            ],
+            "details": []
+          },
           {
             "kind": "exec",
             "service": "__starness_builtin_exec__",
@@ -3164,6 +3173,7 @@
             ],
             "details": [
               "ls",
+              "sh",
               "starness",
               "true"
             ]
@@ -3177,18 +3187,14 @@
             "details": []
           }
         ],
-        "secrets": [
-          {
-            "name": "OPENAI_API_KEY",
-            "source": "env",
-            "service": "starness",
-            "optional": true
-          }
-        ],
+        "secrets": [],
         "context_schema": {
           "type": "object",
           "properties": {
             "model": {
+              "type": "string"
+            },
+            "decision_model": {
               "type": "string"
             },
             "workflows_dir": {
@@ -3202,6 +3208,9 @@
               "items": {
                 "type": "string"
               }
+            },
+            "last_user_text": {
+              "type": "string"
             },
             "messages": {
               "type": "array",
@@ -3331,9 +3340,11 @@
         },
         "context_defaults": {
           "model": "gpt-6-luna",
+          "decision_model": "gpt-6-luna",
           "workflows_dir": "examples",
           "channel": "ui",
           "connected_channels": [],
+          "last_user_text": "",
           "messages": [],
           "pending_calls": [],
           "approval_summary": "",
@@ -3348,8 +3359,8 @@
         ],
         "has_human_in_the_loop": true,
         "state_stats": {
-          "total": 7,
-          "atomic": 6,
+          "total": 8,
+          "atomic": 7,
           "compound": 1,
           "parallel": 0,
           "final_states": 0,
@@ -3357,6 +3368,7 @@
           "ids": [
             "listening",
             "working",
+            "screening",
             "thinking",
             "dispatching",
             "awaiting_approval",
@@ -3365,7 +3377,7 @@
           ],
           "final_ids": []
         },
-        "diagram": "stateDiagram-v2\n    [*] --> listening\n    state working {\n        [*] --> thinking\n        thinking : invoke / llm\n        running_tool : invoke / exec\n    }\n\n    listening --> working : MESSAGE [has_message_content] / assign record_inbound_message, emit REACT, emit TYPING\n    thinking --> dispatching : done.invoke.claw_llm [has_tool_call] / assign stage_tool_calls\n    thinking --> listening : done.invoke.claw_llm / assign finish_reply, emit REPLY\n    thinking --> failed : error.invoke.claw_llm / assign record_error, emit REPLY\n    dispatching --> awaiting_approval : always [next_call_needs_approval] / assign set_approval_summary, emit APPROVAL_PROMPT\n    dispatching --> running_tool : always [has_pending_calls]\n    dispatching --> thinking : always\n    awaiting_approval --> running_tool : APPROVE\n    awaiting_approval --> dispatching : REJECT / assign reject_tool_call\n    running_tool --> dispatching : done.invoke.claw_tool / assign record_tool_output\n    running_tool --> dispatching : error.invoke.claw_tool / assign record_tool_error\n    working --> listening : CANCEL / assign clear_pending, emit REPLY\n    failed --> working : MESSAGE [has_message_content] / assign record_inbound_message"
+        "diagram": "stateDiagram-v2\n    [*] --> listening\n    state working {\n        [*] --> screening\n        screening : invoke / decide decide\n        thinking : invoke / llm\n        running_tool : invoke / exec\n    }\n\n    listening --> working : MESSAGE [has_message_content] / assign record_inbound_message, emit REACT, emit TYPING\n    screening --> thinking : done.invoke.screen_inbound [is_safe_message]\n    screening --> listening : done.invoke.screen_inbound / assign block_unsafe_message, emit REACT, emit REPLY\n    screening --> listening : error.invoke.screen_inbound / assign block_unsafe_message, emit REACT, emit REPLY\n    thinking --> dispatching : done.invoke.claw_llm [has_tool_call] / assign stage_tool_calls\n    thinking --> listening : done.invoke.claw_llm / assign finish_reply, emit REPLY\n    thinking --> failed : error.invoke.claw_llm / assign record_error, emit REPLY\n    dispatching --> awaiting_approval : always [next_call_needs_approval] / assign set_approval_summary, emit APPROVAL_PROMPT\n    dispatching --> running_tool : always [has_pending_calls]\n    dispatching --> thinking : always\n    awaiting_approval --> running_tool : APPROVE\n    awaiting_approval --> dispatching : REJECT / assign reject_tool_call\n    running_tool --> dispatching : done.invoke.claw_tool / assign record_tool_output\n    running_tool --> dispatching : error.invoke.claw_tool / assign record_tool_error\n    working --> listening : CANCEL / assign clear_pending, emit REPLY\n    failed --> working : MESSAGE [has_message_content] / assign record_inbound_message"
       }
     },
     {

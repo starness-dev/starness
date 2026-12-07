@@ -166,6 +166,17 @@ fn secret_resolution_supports_env_keychain_and_fallback() {
         "env-secret"
     );
     assert!(resolve_secret_string("${MISSING_KEY}", &resolver).is_err());
+
+    // Machine-scoped keychain entry `<machine>/<key>` takes precedence over global `<key>`.
+    resolver.machine_id = Some("starness_claw".to_string());
+    resolver.keychain.insert(
+        "starness_claw/FROM_KEYCHAIN".to_string(),
+        "scoped-kc-secret".to_string(),
+    );
+    assert_eq!(
+        resolve_secret_string("keychain:FROM_KEYCHAIN", &resolver).unwrap(),
+        "scoped-kc-secret"
+    );
 }
 
 #[test]

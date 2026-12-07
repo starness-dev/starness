@@ -23,8 +23,8 @@ Slack connects over **Socket Mode** (`xapp-...` + `xoxb-...`), so you can run `s
 ## 2. Store Tokens in the OS Keychain
 
 ```bash
-starness secrets set SLACK_BOT_TOKEN
-starness secrets set SLACK_APP_TOKEN
+starness secrets set --machine starness_claw SLACK_BOT_TOKEN
+starness secrets set --machine starness_claw SLACK_APP_TOKEN
 ```
 
 ## 3. Configure `channels.toml`

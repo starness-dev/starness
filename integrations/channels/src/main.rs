@@ -60,7 +60,6 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
-    let resolver = SystemSecretResolver;
 
     match cli.command {
         Command::List { config } => {
@@ -76,6 +75,7 @@ async fn main() -> Result<()> {
         }
         Command::Check { config } => {
             let cfg = ChannelsFile::load(&config)?;
+            let resolver = SystemSecretResolver::for_machine(&cfg.server.machine);
             let channels = build_channels(&cfg, &resolver)?;
             if channels.is_empty() {
                 bail!(
@@ -109,6 +109,7 @@ async fn main() -> Result<()> {
                 cfg.server.machine = m;
             }
 
+            let resolver = SystemSecretResolver::for_machine(&cfg.server.machine);
             let channels = build_channels(&cfg, &resolver)?;
             if channels.is_empty() {
                 bail!(
