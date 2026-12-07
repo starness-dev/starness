@@ -2,10 +2,13 @@
 //!
 //! Supported syntax:
 //! - `${ENV_VAR}` — reads `ENV_VAR` from the process environment, falling back
-//!   to the Starness OS Keychain (`service = "starness"`) if unset.
+//!   to the machine-scoped Starness OS Keychain (`service = "starness"`) if unset.
 //! - `env:ENV_VAR` — reads `ENV_VAR` strictly from the process environment.
-//! - `keychain:KEY_NAME` — reads `KEY_NAME` strictly from the OS Keychain
-//!   (`starness secrets set KEY_NAME`).
+//! - `keychain:KEY_NAME` — reads `<machine>/KEY_NAME` strictly from the OS Keychain
+//!   (`starness secrets set --machine <machine> KEY_NAME`). Does **not** silently fall
+//!   back to unscoped global entries.
+//! - `keychain:global:KEY_NAME` — explicitly opts into an unscoped global Keychain
+//!   entry (`starness secrets set KEY_NAME`).
 //! - Any other string — returned as-is (trimmed) for non-secret settings or
 //!   explicit literals in tests.
 
@@ -15,15 +18,39 @@ use std::collections::HashMap;
 
 pub const KEYCHAIN_SERVICE: &str = "starness";
 
+/// Resolves the exact OS Keychain account name for `key` under an optional `machine_id`.
+///
+/// - `global:KEY` → `KEY` (explicit opt-in to unscoped/global entry)
+/// - `other_machine/KEY` → `other_machine/KEY` (explicitly scoped)
+/// - `KEY` with `machine_id = Some(m)` → `<m>/KEY` (strictly machine-scoped, no global fallback)
+/// - `KEY` with `machine_id = None` → `KEY`
+pub fn resolve_keychain_account(machine_id: Option<&str>, key: &str) -> String {
+    let trimmed = key.trim();
+    if let Some(global_key) = trimmed.strip_prefix("global:") {
+        return global_key.trim().to_owned();
+    }
+    if trimmed.contains('/') {
+        return trimmed.to_owned();
+    }
+    match machine_id.map(str::trim).filter(|m| !m.is_empty()) {
+        Some(m) => format!("{m}/{trimmed}"),
+        None => trimmed.to_owned(),
+    }
+}
+
 /// Resolves secret references using env vars and the OS Keychain.
 pub trait SecretResolver: Send + Sync {
+    fn machine_id(&self) -> Option<&str> {
+        None
+    }
     fn get_env(&self, name: &str) -> Option<String>;
     fn get_keychain(&self, name: &str) -> Result<Option<SecretString>>;
 }
 
 /// Default production resolver backed by `std::env` and the `starness` OS Keychain.
-/// When `machine_id` is set, Keychain lookups check `<machine_id>/<KEY>` first
-/// (matching `starness secrets set --machine <id> <KEY>`) before falling back to `<KEY>`.
+/// When `machine_id` is set, Keychain lookups strictly check `<machine_id>/<KEY>`
+/// (matching `starness secrets set --machine <id> <KEY>`) with no silent fallback
+/// to global entries unless explicitly requested via `keychain:global:<KEY>`.
 #[derive(Debug, Default)]
 pub struct SystemSecretResolver {
     pub machine_id: Option<String>,
@@ -57,20 +84,17 @@ impl SystemSecretResolver {
 }
 
 impl SecretResolver for SystemSecretResolver {
+    fn machine_id(&self) -> Option<&str> {
+        self.machine_id.as_deref()
+    }
+
     fn get_env(&self, name: &str) -> Option<String> {
         std::env::var(name).ok().filter(|v| !v.is_empty())
     }
 
     fn get_keychain(&self, name: &str) -> Result<Option<SecretString>> {
-        if let Some(machine) = self.machine_id.as_deref()
-            && !name.contains('/')
-        {
-            let scoped = format!("{machine}/{name}");
-            if let Some(val) = Self::read_keychain_entry(&scoped)? {
-                return Ok(Some(val));
-            }
-        }
-        Self::read_keychain_entry(name)
+        let account = resolve_keychain_account(self.machine_id.as_deref(), name);
+        Self::read_keychain_entry(&account)
     }
 }
 
@@ -83,25 +107,36 @@ pub struct MemorySecretResolver {
 }
 
 impl SecretResolver for MemorySecretResolver {
+    fn machine_id(&self) -> Option<&str> {
+        self.machine_id.as_deref()
+    }
+
     fn get_env(&self, name: &str) -> Option<String> {
         self.env.get(name).cloned().filter(|v| !v.is_empty())
     }
 
     fn get_keychain(&self, name: &str) -> Result<Option<SecretString>> {
-        if let Some(machine) = self.machine_id.as_deref()
-            && !name.contains('/')
-        {
-            let scoped = format!("{machine}/{name}");
-            if let Some(val) = self.keychain.get(&scoped).filter(|v| !v.is_empty()) {
-                return Ok(Some(SecretString::new(val.clone().into())));
-            }
-        }
+        let account = resolve_keychain_account(self.machine_id.as_deref(), name);
         Ok(self
             .keychain
-            .get(name)
+            .get(&account)
             .filter(|v| !v.is_empty())
             .cloned()
             .map(|v| SecretString::new(v.into())))
+    }
+}
+
+fn missing_keychain_hint(machine_id: Option<&str>, key: &str) -> String {
+    let trimmed = key.trim();
+    if let Some(global_key) = trimmed.strip_prefix("global:") {
+        return format!("starness secrets set {}", global_key.trim());
+    }
+    if let Some((m, k)) = trimmed.split_once('/') {
+        return format!("starness secrets set --machine {} {}", m.trim(), k.trim());
+    }
+    match machine_id.map(str::trim).filter(|m| !m.is_empty()) {
+        Some(m) => format!("starness secrets set --machine {m} {trimmed}"),
+        None => format!("starness secrets set {trimmed}"),
     }
 }
 
@@ -123,9 +158,8 @@ pub fn resolve_secret(raw: &str, resolver: &dyn SecretResolver) -> Result<Secret
         if let Some(val) = resolver.get_keychain(key)? {
             return Ok(val);
         }
-        bail!(
-            "secret `{key}` not found in environment or OS keychain (`starness secrets set {key}`)"
-        );
+        let hint = missing_keychain_hint(resolver.machine_id(), key);
+        bail!("secret `{key}` not found in environment or OS keychain (`{hint}`)");
     }
 
     if let Some(var) = trimmed.strip_prefix("env:") {
@@ -138,9 +172,10 @@ pub fn resolve_secret(raw: &str, resolver: &dyn SecretResolver) -> Result<Secret
 
     if let Some(key_name) = trimmed.strip_prefix("keychain:") {
         let key = key_name.trim();
+        let hint = missing_keychain_hint(resolver.machine_id(), key);
         return resolver
             .get_keychain(key)?
-            .with_context(|| format!("secret `{key}` not found in OS keychain (`starness secrets set {key}`)"));
+            .with_context(|| format!("secret `{key}` not found in OS keychain (`{hint}`)"));
     }
 
     Ok(SecretString::new(trimmed.to_owned().into()))

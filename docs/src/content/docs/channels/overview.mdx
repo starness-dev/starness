@@ -71,9 +71,10 @@ flowchart LR
 
 ## Secrets Syntax in `channels.toml`
 
-Every token/password field supports three reference forms (use `keychain:...` by default on workstations, and `${ENV_VAR}` or `env:...` in headless CI/containers):
-- `"keychain:TELEGRAM_BOT_TOKEN"` *(recommended)* — reads from the Starness OS Keychain, checking `<server.machine>/<KEY>` first (set via `starness secrets set --machine starness_claw TELEGRAM_BOT_TOKEN`) before falling back to global `<KEY>`.
-- `"${TELEGRAM_BOT_TOKEN}"` — reads from the environment first, then falls back to the machine-scoped (then global) Starness OS Keychain.
+Every token/password field supports four reference forms (use `keychain:...` by default on workstations, and `${ENV_VAR}` or `env:...` in headless CI/containers):
+- `"keychain:TELEGRAM_BOT_TOKEN"` *(recommended)* — reads `<server.machine>/<KEY>` strictly from the Starness OS Keychain (set via `starness secrets set --machine starness_claw TELEGRAM_BOT_TOKEN`). Fails closed if missing — does **not** silently fall back to unscoped global entries.
+- `"keychain:global:TELEGRAM_BOT_TOKEN"` — explicitly opts into an unscoped global Keychain entry (`starness secrets set TELEGRAM_BOT_TOKEN`).
+- `"${TELEGRAM_BOT_TOKEN}"` — reads from the environment first, then falls back to the machine-scoped Starness OS Keychain entry.
 - `"env:TELEGRAM_BOT_TOKEN"` — reads strictly from the process environment.
 
 ## Writing a Channel-Agnostic `.star` Workflow

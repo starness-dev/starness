@@ -12,7 +12,7 @@ Connect **Telegram, Slack, Discord, WhatsApp Cloud, iMessage (macOS), Matrix, Em
    starness serve workflow.star --bind 127.0.0.1:8080 --db starness.db
    ```
 
-2. Copy `channels.example.toml` to `channels.toml`, enable one or more channels, and store tokens in your OS Keychain (`starness secrets set TELEGRAM_BOT_TOKEN`) or environment.
+2. Copy `channels.example.toml` to `channels.toml`, enable one or more channels, and store machine-scoped tokens in your OS Keychain (`starness secrets set --machine starness_claw TELEGRAM_BOT_TOKEN`) or environment.
 
 3. Validate config and secrets, then run the bridge:
 

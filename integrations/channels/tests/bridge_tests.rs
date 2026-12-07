@@ -167,8 +167,22 @@ fn secret_resolution_supports_env_keychain_and_fallback() {
     );
     assert!(resolve_secret_string("${MISSING_KEY}", &resolver).is_err());
 
-    // Machine-scoped keychain entry `<machine>/<key>` takes precedence over global `<key>`.
+    // When machine_id is set, keychain lookups are strictly machine-scoped (no silent fallback to global).
     resolver.machine_id = Some("starness_claw".to_string());
+    let missing_err = resolve_secret_string("keychain:FROM_KEYCHAIN", &resolver)
+        .expect_err("machine-scoped keychain lookup must not silently fall back to global entry");
+    assert!(
+        missing_err
+            .to_string()
+            .contains("starness secrets set --machine starness_claw FROM_KEYCHAIN"),
+        "unexpected error: {missing_err:#}"
+    );
+    // Explicit `keychain:global:<KEY>` opts into the unscoped global entry.
+    assert_eq!(
+        resolve_secret_string("keychain:global:FROM_KEYCHAIN", &resolver).unwrap(),
+        "kc-secret"
+    );
+
     resolver.keychain.insert(
         "starness_claw/FROM_KEYCHAIN".to_string(),
         "scoped-kc-secret".to_string(),
