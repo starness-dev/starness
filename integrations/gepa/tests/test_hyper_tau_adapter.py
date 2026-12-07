@@ -6,7 +6,13 @@ import json
 import subprocess
 from pathlib import Path
 
-from starness_gepa import HyperTauTask, StarnessHyperTauGepaAdapter
+import pytest
+
+from starness_gepa import (
+    HyperTauTask,
+    StarnessHyperTauGepaAdapter,
+    make_starness_chart_reflection_lm,
+)
 
 
 def _proc(returncode: int = 0, stdout: str = "", stderr: str = "") -> subprocess.CompletedProcess[str]:
@@ -108,3 +114,14 @@ def test_recording_parsing_and_reflective_dataset(tmp_path: Path) -> None:
     fb = refl["chart.star"][0]["Feedback"]
     assert "quality=0.299" in fb
     assert '"recovering": 1' in fb
+
+
+def test_chart_reflection_lm_requires_explicit_or_env_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("STARNESS_REFLECTION_MODEL", raising=False)
+    monkeypatch.delenv("STARNESS_GEPA_MODEL", raising=False)
+    with pytest.raises(ValueError, match="requires `model`"):
+        make_starness_chart_reflection_lm()
+
+    monkeypatch.setenv("STARNESS_REFLECTION_MODEL", "custom-model")
+    lm = make_starness_chart_reflection_lm()
+    assert callable(lm)

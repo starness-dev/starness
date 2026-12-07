@@ -1,6 +1,6 @@
 # Offline deterministic tests for `chart_author.star` ($0, ~50ms).
 
-load("chart_author.star", "S", "chart")
+load("../starness_gepa/chart_author.star", "S", "chart")
 load(
     "@starness/test",
     "assert_context_where",
@@ -19,7 +19,7 @@ tests = suite(
     scenarios = [
         scenario(
             name = "passes_on_first_draft",
-            context = {"prompt": "Write a simple statechart."},
+            context = {"model": "test-model", "prompt": "Write a simple statechart."},
             stubs = [
                 stub_llm(S.drafting, text = "```starlark\nchart = statechart(...)\n```"),
                 stub_cmd(S.checking, exit_code = 0, stdout = "OK chart.star\n"),
@@ -35,7 +35,7 @@ tests = suite(
         ),
         scenario(
             name = "repairs_static_check_failure_then_passes",
-            context = {"prompt": "Improve the Hyper-tau harness.", "max_repairs": 3},
+            context = {"model": "test-model", "prompt": "Improve the Hyper-tau harness.", "max_repairs": 3},
             stubs = [
                 stub_llm(S.drafting, text = "You are operating a Starness developer harness..."),
                 stub_sequence(
@@ -58,7 +58,7 @@ tests = suite(
         ),
         scenario(
             name = "fails_after_exhausting_max_repairs",
-            context = {"prompt": "Write a chart.", "max_repairs": 1},
+            context = {"model": "test-model", "prompt": "Write a chart.", "max_repairs": 1},
             stubs = [
                 stub_llm(S.drafting, text = "broken1"),
                 stub_sequence(

@@ -13,6 +13,7 @@ Supports two optimization modes:
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import tempfile
@@ -197,7 +198,7 @@ _CHART_AUTHOR_STAR = Path(__file__).resolve().parent / "chart_author.star"
 
 
 def make_starness_chart_reflection_lm(
-    model: str = "gpt-5.4",
+    model: str | None = None,
     *,
     starness_bin: str = "starness",
     chart_name: str = "chart.star",
@@ -211,7 +212,18 @@ def make_starness_chart_reflection_lm(
     Drafts ``.star`` code using ``SKILL.md``, validates it with ``starness check``
     (+ ``starness test`` when ``test_file`` is given), and automatically repairs
     diagnostics up to ``max_repairs`` times before returning the verified chart to GEPA.
+
+    Pass ``model`` explicitly or set ``STARNESS_REFLECTION_MODEL`` / ``STARNESS_GEPA_MODEL``.
     """
+    resolved_model = (
+        model
+        or os.environ.get("STARNESS_REFLECTION_MODEL")
+        or os.environ.get("STARNESS_GEPA_MODEL")
+    )
+    if not resolved_model:
+        raise ValueError(
+            "make_starness_chart_reflection_lm requires `model` (or STARNESS_REFLECTION_MODEL / STARNESS_GEPA_MODEL env var)"
+        )
     test_path = Path(test_file).expanduser().resolve() if test_file else None
     skill_doc = ""
     if skill_file is not None:
@@ -235,7 +247,7 @@ def make_starness_chart_reflection_lm(
                 shutil.copy2(test_path, work_dir / test_name)
 
             ctx = {
-                "model": model,
+                "model": resolved_model,
                 "starness_bin": starness_bin,
                 "skill_doc": skill_doc,
                 "work_dir": str(work_dir),

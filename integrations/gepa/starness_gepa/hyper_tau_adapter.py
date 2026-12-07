@@ -49,10 +49,11 @@ class StarnessHyperTauGepaAdapter(GEPAAdapter):
         test_file: str | Path | None = None,
         bench_dir: str | Path = "benchmarks/hyper-tau-bench",
         routing_file: str | Path | None = None,
-        developer_llm: str = "gpt-5.4-mini",
-        agent_llm: str = "gpt-5.4-mini",
-        user_llm: str = "gpt-5.4-mini",
-        client_llm: str = "gpt-5.4-mini",
+        developer_llm: str | None = None,
+        agent_llm: str | None = None,
+        user_llm: str | None = None,
+        client_llm: str | None = None,
+        inner_max_workers: int | None = 10,
         sandbox_timeout_sec: int = 600,
         max_cost_usd: float = 2.0,
         mode: str = "chart",
@@ -83,6 +84,7 @@ class StarnessHyperTauGepaAdapter(GEPAAdapter):
         self.agent_llm = agent_llm
         self.user_llm = user_llm
         self.client_llm = client_llm
+        self.inner_max_workers = inner_max_workers
         self.sandbox_timeout_sec = sandbox_timeout_sec
         self.max_cost_usd = max_cost_usd
         self.mode = mode
@@ -157,7 +159,8 @@ class StarnessHyperTauGepaAdapter(GEPAAdapter):
 
             for task in batch:
                 env = dict(os.environ)
-                env.setdefault("TAU2_HYPER_INNER_MAX_WORKERS", "10")
+                if self.inner_max_workers is not None:
+                    env.setdefault("TAU2_HYPER_INNER_MAX_WORKERS", str(self.inner_max_workers))
                 env["TAU2_MODEL_ROUTING"] = str(self.routing_file)
                 env["STARNESS_CHART_PATH"] = str(chart_path)
                 env["STARNESS_MAX_COST_USD"] = str(self.max_cost_usd)
@@ -174,18 +177,18 @@ class StarnessHyperTauGepaAdapter(GEPAAdapter):
                     task.task_id,
                     "--developer-harness",
                     "starness",
-                    "--developer-llm",
-                    self.developer_llm,
-                    "--agent-llm",
-                    self.agent_llm,
-                    "--user-llm",
-                    self.user_llm,
-                    "--client-llm",
-                    self.client_llm,
                     "--sandbox-timeout",
                     str(self.sandbox_timeout_sec),
                     "--no-display",
                 ]
+                if self.developer_llm:
+                    cmd.extend(["--developer-llm", self.developer_llm])
+                if self.agent_llm:
+                    cmd.extend(["--agent-llm", self.agent_llm])
+                if self.user_llm:
+                    cmd.extend(["--user-llm", self.user_llm])
+                if self.client_llm:
+                    cmd.extend(["--client-llm", self.client_llm])
                 proc = self._run_cmd(cmd, self.repo_dir, env)
                 tr = self._load_recording_trace(task.task_id, proc)
                 outputs.append(

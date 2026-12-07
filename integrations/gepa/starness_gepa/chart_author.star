@@ -18,17 +18,17 @@ load(
     "user_msg",
 )
 
-AUTHOR_SYSTEM_PROMPT = """You are an expert Starness (`.star` Starlark 0.14 statechart) engineer.
+AUTHOR_SYSTEM_PROMPT = """You are an expert Starness (`.star` statechart) engineer.
 Your job is to output a complete, valid, statically typechecked `.star` statechart file.
 
 Rules:
 - Output ONLY the complete `.star` source code inside a single ```starlark ... ``` fenced block (no prose before or after).
 - Preserve all required exports (`S = state_space(...)`, `chart: StateChart = build_chart()`, and any enums/symbols imported by the test suite).
-- Follow Starness 0.14 Starlark typing rules strictly (`record(...)`, `field(T, default)`, `enum(...)`, `state_space(...)`, `outcome(...)`, `transition(...)`, `update(ctx, ...)`).
+- Follow Starness typing rules strictly (`record(...)`, `field(T, default)`, `enum(...)`, `state_space(...)`, `outcome(...)`, `transition(...)`, `update(ctx, ...)`).
 - Never output English prose instead of `.star` code."""
 
 AuthorCtx = record(
-    model = field(str, "gpt-5.4"),
+    model = field(str, ""),
     starness_bin = field(str, "starness"),
     skill_doc = field(str, ""),
     work_dir = field(str, "."),
