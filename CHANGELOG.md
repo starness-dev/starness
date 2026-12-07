@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.8](https://github.com/starness-dev/starness/compare/v0.1.7...v0.1.8) (2026-12-07)
+
+
+### Features
+
+* **gepa:** add self-checking chart_author.star and StarnessHyperTauGepaAdapter ([#36](https://github.com/starness-dev/starness/issues/36)) ([97bceb6](https://github.com/starness-dev/starness/commit/97bceb65cd747e0803a8a9e0ebd023902b1ca9ea))
+
 ## [0.1.7](https://github.com/starness-dev/starness/compare/v0.1.6...v0.1.7) (2026-12-06)
 
 
