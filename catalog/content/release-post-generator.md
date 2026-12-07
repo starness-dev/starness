@@ -1,16 +1,15 @@
 # Release Post & Social Announcement Generator
 
-Reads `CHANGELOG.md` and git commits for a release tag, generates a Starlight release notes `.mdx` page, drafts tailored social announcement copy (X/Twitter, Bluesky, Discord), optionally generates a release banner image with Gemini, and optionally posts to a Discord webhook.
+Concurrently gathers `CHANGELOG.md` entries, git commits, GitHub contributors, and the live docs catalog, drafts a release post with **Gemini 4 Neon** (`gemini-4-neon`), renders Starlight MDX with tabbed install commands, and optionally posts to Discord.
 
 ## Prerequisites
 - `git` repository with `CHANGELOG.md`.
-- LLM API key matching `ctx.model` (default `claude-sonnet-4-5` → `ANTHROPIC_API_KEY`, or override via `--context`).
-- Optional: `GEMINI_API_KEY` (for banner image generation) and `DISCORD_WEBHOOK_URL` (for Discord posting).
+- `GEMINI_API_KEY` for `ctx.model` (default `gemini-4-neon` — override via `--context` to swap models/providers).
+- Optional: `DISCORD_WEBHOOK_URL` if you want to post the announcement to Discord.
 
 ```bash
-starness secrets set ANTHROPIC_API_KEY
-# Optional:
 starness secrets set GEMINI_API_KEY
+# Optional:
 starness secrets set DISCORD_WEBHOOK_URL
 ```
 

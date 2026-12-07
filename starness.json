@@ -43,7 +43,7 @@
         {
           "path": "catalog/acp/best-of-n-eval.md",
           "role": "readme",
-          "sha256": "ac61e088e8d48df6ba05e9369ad19a0c8c403d893e4cd4776b9830df461d4d81"
+          "sha256": "587e39676f49043c8cbe17d3afdd16c5be606c06ac4df10148acc1fac5a15af8"
         }
       ],
       "inspection": {
@@ -280,7 +280,7 @@
         {
           "path": "catalog/acp/builder-verifier-loop.md",
           "role": "readme",
-          "sha256": "cc6020628fc3e7e3ec6b5b4af164486f24fc4339e223089477ea96454ce37c27"
+          "sha256": "42770c3f4cd7d6c56fcef8274da7ff4204555429306c6f1278af45c1b8de3734"
         }
       ],
       "inspection": {
@@ -454,7 +454,7 @@
         {
           "path": "catalog/acp/council-of-models.md",
           "role": "readme",
-          "sha256": "43d09c095d4f541194f3ee948041ea0747c2958b88faf69079e4f54f2ece9de2"
+          "sha256": "114654a62775352cc32d5a01ad2cfb588064aa32c2001ce594ed540ef796354b"
         }
       ],
       "inspection": {
@@ -649,7 +649,7 @@
         {
           "path": "catalog/acp/parallel-work-lanes.md",
           "role": "readme",
-          "sha256": "9aabcb93a8d89a197f3f70ef57a4e61ecf126342693cd9e035d3b7ffefa5e883"
+          "sha256": "99300e5c2bd2caaf789ab4bc8d0d50aad2d15d27a533ff8b63cabd5b2a4bbf2f"
         }
       ],
       "inspection": {
@@ -915,7 +915,7 @@
         {
           "path": "catalog/acp/pr-specialist-review.md",
           "role": "readme",
-          "sha256": "9752cfcb529b862c1a57c51e948efd5dd40a03445891559801551f87a2cb8acb"
+          "sha256": "a43065fcaad488abad0babd449e8bc0a0a6d31bb35091c320de8310e57e7ce9f"
         }
       ],
       "inspection": {
@@ -1170,7 +1170,7 @@
         {
           "path": "catalog/acp/super-team-loop.md",
           "role": "readme",
-          "sha256": "eeceb22b7e63e5f1d4cd99c61dbe3dbc50a8025d9986da2211cf16827d32acdc"
+          "sha256": "9888461b1de83eb4c4731146a851c0dcce42b6eb746b2ff6084f14611e86a185"
         }
       ],
       "inspection": {
@@ -1364,7 +1364,7 @@
         {
           "path": "catalog/content/release-post-generator.md",
           "role": "readme",
-          "sha256": "5e0b1e88701a62a20377630e3e7faf40181b94d94cf63d7bf7c3b4df0b5b931b"
+          "sha256": "fe032e5ee914f737048e812385601d6be870bbd305692fd8d3583636959121fa"
         }
       ],
       "inspection": {
@@ -2061,416 +2061,6 @@
           ]
         },
         "diagram": "stateDiagram-v2\n    [*] --> query_schema\n    query_schema : invoke / exec\n    state analyzing {\n        [*] --> draft_query\n        draft_query : invoke / llm\n        safety_decision : invoke / decide decide\n        execute_read_only : invoke / exec\n        explain_results : invoke / llm\n    }\n\n    query_schema --> receive_request : done.invoke.exec / assign save_schema\n    query_schema --> failed : error.invoke.exec / assign record_fatal_error\n    receive_request --> analyzing : QUESTION [has_text] / assign take_question\n    receive_request --> closed : END\n    draft_query --> safety_decision : done.invoke.llm / assign lambda\n    draft_query --> receive_request : error.invoke.llm / assign not_run\n    safety_decision --> execute_read_only : done.invoke.decide [approved] / assign bound_sql\n    safety_decision --> receive_request : done.invoke.decide [needs_clarification] / assign ask_clarification\n    safety_decision --> receive_request : done.invoke.decide / assign reject\n    safety_decision --> receive_request : error.invoke.decide / assign not_run\n    execute_read_only --> explain_results : done.invoke.exec / assign save_rows\n    execute_read_only --> receive_request : error.invoke.exec / assign not_run\n    explain_results --> receive_request : done.invoke.llm / assign lambda\n    explain_results --> receive_request : error.invoke.llm / assign lambda\n    analyzing --> receive_request : CANCEL / assign lambda\n    closed --> [*]\n    failed --> [*]"
-      }
-    },
-    {
-      "id": "finance/market-stock-brief",
-      "slug": "market-stock-brief",
-      "category": "finance",
-      "title": "Stock Snapshot and News-Sentiment Brief",
-      "description": "Create a periodic stock analysis brief from live market data and related news, clearly separating computed indicators from model-generated interpretation.",
-      "pull": "github.com/starness-dev/starness/catalog/finance/market-stock-brief",
-      "lines": 268,
-      "tags": [
-        "decide",
-        "email",
-        "exec",
-        "finance",
-        "http",
-        "llm",
-        "openai",
-        "parallel",
-        "public-rss-news-feeds",
-        "stooq-public-market-data"
-      ],
-      "test_scenarios": 12,
-      "files": [
-        {
-          "path": "catalog/finance/market-stock-brief.star",
-          "role": "chart",
-          "sha256": "434f7fcc5ff7018ddd76f64ca7e83fac5740c1bd832c502b913dc972a65cbadb"
-        },
-        {
-          "path": "catalog/finance/market-stock-brief_test.star",
-          "role": "test",
-          "sha256": "3cba56f292cbb880860f4bb50ec52db2e627b0e54972e36f4446b037e641e29e"
-        },
-        {
-          "path": "catalog/finance/market-stock-brief.md",
-          "role": "readme",
-          "sha256": "9bfe786c19a72d18c418e3ee7a5d98e585178146c8665c3b5b10a2cb4f99cf8b"
-        }
-      ],
-      "inspection": {
-        "machine_id": "market_stock_brief",
-        "initial": "validate",
-        "modules": [
-          "@starness/decide",
-          "@starness/exec",
-          "@starness/http",
-          "@starness/llm",
-          "@starness/secrets"
-        ],
-        "capabilities": [
-          {
-            "kind": "batch",
-            "service": "__starness_builtin_batch__",
-            "states": [
-              "market_run",
-              "news_run"
-            ],
-            "details": [
-              "exec:bash",
-              "http:api.resend.com"
-            ]
-          },
-          {
-            "kind": "decide",
-            "service": "__starness_builtin_decide__",
-            "states": [
-              "confidence_gate"
-            ],
-            "details": []
-          },
-          {
-            "kind": "http",
-            "service": "__starness_builtin_http__",
-            "states": [
-              "deliver_email"
-            ],
-            "details": [
-              "api.resend.com"
-            ]
-          },
-          {
-            "kind": "llm",
-            "service": "__starness_builtin_llm__",
-            "states": [
-              "synthesize_sentiment"
-            ],
-            "details": []
-          }
-        ],
-        "secrets": [
-          {
-            "name": "RESEND_API_KEY",
-            "source": "env",
-            "service": "starness",
-            "optional": false
-          },
-          {
-            "name": "TWELVEDATA_API_KEY",
-            "source": "env",
-            "service": "starness",
-            "optional": false
-          }
-        ],
-        "context_schema": {
-          "type": "object",
-          "properties": {
-            "watchlist": {
-              "type": "array",
-              "items": {
-                "type": "string"
-              }
-            },
-            "recipient_email": {
-              "type": "string"
-            },
-            "from_email": {
-              "type": "string"
-            },
-            "model": {
-              "type": "string"
-            },
-            "decision_model": {
-              "type": "string"
-            },
-            "min_fresh_date": {
-              "type": "string"
-            },
-            "bars": {
-              "type": "integer"
-            },
-            "max_news_per_symbol": {
-              "type": "integer"
-            },
-            "series": {
-              "type": "array",
-              "items": {
-                "type": "object",
-                "properties": {
-                  "symbol": {
-                    "type": "string"
-                  },
-                  "reason": {
-                    "type": "string"
-                  },
-                  "dates": {
-                    "type": "array",
-                    "items": {
-                      "type": "string"
-                    }
-                  },
-                  "closes": {
-                    "type": "array",
-                    "items": {
-                      "type": "number"
-                    }
-                  }
-                },
-                "required": [
-                  "symbol",
-                  "reason",
-                  "dates",
-                  "closes"
-                ],
-                "additionalProperties": false
-              }
-            },
-            "news": {
-              "type": "array",
-              "items": {
-                "type": "object",
-                "properties": {
-                  "symbol": {
-                    "type": "string"
-                  },
-                  "reason": {
-                    "type": "string"
-                  },
-                  "items": {
-                    "type": "array",
-                    "items": {
-                      "type": "object",
-                      "properties": {
-                        "title": {
-                          "type": "string"
-                        },
-                        "link": {
-                          "type": "string"
-                        },
-                        "pub_date": {
-                          "type": "string"
-                        },
-                        "source": {
-                          "type": "string"
-                        }
-                      },
-                      "required": [
-                        "title",
-                        "link",
-                        "pub_date",
-                        "source"
-                      ],
-                      "additionalProperties": false
-                    }
-                  }
-                },
-                "required": [
-                  "symbol",
-                  "reason",
-                  "items"
-                ],
-                "additionalProperties": false
-              }
-            },
-            "technicals": {
-              "type": "array",
-              "items": {
-                "type": "object",
-                "properties": {
-                  "symbol": {
-                    "type": "string"
-                  },
-                  "data_status": {
-                    "type": "string"
-                  },
-                  "reason": {
-                    "type": "string"
-                  },
-                  "latest_date": {
-                    "type": "string"
-                  },
-                  "latest_close": {
-                    "type": [
-                      "number",
-                      "null"
-                    ]
-                  },
-                  "change_1d_pct": {
-                    "type": [
-                      "number",
-                      "null"
-                    ]
-                  },
-                  "change_period_pct": {
-                    "type": [
-                      "number",
-                      "null"
-                    ]
-                  },
-                  "period_low": {
-                    "type": [
-                      "number",
-                      "null"
-                    ]
-                  },
-                  "period_high": {
-                    "type": [
-                      "number",
-                      "null"
-                    ]
-                  },
-                  "sma_20": {
-                    "type": [
-                      "number",
-                      "null"
-                    ]
-                  }
-                },
-                "required": [
-                  "symbol",
-                  "data_status",
-                  "reason",
-                  "latest_date"
-                ],
-                "additionalProperties": false
-              }
-            },
-            "analysis": {
-              "type": [
-                "object",
-                "null"
-              ],
-              "properties": {
-                "overview": {
-                  "type": "string"
-                },
-                "symbols": {
-                  "type": "array",
-                  "items": {
-                    "type": "object",
-                    "properties": {
-                      "symbol": {
-                        "type": "string"
-                      },
-                      "sentiment": {
-                        "type": "string",
-                        "enum": [
-                          "BULLISH",
-                          "NEUTRAL",
-                          "BEARISH",
-                          "UNCLEAR"
-                        ]
-                      },
-                      "narrative": {
-                        "type": "string"
-                      },
-                      "cited_urls": {
-                        "type": "array",
-                        "items": {
-                          "type": "string"
-                        }
-                      }
-                    },
-                    "required": [
-                      "symbol",
-                      "sentiment",
-                      "narrative",
-                      "cited_urls"
-                    ],
-                    "additionalProperties": false
-                  }
-                }
-              },
-              "required": [
-                "overview",
-                "symbols"
-              ],
-              "additionalProperties": false
-            },
-            "omitted_conclusions": {
-              "type": "boolean"
-            },
-            "coverage": {
-              "type": "object",
-              "additionalProperties": {
-                "type": "string"
-              }
-            },
-            "report_text": {
-              "type": "string"
-            },
-            "email_id": {
-              "type": "string"
-            },
-            "error": {
-              "type": "string"
-            }
-          },
-          "required": [],
-          "additionalProperties": false
-        },
-        "context_defaults": {
-          "watchlist": [
-            "AAPL",
-            "MSFT",
-            "NVDA"
-          ],
-          "recipient_email": "",
-          "from_email": "Starness Briefs <onboarding@resend.dev>",
-          "model": "gpt-6-luna",
-          "decision_model": "gpt-6-luna",
-          "min_fresh_date": "",
-          "bars": 30,
-          "max_news_per_symbol": 5,
-          "series": [],
-          "news": [],
-          "technicals": [],
-          "analysis": null,
-          "omitted_conclusions": false,
-          "coverage": {},
-          "report_text": "",
-          "email_id": "",
-          "error": ""
-        },
-        "external_events": [
-          "CANCEL"
-        ],
-        "has_human_in_the_loop": false,
-        "state_stats": {
-          "total": 15,
-          "atomic": 7,
-          "compound": 3,
-          "parallel": 1,
-          "final_states": 4,
-          "history": 0,
-          "ids": [
-            "validate",
-            "gather",
-            "market",
-            "market_run",
-            "market_done",
-            "news",
-            "news_run",
-            "news_done",
-            "analyze",
-            "compute_technicals",
-            "synthesize_sentiment",
-            "confidence_gate",
-            "deliver_email",
-            "sent",
-            "failed"
-          ],
-          "final_ids": [
-            "market_done",
-            "news_done",
-            "sent",
-            "failed"
-          ]
-        },
-        "diagram": "stateDiagram-v2\n    [*] --> validate\n    state gather {\n        [*] --> market\n        state market {\n            [*] --> market_run\n            market_run : invoke / __starness_builtin_batch__\n        }\n        --\n        [*] --> news\n        state news {\n            [*] --> news_run\n            news_run : invoke / __starness_builtin_batch__\n        }\n    }\n    state analyze {\n        [*] --> compute_technicals\n        synthesize_sentiment : invoke / llm\n    }\n    confidence_gate : invoke / decide decide\n    deliver_email : invoke / http\n\n    validate --> gather : always [valid_request] / assign normalize_request\n    validate --> failed : always / assign lambda\n    market_run --> market_done : done.invoke.fetch_market / assign save_series\n    market_run --> market_done : error.invoke.fetch_market / assign capture_error\n    market_done --> [*]\n    news_run --> news_done : done.invoke.fetch_news / assign save_news\n    news_run --> news_done : error.invoke.fetch_news / assign capture_error\n    news_done --> [*]\n    gather --> analyze : onDone [has_usable_data]\n    gather --> failed : onDone / assign lambda\n    compute_technicals --> synthesize_sentiment : always / assign compute_technicals\n    synthesize_sentiment --> confidence_gate : done.invoke.llm / assign lambda\n    synthesize_sentiment --> failed : error.invoke.llm / assign capture_error\n    analyze --> failed : CANCEL / assign lambda\n    confidence_gate --> deliver_email : done.invoke.decide [grounded] / assign lambda\n    confidence_gate --> deliver_email : done.invoke.decide / assign lambda\n    confidence_gate --> failed : error.invoke.decide / assign capture_error\n    deliver_email --> sent : done.invoke.http [lambda] / assign lambda\n    deliver_email --> failed : done.invoke.http / assign lambda\n    deliver_email --> failed : error.invoke.http / assign capture_error\n    sent --> [*]\n    failed --> [*]"
       }
     },
     {

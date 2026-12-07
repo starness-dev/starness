@@ -215,6 +215,7 @@ const jsonLd = {
         border: 1px solid var(--sn-border);
         border-radius: 1rem;
         padding: 1.25rem;
+        cursor: pointer;
         transition: border-color 160ms ease, transform 160ms ease;
         overflow: hidden;
       }
@@ -383,6 +384,7 @@ const jsonLd = {
             return (
               <article
                 class="cat-card"
+                data-href={detailHref}
                 data-category={w.category}
                 data-modules={w.inspection.modules.join(",")}
                 data-search={searchBlob}
@@ -474,6 +476,16 @@ const jsonLd = {
           e.preventDefault();
           searchEl?.focus();
         }
+      });
+
+      document.querySelectorAll<HTMLElement>(".cat-card[data-href]").forEach((card) => {
+        card.addEventListener("click", (e) => {
+          const target = e.target as HTMLElement | null;
+          if (target?.closest("button, a")) return;
+          if (window.getSelection()?.toString()) return;
+          const href = card.dataset.href;
+          if (href) window.location.href = href;
+        });
       });
 
       document.querySelectorAll<HTMLButtonElement>("[data-copy]").forEach((btn) => {

@@ -1,9 +1,9 @@
 # Best of N Candidates with Automated Checks
 
-Improves pass rates on hard coding tasks by running **N independent candidate implementations** concurrently in isolated `git worktree` checkouts (across Claude Code, Codex, and Antigravity — or any harnesses you choose via `--context`), running your repository's test/check command on each candidate, having an LLM judge rank passing patches, and pausing for human approval before applying the winner.
+Improves pass rates on hard coding tasks by running **N independent candidate implementations** concurrently in isolated `git worktree` checkouts (across Claude Code, Codex, Antigravity, OpenCode, or any ACP v1 harness), running checks on each candidate, having an LLM judge rank passing patches, and pausing for human approval before applying the winner.
 
 ## Prerequisites
-- Authenticated ACP coding agent(s) on your `PATH` (default: `claude`, `codex`, `agy` — swap any of them via `--context '{"candidate_1":"claude","candidate_2":"codex","candidate_3":"claude"}'`).
+- Authenticated ACP coding agent(s) on your `PATH` (supports `claude`, `codex`, `agy`, `opencode`, or any ACP v1 harness — override `candidate_1`, `candidate_2`, `candidate_3` via `--context`).
 - `git` repository with a clean working tree.
 - An LLM API key matching `ctx.model` (default `gpt-6-luna` → `OPENAI_API_KEY`) for the judge step.
 
@@ -11,10 +11,7 @@ Improves pass rates on hard coding tasks by running **N independent candidate im
 ```bash
 starness run -i catalog/acp/best-of-n-eval.star \
   --ui catalog/acp/best-of-n-eval.ui.json \
-  --context '{
-    "task": "Add retry backoff to the HTTP client with unit tests",
-    "eval_cmd": "cargo test"
-  }'
+  --context '{"task": "Add retry backoff to the HTTP client with unit tests"}'
 ```
 
-Leave `eval_cmd` empty (`""`) to let each coding agent discover and run your repository's own test command.
+Optionally define `eval_cmd` via `--context` (e.g., `"eval_cmd": "cargo test"` or `"npm test"`) to be specific about the test command; otherwise each coding agent discovers and runs your repository's tests itself.

@@ -134,13 +134,18 @@ function renderInlineNoLinks(raw: string): string {
 
 function renderInline(raw: string): string {
   // Handle markdown links first so inline code inside link labels (e.g. [`uv`](https://...)) renders cleanly.
-  const linkRe = /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g;
+  const linkRe = /\[([^\]]+)\]\(([^)\s]+)\)/g;
   let result = "";
   let last = 0;
   for (const m of raw.matchAll(linkRe)) {
     const idx = m.index ?? 0;
     result += renderInlineNoLinks(raw.slice(last, idx));
-    result += `<a href="${m[2]}" target="_blank" rel="noopener noreferrer">${renderInlineNoLinks(m[1])}</a>`;
+    const url = m[2];
+    if (/^https?:\/\//.test(url)) {
+      result += `<a href="${url}" target="_blank" rel="noopener noreferrer">${renderInlineNoLinks(m[1])}</a>`;
+    } else {
+      result += `<a href="#source-files">${renderInlineNoLinks(m[1])}</a>`;
+    }
     last = idx + m[0].length;
   }
   result += renderInlineNoLinks(raw.slice(last));
