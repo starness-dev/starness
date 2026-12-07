@@ -1,0 +1,59 @@
+---
+title: "Starness v0.1.8: Self-Checking GEPA Chart Authoring and Hyper-Tau Adapter"
+description: "Starness v0.1.8 expands the GEPA reflective optimization integration with a self-checking chart_author.star workflow, make_starness_chart_reflection_lm, and StarnessHyperTauGepaAdapter."
+sidebar:
+  label: "v0.1.8 — 2026-12-06"
+  order: 999892
+---
+
+import { Tabs, TabItem } from "@astrojs/starlight/components";
+
+**Released:** 2026-12-06 · **Version:** `v0.1.8` · [GitHub Release](https://github.com/starness-dev/starness/releases/tag/v0.1.8) · [Full Diff (v0.1.7...v0.1.8)](https://github.com/starness-dev/starness/compare/v0.1.7...v0.1.8)
+
+### Install or upgrade Starness v0.1.8
+
+<Tabs>
+  <TabItem label="Homebrew">
+    ```bash
+    brew upgrade starness-dev/tap/starness
+    ```
+  </TabItem>
+  <TabItem label="Shell">
+    ```bash
+    curl -fsSL https://starness.dev/install.sh | sh
+    ```
+  </TabItem>
+  <TabItem label="Cargo">
+    ```bash
+    cargo install --git https://github.com/starness-dev/starness starness-cli
+    ```
+  </TabItem>
+</Tabs>
+
+See [Install & Agent Skill](/getting-started/install/) for checksum verification and coding-agent skill setup.
+
+Starness v0.1.8 expands the [Reflective Optimization (GEPA)](/operations/gepa-optimization/) integration with a self-checking Starlark chart-authoring workflow and a new Hyper-Tau GEPA adapter. This release also removes hardcoded model defaults from the GEPA package and tightens cross-platform caching in release builds.
+
+## Self-Checking GEPA Chart Authoring (`chart_author.star`)
+
+Proposing statechart edits during reflective optimization now has a dedicated, self-checking Starness workflow in `integrations/gepa/starness_gepa/chart_author.star` ([#36](https://github.com/starness-dev/starness/issues/36)). Built with the [Statechart DSL](/core/statecharts/), `chart_author.star` encapsulates chart authoring and verification in a single Starlark workflow so candidate mutations are validated before being returned to the optimizer.
+
+To wire this workflow directly into GEPA runs, `starness_gepa.adapter` now provides `make_starness_chart_reflection_lm`, exposing `chart_author.star` as a reflection LM. The workflow ships with deterministic offline test coverage in `integrations/gepa/tests/chart_author_test.star` powered by [@starness/test](/modules/test/).
+
+## `StarnessHyperTauGepaAdapter`
+
+v0.1.8 introduces `StarnessHyperTauGepaAdapter` in `integrations/gepa/starness_gepa/hyper_tau_adapter.py`, complete with unit test coverage in `integrations/gepa/tests/test_hyper_tau_adapter.py`. Both the new adapter and the reflection LM helper are exported directly from the `starness_gepa` package:
+
+```python
+from starness_gepa import (
+    StarnessHyperTauGepaAdapter,
+    make_starness_chart_reflection_lm,
+)
+```
+
+As part of this work, hardcoded model defaults were removed from the GEPA integration so model selection is always explicit in caller configuration. See [Reflective Optimization (GEPA)](/operations/gepa-optimization/) for full details on running GEPA with Starness.
+
+## Improvements & Housekeeping
+
+- **GEPA Documentation & Agent Skill**: Documented `chart_author.star`, `make_starness_chart_reflection_lm`, and `StarnessHyperTauGepaAdapter` in [Reflective Optimization (GEPA)](/operations/gepa-optimization/), `integrations/gepa/README.md`, and `skills/starness/references/serve-and-ops.md`.
+- **Release CI Caching**: Included `matrix.os` in the `rust-cache` key in `.github/workflows/release.yml` ([#33](https://github.com/starness-dev/starness/issues/33)) to avoid cross-OS cache collisions during multi-platform release builds.
