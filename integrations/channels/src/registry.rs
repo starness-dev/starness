@@ -148,7 +148,12 @@ pub fn build_channels(
         let auth_header = resolve_opt_secret(wh.auth_header.as_deref(), resolver)
             .context("channels.webhook.auth_header")?;
         let secret = resolve_opt_secret(wh.secret.as_deref(), resolver)
-            .context("channels.webhook.secret")?;
+            .context("channels.webhook.secret")?
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "channels.webhook.secret is required when webhook is enabled (use `keychain:WEBHOOK_SECRET`)"
+                )
+            })?;
         let ch = WebhookChannel::new(
             wh.alias.clone(),
             wh.listen_port,
@@ -156,7 +161,7 @@ pub fn build_channels(
             wh.send_url.clone(),
             wh.send_method.clone(),
             auth_header,
-            secret,
+            Some(secret),
             None,
             None,
             None,

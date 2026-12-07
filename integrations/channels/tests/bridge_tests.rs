@@ -279,6 +279,24 @@ fn all_eight_channels_construct_offline_with_stubbed_secrets() {
     );
 }
 
+#[test]
+fn webhook_channel_requires_secret_at_check_time() {
+    let raw = r#"
+[channels.webhook]
+enabled = true
+listen_port = 8090
+"#;
+    let cfg = ChannelsFile::parse_toml(raw).unwrap();
+    let resolver = MemorySecretResolver::default();
+    let err = build_channels(&cfg, &resolver)
+        .err()
+        .expect("expected missing webhook secret error");
+    assert!(
+        err.to_string().contains("channels.webhook.secret"),
+        "unexpected error: {err:#}"
+    );
+}
+
 #[derive(Clone, Default)]
 struct MockServeState {
     created_instances: Arc<Mutex<Vec<(String, Value)>>>,
