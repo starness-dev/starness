@@ -551,6 +551,7 @@ fn trace_event_kind(ev: &crate::TraceEvent) -> &'static str {
         crate::TraceEvent::ServiceProgress { .. } => "service_progress",
         crate::TraceEvent::ServiceFinished { .. } => "service_finished",
         crate::TraceEvent::UsageRecorded { .. } => "usage_recorded",
+        crate::TraceEvent::EventEmitted { .. } => "event_emitted",
     }
 }
 

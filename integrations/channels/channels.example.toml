@@ -1,0 +1,89 @@
+# Example configuration for `starness-channels`.
+# Secrets support:
+#   "${ENV_VAR}"          -> checks environment first, then Starness OS Keychain
+#   "keychain:SECRET_KEY" -> reads strictly from `starness secrets set SECRET_KEY`
+#   "env:ENV_VAR"         -> reads strictly from the environment
+
+[server]
+url = "http://127.0.0.1:8080"
+machine = "starness_claw"
+
+[routing]
+message_event = "MESSAGE"
+reply_event = "REPLY"
+# Optional fallback for legacy charts that write replies to context instead of `emit_event(event = "REPLY", ...)`
+reply_fields = ["reply", "reply_text", "last_reply"]
+# Optional: restrict outbound replies to specific state names (empty = any transition updating reply_fields)
+reply_states = []
+typing_indicators = true
+slash_commands = true
+thread_sessions = true
+
+[channels.telegram]
+enabled = false
+alias = "default"
+bot_token = "keychain:TELEGRAM_BOT_TOKEN"
+allowed_users = [] # Empty enables one-time 6-digit pairing code; or list numeric user IDs
+mention_only = false
+
+[channels.slack]
+enabled = false
+alias = "default"
+bot_token = "keychain:SLACK_BOT_TOKEN"   # xoxb-...
+app_token = "keychain:SLACK_APP_TOKEN"   # xapp-... (Socket Mode)
+channel_ids = []                         # Empty = all channels the bot is invited to
+allowed_users = []                       # List allowed Slack member IDs (e.g. ["U012AB3CD"])
+
+[channels.discord]
+enabled = false
+alias = "default"
+bot_token = "keychain:DISCORD_BOT_TOKEN"
+guild_ids = []
+allowed_users = []                       # List allowed Discord user IDs
+listen_to_bots = false
+mention_only = true
+
+[channels.whatsapp]
+enabled = false
+alias = "default"
+access_token = "keychain:WHATSAPP_ACCESS_TOKEN"
+phone_number_id = "123456789012345"
+verify_token = "keychain:WHATSAPP_VERIFY_TOKEN"
+allowed_numbers = ["+15551234567"]
+
+[channels.imessage]
+enabled = false
+alias = "default"
+# macOS only (requires Full Disk Access for reading ~/Library/Messages/chat.db)
+allowed_contacts = ["+15551234567"]
+
+[channels.matrix]
+enabled = false
+alias = "default"
+homeserver = "https://matrix.org"
+access_token = "keychain:MATRIX_ACCESS_TOKEN"
+user_id = "@mybot:matrix.org"
+allowed_rooms = []
+allowed_users = ["@you:matrix.org"]
+
+[channels.email]
+enabled = false
+alias = "default"
+imap_host = "imap.gmail.com"
+imap_port = 993
+imap_folder = "INBOX"
+smtp_host = "smtp.gmail.com"
+smtp_port = 587
+smtp_tls = true
+username = "assistant@example.com"
+password = "keychain:EMAIL_APP_PASSWORD"
+from_address = "assistant@example.com"
+allowed_senders = ["you@example.com"]
+
+[channels.webhook]
+enabled = false
+alias = "default"
+listen_port = 8090
+listen_path = "/webhook"
+send_url = "https://example.com/starness-reply"
+secret = "keychain:WEBHOOK_SECRET"

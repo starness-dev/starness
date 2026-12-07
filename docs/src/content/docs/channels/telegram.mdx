@@ -1,0 +1,43 @@
+---
+title: Telegram Setup
+description: Connect a Telegram bot to starness serve via starness-channels with @BotFather and pairing or user allowlists.
+---
+
+Telegram uses native long-polling (`getUpdates`) — no public webhook URL or port forwarding is required.
+
+## 1. Create a Bot with @BotFather
+
+1. Open Telegram and message **`@BotFather`**.
+2. Send `/newbot`, choose a display name and username (ending in `bot`).
+3. Copy the HTTP API token (format: `123456789:ABCdef...`).
+
+## 2. Store the Token in the OS Keychain
+
+```bash
+starness secrets set --machine starness_claw TELEGRAM_BOT_TOKEN
+```
+
+## 3. Configure `channels.toml`
+
+```toml
+[channels.telegram]
+enabled = true
+alias = "default"
+bot_token = "keychain:TELEGRAM_BOT_TOKEN"
+# Option A: Leave empty to use a one-time 6-digit pairing code printed on startup.
+# Option B: Explicitly allow your numeric Telegram user ID (or username).
+allowed_users = []
+mention_only = false
+```
+
+- **Pairing mode (`allowed_users = []`):** On first startup, `starness-channels` logs a one-time 6-digit bind code. Send that code to your bot in Telegram to authorize your account.
+- **Explicit allowlist:** Set `allowed_users = ["123456789"]` (your numeric user ID from `@userinfobot` or `getUpdates`).
+- **Group chats:** Set `mention_only = true` so the bot only responds when `@mentioned`.
+
+## 4. Verify & Run
+
+```bash
+cd integrations/channels
+cargo run -- check --config channels.toml
+cargo run -- run --config channels.toml
+```

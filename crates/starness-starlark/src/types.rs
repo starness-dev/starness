@@ -523,6 +523,7 @@ pub enum ActionDataGen<V: ValueLifetimeless> {
         event: String,
         #[trace(unsafe_ignore)]
         payload: JsonHolder,
+        payload_fn: Option<V>,
     },
     SendTo {
         to: String,
@@ -564,9 +565,14 @@ pub fn clone_action_to_value<'v, V: ValueLike<'v>>(
         ActionDataGen::Cancel { send_id } => ActionDataGen::Cancel {
             send_id: send_id.clone(),
         },
-        ActionDataGen::Emit { event, payload } => ActionDataGen::Emit {
+        ActionDataGen::Emit {
+            event,
+            payload,
+            payload_fn,
+        } => ActionDataGen::Emit {
             event: event.clone(),
             payload: payload.clone(),
+            payload_fn: payload_fn.as_ref().map(|v| v.to_value()),
         },
         ActionDataGen::SendTo {
             to,
@@ -1341,6 +1347,7 @@ pub struct StarlarkMachineGen<V: ValueLifetimeless> {
     pub reducer_slots: Vec<V>,
     pub delay_slots: Vec<V>,
     pub input_slots: Vec<V>,
+    pub emit_slots: Vec<V>,
     pub tool_slots: Vec<AgentToolDataGen<V>>,
     /// Preserved initial context value if constructed from a Starlark `record(...)` type.
     pub initial_record_context: Option<V>,
@@ -1358,6 +1365,7 @@ impl<'v> Freeze for StarlarkMachineGen<Value<'v>> {
             reducer_slots: self.reducer_slots.freeze(freezer)?,
             delay_slots: self.delay_slots.freeze(freezer)?,
             input_slots: self.input_slots.freeze(freezer)?,
+            emit_slots: self.emit_slots.freeze(freezer)?,
             tool_slots: self.tool_slots.freeze(freezer)?,
             initial_record_context: self.initial_record_context.freeze(freezer)?,
         })
@@ -1407,6 +1415,7 @@ pub fn build_and_validate_machine<'v>(
     let mut reducer_slots: Vec<Value<'v>> = Vec::new();
     let mut delay_slots: Vec<Value<'v>> = Vec::new();
     let mut input_slots: Vec<Value<'v>> = Vec::new();
+    let mut emit_slots: Vec<Value<'v>> = Vec::new();
     let mut tool_slots: Vec<AgentToolDataGen<Value<'v>>> = Vec::new();
 
     let mut states = IndexMap::new();
@@ -1417,6 +1426,7 @@ pub fn build_and_validate_machine<'v>(
             &mut reducer_slots,
             &mut delay_slots,
             &mut input_slots,
+            &mut emit_slots,
             &mut tool_slots,
         );
         states.insert(state_id, ir_node);
@@ -1440,6 +1450,7 @@ pub fn build_and_validate_machine<'v>(
         reducer_slots,
         delay_slots,
         input_slots,
+        emit_slots,
         tool_slots,
         initial_record_context,
     })
@@ -1482,7 +1493,11 @@ fn lower_delay<'v>(expr: DelayExprGen<Value<'v>>, delay_slots: &mut Vec<Value<'v
     }
 }
 
-fn lower_action<'v>(act: ActionDataGen<Value<'v>>, delay_slots: &mut Vec<Value<'v>>) -> ActionDef {
+fn lower_action<'v>(
+    act: ActionDataGen<Value<'v>>,
+    delay_slots: &mut Vec<Value<'v>>,
+    emit_slots: &mut Vec<Value<'v>>,
+) -> ActionDef {
     match act {
         ActionDataGen::Named(name) => ActionDef::Named(name),
         ActionDataGen::Raise {
@@ -1497,10 +1512,22 @@ fn lower_action<'v>(act: ActionDataGen<Value<'v>>, delay_slots: &mut Vec<Value<'
             id,
         },
         ActionDataGen::Cancel { send_id } => ActionDef::Cancel { send_id },
-        ActionDataGen::Emit { event, payload } => ActionDef::Emit {
+        ActionDataGen::Emit {
             event,
-            payload: payload.0,
-        },
+            payload,
+            payload_fn,
+        } => {
+            let payload_fn = payload_fn.map(|val| {
+                let slot = emit_slots.len();
+                emit_slots.push(val);
+                ActionDef::emit_slot_name(slot)
+            });
+            ActionDef::Emit {
+                event,
+                payload: payload.0,
+                payload_fn,
+            }
+        }
         ActionDataGen::SendTo {
             to,
             event,
@@ -1527,6 +1554,7 @@ fn lower_transition<'v>(
     guard_slots: &mut Vec<Value<'v>>,
     reducer_slots: &mut Vec<Value<'v>>,
     delay_slots: &mut Vec<Value<'v>>,
+    emit_slots: &mut Vec<Value<'v>>,
 ) -> TransitionDef {
     let guard = tr.guard.map(|g| lower_guard(g, guard_slots));
     let assign = tr.assign.map(|val| {
@@ -1541,7 +1569,7 @@ fn lower_transition<'v>(
         actions: tr
             .actions
             .into_iter()
-            .map(|a| lower_action(a, delay_slots))
+            .map(|a| lower_action(a, delay_slots, emit_slots))
             .collect(),
         assign,
         reenter: tr.reenter,
@@ -1555,6 +1583,7 @@ fn lower_outcome<'v>(
     guard_slots: &mut Vec<Value<'v>>,
     reducer_slots: &mut Vec<Value<'v>>,
     delay_slots: &mut Vec<Value<'v>>,
+    emit_slots: &mut Vec<Value<'v>>,
 ) -> OutcomeDef {
     let guard = out.guard.map(|g| lower_guard(g, guard_slots));
     let assign = out.assign.map(|val| {
@@ -1568,7 +1597,7 @@ fn lower_outcome<'v>(
         actions: out
             .actions
             .into_iter()
-            .map(|a| lower_action(a, delay_slots))
+            .map(|a| lower_action(a, delay_slots, emit_slots))
             .collect(),
         assign,
         reenter: out.reenter,
@@ -1613,12 +1642,14 @@ fn lower_invoke_input<'v>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn lower_invoke<'v>(
     inv: InvokeDataGen<Value<'v>>,
     guard_slots: &mut Vec<Value<'v>>,
     reducer_slots: &mut Vec<Value<'v>>,
     delay_slots: &mut Vec<Value<'v>>,
     input_slots: &mut Vec<Value<'v>>,
+    emit_slots: &mut Vec<Value<'v>>,
     tool_slots: &mut Vec<AgentToolDataGen<Value<'v>>>,
 ) -> InvokeDef {
     InvokeDef {
@@ -1628,12 +1659,12 @@ fn lower_invoke<'v>(
         on_done: inv
             .on_done
             .into_iter()
-            .map(|o| lower_outcome(o, guard_slots, reducer_slots, delay_slots))
+            .map(|o| lower_outcome(o, guard_slots, reducer_slots, delay_slots, emit_slots))
             .collect(),
         on_error: inv
             .on_error
             .into_iter()
-            .map(|o| lower_outcome(o, guard_slots, reducer_slots, delay_slots))
+            .map(|o| lower_outcome(o, guard_slots, reducer_slots, delay_slots, emit_slots))
             .collect(),
     }
 }
@@ -1643,12 +1674,13 @@ fn lower_after<'v>(
     guard_slots: &mut Vec<Value<'v>>,
     reducer_slots: &mut Vec<Value<'v>>,
     delay_slots: &mut Vec<Value<'v>>,
+    emit_slots: &mut Vec<Value<'v>>,
 ) -> AfterDef {
     let delay = lower_delay(after.delay, delay_slots);
     let outcomes = after
         .outcomes
         .into_iter()
-        .map(|o| lower_outcome(o, guard_slots, reducer_slots, delay_slots))
+        .map(|o| lower_outcome(o, guard_slots, reducer_slots, delay_slots, emit_slots))
         .collect();
     AfterDef { delay, outcomes }
 }
@@ -1660,6 +1692,7 @@ fn lower_node<'v>(
     reducer_slots: &mut Vec<Value<'v>>,
     delay_slots: &mut Vec<Value<'v>>,
     input_slots: &mut Vec<Value<'v>>,
+    emit_slots: &mut Vec<Value<'v>>,
     tool_slots: &mut Vec<AgentToolDataGen<Value<'v>>>,
 ) -> StateNodeDef {
     let kind = match node.kind {
@@ -1675,6 +1708,7 @@ fn lower_node<'v>(
                         reducer_slots,
                         delay_slots,
                         input_slots,
+                        emit_slots,
                         tool_slots,
                     ),
                 );
@@ -1695,6 +1729,7 @@ fn lower_node<'v>(
                         reducer_slots,
                         delay_slots,
                         input_slots,
+                        emit_slots,
                         tool_slots,
                     ),
                 );
@@ -1714,37 +1749,47 @@ fn lower_node<'v>(
     let entry = node
         .entry
         .into_iter()
-        .map(|a| lower_action(a, delay_slots))
+        .map(|a| lower_action(a, delay_slots, emit_slots))
         .collect();
     let exit = node
         .exit
         .into_iter()
-        .map(|a| lower_action(a, delay_slots))
+        .map(|a| lower_action(a, delay_slots, emit_slots))
         .collect();
     let on = node
         .on
         .into_iter()
-        .map(|tr| lower_transition(tr, guard_slots, reducer_slots, delay_slots))
+        .map(|tr| lower_transition(tr, guard_slots, reducer_slots, delay_slots, emit_slots))
         .collect();
     let always = node
         .always
         .into_iter()
-        .map(|o| lower_outcome(o, guard_slots, reducer_slots, delay_slots))
+        .map(|o| lower_outcome(o, guard_slots, reducer_slots, delay_slots, emit_slots))
         .collect();
     let after = node
         .after
         .into_iter()
-        .map(|a| lower_after(a, guard_slots, reducer_slots, delay_slots))
+        .map(|a| lower_after(a, guard_slots, reducer_slots, delay_slots, emit_slots))
         .collect();
     let invoke = node
         .invoke
         .into_iter()
-        .map(|inv| lower_invoke(inv, guard_slots, reducer_slots, delay_slots, input_slots, tool_slots))
+        .map(|inv| {
+            lower_invoke(
+                inv,
+                guard_slots,
+                reducer_slots,
+                delay_slots,
+                input_slots,
+                emit_slots,
+                tool_slots,
+            )
+        })
         .collect();
     let on_done = node
         .on_done
         .into_iter()
-        .map(|o| lower_outcome(o, guard_slots, reducer_slots, delay_slots))
+        .map(|o| lower_outcome(o, guard_slots, reducer_slots, delay_slots, emit_slots))
         .collect();
 
     StateNodeDef {

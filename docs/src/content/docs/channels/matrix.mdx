@@ -1,0 +1,35 @@
+---
+title: Matrix Setup
+description: Connect Matrix rooms and bridges to starness serve via starness-channels.
+---
+
+Connect to any Matrix homeserver (`matrix.org`, Synapse, Conduit, or self-hosted Mautrix bridges for Signal, WhatsApp, or Discord).
+
+## 1. Store Your Access Token in the OS Keychain
+
+```bash
+starness secrets set --machine starness_claw MATRIX_ACCESS_TOKEN
+```
+
+## 2. Configure `channels.toml`
+
+```toml
+[channels.matrix]
+enabled = true
+alias = "default"
+homeserver = "https://matrix.org"
+access_token = "keychain:MATRIX_ACCESS_TOKEN"
+user_id = "@mybot:matrix.org"
+allowed_rooms = []                # Optional: canonical room IDs like ["!abc:matrix.org"]
+allowed_users = ["@you:matrix.org"]
+```
+
+Sync state is persisted under `routing.state_dir` (defaults to `.starness-channels/matrix`).
+
+## 3. Verify & Run
+
+```bash
+cd integrations/channels
+cargo run -- check --config channels.toml
+cargo run -- run --config channels.toml
+```

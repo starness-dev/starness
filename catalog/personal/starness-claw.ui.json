@@ -1,0 +1,157 @@
+{
+  "machine": "starness_claw",
+  "views": {
+    "listening": {
+      "root": "root",
+      "elements": {
+        "root": {
+          "type": "Stack",
+          "props": { "direction": "vertical", "gap": "md" },
+          "children": ["header_card", "transcript", "prompt_bar"]
+        },
+        "header_card": {
+          "type": "Card",
+          "props": { "title": "Starness Claw — Channel-Agnostic Workflow Assistant" },
+          "children": ["meta_kv"]
+        },
+        "meta_kv": {
+          "type": "KeyValue",
+          "props": {
+            "items": {
+              "model": { "$state": "/model" },
+              "channel": { "$state": "/channel" },
+              "workflows_dir": { "$state": "/workflows_dir" }
+            }
+          }
+        },
+        "transcript": {
+          "type": "Conversation",
+          "props": {
+            "title": "Conversation",
+            "messages": { "$state": "/messages" },
+            "empty_text": "Ask Starness Claw to list, check, test, or run workflows."
+          }
+        },
+        "prompt_bar": {
+          "type": "PromptInput",
+          "props": {
+            "label": "Message",
+            "placeholder": "Ask Claw to check, test, or run a .star workflow…",
+            "submit_event": "MESSAGE",
+            "submit_label": "Send",
+            "field_name": "text",
+            "allow_attachments": true
+          }
+        }
+      }
+    },
+    "working": {
+      "root": "root",
+      "elements": {
+        "root": {
+          "type": "Stack",
+          "props": { "direction": "vertical", "gap": "md" },
+          "children": ["status_card", "transcript", "actions"]
+        },
+        "status_card": {
+          "type": "Card",
+          "props": { "title": "Starness Claw Working…" },
+          "children": ["status_badge"]
+        },
+        "status_badge": {
+          "type": "Badge",
+          "props": { "label": "Running turn", "variant": "info" }
+        },
+        "transcript": {
+          "type": "Conversation",
+          "props": {
+            "title": "Conversation",
+            "messages": { "$state": "/messages" }
+          }
+        },
+        "actions": {
+          "type": "Stack",
+          "props": { "direction": "horizontal", "gap": "sm" },
+          "children": ["btn_cancel"]
+        },
+        "btn_cancel": {
+          "type": "Button",
+          "props": { "label": "Cancel", "event": "CANCEL", "variant": "danger", "shortcut": "Esc" }
+        }
+      }
+    },
+    "awaiting_approval": {
+      "root": "root",
+      "elements": {
+        "root": {
+          "type": "Stack",
+          "props": { "direction": "vertical", "gap": "md" },
+          "children": ["approval_alert", "transcript", "actions"]
+        },
+        "approval_alert": {
+          "type": "Alert",
+          "props": {
+            "variant": "warning",
+            "title": "Approval Required Before Running Workflow",
+            "message": { "$state": "/approval_summary" }
+          }
+        },
+        "transcript": {
+          "type": "Conversation",
+          "props": {
+            "title": "Conversation",
+            "messages": { "$state": "/messages" }
+          }
+        },
+        "actions": {
+          "type": "Stack",
+          "props": { "direction": "horizontal", "gap": "sm" },
+          "children": ["btn_approve", "btn_reject"]
+        },
+        "btn_approve": {
+          "type": "Button",
+          "props": { "label": "Approve", "event": "APPROVE", "variant": "primary", "shortcut": "a" }
+        },
+        "btn_reject": {
+          "type": "Button",
+          "props": { "label": "Reject", "event": "REJECT", "variant": "danger", "shortcut": "r" }
+        }
+      }
+    },
+    "failed": {
+      "root": "root",
+      "elements": {
+        "root": {
+          "type": "Stack",
+          "props": { "direction": "vertical", "gap": "md" },
+          "children": ["error_alert", "transcript", "prompt_bar"]
+        },
+        "error_alert": {
+          "type": "Alert",
+          "props": {
+            "variant": "danger",
+            "title": "Starness Claw Error",
+            "message": { "$state": "/error" }
+          }
+        },
+        "transcript": {
+          "type": "Conversation",
+          "props": {
+            "title": "Conversation",
+            "messages": { "$state": "/messages" }
+          }
+        },
+        "prompt_bar": {
+          "type": "PromptInput",
+          "props": {
+            "label": "Retry",
+            "placeholder": "Send another message to resume…",
+            "submit_event": "MESSAGE",
+            "submit_label": "Send",
+            "field_name": "text"
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,45 @@
+[package]
+name = "starness-channels"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Multi-channel messaging bridge connecting Telegram, Slack, Discord, WhatsApp, iMessage, Matrix, Email, and Webhooks to starness serve."
+
+[workspace]
+
+[dependencies]
+anyhow = "1"
+async-trait = "0.1"
+clap = { version = "4", features = ["derive", "env"] }
+futures-util = "0.3"
+hex = "0.4"
+keyring = "4.2"
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "stream"] }
+secrecy = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["full"] }
+tokio-util = "0.7"
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+zeroclaw-api = "0.9"
+zeroclaw-channels = { version = "0.9", default-features = false, features = [
+    "channel-telegram",
+    "channel-slack",
+    "channel-discord",
+    "channel-whatsapp-cloud",
+    "channel-imessage",
+    "channel-matrix",
+    "channel-email",
+    "channel-webhook",
+    "tls-client",
+    "ws-transport",
+] }
+zeroclaw-config = "0.9"
+
+[dev-dependencies]
+axum = "0.8"
+tempfile = "3"
+tokio-stream = "0.1"

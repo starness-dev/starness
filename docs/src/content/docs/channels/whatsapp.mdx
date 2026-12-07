@@ -1,0 +1,41 @@
+---
+title: WhatsApp Cloud Setup
+description: Connect Meta's WhatsApp Business Cloud API to starness serve via starness-channels.
+---
+
+WhatsApp uses Meta's official **WhatsApp Business Cloud API** with E.164 phone-number allowlists.
+
+## 1. Create a Meta WhatsApp App
+
+1. Open [developers.facebook.com](https://developers.facebook.com/) and create a **Business** app with the **WhatsApp** product enabled.
+2. In **WhatsApp → API Setup**, copy:
+   - **Phone Number ID** (`phone_number_id`)
+   - A permanent **System User Access Token** (`access_token`) from Business Settings (temporary test tokens expire after 24h).
+3. Choose a random **Verify Token** (`verify_token`) and register your HTTPS webhook URL in **WhatsApp → Configuration** subscribed to the `messages` field.
+
+## 2. Store Tokens in the OS Keychain
+
+```bash
+starness secrets set --machine starness_claw WHATSAPP_ACCESS_TOKEN
+starness secrets set --machine starness_claw WHATSAPP_VERIFY_TOKEN
+```
+
+## 3. Configure `channels.toml`
+
+```toml
+[channels.whatsapp]
+enabled = true
+alias = "default"
+access_token = "keychain:WHATSAPP_ACCESS_TOKEN"
+phone_number_id = "123456789012345"
+verify_token = "keychain:WHATSAPP_VERIFY_TOKEN"
+allowed_numbers = ["+15551234567"] # E.164 format; avoid ["*"] in production
+```
+
+## 4. Verify & Run
+
+```bash
+cd integrations/channels
+cargo run -- check --config channels.toml
+cargo run -- run --config channels.toml
+```

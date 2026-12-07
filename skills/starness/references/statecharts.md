@@ -140,7 +140,7 @@ S.retrying: state(
 
 ### Guards & Built-in Actions
 - **Guards**: `lambda ctx, ev: bool`, `state_in(S.other_region_state)` (check active state in a sibling parallel region), `all_of(g1, g2)`, `any_of(g1, g2)`, `not_(g)`, `named_guard("HOST_GUARD")`.
-- **Actions**: `raise_event(event = ..., payload = None, delay = None, id = None)`, `cancel_send(id = ...)`, `emit_event(event = ..., payload = None)`, `send_to(to = ..., event = ..., payload = None, delay = None, id = None)`, `send_parent(event = ..., payload = None)`, `log_action(expr)`.
+- **Actions**: `raise_event(event = ..., payload = None, delay = None, id = None)`, `cancel_send(id = ...)`, `emit_event(event = ..., payload = None)` (`payload` may be static JSON or a dynamic `lambda ctx, ev: ...` / `lambda ctx: ...` callback; streams as `event_emitted` on `starness serve` SSE `/trace`), `send_to(to = ..., event = ..., payload = None, delay = None, id = None)`, `send_parent(event = ..., payload = None)`, `log_action(expr)`.
 
 ---
 

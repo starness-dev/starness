@@ -1043,8 +1043,18 @@ fn lower_action_to_builder(action: &ActionDef) -> BuilderAction {
             ba
         }
         ActionDef::Cancel { send_id } => BuilderAction::cancel(send_id),
-        ActionDef::Emit { event, payload } => {
-            BuilderAction::named("emit").param("event", build_event_object(event, payload))
+        ActionDef::Emit {
+            event,
+            payload,
+            payload_fn,
+        } => {
+            let mut ba = BuilderAction::named("__starness_emit_event")
+                .param("event", event.as_str())
+                .param("payload", payload.clone());
+            if let Some(slot) = payload_fn {
+                ba = ba.param("payload_fn", slot.as_str());
+            }
+            ba
         }
         ActionDef::SendTo {
             to,
@@ -1242,6 +1252,55 @@ pub fn build_machine_logic_traced(
                 let ce = ChartEvent::from_xstate(scope.event);
                 handler(scope.context, &ce)
                     .map_err(|e| XStateError::Logic(format!("action `{aname}`: {e:#}")))
+            },
+        );
+    }
+
+    let emit_payloads = Arc::new(chart.emit_payloads.clone());
+    {
+        let emit_payloads = Arc::clone(&emit_payloads);
+        let rec_ctor = record_ctor.clone();
+        let reg = Arc::clone(&type_registry);
+        let hub = trace.clone();
+        registered_actions.insert("__starness_emit_event".to_owned());
+        logic = logic.action(
+            "__starness_emit_event",
+            move |scope: &mut ActionScope<'_, DynContext>| {
+                let event_name = scope
+                    .params
+                    .get("event")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                let static_payload = scope
+                    .params
+                    .get("payload")
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                let resolved_payload = if let Some(slot) =
+                    scope.params.get("payload_fn").and_then(Value::as_str)
+                {
+                    let Some(callable) = emit_payloads.get(slot) else {
+                        return Err(XStateError::Logic(format!(
+                            "missing emit_event payload callback `{slot}`"
+                        )));
+                    };
+                    eval_starlark_emit_payload(
+                        slot,
+                        callable,
+                        rec_ctor.as_ref(),
+                        &reg,
+                        scope.context,
+                        scope.event,
+                    )?
+                } else {
+                    static_payload
+                };
+                scope.emit(build_event_object(&event_name, &resolved_payload));
+                if let Some(hub) = &hub {
+                    hub.record_emitted(event_name, resolved_payload);
+                }
+                Ok(())
             },
         );
     }
@@ -1503,6 +1562,45 @@ fn eval_starlark_reducer(
             }
 
             Ok(next_json)
+        })
+    })
+}
+
+fn eval_starlark_emit_payload(
+    slot_name: &str,
+    payload_fn: &OwnedFrozenValue,
+    record_ctor: Option<&OwnedFrozenValue>,
+    type_registry: &starness_starlark::TypeRegistry,
+    ctx: &Value,
+    event: &Event,
+) -> Result<Value, XStateError> {
+    starness_starlark::with_active_type_registry(type_registry, || {
+        Module::with_temp_heap(|module| {
+            let ctx_val = alloc_context_on_heap(&module, record_ctor, Some(type_registry), ctx)
+                .map_err(|e| XStateError::Logic(format!("emit_event `{slot_name}`: {e}")))?;
+            let event_json = event_to_starlark_json(event);
+            let event_val = json_to_starlark_value(&event_json, module.heap());
+
+            // SAFETY: `module.frozen_heap()` retains a reference to `payload_fn.owner()` for `'v`.
+            let callable_val =
+                unsafe { payload_fn.owned_frozen_value(module.frozen_heap()) }.to_value();
+
+            let mut eval = Evaluator::new(&module);
+            // Support both `(ctx, event) -> Any` and 1-arg `(ctx) -> Any` callbacks.
+            let result = match eval.eval_function(callable_val, &[ctx_val, event_val], &[]) {
+                Ok(v) => v,
+                Err(first_err) => eval
+                    .eval_function(callable_val, &[ctx_val], &[])
+                    .map_err(|_| {
+                        XStateError::Logic(format!("emit_event `{slot_name}`: {first_err:#}"))
+                    })?,
+            };
+
+            result.to_json_value().map_err(|e| {
+                XStateError::Logic(format!(
+                    "emit_event `{slot_name}` payload must be JSON-serializable: {e:#}"
+                ))
+            })
         })
     })
 }
@@ -4226,6 +4324,79 @@ chart = machine(
             json!("https://github.com/floodfx/starness/pull/7")
         );
         assert_eq!(final_ctx["ticket"], json!("LIN-99"));
+        actor.stop().await;
+    }
+
+    #[tokio::test]
+    async fn dynamic_emit_event_streams_to_trace_hub_and_take_emitted() {
+        let src = r#"
+S = state_space("idle", "done")
+Ctx = record(prefix = field(str, "Hello"))
+
+chart = statechart(
+    id = "dynamic_emit_test",
+    initial = S.idle,
+    context = Ctx(),
+    states = {
+        S.idle: state(
+            on = [
+                transition(
+                    event = "GREET",
+                    target = S.done,
+                    actions = [
+                        emit_event(
+                            event = "REPLY",
+                            payload = lambda ctx, ev: {"text": ctx.prefix + ", " + str(ev.get("name", "world"))},
+                        ),
+                        emit_event(event = "REACT", payload = {"emoji": "👋"}),
+                    ],
+                ),
+            ],
+        ),
+        S.done: final_state(),
+    },
+)
+"#;
+        let chart = compile_starlark_str("dynamic_emit_test.star", src, None).expect("compile");
+
+        // 1. Sync runner: `take_emitted()` receives both dynamic and static emitted events.
+        let mut runner =
+            StarnessSyncRunner::start(&chart, HostCallbacks::default()).expect("runner");
+        runner
+            .send_with_payload("GREET", json!({"name": "Starness"}))
+            .expect("send");
+        let emitted = runner.take_emitted();
+        assert_eq!(
+            emitted,
+            vec![
+                json!({"type": "REPLY", "text": "Hello, Starness"}),
+                json!({"type": "REACT", "emoji": "👋"}),
+            ]
+        );
+
+        // 2. Async actor: `TraceHub` records `TraceEvent::EventEmitted` for SSE `/trace`.
+        let actor = StarnessActor::spawn(&chart, HostCallbacks::default()).expect("spawn");
+        let trace = actor.trace_hub();
+        actor
+            .send_with_payload("GREET", json!({"name": "Channels"}))
+            .await
+            .expect("send");
+        actor.wait_done().await.expect("wait_done");
+        let records = trace.history();
+        let emitted_trace: Vec<(&str, &Value)> = records
+            .iter()
+            .filter_map(|r| match &r.event {
+                TraceEvent::EventEmitted { event, payload } => Some((event.as_str(), payload)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            emitted_trace,
+            vec![
+                ("REPLY", &json!({"text": "Hello, Channels"})),
+                ("REACT", &json!({"emoji": "👋"})),
+            ]
+        );
         actor.stop().await;
     }
 }

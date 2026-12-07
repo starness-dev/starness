@@ -1,0 +1,42 @@
+---
+title: Email (IMAP / SMTP) Setup
+description: Connect an IMAP/SMTP mailbox to starness serve via starness-channels with automatic email threading.
+---
+
+The Email channel listens via IMAP IDLE (or polling) and replies via SMTP while preserving `In-Reply-To`, `References`, and `Re:` subjects automatically.
+
+## 1. Create an App Password & Store It in the OS Keychain
+
+For Gmail, Fastmail, or iCloud Mail, generate a dedicated **App Password** rather than using your primary account password:
+
+```bash
+starness secrets set --machine starness_claw EMAIL_APP_PASSWORD
+```
+
+## 2. Configure `channels.toml`
+
+```toml
+[channels.email]
+enabled = true
+alias = "default"
+imap_host = "imap.gmail.com"
+imap_port = 993
+imap_folder = "INBOX"
+smtp_host = "smtp.gmail.com"
+smtp_port = 587
+smtp_tls = true
+username = "assistant@example.com"
+password = "keychain:EMAIL_APP_PASSWORD"
+from_address = "assistant@example.com"
+allowed_senders = ["you@example.com"]
+```
+
+Omit `smtp_host` to run in **read-only inbound** mode (processes incoming mail without sending outbound replies).
+
+## 3. Verify & Run
+
+```bash
+cd integrations/channels
+cargo run -- check --config channels.toml
+cargo run -- run --config channels.toml
+```
