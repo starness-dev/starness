@@ -13,6 +13,7 @@ Supports two optimization modes:
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import tempfile
@@ -189,6 +190,93 @@ def make_starness_reflection_lm(
                     if step.get("source") == "agent" and step.get("message"):
                         return str(step["message"])
             raise RuntimeError("starness reflection LM produced no agent reply in ATIF trajectory")
+
+    return _call
+
+
+_CHART_AUTHOR_STAR = Path(__file__).resolve().parent / "chart_author.star"
+
+
+def make_starness_chart_reflection_lm(
+    model: str | None = None,
+    *,
+    starness_bin: str = "starness",
+    chart_name: str = "chart.star",
+    test_file: str | Path | None = None,
+    skill_file: str | Path | None = None,
+    max_repairs: int = 3,
+    max_cost_usd: float | None = 1.0,
+) -> Callable[[str | list[dict[str, Any]]], str]:
+    """Returns a self-checking GEPA ``LanguageModel`` backed by ``chart_author.star``.
+
+    Drafts ``.star`` code using ``SKILL.md``, validates it with ``starness check``
+    (+ ``starness test`` when ``test_file`` is given), and automatically repairs
+    diagnostics up to ``max_repairs`` times before returning the verified chart to GEPA.
+
+    Pass ``model`` explicitly or set ``STARNESS_REFLECTION_MODEL`` / ``STARNESS_GEPA_MODEL``.
+    """
+    resolved_model = (
+        model
+        or os.environ.get("STARNESS_REFLECTION_MODEL")
+        or os.environ.get("STARNESS_GEPA_MODEL")
+    )
+    if not resolved_model:
+        raise ValueError(
+            "make_starness_chart_reflection_lm requires `model` (or STARNESS_REFLECTION_MODEL / STARNESS_GEPA_MODEL env var)"
+        )
+    test_path = Path(test_file).expanduser().resolve() if test_file else None
+    skill_doc = ""
+    if skill_file is not None:
+        sp = Path(skill_file).expanduser().resolve()
+        if sp.is_file():
+            skill_doc = sp.read_text(encoding="utf-8")[:6000]
+
+    def _call(prompt: str | list[dict[str, Any]]) -> str:
+        if isinstance(prompt, list):
+            rendered = "\n\n".join(
+                f"[{m.get('role', 'user')}]\n{m.get('content', '')}" for m in prompt
+            )
+        else:
+            rendered = str(prompt)
+
+        with tempfile.TemporaryDirectory(prefix="starness_chart_author_") as tmp:
+            work_dir = Path(tmp)
+            test_name = ""
+            if test_path is not None and test_path.is_file():
+                test_name = test_path.name
+                shutil.copy2(test_path, work_dir / test_name)
+
+            ctx = {
+                "model": resolved_model,
+                "starness_bin": starness_bin,
+                "skill_doc": skill_doc,
+                "work_dir": str(work_dir),
+                "chart_name": chart_name,
+                "test_name": test_name,
+                "prompt": rendered,
+                "max_repairs": max_repairs,
+            }
+            cmd = [
+                starness_bin,
+                "run",
+                "--async",
+                str(_CHART_AUTHOR_STAR),
+                "--context",
+                json.dumps(ctx, ensure_ascii=False),
+                "--no-usage-summary",
+            ]
+            if max_cost_usd is not None:
+                cmd.extend(["--max-cost-usd", str(max_cost_usd)])
+            proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            draft_path = work_dir / chart_name
+            if draft_path.is_file():
+                source = draft_path.read_text(encoding="utf-8").strip()
+                if source:
+                    return f"```starlark\n{source}\n```"
+            err = (proc.stderr or proc.stdout).strip()
+            raise RuntimeError(
+                f"starness chart author LM produced no draft (exit {proc.returncode}): {err}"
+            )
 
     return _call
 

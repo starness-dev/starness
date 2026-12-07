@@ -125,7 +125,7 @@ curl -s -X DELETE "http://127.0.0.1:8080/machines/coding_session_llm/instances/$
   ```
 - **Harbor sandboxed evals & GEPA optimization**:
   - Run `.star` workflows and coding harnesses inside Harbor sandboxes with `integrations/harbor` (`StarnessInstalledAgent` or `StarnessHostAgent`, `--ak chart=... --ak max_cost_usd=...`).
-  - Optimize prompts, thresholds, or `.star` graphs with `integrations/gepa` (`StarnessGepaAdapter` or `StarnessHarborGepaAdapter`, gated by `starness check` + `starness test`).
+  - Optimize prompts, thresholds, or `.star` graphs with `integrations/gepa` (`StarnessGepaAdapter`, `StarnessHarborGepaAdapter`, or `StarnessHyperTauGepaAdapter`, gated by `starness check` + `starness test`). For `mode="chart"`, use `make_starness_chart_reflection_lm` (`chart_author.star`) so GEPA drafts and self-repairs `.star` code against `SKILL.md`, `starness check`, and `starness test` before returning candidates.
 - **Starness Editor LSP** (live static typechecking & autocomplete for the Starness DSL and `@starness/*` modules):
   ```bash
   starness lsp

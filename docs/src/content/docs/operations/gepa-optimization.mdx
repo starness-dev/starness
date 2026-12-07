@@ -31,6 +31,43 @@ In `mode="chart"`, any mutated `.star` file that fails static typechecking, grap
 
 ---
 
+## Self-Checking Chart Reflection (`make_starness_chart_reflection_lm`)
+
+For `mode="chart"`, use `make_starness_chart_reflection_lm(...)` instead of a single-shot reflection LM. It runs a built-in 3-state Starness statechart (`integrations/gepa/starness_gepa/chart_author.star`: `drafting` → `checking` ↔ `repairing` → `done`/`failed`) that:
+
+1. Injects `skills/starness/SKILL.md` (when `skill_file` is supplied) into the reflection system prompt.
+2. Runs `starness check` (and `starness test` when `test_file` is supplied) on every proposed `.star` file.
+3. Automatically repairs compiler or test diagnostics up to `max_repairs` times before handing the verified chart back to GEPA.
+
+```python
+from starness_gepa import make_starness_chart_reflection_lm
+
+# Pass `model` explicitly or set STARNESS_REFLECTION_MODEL / STARNESS_GEPA_MODEL
+reflection_lm = make_starness_chart_reflection_lm(
+    model="your-reflection-model",
+    chart_name="my_agent.star",
+    test_file="my_agent_test.star",
+    skill_file="skills/starness/SKILL.md",
+    max_repairs=3,
+    max_cost_usd=1.0,
+)
+```
+
+---
+
+## Containerized Benchmark Adapters
+
+Alongside `StarnessGepaAdapter` (`starness eval`), `starness-gepa` includes thin adapters for containerized coding-agent benchmarks:
+
+| Adapter | Task Type | Backend | What It Extracts for Reflection |
+| :--- | :--- | :--- | :--- |
+| **`StarnessHarborGepaAdapter`** | `HarborTask` | `harbor run` (Docker) | Verifier reward, USD cost, ATIF trajectory summary, verifier stdout |
+| **`StarnessHyperTauGepaAdapter`** | `HyperTauTask` | `tau2 hyper-tau` (Docker) | Quality reward, performance penalty, credit budget usage, state visit counts, sandbox tool & held-out eval errors |
+
+Both adapters support `mode="params"` and `mode="chart"` (with the same \$0 `starness check` + `starness test` pre-gate before launching Docker containers) and leave model selection configurable by the caller or the benchmark's own routing manifest.
+
+---
+
 ## Example: Optimizing Prompts with Cost Awareness
 
 ```python
