@@ -8,12 +8,13 @@ use starlark::eval::Evaluator;
 use starlark::starlark_module;
 use starlark::syntax::{Dialect, DialectTypes};
 use starlark::values::dict::UnpackDictEntries;
+use starlark::values::enumeration::EnumValue;
 use starlark::values::list::{AllocList, UnpackList};
 use starlark::values::none::NoneOr;
 use starlark::values::record::Record;
 use starlark::values::tuple::UnpackTuple;
 use starlark::values::typing::{StarlarkCallable, StarlarkCallableParamAny};
-use starlark::values::{FrozenValue, Value};
+use starlark::values::{FrozenValue, UnpackValue, Value, ValueLike};
 
 use crate::schema::{
     alloc_plain_json, derive_llm_schema_in_eval, instantiate_record_in_eval,
@@ -21,8 +22,8 @@ use crate::schema::{
 };
 use crate::types::{
     ActionDataGen, ActionInput, AfterDataGen, AgentToolDataGen, ArtifactMode, AssignCallable,
-    BatchItemsInput, DelayInput, GuardExprGen, GuardInput, InvokeDataGen, InvokeInputGen,
-    InvokeOutcomesInput,
+    BatchItemsInput, DelayInput, FrozenStarlarkMachine, GuardExprGen, GuardInput,
+    INVOKE_STATECHART_REF_KEY, InvokeDataGen, InvokeInputGen, InvokeOutcomesInput,
     JsonHolder, NodeKindDataGen, OneOrManyAfter, OneOrManyInvoke, OutcomeDataGen, StarlarkAction,
     StarlarkAfter, StarlarkAgentTool, StarlarkBudget, StarlarkGuard, StarlarkInvoke,
     StarlarkMachine, StarlarkOutcome, StarlarkSecret, StarlarkStateId, StarlarkStateNode,
@@ -530,7 +531,96 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
         Ok(heap.alloc(starlark::values::dict::AllocDict(dict)))
     }
 
-    /// Declares a bounded-concurrency fan-out/fan-in invocation over `exec`, `http`, or `mcp` items.
+    /// Declares a typed child `StateChart` invocation started on state entry and cancelled on exit.
+    fn invoke_statechart<'v>(
+        #[starlark(require = named)] chart: Value<'v>,
+        #[starlark(require = named, default = NoneOr::None)] id: NoneOr<&str>,
+        #[starlark(require = named)] input: Option<Value<'v>>,
+        #[starlark(require = named, default = NoneOr::None)] budget: NoneOr<&StarlarkBudget>,
+        #[starlark(require = named, default = NoneOr::None)] max_depth: NoneOr<i32>,
+        #[starlark(require = named, default = NoneOr::None)] on_done: NoneOr<
+            InvokeOutcomesInput<'v>,
+        >,
+        #[starlark(require = named, default = NoneOr::None)] on_error: NoneOr<
+            InvokeOutcomesInput<'v>,
+        >,
+    ) -> anyhow::Result<StarlarkInvoke<'v>> {
+        build_invoke_statechart(chart, id.into_option(), input, budget.into_option(), max_depth.into_option(), on_done.into_option(), on_error.into_option())
+    }
+
+    /// Internal alias used by `@starness/statechart` to re-export `invoke_statechart`.
+    fn __starness_invoke_statechart__<'v>(
+        #[starlark(require = named)] chart: Value<'v>,
+        #[starlark(require = named, default = NoneOr::None)] id: NoneOr<&str>,
+        #[starlark(require = named)] input: Option<Value<'v>>,
+        #[starlark(require = named, default = NoneOr::None)] budget: NoneOr<&StarlarkBudget>,
+        #[starlark(require = named, default = NoneOr::None)] max_depth: NoneOr<i32>,
+        #[starlark(require = named, default = NoneOr::None)] on_done: NoneOr<
+            InvokeOutcomesInput<'v>,
+        >,
+        #[starlark(require = named, default = NoneOr::None)] on_error: NoneOr<
+            InvokeOutcomesInput<'v>,
+        >,
+    ) -> anyhow::Result<StarlarkInvoke<'v>> {
+        build_invoke_statechart(chart, id.into_option(), input, budget.into_option(), max_depth.into_option(), on_done.into_option(), on_error.into_option())
+    }
+
+    /// Builds a child `StateChart` specification dict for dynamic fan-out via `invoke_all` / `batch_item`.
+    fn statechart_spec<'v>(
+        #[starlark(require = named)] chart: Value<'v>,
+        #[starlark(require = named)] input: Option<Value<'v>>,
+        #[starlark(require = named, default = NoneOr::None)] budget: NoneOr<&StarlarkBudget>,
+        #[starlark(require = named, default = NoneOr::None)] max_depth: NoneOr<i32>,
+        heap: starlark::values::Heap<'v>,
+    ) -> anyhow::Result<Value<'v>> {
+        build_statechart_spec(chart, input, budget.into_option(), max_depth.into_option(), heap)
+    }
+
+    /// Internal alias used by `@starness/statechart` to re-export `statechart_spec`.
+    fn __starness_statechart_spec__<'v>(
+        #[starlark(require = named)] chart: Value<'v>,
+        #[starlark(require = named)] input: Option<Value<'v>>,
+        #[starlark(require = named, default = NoneOr::None)] budget: NoneOr<&StarlarkBudget>,
+        #[starlark(require = named, default = NoneOr::None)] max_depth: NoneOr<i32>,
+        heap: starlark::values::Heap<'v>,
+    ) -> anyhow::Result<Value<'v>> {
+        build_statechart_spec(chart, input, budget.into_option(), max_depth.into_option(), heap)
+    }
+
+    /// Extracts a child `StateChart`'s terminal output from a `done.invoke.<id>` event (or `invoke_all` item),
+    /// optionally instantiating and validating it as `record_type`.
+    fn statechart_output<'v>(
+        #[starlark(require = pos)] event: Value<'v>,
+        #[starlark(require = pos, default = NoneOr::None)] record_type: NoneOr<Value<'v>>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> anyhow::Result<Value<'v>> {
+        extract_statechart_output(event, record_type.into_option(), eval)
+    }
+
+    /// Internal alias used by `@starness/statechart` to re-export `statechart_output`.
+    fn __starness_statechart_output__<'v>(
+        #[starlark(require = pos)] event: Value<'v>,
+        #[starlark(require = pos, default = NoneOr::None)] record_type: NoneOr<Value<'v>>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> anyhow::Result<Value<'v>> {
+        extract_statechart_output(event, record_type.into_option(), eval)
+    }
+
+    /// Extracts the terminal `StateId` string reached by an invoked child `StateChart`.
+    fn statechart_final_state<'v>(
+        #[starlark(require = pos)] event: Value<'v>,
+    ) -> anyhow::Result<String> {
+        extract_statechart_final_state(event)
+    }
+
+    /// Internal alias used by `@starness/statechart` to re-export `statechart_final_state`.
+    fn __starness_statechart_final_state__<'v>(
+        #[starlark(require = pos)] event: Value<'v>,
+    ) -> anyhow::Result<String> {
+        extract_statechart_final_state(event)
+    }
+
+    /// Declares a bounded-concurrency fan-out/fan-in invocation over `exec`, `http`, `mcp`, or `statechart` items.
     fn invoke_all<'v>(
         #[starlark(require = named)] items: BatchItemsInput<'v>,
         #[starlark(require = named, default = NoneOr::None)] id: NoneOr<&str>,
@@ -609,6 +699,9 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
                 invoke: invoke.0,
                 on_done: Vec::new(),
                 output: None,
+                output_fn: None,
+                output_record_value: None,
+                output_type: None,
                 tags: tags.items.into_iter().map(|t| t.0).collect(),
                 meta: unpack_optional_meta(meta)?,
                 description: description.map(str::to_owned),
@@ -671,6 +764,9 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
                 invoke: invoke.0,
                 on_done: on_done.0,
                 output: None,
+                output_fn: None,
+                output_record_value: None,
+                output_type: None,
                 tags: tags.items.into_iter().map(|t| t.0).collect(),
                 meta: unpack_optional_meta(meta)?,
                 description: description.map(str::to_owned),
@@ -783,6 +879,9 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
                     invoke: vec![cloned_inv],
                     on_done: Vec::new(),
                     output: None,
+                    output_fn: None,
+                    output_record_value: None,
+                    output_type: None,
                     tags: Vec::new(),
                     meta: None,
                     description: None,
@@ -797,6 +896,9 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
                     invoke: Vec::new(),
                     on_done: Vec::new(),
                     output: None,
+                    output_fn: None,
+                    output_record_value: None,
+                    output_type: None,
                     tags: Vec::new(),
                     meta: None,
                     description: None,
@@ -814,6 +916,9 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
                     invoke: Vec::new(),
                     on_done: Vec::new(),
                     output: None,
+                    output_fn: None,
+                    output_record_value: None,
+                    output_type: None,
                     tags: Vec::new(),
                     meta: None,
                     description: None,
@@ -841,6 +946,9 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
                 invoke: invoke.0,
                 on_done: on_done.0,
                 output: None,
+                output_fn: None,
+                output_record_value: None,
+                output_type: None,
                 tags: tags.items.into_iter().map(|t| t.0).collect(),
                 meta: unpack_optional_meta(meta)?,
                 description: description.map(str::to_owned),
@@ -848,7 +956,7 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
         })
     }
 
-    /// Declares a terminal final state node (with optional structured `output`).
+    /// Declares a terminal final state node (with optional static or dynamic typed `output`).
     fn final_state<'v>(
         #[starlark(require = named, default = UnpackList::default())] entry: UnpackList<
             ActionInput<'v>,
@@ -857,12 +965,44 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
             ActionInput<'v>,
         >,
         #[starlark(require = named)] output: Option<Value<'v>>,
+        #[starlark(require = named)] output_type: Option<Value<'v>>,
         #[starlark(require = named, default = UnpackList::default())] tags: UnpackList<
             SymbolOrEnum,
         >,
         #[starlark(require = named)] meta: Option<Value<'v>>,
         #[starlark(require = named)] description: Option<&str>,
+        heap: starlark::values::Heap<'v>,
     ) -> anyhow::Result<StarlarkStateNode<'v>> {
+        let explicit_output_type = match output_type {
+            Some(v) if !v.is_none() => {
+                // Validate that `output_type` is a Starlark `record(...)` constructor.
+                parse_record_schema_value(v, heap)?;
+                Some(v)
+            }
+            _ => None,
+        };
+
+        let mut static_output = None;
+        let mut output_fn = None;
+        let mut output_record_value = None;
+        if let Some(val) = output
+            && !val.is_none()
+        {
+            if Record::from_value(val).is_some() {
+                static_output = Some(JsonHolder(val.to_json_value()?));
+                output_record_value = Some(val);
+            } else if EnumValue::from_value(val).is_none()
+                && StarlarkCallable::<StarlarkCallableParamAny, FrozenValue>::unpack_value_impl(val)
+                    .ok()
+                    .flatten()
+                    .is_some()
+            {
+                output_fn = Some(val);
+            } else {
+                static_output = Some(JsonHolder(val.to_json_value()?));
+            }
+        }
+
         Ok(StarlarkStateNode {
             data: StateNodeDataGen {
                 kind: NodeKindDataGen::Final,
@@ -873,7 +1013,10 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
                 after: Vec::new(),
                 invoke: Vec::new(),
                 on_done: Vec::new(),
-                output: unpack_optional_json(output)?,
+                output: static_output,
+                output_fn,
+                output_record_value,
+                output_type: explicit_output_type,
                 tags: tags.items.into_iter().map(|t| t.0).collect(),
                 meta: unpack_optional_meta(meta)?,
                 description: description.map(str::to_owned),
@@ -900,6 +1043,9 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
                 invoke: Vec::new(),
                 on_done: Vec::new(),
                 output: None,
+                output_fn: None,
+                output_record_value: None,
+                output_type: None,
                 tags: Vec::new(),
                 meta: None,
                 description: description.map(str::to_owned),
@@ -926,6 +1072,9 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
                 invoke: Vec::new(),
                 on_done: Vec::new(),
                 output: None,
+                output_fn: None,
+                output_record_value: None,
+                output_type: None,
                 tags: Vec::new(),
                 meta: None,
                 description: description.map(str::to_owned),
@@ -1235,6 +1384,156 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
     ) -> anyhow::Result<Value<'v>> {
         extract_llm_structured(event, schema.into_option(), eval)
     }
+}
+
+fn extract_statechart_id<'v>(chart: Value<'v>, fn_label: &str) -> anyhow::Result<String> {
+    if let Some(m) = StarlarkMachine::from_value(chart) {
+        return Ok(m.ir.0.id.clone());
+    }
+    if let Some(m) = chart.downcast_ref::<FrozenStarlarkMachine>() {
+        return Ok(m.ir.0.id.clone());
+    }
+    bail!(
+        "{fn_label} `chart` must be a `StateChart` (created via `statechart(...)`), got `{}`",
+        chart.get_type()
+    )
+}
+
+fn build_invoke_statechart<'v>(
+    chart: Value<'v>,
+    id: Option<&str>,
+    input: Option<Value<'v>>,
+    budget: Option<&StarlarkBudget>,
+    max_depth: Option<i32>,
+    on_done: Option<InvokeOutcomesInput<'v>>,
+    on_error: Option<InvokeOutcomesInput<'v>>,
+) -> anyhow::Result<StarlarkInvoke<'v>> {
+    let chart_id = extract_statechart_id(chart, "invoke_statechart")?;
+    if let Some(explicit_id) = id
+        && explicit_id.trim().is_empty()
+    {
+        bail!("invoke_statechart `id` must not be empty");
+    }
+    if let Some(depth) = max_depth
+        && depth <= 0
+    {
+        bail!("invoke_statechart `max_depth` must be > 0, got {depth}");
+    }
+
+    let input_data = match input {
+        Some(val) if !val.is_none() => unpack_invoke_input_value(val)?,
+        _ => InvokeInputGen::Json(JsonHolder(serde_json::Value::Null)),
+    };
+
+    let mut entries = vec![
+        ("chart".to_owned(), InvokeInputGen::StateChart(chart)),
+        (
+            INVOKE_STATECHART_REF_KEY.to_owned(),
+            InvokeInputGen::Json(JsonHolder(serde_json::Value::String(chart_id))),
+        ),
+        ("input".to_owned(), input_data),
+    ];
+    if let Some(b) = budget {
+        entries.push((
+            "budget".to_owned(),
+            InvokeInputGen::Json(JsonHolder(serde_json::to_value(&b.inner)?)),
+        ));
+    }
+    if let Some(depth) = max_depth {
+        entries.push((
+            "max_depth".to_owned(),
+            InvokeInputGen::Json(JsonHolder(serde_json::json!(depth))),
+        ));
+    }
+
+    Ok(StarlarkInvoke {
+        data: InvokeDataGen {
+            id: id.map(str::to_owned),
+            src: crate::stdlib::BUILTIN_STATECHART_SERVICE.to_owned(),
+            input: InvokeInputGen::Object(entries),
+            on_done: on_done.map(|o| o.0).unwrap_or_default(),
+            on_error: on_error.map(|o| o.0).unwrap_or_default(),
+        },
+    })
+}
+
+fn build_statechart_spec<'v>(
+    chart: Value<'v>,
+    input: Option<Value<'v>>,
+    budget: Option<&StarlarkBudget>,
+    max_depth: Option<i32>,
+    heap: starlark::values::Heap<'v>,
+) -> anyhow::Result<Value<'v>> {
+    let chart_id = extract_statechart_id(chart, "statechart_spec")?;
+    if let Some(depth) = max_depth
+        && depth <= 0
+    {
+        bail!("statechart_spec `max_depth` must be > 0, got {depth}");
+    }
+
+    let mut dict = starlark::collections::SmallMap::with_capacity(4);
+    dict.insert_hashed(
+        heap.alloc_str(INVOKE_STATECHART_REF_KEY).get_hashed(),
+        heap.alloc_str(&chart_id).to_value(),
+    );
+    dict.insert_hashed(
+        heap.alloc_str("input").get_hashed(),
+        input.unwrap_or_else(Value::new_none),
+    );
+    if let Some(b) = budget {
+        let b_json = serde_json::to_value(&b.inner)?;
+        dict.insert_hashed(
+            heap.alloc_str("budget").get_hashed(),
+            alloc_plain_json(&b_json, heap),
+        );
+    }
+    if let Some(depth) = max_depth {
+        dict.insert_hashed(
+            heap.alloc_str("max_depth").get_hashed(),
+            heap.alloc(depth),
+        );
+    }
+    Ok(heap.alloc(starlark::values::dict::AllocDict(dict)))
+}
+
+fn unwrap_statechart_payload(ev_json: &serde_json::Value) -> &serde_json::Value {
+    if let Some(out) = ev_json.get("output")
+        && out.is_object()
+        && out.get("final_state").is_some()
+    {
+        return out;
+    }
+    ev_json
+}
+
+fn extract_statechart_output<'v>(
+    event: Value<'v>,
+    record_type: Option<Value<'v>>,
+    eval: &mut Evaluator<'v, '_, '_>,
+) -> anyhow::Result<Value<'v>> {
+    let ev_json = event.to_json_value()?;
+    let payload = unwrap_statechart_payload(&ev_json);
+    let raw_opt = payload.get("output");
+    let schema_ctor = record_type.filter(|s| !s.is_none());
+
+    match (raw_opt, schema_ctor) {
+        (None | Some(serde_json::Value::Null), Some(_)) => {
+            bail!("missing terminal `output` in child statechart event")
+        }
+        (Some(raw), Some(ctor)) => instantiate_record_in_eval(ctor, raw, eval),
+        (Some(raw), None) => Ok(alloc_plain_json(raw, eval.heap())),
+        (None, None) => Ok(Value::new_none()),
+    }
+}
+
+fn extract_statechart_final_state<'v>(event: Value<'v>) -> anyhow::Result<String> {
+    let ev_json = event.to_json_value()?;
+    let payload = unwrap_statechart_payload(&ev_json);
+    payload
+        .get("final_state")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| anyhow::anyhow!("missing `final_state` in child statechart event"))
 }
 
 fn extract_llm_structured<'v>(

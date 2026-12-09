@@ -24,11 +24,11 @@ use crate::loader::CompiledChart;
 use crate::schema::TypeShape;
 use crate::stdlib::{
     BUILTIN_ACP_SERVICE, BUILTIN_BATCH_SERVICE, BUILTIN_DECIDE_SERVICE, BUILTIN_EXEC_SERVICE,
-    BUILTIN_HTTP_SERVICE, BUILTIN_LLM_SERVICE, BUILTIN_MCP_SERVICE,
+    BUILTIN_HTTP_SERVICE, BUILTIN_LLM_SERVICE, BUILTIN_MCP_SERVICE, BUILTIN_STATECHART_SERVICE,
 };
 use crate::types::{
-    AgentToolDataGen, ArtifactMode, FrozenStarlarkMachine, INVOKE_TOOL_SLOT_KEY, StarlarkMachine,
-    StarlarkStateId,
+    AgentToolDataGen, ArtifactMode, FrozenStarlarkMachine, INVOKE_STATECHART_REF_KEY,
+    INVOKE_STATECHART_SLOT_KEY, INVOKE_TOOL_SLOT_KEY, StarlarkMachine, StarlarkStateId,
 };
 
 /// Unique structural key for binding a stub without input matchers.
@@ -64,6 +64,7 @@ pub enum InvokeKind {
     Exec,
     Mcp,
     Http,
+    StateChart,
 }
 
 impl InvokeKind {
@@ -75,6 +76,7 @@ impl InvokeKind {
             Self::Exec => "exec",
             Self::Mcp => "mcp",
             Self::Http => "http",
+            Self::StateChart => "statechart",
         }
     }
 
@@ -86,6 +88,7 @@ impl InvokeKind {
             BUILTIN_EXEC_SERVICE => Some(Self::Exec),
             BUILTIN_MCP_SERVICE => Some(Self::Mcp),
             BUILTIN_HTTP_SERVICE => Some(Self::Http),
+            BUILTIN_STATECHART_SERVICE => Some(Self::StateChart),
             _ => None,
         }
     }
@@ -117,6 +120,7 @@ pub enum StubPayload {
     Exec(ExecStubOutput),
     Mcp(McpStubOutput),
     Http(HttpStubOutput),
+    StateChart(StateChartStubOutput),
 }
 
 impl StubPayload {
@@ -128,8 +132,24 @@ impl StubPayload {
             Self::Exec(_) => InvokeKind::Exec,
             Self::Mcp(_) => InvokeKind::Mcp,
             Self::Http(_) => InvokeKind::Http,
+            Self::StateChart(_) => InvokeKind::StateChart,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StateChartStubOutput {
+    pub final_state: String,
+    #[serde(default)]
+    pub output: JsonValue,
+    #[serde(default)]
+    pub context: Option<JsonValue>,
+    #[serde(default)]
+    pub usage: Option<StubUsage>,
+    #[serde(default)]
+    pub real_statechart: bool,
+    #[serde(default)]
+    pub child_stubs: Vec<StubSpec>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -219,6 +239,7 @@ pub struct HttpStubOutput {
 }
 
 /// Execution plan attached to a single `StubKey`.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum StubPlan {
     Static(StubResult),
@@ -407,7 +428,14 @@ pub fn parse_duration_str_ms(raw: &str) -> anyhow::Result<u64> {
 // Parsing Starlark values into TestSuiteSpecData + Static Verification
 // ---------------------------------------------------------------------------
 
-struct MachineIndex<'a> {
+struct ChildChartMeta {
+    id: String,
+    final_states: Vec<String>,
+    context_fields: Option<HashMap<String, TypeShape>>,
+    final_output_shapes: HashMap<String, TypeShape>,
+}
+
+struct MachineIndex<'a, 'v> {
     ir: &'a MachineDef,
     states: HashMap<String, &'a StateNodeDef>,
     parent_of: HashMap<String, String>,
@@ -415,6 +443,8 @@ struct MachineIndex<'a> {
     handled_events: HashSet<String>,
     tool_shapes: HashMap<String, ToolMeta>,
     context_fields: Option<HashMap<String, TypeShape>>,
+    child_charts: HashMap<String, ChildChartMeta>,
+    child_values: HashMap<String, Value<'v>>,
 }
 
 struct ToolMeta {
@@ -436,8 +466,8 @@ struct IndexedInvoke<'a> {
     invoke_def: &'a InvokeDef,
 }
 
-impl<'a> MachineIndex<'a> {
-    fn build<'v>(machine_val: Value<'v>, ir: &'a MachineDef) -> Self {
+impl<'a, 'v> MachineIndex<'a, 'v> {
+    fn build(machine_val: Value<'v>, ir: &'a MachineDef) -> Self {
         let mut states = HashMap::new();
         let mut parent_of = HashMap::new();
         let mut invokes = Vec::new();
@@ -454,6 +484,71 @@ impl<'a> MachineIndex<'a> {
 
         let mut tool_shapes = HashMap::new();
         let mut context_fields = None;
+        let mut child_charts = HashMap::new();
+        let mut child_values = HashMap::new();
+
+        fn extract_child_meta<'v>(val: Value<'v>) -> Option<ChildChartMeta> {
+            let (ir, initial_rec, final_meta) = if let Some(m) = val.downcast_ref::<StarlarkMachine<'v>>() {
+                (
+                    &m.ir.0,
+                    m.initial_record_context,
+                    m.final_output_meta
+                        .iter()
+                        .map(|fm| (fm.state_id.clone(), fm.explicit_type, fm.static_record))
+                        .collect::<Vec<_>>(),
+                )
+            } else {
+                let m = val.downcast_ref::<FrozenStarlarkMachine>()?;
+                (
+                    &m.ir.0,
+                    m.initial_record_context.map(|v| v.to_value()),
+                    m.final_output_meta
+                        .iter()
+                        .map(|fm| {
+                            (
+                                fm.state_id.clone(),
+                                fm.explicit_type.map(|v| v.to_value()),
+                                fm.static_record.map(|v| v.to_value()),
+                            )
+                        })
+                        .collect::<Vec<_>>(),
+                )
+            };
+            let final_states: Vec<String> = ir
+                .final_state_ids()
+                .into_iter()
+                .map(|s| s.as_str().to_owned())
+                .collect();
+            let ctx_fields = initial_rec.and_then(extract_record_fields_from_value);
+            let mut final_output_shapes = HashMap::new();
+            for (state_id, explicit_ty, static_rec) in final_meta {
+                if let Some(ty_val) = explicit_ty
+                    && let Ok(shape) = crate::schema::parse_type_expr(&ty_val.to_string())
+                {
+                    final_output_shapes.insert(state_id, shape);
+                    continue;
+                }
+                if let Some(rec_val) = static_rec
+                    && let Some(fields_map) = extract_record_fields_from_value(rec_val)
+                {
+                    let fields_vec = fields_map
+                        .into_iter()
+                        .map(|(name, shape)| crate::schema::RecordFieldShape {
+                            name,
+                            shape,
+                            has_default: false,
+                        })
+                        .collect();
+                    final_output_shapes.insert(state_id, TypeShape::Record(fields_vec));
+                }
+            }
+            Some(ChildChartMeta {
+                id: ir.id.clone(),
+                final_states,
+                context_fields: ctx_fields,
+                final_output_shapes,
+            })
+        }
 
         if let Some(m) = machine_val.downcast_ref::<StarlarkMachine<'v>>() {
             for (idx, tool) in m.tool_slots.iter().enumerate() {
@@ -469,6 +564,18 @@ impl<'a> MachineIndex<'a> {
                             shape: shape.0.clone(),
                         },
                     );
+                }
+            }
+            for (idx, child_val) in m.child_chart_slots.iter().copied().enumerate() {
+                if let Some(meta) = extract_child_meta(child_val) {
+                    let slot_name = crate::types::starlark_statechart_slot_name(idx);
+                    let cid = meta.id.clone();
+                    child_values.insert(slot_name.clone(), child_val);
+                    child_values.entry(cid.clone()).or_insert(child_val);
+                    child_charts.insert(slot_name, meta);
+                    if let Some(meta2) = extract_child_meta(child_val) {
+                        child_charts.entry(cid).or_insert(meta2);
+                    }
                 }
             }
             if let Some(ctx_rec) = m.initial_record_context {
@@ -490,6 +597,19 @@ impl<'a> MachineIndex<'a> {
                     );
                 }
             }
+            for (idx, child_val) in m.child_chart_slots.iter().copied().enumerate() {
+                let cv = child_val.to_value();
+                if let Some(meta) = extract_child_meta(cv) {
+                    let slot_name = crate::types::starlark_statechart_slot_name(idx);
+                    let cid = meta.id.clone();
+                    child_values.insert(slot_name.clone(), cv);
+                    child_values.entry(cid.clone()).or_insert(cv);
+                    child_charts.insert(slot_name, meta);
+                    if let Some(meta2) = extract_child_meta(cv) {
+                        child_charts.entry(cid).or_insert(meta2);
+                    }
+                }
+            }
             if let Some(ctx_rec) = m.initial_record_context {
                 context_fields = extract_record_fields_from_value(ctx_rec.to_value());
             }
@@ -503,6 +623,8 @@ impl<'a> MachineIndex<'a> {
             handled_events,
             tool_shapes,
             context_fields,
+            child_charts,
+            child_values,
         }
     }
 
@@ -773,7 +895,7 @@ fn parse_target_key(
 
 fn parse_stub_list<'v>(
     val: Value<'v>,
-    idx: &MachineIndex<'_>,
+    idx: &MachineIndex<'_, 'v>,
     callbacks: &mut Vec<Value<'v>>,
     owner_label: &str,
 ) -> anyhow::Result<BTreeMap<StubKey, StubSpec>> {
@@ -791,7 +913,7 @@ fn parse_stub_list<'v>(
 fn parse_stub_entry<'v>(
     val: Value<'v>,
     inherited_target: Option<Value<'v>>,
-    idx: &MachineIndex<'_>,
+    idx: &MachineIndex<'_, 'v>,
     callbacks: &mut Vec<Value<'v>>,
     owner_label: &str,
 ) -> anyhow::Result<StubSpec> {
@@ -859,6 +981,7 @@ fn parse_stub_entry<'v>(
         "exec" => InvokeKind::Exec,
         "mcp" => InvokeKind::Mcp,
         "http" => InvokeKind::Http,
+        "statechart" => InvokeKind::StateChart,
         other => bail!("{owner_label}: unknown stub kind `{other}`"),
     };
 
@@ -875,6 +998,7 @@ fn parse_stub_entry<'v>(
 
     let key = parse_target_key(target_val, tool_opt, kind == InvokeKind::Mcp)?;
 
+    let mut child_stubs = Vec::new();
     let plan = if let Some(resp_fn) = dict_get(&dict, "respond") {
         let slot = callbacks.len();
         callbacks.push(resp_fn);
@@ -884,7 +1008,52 @@ fn parse_stub_entry<'v>(
     } else if let Some(err_val) = dict_get(&dict, "error") {
         StubPlan::Static(Err(parse_stub_error(err_val)?))
     } else {
-        let payload = parse_stub_payload(kind, &dict, owner_label)?;
+        let mut payload = parse_stub_payload(kind, &dict, owner_label)?;
+        if let StubPayload::StateChart(ref mut st) = payload
+            && st.real_statechart
+            && let Some(stubs_val) = dict_get(&dict, "stubs")
+            && let Some(stubs_list) = ListRef::from_value(stubs_val)
+            && !stubs_list.is_empty()
+        {
+            // Find the target child machine to statically validate nested `stubs = [...]`.
+            let matching = idx.matching_invokes(&key);
+            if let Some(inv) = matching.first() {
+                let slot_key = inv
+                    .invoke_def
+                    .input
+                    .get("chart")
+                    .and_then(|c| c.get(INVOKE_STATECHART_SLOT_KEY))
+                    .and_then(JsonValue::as_str);
+                let ref_id = inv
+                    .invoke_def
+                    .input
+                    .get(INVOKE_STATECHART_REF_KEY)
+                    .and_then(JsonValue::as_str);
+                if let Some(child_val) = slot_key
+                    .and_then(|k| idx.child_values.get(k))
+                    .or_else(|| ref_id.and_then(|k| idx.child_values.get(k)))
+                    .copied()
+                {
+                    let child_ir = if let Some(m) = child_val.downcast_ref::<StarlarkMachine<'v>>() {
+                        Some(&m.ir.0)
+                    } else {
+                        child_val
+                            .downcast_ref::<FrozenStarlarkMachine>()
+                            .map(|m| &m.ir.0)
+                    };
+                    if let Some(child_ir) = child_ir {
+                        let child_idx = MachineIndex::build(child_val, child_ir);
+                        for (i, item) in stubs_list.iter().enumerate() {
+                            let child_label = format!("{owner_label} (child `{}` stub #{i})", child_ir.id);
+                            let child_spec =
+                                parse_stub_entry(item, None, &child_idx, callbacks, &child_label)?;
+                            child_stubs.push(child_spec);
+                        }
+                    }
+                }
+            }
+            st.child_stubs = child_stubs;
+        }
         StubPlan::Static(Ok(payload))
     };
 
@@ -1117,6 +1286,39 @@ fn parse_stub_payload(
                 json,
             }))
         }
+        InvokeKind::StateChart => {
+            let final_state = dict_get(dict, "final_state")
+                .and_then(|v| v.unpack_str())
+                .unwrap_or("done")
+                .to_owned();
+            let output = match dict_get(dict, "output") {
+                Some(v) if !v.is_none() => v.to_json_value().map_err(|e| {
+                    anyhow::anyhow!("{owner_label}: stub_statechart `output`: {e:#}")
+                })?,
+                _ => JsonValue::Null,
+            };
+            let context = match dict_get(dict, "context") {
+                Some(v) if !v.is_none() => Some(v.to_json_value().map_err(|e| {
+                    anyhow::anyhow!("{owner_label}: stub_statechart `context`: {e:#}")
+                })?),
+                _ => None,
+            };
+            let usage = match dict_get(dict, "usage") {
+                Some(u) if !u.is_none() => Some(parse_stub_usage(u, owner_label)?),
+                _ => None,
+            };
+            let real_statechart = dict_get(dict, "real_statechart")
+                .and_then(|v| v.unpack_bool())
+                .unwrap_or(false);
+            Ok(StubPayload::StateChart(StateChartStubOutput {
+                final_state,
+                output,
+                context,
+                usage,
+                real_statechart,
+                child_stubs: Vec::new(),
+            }))
+        }
     }
 }
 
@@ -1229,7 +1431,7 @@ fn parse_decision_answer_val(
 
 fn parse_scenario<'v>(
     val: Value<'v>,
-    idx: &MachineIndex<'_>,
+    idx: &MachineIndex<'_, 'v>,
     callbacks: &mut Vec<Value<'v>>,
 ) -> anyhow::Result<ScenarioSpec> {
     let dict = DictRef::from_value(val)
@@ -1296,7 +1498,7 @@ fn parse_scenario<'v>(
 
 fn parse_step(
     val: Value<'_>,
-    idx: &MachineIndex<'_>,
+    idx: &MachineIndex<'_, '_>,
     owner_label: &str,
 ) -> anyhow::Result<ScenarioStep> {
     let dict = DictRef::from_value(val)
@@ -1350,7 +1552,7 @@ fn parse_step(
 
 fn parse_expectation<'v>(
     val: Value<'v>,
-    idx: &MachineIndex<'_>,
+    idx: &MachineIndex<'_, '_>,
     callbacks: &mut Vec<Value<'v>>,
     owner_label: &str,
 ) -> anyhow::Result<Expectation> {
@@ -1484,7 +1686,7 @@ fn parse_expectation<'v>(
 
 fn parse_single_state_id(
     val: Value<'_>,
-    idx: &MachineIndex<'_>,
+    idx: &MachineIndex<'_, '_>,
     owner_label: &str,
     fn_name: &str,
 ) -> anyhow::Result<StateId> {
@@ -1509,7 +1711,7 @@ fn parse_single_state_id(
 
 fn parse_state_id_or_list(
     val: Value<'_>,
-    idx: &MachineIndex<'_>,
+    idx: &MachineIndex<'_, '_>,
     owner_label: &str,
     fn_name: &str,
 ) -> anyhow::Result<Vec<StateId>> {
@@ -1542,7 +1744,7 @@ fn parse_state_id_or_list(
 
 fn validate_invoked_key(
     key: &StubKey,
-    idx: &MachineIndex<'_>,
+    idx: &MachineIndex<'_, '_>,
     owner_label: &str,
 ) -> anyhow::Result<()> {
     let matches = idx.matching_invokes(key);
@@ -1564,7 +1766,7 @@ fn validate_invoked_key(
 
 fn validate_stub_against_machine(
     spec: &StubSpec,
-    idx: &MachineIndex<'_>,
+    idx: &MachineIndex<'_, '_>,
     owner_label: &str,
 ) -> anyhow::Result<()> {
     let matches = idx.matching_invokes(&spec.key);
@@ -1640,7 +1842,7 @@ fn validate_stub_against_machine(
 fn validate_payload_for_invoke(
     payload: &StubPayload,
     inv: &IndexedInvoke<'_>,
-    idx: &MachineIndex<'_>,
+    idx: &MachineIndex<'_, '_>,
     owner_label: &str,
 ) -> anyhow::Result<()> {
     match payload {
@@ -1756,6 +1958,66 @@ fn validate_payload_for_invoke(
                 }
             }
         }
+        StubPayload::StateChart(st) => {
+            if st.real_statechart {
+                return Ok(());
+            }
+            let slot_key = inv
+                .invoke_def
+                .input
+                .get("chart")
+                .and_then(|c| c.get(INVOKE_STATECHART_SLOT_KEY))
+                .and_then(JsonValue::as_str);
+            let ref_id = inv
+                .invoke_def
+                .input
+                .get(INVOKE_STATECHART_REF_KEY)
+                .and_then(JsonValue::as_str);
+            if let Some(child_meta) = slot_key
+                .and_then(|k| idx.child_charts.get(k))
+                .or_else(|| ref_id.and_then(|k| idx.child_charts.get(k)))
+            {
+                if !child_meta.final_states.iter().any(|s| s == &st.final_state) {
+                    bail!(
+                        "{owner_label}: stub_statechart `final_state = {:?}` does not exist in child statechart `{}` (valid final states: [{}])",
+                        st.final_state,
+                        child_meta.id,
+                        child_meta.final_states.join(", ")
+                    );
+                }
+                if !st.output.is_null()
+                    && let Some(out_shape) = child_meta.final_output_shapes.get(&st.final_state)
+                {
+                    validate_json_against_shape(&st.output, out_shape).with_context(|| {
+                        format!(
+                            "{owner_label}: stub_statechart `output` does not match child statechart `{}` final state `{}` schema",
+                            child_meta.id, st.final_state
+                        )
+                    })?;
+                }
+                if let Some(ctx_val) = &st.context
+                    && let Some(ctx_fields) = &child_meta.context_fields
+                    && let Some(ctx_obj) = ctx_val.as_object()
+                {
+                    for (k, v) in ctx_obj {
+                        let Some(field_shape) = ctx_fields.get(k) else {
+                            let valid: Vec<&str> = ctx_fields.keys().map(String::as_str).collect();
+                            bail!(
+                                "{owner_label}: stub_statechart `context` has unknown field `{k}` for child statechart `{}` (valid: [{}])",
+                                child_meta.id,
+                                valid.join(", ")
+                            );
+                        };
+                        validate_json_against_shape(v, field_shape).with_context(|| {
+                            format!(
+                                "{owner_label}: stub_statechart `context.{k}` does not match child statechart `{}` schema",
+                                child_meta.id
+                            )
+                        })?;
+                    }
+                }
+            }
+        }
         _ => {}
     }
     Ok(())
@@ -1763,7 +2025,7 @@ fn validate_payload_for_invoke(
 
 fn declared_artifact_tools<'a>(
     inv: &IndexedInvoke<'_>,
-    idx: &'a MachineIndex<'_>,
+    idx: &'a MachineIndex<'_, '_>,
 ) -> HashMap<String, &'a ToolMeta> {
     let mut map = HashMap::new();
     if let Some(arr) = inv.invoke_def.input.get("tools").and_then(JsonValue::as_array) {
@@ -1779,7 +2041,7 @@ fn declared_artifact_tools<'a>(
 }
 
 fn validate_context_field(
-    idx: &MachineIndex<'_>,
+    idx: &MachineIndex<'_, '_>,
     field: &str,
     value: &JsonValue,
     owner_label: &str,

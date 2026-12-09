@@ -1,8 +1,9 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use starness_ir::{AssignRef, DelayRef, GuardRef, MachineDef};
+use indexmap::IndexMap;
+use starness_ir::{AssignRef, DelayRef, GuardRef, IrValidationError, MachineDef, StateId, StateKind, StateNodeDef};
 use dupe::{Dupe, OptionDupedExt};
 use starlark::environment::{FrozenModule, Module};
 use starlark::eval::{Evaluator, FileLoader};
@@ -15,12 +16,13 @@ use thiserror::Error;
 use crate::dsl::{chart_dialect, chart_globals};
 use crate::eval::{CompiledEvalSuite, FrozenStarlarkEvalSuite};
 use crate::inspect::{AstScan, scan_ast_module};
-use crate::schema::{TypeRegistry, TypeShape, with_active_type_registry};
-use crate::stdlib::resolve_builtin_module;
-use crate::testing::{CompiledTestSuite, FrozenStarlarkTestSuite};
+use crate::schema::{TypeRegistry, TypeShape, parse_type_expr, with_active_type_registry};
+use crate::stdlib::{BUILTIN_STATECHART_SERVICE, resolve_builtin_module};
+use crate::testing::{CompiledTestSuite, FrozenStarlarkTestSuite, validate_json_against_shape};
 use crate::types::{
-    AgentToolDataGen, ArtifactMode, FrozenStarlarkMachine, starlark_input_slot_name,
-    starlark_tool_slot_name,
+    AgentToolDataGen, ArtifactMode, FrozenStarlarkMachine, INVOKE_INPUT_SLOT_KEY,
+    INVOKE_STATECHART_REF_KEY, INVOKE_STATECHART_SLOT_KEY, starlark_input_slot_name,
+    starlark_output_slot_name, starlark_statechart_slot_name, starlark_tool_slot_name,
 };
 
 /// Frozen, pre-validated MCP tool definition extracted from a `.star` statechart.
@@ -66,6 +68,14 @@ impl CompiledAgentTool {
     }
 }
 
+/// Resolved static type schema for a `final_state(output = ...)` terminal output.
+#[derive(Debug, Clone)]
+pub struct CompiledFinalOutput {
+    pub type_name: String,
+    pub shape: TypeShape,
+    pub json_schema: serde_json::Value,
+}
+
 /// Compiled, validated statechart paired with thread-safe frozen Starlark callables.
 #[derive(Debug, Clone)]
 pub struct CompiledChart {
@@ -75,7 +85,12 @@ pub struct CompiledChart {
     pub delays: HashMap<String, OwnedFrozenValue>,
     pub inputs: HashMap<String, OwnedFrozenValue>,
     pub emit_payloads: HashMap<String, OwnedFrozenValue>,
+    pub outputs: HashMap<String, OwnedFrozenValue>,
     pub tools: HashMap<String, CompiledAgentTool>,
+    /// Compiled child statecharts indexed by both slot name (`__starlark_statechart_N`) and child `ir.id`.
+    pub child_charts: HashMap<String, Arc<CompiledChart>>,
+    /// Declared typed output schemas keyed by terminal `StateId`.
+    pub final_output_schemas: BTreeMap<StateId, CompiledFinalOutput>,
     pub type_registry: TypeRegistry,
     /// Optional frozen `RecordType` constructor if `machine(context = ...)` used a Starlark `record(...)`.
     pub context_record_type: Option<OwnedFrozenValue>,
@@ -743,12 +758,12 @@ fn extract_compiled_chart(
         .downcast_ref::<FrozenStarlarkMachine>()
         .expect("verified FrozenStarlarkMachine above");
 
-    Ok(compile_frozen_machine(
+    compile_frozen_machine(
         machine,
         frozen_module.frozen_heap(),
         loaded_modules,
         ast_scan,
-    ))
+    )
 }
 
 fn extract_compiled_test_suite(
@@ -824,7 +839,7 @@ fn extract_compiled_test_suite(
         .ok_or_else(|| ChartCompileError::Eval("TestSuite machine is not a FrozenStarlarkMachine".to_owned()))?;
 
     let heap = frozen_module.frozen_heap();
-    let chart = compile_frozen_machine(machine, heap, loaded_modules, ast_scan);
+    let chart = compile_frozen_machine(machine, heap, loaded_modules, ast_scan)?;
 
     let mut callbacks = Vec::with_capacity(suite.callbacks.len());
     for cb in &suite.callbacks {
@@ -917,7 +932,7 @@ fn extract_compiled_eval_suite(
         })?;
 
     let heap = frozen_module.frozen_heap();
-    let chart = compile_frozen_machine(machine, heap, loaded_modules, ast_scan);
+    let chart = compile_frozen_machine(machine, heap, loaded_modules, ast_scan)?;
 
     let mut callbacks = Vec::with_capacity(suite.callbacks.len());
     for cb in &suite.callbacks {
@@ -939,7 +954,22 @@ fn compile_frozen_machine(
     heap: &starlark::values::FrozenHeapRef,
     loaded_modules: &[FrozenModule],
     ast_scan: AstScan,
-) -> CompiledChart {
+) -> Result<CompiledChart, ChartCompileError> {
+    let mut visiting = Vec::new();
+    compile_frozen_machine_inner(machine, heap, loaded_modules, ast_scan, &mut visiting, true)
+}
+
+fn compile_frozen_machine_inner(
+    machine: &FrozenStarlarkMachine,
+    heap: &starlark::values::FrozenHeapRef,
+    loaded_modules: &[FrozenModule],
+    ast_scan: AstScan,
+    visiting: &mut Vec<String>,
+    include_loaded_module_charts: bool,
+) -> Result<CompiledChart, ChartCompileError> {
+    let this_id = machine.ir.0.id.clone();
+    visiting.push(this_id.clone());
+
     let mut guards = HashMap::with_capacity(machine.guard_slots.len());
     for (slot, frozen_fn) in machine.guard_slots.iter().copied().enumerate() {
         let name = GuardRef::starlark_slot_name(slot);
@@ -974,6 +1004,13 @@ fn compile_frozen_machine(
         let name = starness_ir::ActionDef::emit_slot_name(slot);
         let owned = unsafe { OwnedFrozenValue::new(heap.dupe(), frozen_fn) };
         emit_payloads.insert(name, owned);
+    }
+
+    let mut outputs = HashMap::with_capacity(machine.output_slots.len());
+    for (slot, frozen_fn) in machine.output_slots.iter().copied().enumerate() {
+        let name = starlark_output_slot_name(slot);
+        let owned = unsafe { OwnedFrozenValue::new(heap.dupe(), frozen_fn) };
+        outputs.insert(name, owned);
     }
 
     let type_registry = TypeRegistry::from_frozen_modules(loaded_modules);
@@ -1041,18 +1078,462 @@ fn compile_frozen_machine(
         .initial_record_context
         .and_then(|initial_rec| find_matching_record_type(initial_rec, loaded_modules));
 
-    CompiledChart {
+    // Resolve declared terminal `final_state(output = ...)` schemas.
+    let final_output_schemas =
+        resolve_final_output_schemas(machine, loaded_modules, &type_registry, &ast_scan);
+
+    // Collect which child chart slots have an explicit `max_depth` bound on their invoke site.
+    let bounded_slots = collect_max_depth_bounded_slots(&machine.ir.0.states);
+
+    // Recursively compile statically referenced child statecharts with cycle detection.
+    let mut child_charts: HashMap<String, Arc<CompiledChart>> = HashMap::new();
+    for (slot, frozen_child_val) in machine.child_chart_slots.iter().copied().enumerate() {
+        let slot_key = starlark_statechart_slot_name(slot);
+        let child_machine = frozen_child_val
+            .to_value()
+            .downcast_ref::<FrozenStarlarkMachine>()
+            .ok_or_else(|| {
+                ChartCompileError::Eval(format!(
+                    "child statechart slot `{slot_key}` is not a FrozenStarlarkMachine"
+                ))
+            })?;
+        let child_id = child_machine.ir.0.id.clone();
+        if let Some(pos) = visiting.iter().position(|id| id == &child_id) {
+            if !bounded_slots.contains(&slot_key) {
+                let mut cycle = visiting[pos..].to_vec();
+                cycle.push(child_id);
+                visiting.pop();
+                return Err(ChartCompileError::Eval(
+                    IrValidationError::StateChartInvokeCycle { cycle }.to_string(),
+                ));
+            }
+            // Bounded recursive reference: skip re-compiling to avoid infinite compile recursion.
+            continue;
+        }
+        let compiled_child = Arc::new(compile_frozen_machine_inner(
+            child_machine,
+            heap,
+            loaded_modules,
+            ast_scan.clone(),
+            visiting,
+            false,
+        )?);
+        child_charts.insert(slot_key, Arc::clone(&compiled_child));
+        child_charts.entry(child_id).or_insert(compiled_child);
+    }
+
+    // Also index any `StateChart` exported by loaded modules so dynamic `invoke_all` +
+    // `statechart_spec(chart = ...)` can resolve child charts by ID at runtime.
+    if include_loaded_module_charts {
+        for module in loaded_modules {
+            for name in module.names() {
+                if let Ok(Some(owned)) = module.get_option(name.as_str())
+                    && let Some(loaded_machine) = owned.value().downcast_ref::<FrozenStarlarkMachine>()
+                {
+                    let loaded_id = loaded_machine.ir.0.id.clone();
+                    if loaded_id != this_id
+                        && !child_charts.contains_key(&loaded_id)
+                        && !visiting.contains(&loaded_id)
+                    {
+                        let compiled_child = Arc::new(compile_frozen_machine_inner(
+                            loaded_machine,
+                            heap,
+                            loaded_modules,
+                            ast_scan.clone(),
+                            visiting,
+                            false,
+                        )?);
+                        child_charts.insert(loaded_id, compiled_child);
+                    }
+                }
+            }
+        }
+    }
+
+    visiting.pop();
+
+    let compiled = CompiledChart {
         ir: machine.ir.0.clone(),
         guards,
         reducers,
         delays,
         inputs,
         emit_payloads,
+        outputs,
         tools,
+        child_charts,
+        final_output_schemas,
         type_registry,
         context_record_type,
         ast_scan,
+    };
+
+    // Statically validate all `invoke_statechart(...)` call sites against their child schemas.
+    validate_statechart_invokes(&compiled)?;
+
+    Ok(compiled)
+}
+
+fn collect_max_depth_bounded_slots(states: &IndexMap<StateId, StateNodeDef>) -> HashSet<String> {
+    let mut bounded = HashSet::new();
+    fn walk(states: &IndexMap<StateId, StateNodeDef>, bounded: &mut HashSet<String>) {
+        for node in states.values() {
+            for inv in &node.invoke {
+                if inv.src == BUILTIN_STATECHART_SERVICE
+                    && inv.input.get("max_depth").is_some_and(|v| v.is_u64())
+                    && let Some(slot) = inv
+                        .input
+                        .get("chart")
+                        .and_then(|c| c.get(INVOKE_STATECHART_SLOT_KEY))
+                        .and_then(serde_json::Value::as_str)
+                {
+                    bounded.insert(slot.to_owned());
+                }
+            }
+            match &node.kind {
+                StateKind::Compound { states: c, .. } | StateKind::Parallel { states: c } => {
+                    walk(c, bounded);
+                }
+                StateKind::Atomic | StateKind::Final | StateKind::History { .. } => {}
+            }
+        }
     }
+    walk(states, &mut bounded);
+    bounded
+}
+
+fn resolve_record_type_by_name(
+    name: &str,
+    type_registry: &TypeRegistry,
+) -> Option<CompiledFinalOutput> {
+    let shape = type_registry.shapes.get(name)?.clone();
+    let json_schema = shape.to_json_schema(&type_registry.shapes);
+    Some(CompiledFinalOutput {
+        type_name: name.to_owned(),
+        shape,
+        json_schema,
+    })
+}
+
+fn resolve_record_type_from_ctor_value(
+    ctor_val: starlark::values::Value<'_>,
+    type_registry: &TypeRegistry,
+) -> Option<CompiledFinalOutput> {
+    let rendered = ctor_val.to_string();
+    let short_name = rendered
+        .split('[')
+        .next()
+        .unwrap_or(&rendered)
+        .trim()
+        .to_owned();
+    if let Some(found) = resolve_record_type_by_name(&short_name, type_registry) {
+        return Some(found);
+    }
+    let shape = parse_type_expr(&rendered).ok()?;
+    let type_name = type_registry
+        .shapes
+        .iter()
+        .find_map(|(k, v)| (v == &shape).then(|| k.clone()))
+        .unwrap_or(short_name);
+    let json_schema = shape.to_json_schema(&type_registry.shapes);
+    Some(CompiledFinalOutput {
+        type_name,
+        shape,
+        json_schema,
+    })
+}
+
+fn resolve_final_output_schemas(
+    machine: &FrozenStarlarkMachine,
+    loaded_modules: &[FrozenModule],
+    type_registry: &TypeRegistry,
+    ast_scan: &AstScan,
+) -> BTreeMap<StateId, CompiledFinalOutput> {
+    let mut out = BTreeMap::new();
+    let final_ids: HashSet<String> = machine
+        .ir
+        .0
+        .final_state_ids()
+        .into_iter()
+        .map(|s| s.as_str().to_owned())
+        .collect();
+
+    for meta in &machine.final_output_meta {
+        if !final_ids.contains(&meta.state_id) {
+            continue;
+        }
+        // 1. Explicit `output_type = MyRecord`
+        if let Some(explicit) = meta.explicit_type
+            && let Some(resolved) =
+                resolve_record_type_from_ctor_value(explicit.to_value(), type_registry)
+        {
+            out.insert(StateId(meta.state_id.clone()), resolved);
+            continue;
+        }
+        // 2. Static `Record` value (`final_state(output = MyRecord(...))`)
+        if let Some(static_rec) = meta.static_record
+            && let Some(ctor) = find_matching_record_type(static_rec, loaded_modules)
+            && let Some(resolved) =
+                resolve_record_type_from_ctor_value(ctor.value(), type_registry)
+        {
+            out.insert(StateId(meta.state_id.clone()), resolved);
+            continue;
+        }
+        // 3. Callable `output = lambda ctx: MyRecord(...)` or `def fn(ctx) -> MyRecord:`
+        if meta.output_callable.is_some() {
+            for hint in &ast_scan.final_state_output_ctors {
+                if hint.state_id == meta.state_id {
+                    let resolved_name = ast_scan
+                        .fn_return_ctors
+                        .get(&hint.record_or_fn_ident)
+                        .map(String::as_str)
+                        .unwrap_or(hint.record_or_fn_ident.as_str());
+                    if let Some(resolved) = resolve_record_type_by_name(resolved_name, type_registry)
+                    {
+                        out.insert(StateId(meta.state_id.clone()), resolved);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn extract_context_record_shape(chart: &CompiledChart) -> Option<(String, TypeShape)> {
+    let ctor = chart.context_record_type.as_ref()?;
+    let rendered = ctor.value().to_string();
+    let short_name = rendered
+        .split('[')
+        .next()
+        .unwrap_or(&rendered)
+        .trim()
+        .to_owned();
+    if let Some(shape) = chart.type_registry.shapes.get(&short_name) {
+        return Some((short_name, shape.clone()));
+    }
+    let shape = parse_type_expr(&rendered).ok()?;
+    let name = chart
+        .type_registry
+        .shapes
+        .iter()
+        .find_map(|(k, v)| (v == &shape).then(|| k.clone()))
+        .unwrap_or(short_name);
+    Some((name, shape))
+}
+
+fn validate_statechart_invokes(compiled: &CompiledChart) -> Result<(), ChartCompileError> {
+    fn walk_states(
+        states: &IndexMap<StateId, StateNodeDef>,
+        compiled: &CompiledChart,
+    ) -> Result<(), ChartCompileError> {
+        for (state_id, node) in states {
+            for inv in &node.invoke {
+                if inv.src != BUILTIN_STATECHART_SERVICE {
+                    continue;
+                }
+                let slot_key = inv
+                    .input
+                    .get("chart")
+                    .and_then(|c| c.get(INVOKE_STATECHART_SLOT_KEY))
+                    .and_then(serde_json::Value::as_str);
+                let ref_id = inv
+                    .input
+                    .get(INVOKE_STATECHART_REF_KEY)
+                    .and_then(serde_json::Value::as_str);
+                let Some(child) = slot_key
+                    .and_then(|k| compiled.child_charts.get(k))
+                    .or_else(|| ref_id.and_then(|k| compiled.child_charts.get(k)))
+                else {
+                    continue;
+                };
+
+                // 1. Validate static `input` against child's context Record schema (partial dict or full Record).
+                if let Some((ctx_rec_name, TypeShape::Record(fields))) =
+                    extract_context_record_shape(child)
+                    && let Some(raw_input) = inv.input.get("input")
+                {
+                    let is_dynamic_slot = raw_input
+                        .as_object()
+                        .is_some_and(|o| o.contains_key(INVOKE_INPUT_SLOT_KEY));
+                    if !raw_input.is_null() && !is_dynamic_slot {
+                        let Some(obj) = raw_input.as_object() else {
+                            return Err(ChartCompileError::Eval(
+                                IrValidationError::InvalidStateChartInvoke {
+                                    state: state_id.clone(),
+                                    reason: format!(
+                                        "input for child statechart `{}` must be `{ctx_rec_name}` or a dict matching its fields",
+                                        child.ir.id
+                                    ),
+                                }
+                                .to_string(),
+                            ));
+                        };
+                        for (k, v) in obj {
+                            let Some(field_shape) = fields.iter().find(|f| f.name == *k) else {
+                                let valid_fields: Vec<&str> =
+                                    fields.iter().map(|f| f.name.as_str()).collect();
+                                return Err(ChartCompileError::Eval(
+                                    IrValidationError::InvalidStateChartInvoke {
+                                        state: state_id.clone(),
+                                        reason: format!(
+                                            "unknown input field `{k}` for child statechart `{}` (`{ctx_rec_name}`); valid fields: {}",
+                                            child.ir.id,
+                                            valid_fields.join(", ")
+                                        ),
+                                    }
+                                    .to_string(),
+                                ));
+                            };
+                            if let Err(err) = validate_json_against_shape(v, &field_shape.shape) {
+                                return Err(ChartCompileError::Eval(
+                                    IrValidationError::InvalidStateChartInvoke {
+                                        state: state_id.clone(),
+                                        reason: format!(
+                                            "invalid input field `{k}` for child statechart `{}` (`{ctx_rec_name}`): {err}",
+                                            child.ir.id
+                                        ),
+                                    }
+                                    .to_string(),
+                                ));
+                            }
+                        }
+                    }
+                }
+
+                // 2. AST-based validation for dynamic `input`, `statechart_output(ev, OutputRecord)`,
+                //    and `statechart_final_state(ev) == "..."`.
+                let matching_hints: Vec<_> = compiled
+                    .ast_scan
+                    .statechart_invoke_sites
+                    .iter()
+                    .filter(|h| {
+                        h.state_id.as_deref() == Some(state_id.as_str())
+                            && (inv.id.is_none()
+                                || h.invoke_id.is_none()
+                                || h.invoke_id == inv.id)
+                    })
+                    .collect();
+
+                let child_final_ids: BTreeSet<String> = child
+                    .ir
+                    .final_state_ids()
+                    .into_iter()
+                    .map(|s| s.as_str().to_owned())
+                    .collect();
+                let child_output_type_names: BTreeSet<String> = child
+                    .final_output_schemas
+                    .values()
+                    .map(|o| o.type_name.clone())
+                    .collect();
+
+                for hint in matching_hints {
+                    // Check dynamic input constructor / dict keys if child has a typed context Record.
+                    if let Some((ctx_rec_name, TypeShape::Record(fields))) =
+                        extract_context_record_shape(child)
+                    {
+                        if let Some(ctor_or_fn) = &hint.input_ctor {
+                            let resolved_ctor = compiled
+                                .ast_scan
+                                .fn_return_ctors
+                                .get(ctor_or_fn)
+                                .unwrap_or(ctor_or_fn);
+                            if compiled.type_registry.shapes.contains_key(resolved_ctor)
+                                && resolved_ctor != &ctx_rec_name
+                            {
+                                return Err(ChartCompileError::Eval(
+                                    IrValidationError::InvalidStateChartInvoke {
+                                        state: state_id.clone(),
+                                        reason: format!(
+                                            "`input` produces `{resolved_ctor}`, but child statechart `{}` expects context record `{ctx_rec_name}`",
+                                            child.ir.id
+                                        ),
+                                    }
+                                    .to_string(),
+                                ));
+                            }
+                        }
+                        for key in &hint.input_dict_keys {
+                            if !fields.iter().any(|f| f.name == *key) {
+                                let valid_fields: Vec<&str> =
+                                    fields.iter().map(|f| f.name.as_str()).collect();
+                                return Err(ChartCompileError::Eval(
+                                    IrValidationError::InvalidStateChartInvoke {
+                                        state: state_id.clone(),
+                                        reason: format!(
+                                            "unknown input dict key `{key}` for child statechart `{}` (`{ctx_rec_name}`); valid fields: {}",
+                                            child.ir.id,
+                                            valid_fields.join(", ")
+                                        ),
+                                    }
+                                    .to_string(),
+                                ));
+                            }
+                        }
+                    }
+
+                    // Collect output type checks & final_state checks from inline on_done + referenced defs.
+                    let mut out_checks = hint.output_type_checks.clone();
+                    let mut final_checks = hint.final_state_checks.clone();
+                    for fn_ref in &hint.on_done_fn_refs {
+                        if let Some(t) = compiled.ast_scan.fn_statechart_output_types.get(fn_ref) {
+                            out_checks.extend(t.iter().cloned());
+                        }
+                        if let Some(f) = compiled.ast_scan.fn_statechart_final_states.get(fn_ref) {
+                            final_checks.extend(f.iter().cloned());
+                        }
+                    }
+
+                    if !child_output_type_names.is_empty() {
+                        for checked_type in &out_checks {
+                            if !child_output_type_names.contains(checked_type) {
+                                let expected: Vec<&str> =
+                                    child_output_type_names.iter().map(String::as_str).collect();
+                                return Err(ChartCompileError::Eval(
+                                    IrValidationError::InvalidStateChartInvoke {
+                                        state: state_id.clone(),
+                                        reason: format!(
+                                            "`statechart_output(ev, {checked_type})` does not match child statechart `{}` declared terminal output type(s): {}",
+                                            child.ir.id,
+                                            expected.join(", ")
+                                        ),
+                                    }
+                                    .to_string(),
+                                ));
+                            }
+                        }
+                    }
+
+                    for checked_state in &final_checks {
+                        if !child_final_ids.contains(checked_state) {
+                            let valid: Vec<&str> =
+                                child_final_ids.iter().map(String::as_str).collect();
+                            return Err(ChartCompileError::Eval(
+                                IrValidationError::InvalidStateChartInvoke {
+                                    state: state_id.clone(),
+                                    reason: format!(
+                                        "`statechart_final_state(ev)` checks `{checked_state}`, which is not a `final_state` of child statechart `{}` (valid final states: {})",
+                                        child.ir.id,
+                                        valid.join(", ")
+                                    ),
+                                }
+                                .to_string(),
+                            ));
+                        }
+                    }
+                }
+            }
+
+            match &node.kind {
+                StateKind::Compound { states: c, .. } | StateKind::Parallel { states: c } => {
+                    walk_states(c, compiled)?;
+                }
+                StateKind::Atomic | StateKind::Final | StateKind::History { .. } => {}
+            }
+        }
+        Ok(())
+    }
+    walk_states(&compiled.ir.states, compiled)
 }
 
 fn find_matching_record_type(

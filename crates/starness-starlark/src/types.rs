@@ -907,6 +907,20 @@ pub fn starlark_tool_slot_name(slot: usize) -> String {
     format!("__starlark_tool_{slot}")
 }
 
+/// JSON object key used inside `InvokeDef.input` to reference a compiled child `StateChart` slot.
+pub const INVOKE_STATECHART_SLOT_KEY: &str = "__starness_statechart_slot__";
+
+/// JSON object key used inside dynamic `statechart_spec(...)` dicts to reference a child `StateChart` by ID.
+pub const INVOKE_STATECHART_REF_KEY: &str = "__starness_statechart_ref__";
+
+pub fn starlark_statechart_slot_name(slot: usize) -> String {
+    format!("__starlark_statechart_{slot}")
+}
+
+pub fn starlark_output_slot_name(slot: usize) -> String {
+    format!("__starlark_output_{slot}")
+}
+
 /// Cardinality/overwrite behavior for an [`AgentToolDataGen::Artifact`] MCP tool within a single turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Allocative, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1082,6 +1096,7 @@ pub enum InvokeInputGen<V: ValueLifetimeless> {
     Array(Vec<InvokeInputGen<V>>),
     Object(Vec<(String, InvokeInputGen<V>)>),
     AgentTool(AgentToolDataGen<V>),
+    StateChart(V),
 }
 
 unsafe impl<'v> Coerce<InvokeInputGen<Value<'v>>> for InvokeInputGen<FrozenValue> {}
@@ -1102,12 +1117,18 @@ pub fn clone_invoke_input_to_value<'v, V: ValueLike<'v>>(
                 .collect(),
         ),
         InvokeInputGen::AgentTool(t) => InvokeInputGen::AgentTool(clone_agent_tool_to_value(t)),
+        InvokeInputGen::StateChart(v) => InvokeInputGen::StateChart(v.to_value()),
     }
 }
 
 pub fn unpack_invoke_input_value<'v>(value: Value<'v>) -> anyhow::Result<InvokeInputGen<Value<'v>>> {
     if value.is_none() {
         return Ok(InvokeInputGen::Json(JsonHolder(serde_json::Value::Null)));
+    }
+    if StarlarkMachine::from_value(value).is_some()
+        || value.downcast_ref::<FrozenStarlarkMachine>().is_some()
+    {
+        return Ok(InvokeInputGen::StateChart(value));
     }
     if let Some(tool) = StarlarkAgentTool::from_value(value) {
         return Ok(InvokeInputGen::AgentTool(clone_agent_tool_to_value(
@@ -1251,6 +1272,9 @@ pub struct StateNodeDataGen<V: ValueLifetimeless> {
     pub on_done: Vec<OutcomeDataGen<V>>,
     #[trace(unsafe_ignore)]
     pub output: Option<JsonHolder>,
+    pub output_fn: Option<V>,
+    pub output_record_value: Option<V>,
+    pub output_type: Option<V>,
     pub tags: Vec<String>,
     #[trace(unsafe_ignore)]
     pub meta: Option<JsonHolder>,
@@ -1297,6 +1321,9 @@ pub fn clone_node_to_value<'v, V: ValueLike<'v>>(
         invoke: node.invoke.iter().map(clone_invoke_to_value).collect(),
         on_done: node.on_done.iter().map(clone_outcome_to_value).collect(),
         output: node.output.clone(),
+        output_fn: node.output_fn.as_ref().map(|v| v.to_value()),
+        output_record_value: node.output_record_value.as_ref().map(|v| v.to_value()),
+        output_type: node.output_type.as_ref().map(|v| v.to_value()),
         tags: node.tags.clone(),
         meta: node.meta.clone(),
         description: node.description.clone(),
@@ -1337,6 +1364,17 @@ impl<'v, V: ValueLike<'v>> StarlarkValue<'v> for StarlarkStateNodeGen<V> where
 #[derive(Debug, Clone, PartialEq, Allocative)]
 pub struct IrHolder(#[allocative(skip)] pub MachineDef);
 
+/// Preserved terminal-state output typing metadata for a `final_state(...)`.
+#[derive(Debug, Clone, Trace, Freeze, Allocative)]
+pub struct FinalOutputMetaGen<V: ValueLifetimeless> {
+    pub state_id: String,
+    pub explicit_type: Option<V>,
+    pub static_record: Option<V>,
+    pub output_callable: Option<V>,
+}
+
+unsafe impl<'v> Coerce<FinalOutputMetaGen<Value<'v>>> for FinalOutputMetaGen<FrozenValue> {}
+
 /// Typed Starlark state machine returned by `machine(...)`.
 #[derive(Debug, Clone, Trace, ProvidesStaticType, NoSerialize, Allocative)]
 #[repr(C)]
@@ -1348,7 +1386,10 @@ pub struct StarlarkMachineGen<V: ValueLifetimeless> {
     pub delay_slots: Vec<V>,
     pub input_slots: Vec<V>,
     pub emit_slots: Vec<V>,
+    pub output_slots: Vec<V>,
     pub tool_slots: Vec<AgentToolDataGen<V>>,
+    pub child_chart_slots: Vec<V>,
+    pub final_output_meta: Vec<FinalOutputMetaGen<V>>,
     /// Preserved initial context value if constructed from a Starlark `record(...)` type.
     pub initial_record_context: Option<V>,
 }
@@ -1366,7 +1407,10 @@ impl<'v> Freeze for StarlarkMachineGen<Value<'v>> {
             delay_slots: self.delay_slots.freeze(freezer)?,
             input_slots: self.input_slots.freeze(freezer)?,
             emit_slots: self.emit_slots.freeze(freezer)?,
+            output_slots: self.output_slots.freeze(freezer)?,
             tool_slots: self.tool_slots.freeze(freezer)?,
+            child_chart_slots: self.child_chart_slots.freeze(freezer)?,
+            final_output_meta: self.final_output_meta.freeze(freezer)?,
             initial_record_context: self.initial_record_context.freeze(freezer)?,
         })
     }
@@ -1416,18 +1460,25 @@ pub fn build_and_validate_machine<'v>(
     let mut delay_slots: Vec<Value<'v>> = Vec::new();
     let mut input_slots: Vec<Value<'v>> = Vec::new();
     let mut emit_slots: Vec<Value<'v>> = Vec::new();
+    let mut output_slots: Vec<Value<'v>> = Vec::new();
     let mut tool_slots: Vec<AgentToolDataGen<Value<'v>>> = Vec::new();
+    let mut child_chart_slots: Vec<Value<'v>> = Vec::new();
+    let mut final_output_meta: Vec<FinalOutputMetaGen<Value<'v>>> = Vec::new();
 
     let mut states = IndexMap::new();
     for (state_id, node_data) in entries {
         let ir_node = lower_node(
+            &state_id,
             node_data,
             &mut guard_slots,
             &mut reducer_slots,
             &mut delay_slots,
             &mut input_slots,
             &mut emit_slots,
+            &mut output_slots,
             &mut tool_slots,
+            &mut child_chart_slots,
+            &mut final_output_meta,
         );
         states.insert(state_id, ir_node);
     }
@@ -1451,7 +1502,10 @@ pub fn build_and_validate_machine<'v>(
         delay_slots,
         input_slots,
         emit_slots,
+        output_slots,
         tool_slots,
+        child_chart_slots,
+        final_output_meta,
         initial_record_context,
     })
 }
@@ -1609,6 +1663,7 @@ fn lower_invoke_input<'v>(
     inp: InvokeInputGen<Value<'v>>,
     input_slots: &mut Vec<Value<'v>>,
     tool_slots: &mut Vec<AgentToolDataGen<Value<'v>>>,
+    child_chart_slots: &mut Vec<Value<'v>>,
 ) -> serde_json::Value {
     match inp {
         InvokeInputGen::Json(j) => j.0,
@@ -1622,13 +1677,16 @@ fn lower_invoke_input<'v>(
         InvokeInputGen::Array(items) => serde_json::Value::Array(
             items
                 .into_iter()
-                .map(|i| lower_invoke_input(i, input_slots, tool_slots))
+                .map(|i| lower_invoke_input(i, input_slots, tool_slots, child_chart_slots))
                 .collect(),
         ),
         InvokeInputGen::Object(entries) => {
             let mut map = serde_json::Map::with_capacity(entries.len());
             for (k, v) in entries {
-                map.insert(k, lower_invoke_input(v, input_slots, tool_slots));
+                map.insert(
+                    k,
+                    lower_invoke_input(v, input_slots, tool_slots, child_chart_slots),
+                );
             }
             serde_json::Value::Object(map)
         }
@@ -1637,6 +1695,13 @@ fn lower_invoke_input<'v>(
             tool_slots.push(tool);
             serde_json::json!({
                 INVOKE_TOOL_SLOT_KEY: starlark_tool_slot_name(slot),
+            })
+        }
+        InvokeInputGen::StateChart(chart_val) => {
+            let slot = child_chart_slots.len();
+            child_chart_slots.push(chart_val);
+            serde_json::json!({
+                INVOKE_STATECHART_SLOT_KEY: starlark_statechart_slot_name(slot),
             })
         }
     }
@@ -1651,11 +1716,12 @@ fn lower_invoke<'v>(
     input_slots: &mut Vec<Value<'v>>,
     emit_slots: &mut Vec<Value<'v>>,
     tool_slots: &mut Vec<AgentToolDataGen<Value<'v>>>,
+    child_chart_slots: &mut Vec<Value<'v>>,
 ) -> InvokeDef {
     InvokeDef {
         id: inv.id,
         src: inv.src,
-        input: lower_invoke_input(inv.input, input_slots, tool_slots),
+        input: lower_invoke_input(inv.input, input_slots, tool_slots, child_chart_slots),
         on_done: inv
             .on_done
             .into_iter()
@@ -1687,31 +1753,38 @@ fn lower_after<'v>(
 
 #[allow(clippy::too_many_arguments)]
 fn lower_node<'v>(
+    state_id: &StateId,
     node: StateNodeDataGen<Value<'v>>,
     guard_slots: &mut Vec<Value<'v>>,
     reducer_slots: &mut Vec<Value<'v>>,
     delay_slots: &mut Vec<Value<'v>>,
     input_slots: &mut Vec<Value<'v>>,
     emit_slots: &mut Vec<Value<'v>>,
+    output_slots: &mut Vec<Value<'v>>,
     tool_slots: &mut Vec<AgentToolDataGen<Value<'v>>>,
+    child_chart_slots: &mut Vec<Value<'v>>,
+    final_output_meta: &mut Vec<FinalOutputMetaGen<Value<'v>>>,
 ) -> StateNodeDef {
     let kind = match node.kind {
         NodeKindDataGen::Atomic => StateKind::Atomic,
         NodeKindDataGen::Compound { initial, children } => {
             let mut map = IndexMap::new();
             for (child_id, child_node) in children {
-                map.insert(
-                    StateId(child_id),
-                    lower_node(
-                        child_node,
-                        guard_slots,
-                        reducer_slots,
-                        delay_slots,
-                        input_slots,
-                        emit_slots,
-                        tool_slots,
-                    ),
+                let child_state_id = StateId(child_id);
+                let lowered = lower_node(
+                    &child_state_id,
+                    child_node,
+                    guard_slots,
+                    reducer_slots,
+                    delay_slots,
+                    input_slots,
+                    emit_slots,
+                    output_slots,
+                    tool_slots,
+                    child_chart_slots,
+                    final_output_meta,
                 );
+                map.insert(child_state_id, lowered);
             }
             StateKind::Compound {
                 initial: StateId(initial),
@@ -1721,18 +1794,21 @@ fn lower_node<'v>(
         NodeKindDataGen::Parallel { children } => {
             let mut map = IndexMap::new();
             for (child_id, child_node) in children {
-                map.insert(
-                    StateId(child_id),
-                    lower_node(
-                        child_node,
-                        guard_slots,
-                        reducer_slots,
-                        delay_slots,
-                        input_slots,
-                        emit_slots,
-                        tool_slots,
-                    ),
+                let child_state_id = StateId(child_id);
+                let lowered = lower_node(
+                    &child_state_id,
+                    child_node,
+                    guard_slots,
+                    reducer_slots,
+                    delay_slots,
+                    input_slots,
+                    emit_slots,
+                    output_slots,
+                    tool_slots,
+                    child_chart_slots,
+                    final_output_meta,
                 );
+                map.insert(child_state_id, lowered);
             }
             StateKind::Parallel { states: map }
         }
@@ -1783,6 +1859,7 @@ fn lower_node<'v>(
                 input_slots,
                 emit_slots,
                 tool_slots,
+                child_chart_slots,
             )
         })
         .collect();
@@ -1791,6 +1868,26 @@ fn lower_node<'v>(
         .into_iter()
         .map(|o| lower_outcome(o, guard_slots, reducer_slots, delay_slots, emit_slots))
         .collect();
+
+    let output_fn = node.output_fn.map(|callable| {
+        let slot = output_slots.len();
+        output_slots.push(callable);
+        starlark_output_slot_name(slot)
+    });
+
+    if matches!(kind, StateKind::Final)
+        && (node.output_type.is_some()
+            || node.output_record_value.is_some()
+            || output_fn.is_some())
+    {
+        let output_callable = output_fn.as_ref().and_then(|_| output_slots.last().copied());
+        final_output_meta.push(FinalOutputMetaGen {
+            state_id: state_id.as_str().to_owned(),
+            explicit_type: node.output_type,
+            static_record: node.output_record_value,
+            output_callable,
+        });
+    }
 
     StateNodeDef {
         kind,
@@ -1802,6 +1899,7 @@ fn lower_node<'v>(
         invoke,
         on_done,
         output: node.output.map(|j| j.0),
+        output_fn,
         tags: node.tags,
         meta: node.meta.map(|j| j.0),
         description: node.description,
