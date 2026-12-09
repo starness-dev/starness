@@ -8,7 +8,7 @@ When, why, and how to use every built-in `@starness/*` module.
 
 **When & Why:** Use for fast, cheap, high-volume routing gates where you need **calibrated probabilities** and explicit **refusal handling** (yes/no `noul`, multi-class `choice`, ordered `score`). Unlike free-form LLM prompts, `@starness/decide` lets you branch deterministically on `prob(ev, name) >= 0.85` and fall back to a human whenever `refused(ev, name)` is `True` or confidence is low.
 
-**Providers:** `jev()` (default), `gemini_decision()`, `openai_decision()`, `openrouter_decision()`, `cloudflare_decision()`. All accept `model = ...`, `api_key = secret(...)`, and `endpoint = ...`.
+**Providers:** `jev()` (default), `gemini_decision()`, `openai_decision()`, `openrouter_decision()`, `cloudflare_decision()`. All accept `model = ...` (omit or pass `None` for the provider default, e.g. `"gpt-6-luna"` for `openai_decision()`), `api_key = secret(...)`, and `endpoint = ...`. Run `starness models list --type decision` to browse supported hosted decision models; `starness check` and the runtime reject known chat-only models (e.g. `gpt-5.4-mini`) unless a custom `endpoint` is provided.
 
 **Pattern:**
 ```python
@@ -52,7 +52,7 @@ invoke_decision(
 1. **Single-shot text or structured `Record` extraction** (`prompt = ...`, `schema = MyRecord`) — Starness compiles your Starlark `record(...)` (including nested `record`s and `enum`s) into a constrained-decoding JSON Schema and rehydrates the reply back into a typed Starlark `Record` via `llm_structured(ev, MyRecord)`.
 2. **Custom multi-turn chat & tool-calling harnesses** (`messages = lambda ctx: ctx.messages`, `tools = [tool_def(...)]`) — ideal when you want full statechart control over the tool loop, human interrupts, prompt caching (`CachePolicy`), and multimodal `attachment(...)` inputs.
 
-**Model naming:** Pass a model string (`"gpt-6-luna"`, `"gemini-2.5-flash"`, `"claude-sonnet-4-5"`) or `llm_model(model, *, api_key = None, endpoint = None, temperature = None, max_tokens = None, top_p = None, reasoning_effort = None)`. Provider env vars (`OPENAI_API_KEY`, `GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, etc.) are automatically resolved and scrubbed when `api_key` is omitted.
+**Model naming:** Pass a model string (`"gpt-6-luna"`, `"gemini-2.5-flash"`, `"claude-sonnet-4-5"`) or `llm_model(model, *, api_key = None, endpoint = None, temperature = None, max_tokens = None, top_p = None, reasoning_effort = None)`. Run `starness models list` (with `--provider`, `--capability structured_output,tool_call,reasoning,vision`, `--search`) to discover current models from the local `models.dev` catalog. Provider env vars (`OPENAI_API_KEY`, `GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, etc.) are automatically resolved and scrubbed when `api_key` is omitted.
 
 **Pattern A — Single-shot typed `Record` extraction:**
 ```python

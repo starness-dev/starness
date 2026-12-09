@@ -38,7 +38,10 @@ pub use mcp_server::{
     build_stateless_http_mcp_service, serve_chart_as_mcp_io, serve_chart_as_mcp_stdio,
 };
 
-pub use pricing::{DriverFamily, PricingService, PricingStatus, ResolvedCost};
+pub use pricing::{
+    DecisionModelCheck, DriverFamily, LlmModelCheck, ModelCatalogRow, ModelListFilter,
+    PricingService, PricingStatus, ResolvedCost,
+};
 pub use serve::{
     PersistedChartState, ServeDefinition, ServeOptions, apply_persisted_state_to_ir,
     bind_serve_listener, record_compound_history, serve_charts_http,

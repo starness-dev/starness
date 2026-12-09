@@ -9,12 +9,14 @@ description: Every starness subcommand plus the built-in Starlark Language Serve
 | :--- | :--- |
 | `starness run <file.star> [--ui <ui.json>] [-i]` | Run a workflow headlessly (or interactively in the Terminal TUI with `-i`). Supports `--context '{...}'`, `--events-stdin`, `--trace -\|file.jsonl`, and `--atif trajectory.json` (Harbor ATIF export). |
 | `starness serve <file_or_dir> [--ui <ui.json>] [--bind 127.0.0.1:8080] [--db starness.db]` | Host durable multi-instance workflows over HTTP + SSE with the built-in Web UI at `/ui`. |
-| `starness check <files...> [--ui <ui.json>] [--no-tests] [--no-evals]` | Ahead-of-time static typecheck, graph reachability check, secret-in-context check, `@starness/test` and `@starness/eval` validation, and UI view-sheet validation (zero I/O). |
+| `starness check <files...> [--ui <ui.json>] [--no-tests] [--no-evals]` | Ahead-of-time static typecheck, graph reachability check, secret-in-context check, `@starness/decide` and `@starness/llm` model compatibility check (via `models.dev`), `@starness/test` and `@starness/eval` validation, and UI view-sheet validation (zero I/O). |
 | `starness test <paths...> [--filter <substr>] [--json]` | Run deterministic offline `@starness/test` suites (`*_test.star` files or directories) with sealed stubs and virtual clocks. |
 | `starness eval <paths...> [--filter <substr>] [--trials N] [--max-cost-usd X] [--context '{...}'] [--out <dir>] [--compare <summary.json>] [--json]` | Run live, budgeted `@starness/eval` suites (`*_eval.star` files or directories) and emit Harbor-compatible `reward.json` + ATIF `trajectory.json` artifacts. |
 | `starness inspect <file.star> [--json]` | Statically audit a workflow's modules, capabilities, declared secrets, `--context` schema/defaults, external events, and Mermaid diagram (zero I/O). |
 | `starness pull <repo/path[@ref]> [--dir <path>] [--minimal] [--force] [--json]` | Pull a workflow directly from any public or private Git repository (Go-style `github.com/<owner>/<repo>/<path>[@ref]`) using your local `git` credentials. Pass `--list [repo]` (with optional `--category` / `--search`) to browse a repo's `starness.json` catalog. |
 | `starness diagram <file.star>` | Output the verified control flow as a Mermaid `stateDiagram-v2`. |
+| `starness models <list\|show>` | Discover current LLM and Decisions API models from the local `models.dev` catalog (`--provider`, `--type chat\|decision\|all`, `--capability`, `--search`, `--limit`, `--all-providers`, `--json`, `--refresh`). |
+| `starness pricing <status\|update\|lookup>` | Inspect or refresh the local `models.dev` pricing & capability cache, or look up per-1M-token rates for a `(provider, model)` pair. |
 | `starness secrets <set\|check\|delete> <NAME>` | Manage API keys in the OS Keychain (macOS Keychain, Linux Secret Service, Windows Credential Manager). |
 | `starness auth <login\|status\|logout> <MCP_URL>` | Authenticate against OAuth 2.1 PKCE remote MCP servers and store tokens in the OS Keychain. |
 | `starness acp <file.star>` | Expose any `.star` workflow as an ACP v1 agent over stdio (for parent workflows or ACP clients). |
@@ -39,6 +41,26 @@ starness pull github.com/your-org/internal-flows/triage@v1.2.0 --dir ./triage --
 - **Public & private repos**: `starness pull` runs shallow sparse `git` fetches using your existing local SSH/HTTPS `git` credentials — private team repositories work out of the box.
 - **Safety first**: Existing local directories are never overwritten unless you pass `--force`, and after pulling, Starness automatically inspects the downloaded `.star` file to show its required secrets, modules, and ready-to-run `test`/`run` commands.
 - **Full guide**: See [Catalogs & Sharing Workflows](/getting-started/catalogs-and-sharing/) for details on publishing your own `starness.json` catalog, pinning versions, and verifying workflows in CI.
+
+## Discovering Models (`starness models`)
+
+`starness models` queries the same offline-capable `models.dev` catalog (refreshed daily in the background from `https://models.dev/api.json?type=all`) that powers `starness pricing` and `starness check` model validation:
+
+```bash
+# List recent chat models across Starness-supported providers
+starness models list --capability structured_output,tool_call
+
+# List supported Decisions API models (OpenAI, Gemini, TypeSafe Jev, Cloudflare Clef, OpenRouter)
+starness models list --type decision
+
+# Inspect full pricing, context limits, and capabilities for a specific model
+starness models show gpt-6-luna --provider openai
+
+# Force-refresh the local catalog before querying (or emit JSON for scripts/agents)
+starness models list --provider anthropic,openai --refresh --json
+```
+
+`starness check` validates literal `@starness/decide` and `@starness/llm` models (as well as `Ctx` defaults for `ctx.model` / `ctx.decision_model`) against this catalog: known incompatible models (such as passing a chat-only model like `gpt-5.4-mini` to `openai_decision(...)` or a pure decision model like `typesafe/jev-1.14` to `invoke_llm(...)`) fail `check` unless a custom `endpoint` is set, while deprecated or unknown/day-0 models emit a non-fatal warning.
 
 ## Export Selection (`--export`)
 

@@ -236,6 +236,10 @@ starness serve examples/01_chat_harness.star --ui examples/01_chat_harness.ui.js
 
 # Run all deterministic offline @starness/test suites (zero API keys required)
 starness test examples/
+
+# Discover current LLM & Decisions API models from the local models.dev catalog
+starness models list --capability structured_output
+starness models list --type decision
 ```
 
 See the full **[Quickstart](https://starness.dev/getting-started/quickstart/)**, **[Core Language](https://starness.dev/core/statecharts/)**, **[Built-in Modules](https://starness.dev/modules/llm/)**, **[Testing (`@starness/test`)](https://starness.dev/modules/test/)**, and **[CLI & LSP Reference](https://starness.dev/operations/cli-and-lsp/)** on **[starness.dev](https://starness.dev)**.

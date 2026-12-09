@@ -1720,7 +1720,7 @@ fn decide_support_triage_example_auto_refund_and_refusal_escalation() {
 
     {
         let mut stdin = child2.stdin.take().unwrap();
-        writeln!(stdin, "sleep:80").unwrap();
+        writeln!(stdin, "sleep:250").unwrap();
         writeln!(stdin, r#"{{"type":"ASSIGN_TEAM","team":"TECHNICAL"}}"#).unwrap();
     }
     let out2 = child2.wait_with_output().unwrap();
@@ -3679,4 +3679,234 @@ tests = suite(
     assert!(overwrite_ok.status.success());
 
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn check_validates_decision_and_llm_models_statically() {
+    let dir = std::env::temp_dir().join(format!(
+        "starness_model_check_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Literal chat model passed to openai_decision -> ERROR
+    let bad_decide = dir.join("bad_decide.star");
+    std::fs::write(
+        &bad_decide,
+        r#"
+load("@starness/decide", "invoke_decision", "noul", "openai_decision")
+S = state_space("asking", "done")
+chart = machine(
+    id = "bad_decide",
+    initial = S.asking,
+    states = {
+        S.asking: state(
+            invoke = invoke_decision(
+                provider = openai_decision(model = "gpt-5.4-mini"),
+                evidence = "hi",
+                questions = {"ok": noul("ok?")},
+                on_done = S.done,
+            ),
+        ),
+        S.done: final_state(),
+    },
+)
+"#,
+    )
+    .unwrap();
+
+    let out = Command::new(bin_path())
+        .args(["check", bad_decide.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "chat model in openai_decision must fail check");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("gpt-5.4-mini") && stderr.contains("gpt-6-luna"),
+        "expected supported model hint in stderr:\n{stderr}"
+    );
+
+    // 2. Custom endpoint bypasses hosted check -> OK
+    let custom_ep = dir.join("custom_ep.star");
+    std::fs::write(
+        &custom_ep,
+        r#"
+load("@starness/decide", "invoke_decision", "noul", "openai_decision")
+S = state_space("asking", "done")
+chart = machine(
+    id = "custom_ep",
+    initial = S.asking,
+    states = {
+        S.asking: state(
+            invoke = invoke_decision(
+                provider = openai_decision(model = "gpt-5.4-mini", endpoint = "http://127.0.0.1:9999/v1/decisions"),
+                evidence = "hi",
+                questions = {"ok": noul("ok?")},
+                on_done = S.done,
+            ),
+        ),
+        S.done: final_state(),
+    },
+)
+"#,
+    )
+    .unwrap();
+    let out_ep = Command::new(bin_path())
+        .args(["check", custom_ep.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        out_ep.status.success(),
+        "custom endpoint must bypass hosted check:\n{}",
+        String::from_utf8_lossy(&out_ep.stderr)
+    );
+
+    // 3. Default openai_decision() and model = None -> OK
+    let default_decide = dir.join("default_decide.star");
+    std::fs::write(
+        &default_decide,
+        r#"
+load("@starness/decide", "invoke_decision", "noul", "openai_decision")
+S = state_space("asking", "done")
+_p = openai_decision(model = None)
+chart = machine(
+    id = "default_decide",
+    initial = S.asking,
+    states = {
+        S.asking: state(
+            invoke = invoke_decision(
+                provider = openai_decision(),
+                evidence = "hi",
+                questions = {"ok": noul("ok?")},
+                on_done = S.done,
+            ),
+        ),
+        S.done: final_state(),
+    },
+)
+"#,
+    )
+    .unwrap();
+    let out_def = Command::new(bin_path())
+        .args(["check", default_decide.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        out_def.status.success(),
+        "default openai_decision() must pass:\n{}",
+        String::from_utf8_lossy(&out_def.stderr)
+    );
+
+    // 4. Pure decision model passed to invoke_llm -> ERROR
+    let bad_llm = dir.join("bad_llm.star");
+    std::fs::write(
+        &bad_llm,
+        r#"
+load("@starness/llm", "invoke_llm")
+S = state_space("asking", "done")
+chart = machine(
+    id = "bad_llm",
+    initial = S.asking,
+    states = {
+        S.asking: state(
+            invoke = invoke_llm(
+                model = "typesafe/jev-1.14",
+                prompt = "hi",
+                on_done = S.done,
+            ),
+        ),
+        S.done: final_state(),
+    },
+)
+"#,
+    )
+    .unwrap();
+    let out_llm = Command::new(bin_path())
+        .args(["check", bad_llm.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!out_llm.status.success(), "decision model in invoke_llm must fail check");
+    let stderr_llm = String::from_utf8_lossy(&out_llm.stderr);
+    assert!(
+        stderr_llm.contains("typesafe/jev-1.14") && stderr_llm.contains("decision"),
+        "expected decision type error in stderr:\n{stderr_llm}"
+    );
+
+    // 5. Unknown future model -> WARN (exit 0)
+    let unknown_decide = dir.join("unknown_decide.star");
+    std::fs::write(
+        &unknown_decide,
+        r#"
+load("@starness/decide", "invoke_decision", "noul", "openai_decision")
+S = state_space("asking", "done")
+chart = machine(
+    id = "unknown_decide",
+    initial = S.asking,
+    states = {
+        S.asking: state(
+            invoke = invoke_decision(
+                provider = openai_decision(model = "gpt-99-future-decision"),
+                evidence = "hi",
+                questions = {"ok": noul("ok?")},
+                on_done = S.done,
+            ),
+        ),
+        S.done: final_state(),
+    },
+)
+"#,
+    )
+    .unwrap();
+    let out_unk = Command::new(bin_path())
+        .args(["check", unknown_decide.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(out_unk.status.success(), "unknown future model should warn, not fail");
+    assert!(
+        String::from_utf8_lossy(&out_unk.stderr).contains("WARN"),
+        "expected WARN on unknown model"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn models_cli_lists_and_shows_chat_and_decision_models() {
+    let list_out = Command::new(bin_path())
+        .args(["models", "list", "--type", "decision", "--json"])
+        .output()
+        .expect("run starness models list");
+    assert!(
+        list_out.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&list_out.stderr)
+    );
+    let rows: serde_json::Value =
+        serde_json::from_slice(&list_out.stdout).expect("valid JSON from models list");
+    let arr = rows.as_array().expect("JSON array");
+    assert!(!arr.is_empty(), "expected decision models");
+    assert!(
+        arr.iter()
+            .any(|r| r["provider"] == "openai" && r["model"] == "gpt-6-luna"),
+        "expected openai/gpt-6-luna in models list --type decision"
+    );
+
+    let show_out = Command::new(bin_path())
+        .args(["models", "show", "gpt-6-luna", "--provider", "openai", "--json"])
+        .output()
+        .expect("run starness models show");
+    assert!(
+        show_out.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&show_out.stderr)
+    );
+    let show_rows: serde_json::Value =
+        serde_json::from_slice(&show_out.stdout).expect("valid JSON from models show");
+    assert_eq!(show_rows[0]["provider"], "openai");
+    assert_eq!(show_rows[0]["model"], "gpt-6-luna");
+    assert_eq!(show_rows[0]["supports_decisions"], true);
 }

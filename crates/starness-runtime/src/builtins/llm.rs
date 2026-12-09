@@ -25,7 +25,8 @@ use crate::builtins::secrets::{
     SecretScrubber, parse_secret_descriptor, resolve_secret_descriptor, resolve_secrets_in_value,
 };
 use crate::pricing::{
-    DriverFamily, PricingService, parse_billing_mode_value, parse_model_pricing_value,
+    DriverFamily, LlmModelCheck, PricingService, parse_billing_mode_value,
+    parse_model_pricing_value,
 };
 use crate::trace::{ProgressKind, check_budget_before_invoke, report_progress, report_usage};
 use crate::usage::UsageSample;
@@ -77,6 +78,21 @@ async fn execute_llm_inner(
         .get("model")
         .ok_or_else(|| anyhow::anyhow!("`invoke_llm` missing `model`"))?;
     let model_spec = parse_model_spec(raw_model, scrubber)?;
+
+    if model_spec.endpoint.is_none()
+        && let LlmModelCheck::KnownNonChat { detected_type } =
+            PricingService::global().check_llm_model(&model_spec.model)
+    {
+        let hint = if detected_type == "decision" {
+            "use `@starness/decide` (`invoke_decision`) for decision models, or pass a custom `endpoint` to override"
+        } else {
+            "pass a chat/LLM model (run `starness models list`), or pass a custom `endpoint` to override"
+        };
+        bail!(
+            "model `{}` is a `{detected_type}` model and cannot be used with `@starness/llm` ({hint})",
+            model_spec.model
+        );
+    }
 
     let system_opt = match obj.get("system") {
         None | Some(Value::Null) => None,

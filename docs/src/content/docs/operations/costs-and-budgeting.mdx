@@ -74,7 +74,7 @@ Starness resolves per-call costs using a strict waterfall:
 2. **Provider-reported cost**: Direct cost fields from providers (e.g. OpenRouter `usage.cost`, `decision-rs` `reported_cost_usd`, Claude CLI `total_cost_usd`, ACP `usage_update.cost`).
 3. **Per-model override**: `pricing = model_pricing(...)` on `llm_model(...)`, `acp_agent(...)`, or `@starness/decide` providers.
 4. **User overrides file**: `~/.config/starness/pricing.json` (or `STARNESS_PRICING_OVERRIDES`) for org-wide custom rates (Crusoe, Fireworks, enterprise discounts, BYO hardware).
-5. **`models.dev` catalog**: Starness ships with a compact vendored snapshot of [`models.dev/api.json`](https://models.dev) for instant offline lookups, and automatically refreshes a local cache every 24 hours in the background (with ETag conditional requests and graceful offline fallback).
+5. **`models.dev` catalog**: Starness ships with a compact vendored snapshot of [`models.dev/api.json?type=all`](https://models.dev) (covering both chat and specialized `decision` models, pricing, and capabilities) for instant offline lookups, and automatically refreshes a local cache every 24 hours in the background (with ETag conditional requests and graceful offline fallback). This same catalog powers `starness pricing`, `starness models`, and `starness check` model validation.
 
 ### Managing the Pricing Cache
 
@@ -82,11 +82,15 @@ Starness resolves per-call costs using a strict waterfall:
 # Inspect active catalog source, cache age, and overrides path
 starness pricing status
 
-# Force an immediate refresh from https://models.dev/api.json
+# Force an immediate refresh from https://models.dev/api.json?type=all
 starness pricing update
 
 # Look up resolved rates for any provider & model
 starness pricing lookup anthropic claude-sonnet-4-5
+
+# Browse current LLM and Decisions API models with pricing & capabilities
+starness models list --capability structured_output
+starness models list --type decision
 ```
 
 Set `STARNESS_PRICING_OFFLINE=1` to disable automatic background refreshes in air-gapped environments, or `STARNESS_PRICING_TTL_SECS` to tune the refresh interval.
