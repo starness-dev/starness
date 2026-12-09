@@ -1720,7 +1720,7 @@ fn decide_support_triage_example_auto_refund_and_refusal_escalation() {
 
     {
         let mut stdin = child2.stdin.take().unwrap();
-        writeln!(stdin, "sleep:80").unwrap();
+        writeln!(stdin, "sleep:250").unwrap();
         writeln!(stdin, r#"{{"type":"ASSIGN_TEAM","team":"TECHNICAL"}}"#).unwrap();
     }
     let out2 = child2.wait_with_output().unwrap();
