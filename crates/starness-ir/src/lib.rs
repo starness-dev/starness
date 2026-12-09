@@ -294,6 +294,9 @@ pub struct StateNodeDef {
     /// Output payload produced when a `Final` state is entered.
     #[serde(default)]
     pub output: Option<serde_json::Value>,
+    /// Dynamic Starlark output callable slot (e.g. `__starlark_output_0`) evaluated on entering a `Final` state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_fn: Option<String>,
     /// State tags (e.g. `["loading", "modal"]`) queryable at runtime.
     #[serde(default)]
     pub tags: Vec<String>,
@@ -317,6 +320,7 @@ impl StateNodeDef {
             invoke: Vec::new(),
             on_done: Vec::new(),
             output: None,
+            output_fn: None,
             tags: Vec::new(),
             meta: None,
             description: None,
@@ -334,6 +338,7 @@ impl StateNodeDef {
             invoke: Vec::new(),
             on_done: Vec::new(),
             output: None,
+            output_fn: None,
             tags: Vec::new(),
             meta: None,
             description: None,
@@ -417,6 +422,15 @@ pub enum IrValidationError {
 
     #[error("invalid machine budget: {reason}")]
     InvalidBudget { reason: String },
+
+    #[error("invalid `output` on state `{state}`: {reason}")]
+    InvalidOutputFn { state: StateId, reason: String },
+
+    #[error("recursive statechart invocation cycle detected: {}", .cycle.join(" -> "))]
+    StateChartInvokeCycle { cycle: Vec<String> },
+
+    #[error("invalid `invoke_statechart` in state `{state}`: {reason}")]
+    InvalidStateChartInvoke { state: StateId, reason: String },
 }
 
 /// JSON object key marking a late-bound `@starness/secrets` descriptor (`{"$starness_secret": {...}}`).
@@ -469,6 +483,24 @@ struct NodeRecord<'a> {
 }
 
 impl MachineDef {
+    /// Returns all `Final` state IDs declared anywhere in this statechart (in declaration order).
+    pub fn final_state_ids(&self) -> Vec<StateId> {
+        fn walk(states: &IndexMap<StateId, StateNodeDef>, out: &mut Vec<StateId>) {
+            for (id, node) in states {
+                match &node.kind {
+                    StateKind::Final => out.push(id.clone()),
+                    StateKind::Compound { states, .. } | StateKind::Parallel { states } => {
+                        walk(states, out);
+                    }
+                    StateKind::Atomic | StateKind::History { .. } => {}
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(&self.states, &mut out);
+        out
+    }
+
     /// Validates graph integrity of the statechart:
     /// - Unique `StateId`s across the entire state hierarchy
     /// - Valid root and compound `initial` state references
@@ -554,6 +586,13 @@ impl MachineDef {
                             state: state_id.clone(),
                         });
                     }
+                    if record.node.output.is_some() && record.node.output_fn.is_some() {
+                        errors.push(IrValidationError::InvalidOutputFn {
+                            state: state_id.clone(),
+                            reason: "final state cannot declare both static `output` and dynamic `output_fn`"
+                                .to_owned(),
+                        });
+                    }
                 }
                 StateKind::History { default_target, .. } => {
                     let valid_parent = record
@@ -595,6 +634,13 @@ impl MachineDef {
                         });
                     }
                 }
+            }
+
+            if !matches!(record.node.kind, StateKind::Final) && record.node.output_fn.is_some() {
+                errors.push(IrValidationError::InvalidOutputFn {
+                    state: state_id.clone(),
+                    reason: "`output_fn` is only valid on `final_state(...)`".to_owned(),
+                });
             }
 
             for transition in &record.node.on {
@@ -1726,5 +1772,55 @@ mod tests {
         });
         let events = collect_ui_spec_events(&spec);
         assert_eq!(events, vec!["PROMPT".to_owned(), "INTERRUPT".to_owned()]);
+    }
+
+    #[test]
+    fn validates_final_state_output_fn_and_cycle_error() {
+        let mut states = IndexMap::new();
+        let mut start = StateNodeDef::atomic();
+        start.output_fn = Some("__starlark_output_0".to_owned());
+        start.on.push(TransitionDef {
+            event: "GO".to_owned(),
+            target: Some(StateId::from("done")),
+            guard: None,
+            assign: None,
+            actions: Vec::new(),
+            reenter: false,
+            forbidden: false,
+            description: None,
+        });
+        let mut done = StateNodeDef::final_state();
+        done.output = Some(json!({"ok": true}));
+        done.output_fn = Some("__starlark_output_1".to_owned());
+        states.insert(StateId::from("start"), start);
+        states.insert(StateId::from("done"), done);
+
+        let def = MachineDef {
+            id: "test_output_fn".to_owned(),
+            initial: StateId::from("start"),
+            context: json!({}),
+            states,
+            output: None,
+            description: None,
+            budget: None,
+        };
+        let errs = def.validate().expect_err("expected InvalidOutputFn errors");
+        assert!(errs.iter().any(|e| matches!(
+            e,
+            IrValidationError::InvalidOutputFn { state, .. } if state.as_str() == "start"
+        )));
+        assert!(errs.iter().any(|e| matches!(
+            e,
+            IrValidationError::InvalidOutputFn { state, .. } if state.as_str() == "done"
+        )));
+
+        let cycle = IrValidationError::StateChartInvokeCycle {
+            cycle: vec!["a".to_owned(), "b".to_owned(), "a".to_owned()],
+        };
+        assert_eq!(
+            cycle.to_string(),
+            "recursive statechart invocation cycle detected: a -> b -> a"
+        );
+        assert_eq!(def.final_state_ids(), vec![StateId::from("done")]);
     }
 }
