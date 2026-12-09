@@ -117,4 +117,36 @@ stateDiagram-v2
     failed --> [*]
 ```
 
+---
+
+## 07. Vertical Multi-StateChart Orchestrator (`07_multi_statechart_orchestrator.star`)
+
+Composes two independent child `.star` statecharts (`examples/flows/implement_step.star` and `examples/flows/verify_step.star`) via `invoke_statechart(...)` with statically checked `Record` inputs, dynamic typed `final_state(output = lambda ctx: ...)` outputs, `statechart_output` / `statechart_final_state` branching, rework loops, scoped per-child USD budgets, and offline `stub_statechart` / `real_statechart` tests (`07_multi_statechart_orchestrator_test.star`).
+
+```bash
+starness check examples/07_multi_statechart_orchestrator.star
+starness test examples/07_multi_statechart_orchestrator_test.star
+starness inspect examples/07_multi_statechart_orchestrator.star
+starness run examples/07_multi_statechart_orchestrator.star
+```
+
+```mermaid
+stateDiagram-v2
+    [*] --> implement
+    implement : invoke / statechart:implement_step
+    verify : invoke / statechart:verify_step
+
+    implement --> verify : done.invoke.run_implement_flow [lambda] / assign save_impl
+    implement --> failed : done.invoke.run_implement_flow
+    implement --> failed : error.invoke.run_implement_flow / assign save_error
+    implement --> failed : starness.budget.exceeded
+    verify --> done : done.invoke.run_verify_flow [lambda] / assign mark_submitted
+    verify --> implement : done.invoke.run_verify_flow [can_rework] / assign save_rework
+    verify --> failed : done.invoke.run_verify_flow
+    verify --> failed : error.invoke.run_verify_flow / assign save_error
+    verify --> failed : starness.budget.exceeded
+    done --> [*]
+    failed --> [*]
+```
+
 *(Looking for the widget catalog example `ui_showcase.star`? See [External UI View-Sheets](/operations/ui-view-sheets/#ui-showcase-ui_showcasestar).)*

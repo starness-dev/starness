@@ -27,7 +27,7 @@ Do not flatten complex workflows into a giant list of unrelated states with dupl
 - **`compound_state(...)`** — Group a multi-step sub-workflow (e.g., `working { thinking <-> acting }` or `rolling_out { canary -> baking -> promoting }`). Put shared `INTERRUPT`, `CANCEL`, or `PAUSE` transitions **once** on the parent `compound_state`; exiting it automatically cancels whichever child `invoke` or `after` timer is active.
 - **`parallel_state(...)`** — Run independent branches concurrently (e.g., 3 coding harnesses reviewing a PR for quorum, or smoke tests + security scan). Pass single-invoke branches concisely via `branches = { "claude": invoke_agent(...), ... }` (which synthesizes `<branch>_run -> <branch>_done` automatically), or full multi-step regions via `states = { ... }`; the parent's `on_done` fires automatically once **every** region completes.
 - **`shallow_history()` / `deep_history()`** — Support pause/resume. Transition out of a `compound_state` to `paused`, then transition back to its history node to resume in the exact substate you left off.
-- **`final_state(output = ...)`** — Terminal outcome (`published`, `resolved`, `aborted`, `failed`).
+- **`final_state(output = ...)`** — Terminal outcome (`published`, `resolved`, `aborted`, `failed`). Supports static JSON/`dict`, static `Record`, or dynamic callable `output = lambda ctx: OutputRecord(...)` (with optional `output_type = OutputRecord`).
 
 > Read [`references/statecharts.md`](references/statecharts.md) for complete patterns on `compound_state`, `parallel_state`, history, `after` exponential backoff, guards, actions, and multi-file `load(...)`.
 
@@ -42,10 +42,11 @@ Never use a heavyweight autonomous agent for work that belongs to a lighter, fas
 | External tool server | `@starness/mcp` | Deterministic MCP tool calls over `stdio` or Streamable HTTP |
 | REST API / webhook | `@starness/http` | Async HTTP/JSON requests cancelled automatically on state exit |
 | Shell command / build / test / CLI | `@starness/exec` | Subprocess execution with automatic `kill_on_drop` cancellation on state exit |
-| Dynamic parallel tool/service fan-out | `invoke_all` / `batch_item` *(prelude)* | Bounded-concurrency fan-out over mixed `exec`, `http`, and `mcp` specs with per-item `{id, ok, output, error}` isolation, deterministic ordering, and one-shot `INTERRUPT` cancellation |
+| Dynamic parallel tool/service fan-out | `invoke_all` / `batch_item` *(prelude)* | Bounded-concurrency fan-out over mixed `exec`, `http`, `mcp`, and `statechart_spec` items with per-item `{id, ok, output, error}` isolation, deterministic ordering, and one-shot `INTERRUPT` cancellation |
+| Vertical multi-statechart composition | `invoke_statechart` / `@starness/statechart` | In-process child `.star` statechart invocation with statically checked `Record` inputs, typed `final_state` outputs (`statechart_output` / `statechart_final_state`), automatic `kill_on_drop` cancellation, parent-child USD budget roll-up, and correlated nested traces |
 | Human-in-the-loop UI (Web & TUI) | `*.ui.json` (`--ui`) | Keep `.star` files 100% pure headless statecharts; attach optional external `json-render` view-sheets (20 widgets including shadcn AI Elements `Conversation`, `PromptInput`, `ToolCall`, `Reasoning`, `TaskList`, `Terminal`) with static event verification (`starness check --ui`), embedded Web Studio (`/ui`), and Ratatui TUI (`starness run -i --ui`) |
 | API keys & tokens | `@starness/secrets` | Late-bound `env` / `file` / OS `keychain` secrets scrubbed as `<secret:NAME>` from traces & errors |
-| Deterministic offline tests | `@starness/test` | Sealed, pure-data stubs for all 6 effect domains + `invoke_all`, virtual clock (`advance_time`), and static validation in `starness check` / `starness test` |
+| Deterministic offline tests | `@starness/test` | Sealed, pure-data stubs for all 7 effect domains (`decide`, `llm`, `acp`, `exec`, `mcp`, `http`, `statechart`) + `invoke_all`, `real_statechart = True` integration mode, virtual clock (`advance_time`), and static validation in `starness check` / `starness test` |
 | Live budgeted evals & ATIF | `@starness/eval` | Live multi-trial eval suites over inline, JSONL, or Harbor datasets with `grade_fn`/`grade_decide`/`grade_llm`, USD caps, `--compare`, and Harbor-compatible `reward.json` + ATIF `trajectory.json` |
 
 > Read [`references/modules.md`](references/modules.md) for when, why, and how to use each `@starness/*` module with full idioms and signatures.

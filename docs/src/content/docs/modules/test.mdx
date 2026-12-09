@@ -100,6 +100,9 @@ stub_mcp(target = None, tool = None, result = {}, is_error = False, respond = No
 
 # @starness/http
 stub_http(target = None, status = 200, json = None, body = "", headers = {}, respond = None, error = None)
+
+# @starness/statechart
+stub_statechart(target = None, final_state = "done", output = None, context = None, usage = None, real_statechart = False, stubs = [], respond = None, error = None)
 ```
 
 ### Interactive Steps
@@ -135,6 +138,7 @@ Secrets remain redacted in recorded invocations (`env_keys` only for `exec`, `<s
 | Exec | `"exec"` | `call.state`, `call.cmd` (`list[str]`), `call.cwd` (`str \| None`), `call.env_keys` (`list[str]`) |
 | MCP | `"mcp"` | `call.state`, `call.server`, `call.tool`, `call.args` (`dict`) |
 | HTTP | `"http"` | `call.state`, `call.method`, `call.url`, `call.headers` (`dict`), `call.json`, `call.body` (`str`) |
+| StateChart | `"statechart"` | `call.state`, `call.chart_id` (`str`), `call.input` |
 
 ---
 

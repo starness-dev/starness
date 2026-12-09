@@ -627,6 +627,8 @@ mod tests {
                     t_ms: 0,
                     machine: "deployment_pipeline".into(),
                     instance_id: Some("deploy-42".into()),
+                    parent_invoke_id: None,
+                    machine_path: None,
                     event: TraceEvent::Started {
                         states: vec!["awaiting_approval".into()],
                         actions: vec![],

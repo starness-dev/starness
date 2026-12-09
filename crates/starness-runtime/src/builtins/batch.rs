@@ -5,7 +5,8 @@ use anyhow::{Context, bail};
 use futures::stream::{self, StreamExt};
 use serde_json::{Value, json};
 
-use crate::builtins::{exec, http, mcp};
+use crate::builtins::{exec, http, mcp, statechart};
+use starness_starlark::{INVOKE_STATECHART_REF_KEY, INVOKE_STATECHART_SLOT_KEY};
 use crate::trace::{ProgressKind, report_progress};
 
 const DEFAULT_MAX_CONCURRENCY: usize = 4;
@@ -35,8 +36,16 @@ fn infer_kind(explicit: Option<&str>, spec: &Value) -> anyhow::Result<String> {
     if obj.contains_key("server") && obj.contains_key("tool") {
         return Ok("mcp".to_owned());
     }
+    if obj.contains_key(INVOKE_STATECHART_REF_KEY)
+        || obj
+            .get("chart")
+            .and_then(Value::as_object)
+            .is_some_and(|c| c.contains_key(INVOKE_STATECHART_SLOT_KEY))
+    {
+        return Ok("statechart".to_owned());
+    }
     bail!(
-        "could not infer batch item `kind` from `spec` (expected `cmd`, `url`, or `server`+`tool`; pass `kind = ...` explicitly)"
+        "could not infer batch item `kind` from `spec` (expected `cmd`, `url`, `server`+`tool`, or `statechart_spec`; pass `kind = ...` explicitly)"
     )
 }
 
@@ -54,8 +63,9 @@ async fn run_single_item(ctx: Value, item: ParsedBatchItem) -> (usize, Value) {
         "exec" => exec::execute_command(ctx, spec).await,
         "http" => http::execute_http_request(ctx, spec).await,
         "mcp" => mcp::execute_mcp_client_call(ctx, spec).await,
+        "statechart" => statechart::execute_statechart(ctx, spec).await,
         other => Err(anyhow::anyhow!(
-            "unsupported batch item kind `{other}` (expected `exec`, `http`, or `mcp`)"
+            "unsupported batch item kind `{other}` (expected `exec`, `http`, `mcp`, or `statechart`)"
         )),
     };
 

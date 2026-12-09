@@ -5826,6 +5826,8 @@ chart = machine(
             t_ms: seq * 10,
             machine: "chat_harness".to_owned(),
             instance_id: None,
+            parent_invoke_id: None,
+            machine_path: None,
             event,
         };
         model.push_trace_record(&mk_rec(

@@ -15,12 +15,12 @@ pub use eval::{
     EvalSuiteSpecData, FrozenStarlarkEvalSuite, StarlarkEvalSuite,
 };
 pub use inspect::{
-    AstScan, CapabilityInfo, ChartInspection, SecretRequirement, StateStats,
-    inspect_compiled_chart, scan_ast_module,
+    AstScan, CapabilityInfo, ChartInspection, ChildStateChartInfo, SecretRequirement, StateStats,
+    TerminalOutputInfo, inspect_compiled_chart, scan_ast_module,
 };
 pub use loader::{
-    ChartCompileError, CompiledAgentTool, CompiledArtifact, CompiledChart, FsResolver,
-    InMemoryResolver, SourceResolver, compile_eval_suite_file, compile_eval_suite_str,
+    ChartCompileError, CompiledAgentTool, CompiledArtifact, CompiledChart, CompiledFinalOutput,
+    FsResolver, InMemoryResolver, SourceResolver, compile_eval_suite_file, compile_eval_suite_str,
     compile_eval_suite_with_resolver, compile_starlark_artifact_file, compile_starlark_file,
     compile_starlark_str, compile_test_suite_file, compile_test_suite_str,
     compile_test_suite_with_resolver, compile_with_resolver,
@@ -32,22 +32,23 @@ pub use schema::{
 pub use stdlib::{
     ACP_MODULE_ID, BUILTIN_ACP_SERVICE, BUILTIN_BATCH_SERVICE, BUILTIN_DECIDE_SERVICE,
     BUILTIN_EXEC_SERVICE, BUILTIN_HTTP_SERVICE, BUILTIN_LLM_SERVICE, BUILTIN_MCP_SERVICE,
-    DECIDE_MODULE_ID, EVAL_MODULE_ID, EXEC_MODULE_ID, HTTP_MODULE_ID, LLM_MODULE_ID,
-    MCP_MODULE_ID, SECRETS_MODULE_ID, TEST_MODULE_ID, is_builtin_service, resolve_builtin_module,
+    BUILTIN_STATECHART_SERVICE, DECIDE_MODULE_ID, EVAL_MODULE_ID, EXEC_MODULE_ID, HTTP_MODULE_ID,
+    LLM_MODULE_ID, MCP_MODULE_ID, SECRETS_MODULE_ID, STATECHART_MODULE_ID, TEST_MODULE_ID,
+    is_builtin_service, resolve_builtin_module,
 };
 pub use testing::{
     AcpStubOutput, CompiledTestSuite, DecideStubOutput, DecisionAnswerVal, ExecStubOutput,
     Expectation, FrozenStarlarkTestSuite, HttpStubOutput, InvokeKind, LlmStubOutput, McpStubOutput,
-    StubUsage,
-    ScenarioSpec, ScenarioStep, StarlarkTestSuite, StubError, StubKey, StubPayload, StubPlan,
-    StubResult, StubSpec, TestSuiteSpecData, ToolCallVal,
+    ScenarioSpec, ScenarioStep, StarlarkTestSuite, StateChartStubOutput, StubError, StubKey,
+    StubPayload, StubPlan, StubResult, StubSpec, StubUsage, TestSuiteSpecData, ToolCallVal,
 };
 pub use types::{
-    ArtifactMode, FrozenStarlarkMachine, INVOKE_INPUT_SLOT_KEY, INVOKE_TOOL_SLOT_KEY,
-    StarlarkAction, StarlarkAfter, StarlarkAgentTool, StarlarkGuard, StarlarkInvoke,
-    StarlarkMachine, StarlarkOutcome, StarlarkSecret, StarlarkStateId, StarlarkStateNode,
-    StarlarkStateSpace, StarlarkTransition, SymbolOrEnum, starlark_input_slot_name,
-    starlark_tool_slot_name,
+    ArtifactMode, FrozenStarlarkMachine, INVOKE_INPUT_SLOT_KEY, INVOKE_STATECHART_REF_KEY,
+    INVOKE_STATECHART_SLOT_KEY, INVOKE_TOOL_SLOT_KEY, StarlarkAction, StarlarkAfter,
+    StarlarkAgentTool, StarlarkGuard, StarlarkInvoke, StarlarkMachine, StarlarkOutcome,
+    StarlarkSecret, StarlarkStateId, StarlarkStateNode, StarlarkStateSpace, StarlarkTransition,
+    SymbolOrEnum, starlark_input_slot_name, starlark_output_slot_name,
+    starlark_statechart_slot_name, starlark_tool_slot_name,
 };
 
 #[cfg(test)]
@@ -1212,5 +1213,217 @@ chart: StateChart = statechart(
         assert_eq!(compiled.ir.id, "dynamic_agents_and_decide");
         // Both invoke_agent and invoke_decision should have registered dynamic input callables.
         assert!(compiled.inputs.len() >= 2);
+    }
+
+    #[test]
+    fn invoke_statechart_compiles_validates_types_and_inspects_child_schemas() {
+        let child_src = r#"
+VerifyCtx = record(
+    workspace_dir = field(str, "."),
+    force_submit = field(bool, False),
+)
+VerifyOutput = record(
+    submitted = bool,
+    reason = field(str, ""),
+)
+S = state_space("check", "submitted", "needs_rework")
+chart = statechart(
+    id = "verify_flow",
+    initial = S.check,
+    context = VerifyCtx(),
+    states = {
+        S.check: state(
+            always = [
+                outcome(target = S.submitted, guard = lambda ctx, _ev: ctx.force_submit),
+                outcome(target = S.needs_rework),
+            ],
+        ),
+        S.submitted: final_state(output = lambda ctx: VerifyOutput(submitted = True, reason = ctx.workspace_dir)),
+        S.needs_rework: final_state(output = VerifyOutput(submitted = False, reason = "retry")),
+    },
+)
+"#;
+        let parent_src = r#"
+load("flows/verify.star", "VerifyCtx", "VerifyOutput", verify_chart = "chart")
+
+ParentCtx = record(
+    workspace_dir = field(str, "/repo"),
+    submitted = field(bool, False),
+    error = field(str, ""),
+)
+S = state_space("verify", "done", "rework", "failed")
+
+def is_rework(_c, ev):
+    return statechart_final_state(ev) == "needs_rework"
+
+chart = statechart(
+    id = "main_orchestrator",
+    initial = S.verify,
+    context = ParentCtx(),
+    states = {
+        S.verify: state(
+            invoke = invoke_statechart(
+                id = "run_verify",
+                chart = verify_chart,
+                input = lambda ctx: VerifyCtx(workspace_dir = ctx.workspace_dir, force_submit = True),
+                budget = budget(max_cost_usd = 0.50),
+                on_done = [
+                    outcome(
+                        target = S.done,
+                        guard = lambda _c, ev: statechart_output(ev, VerifyOutput).submitted,
+                        assign = lambda ctx, ev: update(ctx, submitted = statechart_output(ev, VerifyOutput).submitted),
+                    ),
+                    outcome(target = S.rework, guard = is_rework),
+                ],
+                on_error = outcome(target = S.failed),
+            ),
+        ),
+        S.done: final_state(),
+        S.rework: final_state(),
+        S.failed: final_state(),
+    },
+)
+"#;
+        let resolver = InMemoryResolver::new(HashMap::from([(
+            "flows/verify.star".to_owned(),
+            child_src.to_owned(),
+        )]));
+
+        let compiled = compile_with_resolver("main.star", parent_src, "chart", &resolver)
+            .expect("valid parent+child statecharts should compile");
+        assert!(compiled.child_charts.contains_key("verify_flow"));
+        let child = &compiled.child_charts["verify_flow"];
+        assert!(child.final_output_schemas.contains_key(&starness_ir::StateId::from("submitted")));
+        assert!(child.final_output_schemas.contains_key(&starness_ir::StateId::from("needs_rework")));
+
+        let inspected = inspect_compiled_chart(&compiled);
+        assert_eq!(inspected.child_statecharts.len(), 1);
+        assert_eq!(inspected.child_statecharts[0].chart_id, "verify_flow");
+        assert_eq!(inspected.child_statecharts[0].final_states, vec!["submitted", "needs_rework"]);
+        assert_eq!(inspected.child_statecharts[0].terminal_outputs.len(), 2);
+    }
+
+    #[test]
+    fn invoke_statechart_rejects_mismatched_input_output_and_final_state() {
+        let child_src = r#"
+ChildCtx = record(path = field(str, "."))
+ChildOut = record(ok = bool)
+WrongOut = record(other = int)
+S = state_space("go", "done")
+chart = statechart(
+    id = "child",
+    initial = S.go,
+    context = ChildCtx(),
+    states = {
+        S.go: state(always = outcome(target = S.done)),
+        S.done: final_state(output = ChildOut(ok = True)),
+    },
+)
+"#;
+        // 1. Unknown static input dict field
+        let bad_input = r#"
+load("child.star", child_chart = "chart")
+S = state_space("run", "done")
+chart = statechart(
+    id = "p1",
+    initial = S.run,
+    states = {
+        S.run: state(invoke = invoke_statechart(chart = child_chart, input = {"nonexistent": 1}, on_done = S.done)),
+        S.done: final_state(),
+    },
+)
+"#;
+        let r1 = InMemoryResolver::new(HashMap::from([(
+            "child.star".to_owned(),
+            child_src.to_owned(),
+        )]));
+        let err1 = compile_with_resolver("p1.star", bad_input, "chart", &r1)
+            .unwrap_err()
+            .to_string();
+        assert!(err1.contains("unknown input field `nonexistent`"), "got: {err1}");
+
+        // 2. Wrong statechart_output RecordType
+        let bad_output = r#"
+load("child.star", "WrongOut", child_chart = "chart")
+S = state_space("run", "done")
+chart = statechart(
+    id = "p2",
+    initial = S.run,
+    states = {
+        S.run: state(invoke = invoke_statechart(
+            chart = child_chart,
+            on_done = outcome(target = S.done, guard = lambda _c, ev: statechart_output(ev, WrongOut).other > 0),
+        )),
+        S.done: final_state(),
+    },
+)
+"#;
+        let r2 = InMemoryResolver::new(HashMap::from([(
+            "child.star".to_owned(),
+            child_src.to_owned(),
+        )]));
+        let err2 = compile_with_resolver("p2.star", bad_output, "chart", &r2)
+            .unwrap_err()
+            .to_string();
+        assert!(err2.contains("WrongOut"), "got: {err2}");
+
+        // 3. Invalid statechart_final_state literal
+        let bad_final = r#"
+load("child.star", child_chart = "chart")
+S = state_space("run", "done")
+chart = statechart(
+    id = "p3",
+    initial = S.run,
+    states = {
+        S.run: state(invoke = invoke_statechart(
+            chart = child_chart,
+            on_done = outcome(target = S.done, guard = lambda _c, ev: statechart_final_state(ev) == "ghost"),
+        )),
+        S.done: final_state(),
+    },
+)
+"#;
+        let r3 = InMemoryResolver::new(HashMap::from([(
+            "child.star".to_owned(),
+            child_src.to_owned(),
+        )]));
+        let err3 = compile_with_resolver("p3.star", bad_final, "chart", &r3)
+            .unwrap_err()
+            .to_string();
+        assert!(err3.contains("ghost"), "got: {err3}");
+    }
+
+    #[test]
+    fn invoke_statechart_rejects_unbounded_cycles_and_allows_max_depth() {
+        let cycle_src = r#"
+S = state_space("run", "done")
+inner = statechart(
+    id = "loop_chart",
+    initial = S.run,
+    states = {
+        S.run: state(always = outcome(target = S.done)),
+        S.done: final_state(),
+    },
+)
+outer = statechart(
+    id = "loop_chart",
+    initial = S.run,
+    states = {
+        S.run: state(invoke = invoke_statechart(chart = inner, on_done = S.done)),
+        S.done: final_state(),
+    },
+)
+"#;
+        let err = compile_starlark_str("cycle.star", cycle_src, Some("outer"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("recursive statechart invocation cycle detected"), "got: {err}");
+
+        let bounded_src = cycle_src.replace(
+            "invoke_statechart(chart = inner, on_done = S.done)",
+            "invoke_statechart(chart = inner, max_depth = 3, on_done = S.done)",
+        );
+        compile_starlark_str("bounded.star", &bounded_src, Some("outer"))
+            .expect("bounded recursive statechart with max_depth should compile");
     }
 }

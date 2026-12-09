@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use starlark::syntax::AstModule;
 use starlark_syntax::syntax::ast::{
-    ArgumentP, AstExpr, AstLiteral, AstStmt, ExprP, LoadP, StmtP,
+    ArgumentP, AstExpr, AstLiteral, AstStmt, BinOp, ExprP, LoadP, StmtP,
 };
 use starness_ir::{SECRET_MARKER_KEY, StateId, StateKind, StateNodeDef};
 
@@ -19,8 +19,9 @@ use crate::loader::CompiledChart;
 use crate::schema::parse_type_expr;
 use crate::stdlib::{
     BUILTIN_ACP_SERVICE, BUILTIN_BATCH_SERVICE, BUILTIN_DECIDE_SERVICE, BUILTIN_EXEC_SERVICE,
-    BUILTIN_HTTP_SERVICE, BUILTIN_LLM_SERVICE, BUILTIN_MCP_SERVICE,
+    BUILTIN_HTTP_SERVICE, BUILTIN_LLM_SERVICE, BUILTIN_MCP_SERVICE, BUILTIN_STATECHART_SERVICE,
 };
+use crate::types::{INVOKE_STATECHART_REF_KEY, INVOKE_STATECHART_SLOT_KEY};
 
 /// Default OS keychain service namespace (matches `@starness/secrets` default).
 pub const DEFAULT_SECRET_KEYCHAIN_SERVICE: &str = "starness";
@@ -34,6 +35,32 @@ pub struct SecretRequirement {
     pub optional: bool,
 }
 
+/// Best-effort AST hint for a `final_state(output = ...)` entry in a `states = { ... }` dict.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FinalStateOutputAstHint {
+    pub state_id: String,
+    /// Constructor or function identifier (e.g. `VerifyOutput` from `lambda ctx: VerifyOutput(...)`).
+    pub record_or_fn_ident: String,
+}
+
+/// Best-effort AST hint for an `invoke_statechart(...)` call site.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct StateChartInvokeAstHint {
+    pub state_id: Option<String>,
+    pub invoke_id: Option<String>,
+    pub chart_ident: Option<String>,
+    /// Record constructor or function name returned by `input = ...`.
+    pub input_ctor: Option<String>,
+    /// Dict literal keys returned by `input = lambda ctx: { ... }` or `input = { ... }`.
+    pub input_dict_keys: Vec<String>,
+    /// Record type names passed to `statechart_output(ev, RecordType)` in `on_done`.
+    pub output_type_checks: BTreeSet<String>,
+    /// Final state literals compared against `statechart_final_state(ev)` in `on_done`.
+    pub final_state_checks: BTreeSet<String>,
+    /// Named `def` functions referenced in `on_done` `guard` / `assign`.
+    pub on_done_fn_refs: BTreeSet<String>,
+}
+
 /// Static AST metadata gathered across the root `.star` module and its local `load(...)` graph.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AstScan {
@@ -44,8 +71,18 @@ pub struct AstScan {
     /// True if any `secret(...)` call used a non-literal `name` expression.
     pub has_dynamic_secrets: bool,
     /// Best-effort static capability details extracted from DSL calls in the AST,
-    /// keyed by capability kind (`"exec"`, `"llm"`, `"acp"`, `"mcp"`, `"http"`, `"decide"`).
+    /// keyed by capability kind (`"exec"`, `"llm"`, `"acp"`, `"mcp"`, `"http"`, `"decide"`, `"statechart"`).
     pub capability_details: BTreeMap<String, BTreeSet<String>>,
+    /// Best-effort `def fn_name(...) -> RecordType` / `return RecordType(...)` map.
+    pub fn_return_ctors: BTreeMap<String, String>,
+    /// Best-effort `def fn_name(...)` -> `statechart_output(..., RecordType)` type names.
+    pub fn_statechart_output_types: BTreeMap<String, BTreeSet<String>>,
+    /// Best-effort `def fn_name(...)` -> `statechart_final_state(...) == "state"` literals.
+    pub fn_statechart_final_states: BTreeMap<String, BTreeSet<String>>,
+    /// Best-effort `final_state(output = lambda ctx: OutputRecord(...))` hints.
+    pub final_state_output_ctors: Vec<FinalStateOutputAstHint>,
+    /// Best-effort `invoke_statechart(...)` call-site hints.
+    pub statechart_invoke_sites: Vec<StateChartInvokeAstHint>,
 }
 
 impl AstScan {
@@ -60,6 +97,25 @@ impl AstScan {
                 .or_default()
                 .extend(items.iter().cloned());
         }
+        for (k, v) in &other.fn_return_ctors {
+            self.fn_return_ctors
+                .entry(k.clone())
+                .or_insert_with(|| v.clone());
+        }
+        for (k, v) in &other.fn_statechart_output_types {
+            self.fn_statechart_output_types
+                .entry(k.clone())
+                .or_default()
+                .extend(v.iter().cloned());
+        }
+        for (k, v) in &other.fn_statechart_final_states {
+            self.fn_statechart_final_states
+                .entry(k.clone())
+                .or_default()
+                .extend(v.iter().cloned());
+        }
+        self.final_state_output_ctors
+            .extend(other.final_state_output_ctors.iter().cloned());
     }
 }
 
@@ -89,6 +145,30 @@ pub struct StateStats {
     pub final_ids: Vec<String>,
 }
 
+/// Declared terminal output schema on a `final_state(...)`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TerminalOutputInfo {
+    pub state: String,
+    pub record_type: String,
+    pub schema: JsonValue,
+}
+
+/// Summary of an invoked child `StateChart` (`invoke_statechart(...)`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChildStateChartInfo {
+    pub state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub invoke_id: Option<String>,
+    pub chart_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_schema: Option<JsonValue>,
+    pub final_states: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub terminal_outputs: Vec<TerminalOutputInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub budget: Option<JsonValue>,
+}
+
 /// Complete static inspection report for a compiled `.star` statechart.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChartInspection {
@@ -103,6 +183,10 @@ pub struct ChartInspection {
     pub events: Vec<String>,
     pub states: StateStats,
     pub has_human_in_the_loop: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub terminal_outputs: Vec<TerminalOutputInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub child_statecharts: Vec<ChildStateChartInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mermaid: Option<String>,
 }
@@ -232,15 +316,281 @@ fn collect_loads(
 }
 
 fn walk_stmt(stmt: &AstStmt, ctx: &CallScanCtx, scan: &mut AstScan) {
+    if let StmtP::Def(def) = &stmt.node {
+        let fn_name = def.name.node.ident.clone();
+        if let Some(ret_ty) = &def.return_type
+            && let ExprP::Identifier(ident) = &ret_ty.node.expr.node
+        {
+            scan.fn_return_ctors
+                .insert(fn_name.clone(), ident.node.ident.clone());
+        } else if let Some(ctor) = find_first_return_ctor(&def.body) {
+            scan.fn_return_ctors.insert(fn_name.clone(), ctor);
+        }
+        let mut out_types = BTreeSet::new();
+        let mut final_states = BTreeSet::new();
+        collect_statechart_ev_checks_in_stmt(&def.body, &mut out_types, &mut final_states);
+        if !out_types.is_empty() {
+            scan.fn_statechart_output_types
+                .entry(fn_name.clone())
+                .or_default()
+                .extend(out_types);
+        }
+        if !final_states.is_empty() {
+            scan.fn_statechart_final_states
+                .entry(fn_name)
+                .or_default()
+                .extend(final_states);
+        }
+    }
     stmt.visit_expr(|expr| walk_expr(expr, ctx, scan));
     stmt.visit_stmt(|child| walk_stmt(child, ctx, scan));
 }
 
+fn find_first_return_ctor(stmt: &AstStmt) -> Option<String> {
+    let mut found = None;
+    fn walk(stmt: &AstStmt, found: &mut Option<String>) {
+        if found.is_some() {
+            return;
+        }
+        if let StmtP::Return(Some(expr)) = &stmt.node
+            && let Some(ctor) = extract_expr_ctor_ident(expr)
+        {
+            *found = Some(ctor);
+            return;
+        }
+        stmt.visit_stmt(|child| walk(child, found));
+    }
+    walk(stmt, &mut found);
+    found
+}
+
+fn extract_expr_ctor_ident(expr: &AstExpr) -> Option<String> {
+    match &expr.node {
+        ExprP::Call(callee, _) => {
+            if let ExprP::Identifier(ident) = &callee.node {
+                Some(ident.node.ident.clone())
+            } else {
+                None
+            }
+        }
+        ExprP::Lambda(lambda) => extract_expr_ctor_ident(&lambda.body),
+        ExprP::Identifier(ident) => Some(ident.node.ident.clone()),
+        _ => None,
+    }
+}
+
+fn extract_dict_literal_keys(expr: &AstExpr) -> Vec<String> {
+    match &expr.node {
+        ExprP::Dict(entries) => entries
+            .iter()
+            .filter_map(|(k, _)| expr_as_str(k).map(str::to_owned))
+            .collect(),
+        ExprP::Lambda(lambda) => extract_dict_literal_keys(&lambda.body),
+        _ => Vec::new(),
+    }
+}
+
+fn expr_state_key_name(expr: &AstExpr) -> Option<String> {
+    match &expr.node {
+        ExprP::Literal(AstLiteral::String(s)) => Some(s.node.clone()),
+        ExprP::Dot(_, attr) => Some(attr.node.clone()),
+        _ => None,
+    }
+}
+
+fn is_statechart_final_state_call(expr: &AstExpr) -> bool {
+    if let ExprP::Call(callee, _) = &expr.node
+        && let ExprP::Identifier(ident) = &callee.node
+    {
+        matches!(
+            ident.node.ident.as_str(),
+            "statechart_final_state" | "__starness_statechart_final_state__"
+        )
+    } else {
+        false
+    }
+}
+
+fn collect_statechart_ev_checks_in_stmt(
+    stmt: &AstStmt,
+    out_types: &mut BTreeSet<String>,
+    final_states: &mut BTreeSet<String>,
+) {
+    stmt.visit_expr(|e| collect_statechart_ev_checks_in_expr(e, out_types, final_states));
+    stmt.visit_stmt(|s| collect_statechart_ev_checks_in_stmt(s, out_types, final_states));
+}
+
+fn collect_statechart_ev_checks_in_expr(
+    expr: &AstExpr,
+    out_types: &mut BTreeSet<String>,
+    final_states: &mut BTreeSet<String>,
+) {
+    match &expr.node {
+        ExprP::Call(callee, args) => {
+            if let ExprP::Identifier(ident) = &callee.node
+                && matches!(
+                    ident.node.ident.as_str(),
+                    "statechart_output" | "__starness_statechart_output__"
+                )
+                && let Some(rec_arg) = find_named_arg(&args.args, "record_type")
+                    .or_else(|| find_positional_arg(&args.args, 1))
+                && let ExprP::Identifier(rec_ident) = &rec_arg.node
+            {
+                out_types.insert(rec_ident.node.ident.clone());
+            }
+        }
+        ExprP::Op(lhs, op, rhs) => {
+            match op {
+                BinOp::Equal | BinOp::NotEqual => {
+                    if is_statechart_final_state_call(lhs)
+                        && let Some(s) = expr_as_str(rhs)
+                    {
+                        final_states.insert(s.to_owned());
+                    } else if is_statechart_final_state_call(rhs)
+                        && let Some(s) = expr_as_str(lhs)
+                    {
+                        final_states.insert(s.to_owned());
+                    }
+                }
+                BinOp::In | BinOp::NotIn if is_statechart_final_state_call(lhs) => {
+                    match &rhs.node {
+                        ExprP::List(items) | ExprP::Tuple(items) => {
+                            for item in items {
+                                if let Some(s) = expr_as_str(item) {
+                                    final_states.insert(s.to_owned());
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    expr.visit_expr(|child| collect_statechart_ev_checks_in_expr(child, out_types, final_states));
+}
+
+fn collect_on_done_fn_refs(expr: &AstExpr, out: &mut BTreeSet<String>) {
+    if let ExprP::Call(callee, args) = &expr.node
+        && let ExprP::Identifier(ident) = &callee.node
+        && ident.node.ident.as_str() == "outcome"
+    {
+        for key in ["guard", "assign"] {
+            if let Some(arg_expr) = find_named_arg(&args.args, key)
+                && let ExprP::Identifier(fn_ident) = &arg_expr.node
+            {
+                out.insert(fn_ident.node.ident.clone());
+            }
+        }
+    }
+    expr.visit_expr(|child| collect_on_done_fn_refs(child, out));
+}
+
+fn extract_invoke_statechart_hint(
+    state_id: Option<String>,
+    call_args: &[starlark_syntax::syntax::ast::AstArgument],
+) -> StateChartInvokeAstHint {
+    let mut hint = StateChartInvokeAstHint {
+        state_id,
+        invoke_id: find_named_arg(call_args, "id")
+            .and_then(expr_as_str)
+            .map(str::to_owned),
+        chart_ident: find_named_arg(call_args, "chart").and_then(|e| {
+            if let ExprP::Identifier(id) = &e.node {
+                Some(id.node.ident.clone())
+            } else {
+                None
+            }
+        }),
+        ..Default::default()
+    };
+    if let Some(inp) = find_named_arg(call_args, "input") {
+        hint.input_ctor = extract_expr_ctor_ident(inp);
+        hint.input_dict_keys = extract_dict_literal_keys(inp);
+    }
+    if let Some(on_done) = find_named_arg(call_args, "on_done") {
+        collect_statechart_ev_checks_in_expr(
+            on_done,
+            &mut hint.output_type_checks,
+            &mut hint.final_state_checks,
+        );
+        collect_on_done_fn_refs(on_done, &mut hint.on_done_fn_refs);
+    }
+    hint
+}
+
 fn walk_expr(expr: &AstExpr, ctx: &CallScanCtx, scan: &mut AstScan) {
+    // Inspect `states = { S.foo: final_state(output = ...), S.bar: state(invoke = invoke_statechart(...)) }`
+    if let ExprP::Dict(entries) = &expr.node {
+        for (k, v) in entries {
+            if let Some(state_name) = expr_state_key_name(k)
+                && let ExprP::Call(callee, call_args) = &v.node
+                && let ExprP::Identifier(ident) = &callee.node
+            {
+                let fn_name = ident.node.ident.as_str();
+                if fn_name == "final_state"
+                    && let Some(out_expr) = find_named_arg(&call_args.args, "output")
+                    && let Some(ctor) = extract_expr_ctor_ident(out_expr)
+                {
+                    scan.final_state_output_ctors.push(FinalStateOutputAstHint {
+                        state_id: state_name,
+                        record_or_fn_ident: ctor,
+                    });
+                } else if matches!(fn_name, "state" | "compound_state" | "parallel_state")
+                    && let Some(inv_expr) = find_named_arg(&call_args.args, "invoke")
+                {
+                    fn scan_state_invoke_expr(
+                        e: &AstExpr,
+                        state_name: &str,
+                        scan: &mut AstScan,
+                    ) {
+                        match &e.node {
+                            ExprP::Call(c, a) => {
+                                if let ExprP::Identifier(id) = &c.node
+                                    && matches!(
+                                        id.node.ident.as_str(),
+                                        "invoke_statechart" | "__starness_invoke_statechart__"
+                                    )
+                                {
+                                    scan.statechart_invoke_sites.push(
+                                        extract_invoke_statechart_hint(
+                                            Some(state_name.to_owned()),
+                                            &a.args,
+                                        ),
+                                    );
+                                }
+                            }
+                            ExprP::List(items) => {
+                                for item in items {
+                                    scan_state_invoke_expr(item, state_name, scan);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    scan_state_invoke_expr(inv_expr, &state_name, scan);
+                }
+            }
+        }
+    }
+
     if let ExprP::Call(callee, call_args) = &expr.node
         && let ExprP::Identifier(ident) = &callee.node
     {
         let fn_name = ident.node.ident.as_str();
+        if matches!(
+            fn_name,
+            "invoke_statechart" | "__starness_invoke_statechart__"
+        ) && let Some(chart_expr) = find_named_arg(&call_args.args, "chart")
+            && let ExprP::Identifier(cid) = &chart_expr.node
+        {
+            scan.capability_details
+                .entry("statechart".to_owned())
+                .or_default()
+                .insert(cid.node.ident.clone());
+        }
         if ctx.secret_fns.contains(fn_name) {
             extract_secret_call(&call_args.args, scan);
         } else if ctx.exec_fns.contains(fn_name) {
@@ -531,6 +881,19 @@ pub fn inspect_compiled_chart(compiled: &CompiledChart) -> ChartInspection {
             .map(|shape| shape.to_json_schema(&compiled.type_registry.shapes))
     });
 
+    let terminal_outputs: Vec<TerminalOutputInfo> = compiled
+        .final_output_schemas
+        .iter()
+        .map(|(state_id, out)| TerminalOutputInfo {
+            state: state_id.as_str().to_owned(),
+            record_type: out.type_name.clone(),
+            schema: out.json_schema.clone(),
+        })
+        .collect();
+
+    let mut child_statecharts: Vec<ChildStateChartInfo> = Vec::new();
+    collect_child_statecharts_info(&compiled.ir.states, compiled, &mut child_statecharts);
+
     ChartInspection {
         id: compiled.ir.id.clone(),
         initial: compiled.ir.initial.as_str().to_owned(),
@@ -543,7 +906,73 @@ pub fn inspect_compiled_chart(compiled: &CompiledChart) -> ChartInspection {
         events: events.into_iter().collect(),
         states: state_stats,
         has_human_in_the_loop: has_hitl,
+        terminal_outputs,
+        child_statecharts,
         mermaid: None,
+    }
+}
+
+fn collect_child_statecharts_info(
+    states: &IndexMap<StateId, StateNodeDef>,
+    compiled: &CompiledChart,
+    out: &mut Vec<ChildStateChartInfo>,
+) {
+    for (state_id, node) in states {
+        for inv in &node.invoke {
+            if inv.src == BUILTIN_STATECHART_SERVICE {
+                let slot_key = inv
+                    .input
+                    .get("chart")
+                    .and_then(|c| c.get(INVOKE_STATECHART_SLOT_KEY))
+                    .and_then(JsonValue::as_str);
+                let ref_id = inv
+                    .input
+                    .get(INVOKE_STATECHART_REF_KEY)
+                    .and_then(JsonValue::as_str);
+                let child = slot_key
+                    .and_then(|k| compiled.child_charts.get(k))
+                    .or_else(|| ref_id.and_then(|k| compiled.child_charts.get(k)));
+                if let Some(child_chart) = child {
+                    let input_schema = child_chart.context_record_type.as_ref().and_then(|ctor| {
+                        let rendered = ctor.value().to_string();
+                        parse_type_expr(&rendered)
+                            .ok()
+                            .map(|shape| shape.to_json_schema(&child_chart.type_registry.shapes))
+                    });
+                    let final_states = child_chart
+                        .ir
+                        .final_state_ids()
+                        .into_iter()
+                        .map(|s| s.as_str().to_owned())
+                        .collect();
+                    let terminal_outputs = child_chart
+                        .final_output_schemas
+                        .iter()
+                        .map(|(fs, fo)| TerminalOutputInfo {
+                            state: fs.as_str().to_owned(),
+                            record_type: fo.type_name.clone(),
+                            schema: fo.json_schema.clone(),
+                        })
+                        .collect();
+                    out.push(ChildStateChartInfo {
+                        state: state_id.as_str().to_owned(),
+                        invoke_id: inv.id.clone(),
+                        chart_id: child_chart.ir.id.clone(),
+                        input_schema,
+                        final_states,
+                        terminal_outputs,
+                        budget: inv.input.get("budget").cloned(),
+                    });
+                }
+            }
+        }
+        match &node.kind {
+            StateKind::Compound { states: children, .. }
+            | StateKind::Parallel { states: children } => {
+                collect_child_statecharts_info(children, compiled, out);
+            }
+            StateKind::Atomic | StateKind::Final | StateKind::History { .. } => {}
+        }
     }
 }
 
@@ -556,6 +985,7 @@ fn service_kind(src: &str) -> &'static str {
         BUILTIN_EXEC_SERVICE => "exec",
         BUILTIN_DECIDE_SERVICE => "decide",
         BUILTIN_BATCH_SERVICE => "batch",
+        BUILTIN_STATECHART_SERVICE => "statechart",
         _ => "custom",
     }
 }

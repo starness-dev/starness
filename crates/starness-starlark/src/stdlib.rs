@@ -21,6 +21,18 @@ pub const BUILTIN_LLM_SERVICE: &str = "__starness_builtin_llm__";
 /// Built-in runtime service identifier for the prelude `invoke_all` fan-out driver.
 pub const BUILTIN_BATCH_SERVICE: &str = "__starness_builtin_batch__";
 
+/// Built-in runtime service identifier for child `StateChart` invocation (`invoke_statechart` / `@starness/statechart`).
+pub const BUILTIN_STATECHART_SERVICE: &str = "__starness_builtin_statechart__";
+
+/// Virtual Starlark module source for `@starness/statechart`.
+pub const STATECHART_MODULE_ID: &str = "@starness/statechart.star";
+pub const STATECHART_MODULE_SOURCE: &str = r#"
+invoke_statechart = __starness_invoke_statechart__
+statechart_spec = __starness_statechart_spec__
+statechart_output = __starness_statechart_output__
+statechart_final_state = __starness_statechart_final_state__
+"#;
+
 /// Virtual Starlark module source for `@starness/secrets`.
 pub const SECRETS_MODULE_ID: &str = "@starness/secrets.star";
 pub const SECRETS_MODULE_SOURCE: &str = r#"
@@ -1656,6 +1668,30 @@ def stub_http(
         "error": error,
     }
 
+def stub_statechart(
+    target: StateId | str | None = None,
+    final_state: str = "done",
+    output = None,
+    context = None,
+    usage = None,
+    real_statechart: bool = False,
+    stubs: list[dict] = [],
+    respond = None,
+    error = None,
+) -> dict:
+    return {
+        "__kind": "statechart",
+        "target": target,
+        "final_state": final_state,
+        "output": output,
+        "context": context,
+        "usage": usage,
+        "real_statechart": real_statechart,
+        "stubs": stubs,
+        "respond": respond,
+        "error": error,
+    }
+
 # ---------------------------------------------------------------------------
 # 3. Interactive Steps (Wait States & Virtual Clock)
 # ---------------------------------------------------------------------------
@@ -1776,6 +1812,9 @@ pub fn resolve_builtin_module(load_path: &str) -> Option<(&'static str, &'static
         }
         "@starness/llm" | "@starness/llm.star" | "/@starness/llm.star" => {
             Some((LLM_MODULE_ID, LLM_MODULE_SOURCE))
+        }
+        "@starness/statechart" | "@starness/statechart.star" | "/@starness/statechart.star" => {
+            Some((STATECHART_MODULE_ID, STATECHART_MODULE_SOURCE))
         }
         "@starness/test" | "@starness/test.star" | "/@starness/test.star" => {
             Some((TEST_MODULE_ID, TEST_MODULE_SOURCE))
@@ -1948,5 +1987,6 @@ pub fn is_builtin_service(service_name: &str) -> bool {
             | BUILTIN_DECIDE_SERVICE
             | BUILTIN_LLM_SERVICE
             | BUILTIN_BATCH_SERVICE
+            | BUILTIN_STATECHART_SERVICE
     )
 }

@@ -26,7 +26,7 @@ use starness_runtime::{
 };
 use starness_starlark::{
     BUILTIN_ACP_SERVICE, BUILTIN_BATCH_SERVICE, BUILTIN_DECIDE_SERVICE, BUILTIN_EXEC_SERVICE,
-    BUILTIN_HTTP_SERVICE, BUILTIN_LLM_SERVICE, BUILTIN_MCP_SERVICE, CompiledArtifact,
+    BUILTIN_HTTP_SERVICE, BUILTIN_LLM_SERVICE, BUILTIN_MCP_SERVICE, BUILTIN_STATECHART_SERVICE, CompiledArtifact,
     CompiledChart, chart_dialect, chart_globals, compile_eval_suite_file,
     compile_starlark_artifact_file, compile_starlark_file, compile_test_suite_file,
     inspect_compiled_chart, is_builtin_service, resolve_builtin_module,
@@ -1632,6 +1632,40 @@ fn run_inspect(
         let keys: Vec<&str> = obj.keys().map(String::as_str).collect();
         println!("Context fields: {}", keys.join(", "));
     }
+    if !inspection.terminal_outputs.is_empty() {
+        println!("Terminal outputs:");
+        for out in &inspection.terminal_outputs {
+            println!("  - {} -> {}", out.state, out.record_type);
+        }
+    }
+    if !inspection.child_statecharts.is_empty() {
+        println!("Child statecharts:");
+        for child in &inspection.child_statecharts {
+            let inv_label = child
+                .invoke_id
+                .as_deref()
+                .map(|id| format!(" (id: {id})"))
+                .unwrap_or_default();
+            let outs: Vec<String> = child
+                .terminal_outputs
+                .iter()
+                .map(|o| format!("{}:{}", o.state, o.record_type))
+                .collect();
+            let out_summary = if outs.is_empty() {
+                format!("final_states=[{}]", child.final_states.join(", "))
+            } else {
+                format!(
+                    "final_states=[{}], outputs=[{}]",
+                    child.final_states.join(", "),
+                    outs.join(", ")
+                )
+            };
+            println!(
+                "  - state `{}`{} -> `{}` ({out_summary})",
+                child.state, inv_label, child.chart_id
+            );
+        }
+    }
 
     ExitCode::SUCCESS
 }
@@ -2008,6 +2042,7 @@ fn service_display_kind(src: &str) -> &str {
         BUILTIN_HTTP_SERVICE => "http",
         BUILTIN_MCP_SERVICE => "mcp",
         BUILTIN_BATCH_SERVICE => "batch",
+        BUILTIN_STATECHART_SERVICE => "statechart",
         other => other,
     }
 }
@@ -2239,7 +2274,7 @@ async fn drive_async(
             event_type,
             actor.active_states(),
             actor.is_done(),
-            actor.output(),
+            actor.resolved_output().await.unwrap_or_else(|_| actor.output()),
             ctx
         );
     }
@@ -2327,7 +2362,7 @@ async fn drive_async(
                             event_type,
                             prev_states,
                             actor.is_done(),
-                            actor.output(),
+                            actor.resolved_output().await.unwrap_or_else(|_| actor.output()),
                             ctx
                         );
                         if actor.is_done() {
@@ -2409,7 +2444,7 @@ async fn drive_async(
                                 event_type,
                                 prev_states,
                                 actor.is_done(),
-                                actor.output(),
+                                actor.resolved_output().await.unwrap_or_else(|_| actor.output()),
                                 ctx
                             );
                             if actor.is_done() {
@@ -2438,7 +2473,7 @@ async fn drive_async(
         compiled.ir.id,
         actor.active_states(),
         actor.is_done(),
-        actor.output(),
+        actor.resolved_output().await.unwrap_or_else(|_| actor.output()),
         final_ctx
     );
     ExitCode::SUCCESS
@@ -2549,7 +2584,7 @@ fn drive_sync(
             runner.active_states(),
             runner.active_tags(),
             runner.is_done(),
-            runner.output(),
+            runner.resolved_output().unwrap_or_else(|_| runner.output().clone()),
             runner.context()
         );
         for emitted in runner.take_emitted() {
@@ -2865,6 +2900,12 @@ fn build_builtin_lsp_interfaces(
         "@starness/decide.star",
         "@starness/llm",
         "@starness/llm.star",
+        "@starness/statechart",
+        "@starness/statechart.star",
+        "@starness/test",
+        "@starness/test.star",
+        "@starness/eval",
+        "@starness/eval.star",
     ] {
         if let Some((canon_id, src)) = resolve_builtin_module(alias)
             && let Ok(ast) = AstModule::parse(canon_id, src.to_owned(), &dialect)
@@ -2893,21 +2934,49 @@ impl LspContext for StarnessLspContext {
         let dialect = chart_dialect();
         let filename = uri.path().to_string_lossy().into_owned();
 
-        match AstModule::parse(&filename, content, &dialect) {
+        match AstModule::parse(&filename, content.clone(), &dialect) {
             Ok(ast) => {
                 let mut loads = HashMap::<String, Interface>::new();
                 for load in ast.loads() {
                     if let Some(intf) = self.builtin_interfaces.get(load.module_id) {
                         loads.insert(load.module_id.to_owned(), intf.clone());
+                    } else if let Some(parent_dir) = uri.path().parent() {
+                        let candidate = parent_dir.join(load.module_id);
+                        if let Ok(loaded_src) = std::fs::read_to_string(&candidate)
+                            && let Ok(loaded_ast) = AstModule::parse(
+                                &candidate.to_string_lossy(),
+                                loaded_src,
+                                &dialect,
+                            )
+                        {
+                            let (_, _, intf, _) =
+                                loaded_ast.typecheck(&self.globals, &self.builtin_interfaces);
+                            loads.insert(load.module_id.to_owned(), intf);
+                        }
                     }
                 }
                 let (type_errors, _, _, _) = ast.clone().typecheck(&self.globals, &loads);
-                let diagnostics = type_errors
+                let mut diagnostics: Vec<_> = type_errors
                     .into_iter()
                     .map(|err| {
                         eval_message_to_lsp_diagnostic(EvalMessage::from_error(uri.path(), &err))
                     })
                     .collect();
+
+                // When syntax + static types pass, run Starness's semantic/IR/statechart-composition
+                // check on local files so child input/output/final-state/cycle/stub errors surface in LSP.
+                if diagnostics.is_empty()
+                    && matches!(uri, LspUri::File(_))
+                    && uri.path().exists()
+                    && let Err(err) = starness_starlark::compile_starlark_artifact_file(uri.path(), None)
+                {
+                    let star_err = starlark::Error::new_other(anyhow::anyhow!("{err}"));
+                    diagnostics.push(eval_message_to_lsp_diagnostic(EvalMessage::from_error(
+                        uri.path(),
+                        &star_err,
+                    )));
+                }
+
                 LspEvalResult {
                     diagnostics,
                     ast: Some(ast),
