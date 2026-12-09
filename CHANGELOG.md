@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.2.0](https://github.com/starness-dev/starness/compare/v0.1.8...v0.2.0) (2026-12-09)
+
+
+### Features
+
+* add invoke_statechart(...) for typed vertical multi-statechart composition ([#43](https://github.com/starness-dev/starness/issues/43)) ([#45](https://github.com/starness-dev/starness/issues/45)) ([2e62476](https://github.com/starness-dev/starness/commit/2e624761019cb8c96b895db143a15fbc56838ada))
+* **channels:** add starness-channels bridge, dynamic emit_event, and starness-claw catalog workflow ([#38](https://github.com/starness-dev/starness/issues/38)) ([ca2de81](https://github.com/starness-dev/starness/commit/ca2de81d51d63e560c85dc205b992fec0d23b49b))
+* unified models.dev catalog, decide/llm model validation, starness models CLI, and eval service error counts ([#46](https://github.com/starness-dev/starness/issues/46)) ([16e17e8](https://github.com/starness-dev/starness/commit/16e17e8b28f38491f3164e27de39b4091dae24e9))
+
+
+### Miscellaneous Chores
+
+* release 0.2.0 ([0f192a3](https://github.com/starness-dev/starness/commit/0f192a3e6df2b7eb15b8dd933eeae417795dc223))
+
 ## [0.1.8](https://github.com/starness-dev/starness/compare/v0.1.7...v0.1.8) (2026-12-07)
 
 
