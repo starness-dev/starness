@@ -1,0 +1,189 @@
+---
+title: "@starness/statechart"
+description: Typed vertical multi-statechart composition with invoke_statechart, statechart_spec, typed final_state outputs, automatic cancellation, budget roll-up, and nested tracing.
+---
+
+Compose independent `.star` statecharts vertically with full static typechecking, in-process execution, automatic cancellation, parent-child USD budget roll-up, and correlated nested traces.
+
+All four primitives are available directly in the **Starlark prelude** and are also re-exported from `@starness/statechart`:
+
+```python
+load("@starness/statechart", "invoke_statechart", "statechart_spec", "statechart_output", "statechart_final_state")
+```
+
+---
+
+## Typed Terminal Outputs (`final_state`)
+
+A child statechart uses its **`final_state` IDs** to signal control-flow outcomes (such as `S.passed` vs. `S.needs_rework`) and **`final_state(output = ...)`** to return structured data back to the parent—like a function's typed return struct.
+
+Declare a static `Record` or a dynamic callable `output = lambda ctx: OutputRecord(...)` (with optional `output_type = OutputRecord` for explicit disambiguation):
+
+```python
+TestCtx = record(
+    workspace_dir = field(str, "."),
+    suite = field(str, "unit"),
+)
+
+TestReport = record(
+    passed_count = int,
+    failing_tests = field(list[str], []),
+    summary = field(str, ""),
+)
+
+S = state_space("run_tests", "passed", "needs_rework")
+
+chart = statechart(
+    id = "run_test_suite",
+    initial = S.run_tests,
+    context = TestCtx(),
+    states = {
+        S.run_tests: state(...),
+        S.passed: final_state(
+            output = lambda ctx: TestReport(
+                passed_count = 42,
+                summary = "All tests green in " + ctx.workspace_dir,
+            ),
+        ),
+        S.needs_rework: final_state(
+            output = lambda ctx: TestReport(
+                passed_count = 40,
+                failing_tests = ["test_auth", "test_retry"],
+                summary = "2 failures in " + ctx.suite,
+            ),
+        ),
+    },
+)
+```
+
+Static `dict` outputs (`final_state(output = {"status": "done"})`) remain fully backwards compatible.
+
+---
+
+## Invoking a Child StateChart (`invoke_statechart`)
+
+Load the child chart and its `Record` types using standard Starlark `load(...)` aliasing (`test_chart = "chart"`):
+
+```python
+load("flows/run_test_suite.star", "TestCtx", "TestReport", test_chart = "chart")
+
+S.verify: state(
+    invoke = invoke_statechart(
+        id = "run_verify_flow",
+        chart = test_chart,
+        input = lambda ctx: TestCtx(
+            workspace_dir = ctx.workspace_dir,
+            suite = "integration",
+        ),
+        budget = budget(max_cost_usd = 0.50),
+        on_done = [
+            # Branch on the child's terminal state ID
+            outcome(
+                target = S.done,
+                guard = lambda _c, ev: statechart_final_state(ev) == "passed",
+                assign = lambda ctx, ev: update(
+                    ctx,
+                    summary = statechart_output(ev, TestReport).summary,
+                ),
+            ),
+            # Or inspect fields of the child's typed return Record in a guard/assign
+            outcome(
+                target = S.implement,
+                guard = lambda ctx, ev: (
+                    statechart_final_state(ev) == "needs_rework"
+                    and len(statechart_output(ev, TestReport).failing_tests) > 0
+                    and ctx.rework_round < ctx.max_rework_rounds
+                ),
+                assign = lambda ctx, ev: update(
+                    ctx,
+                    rework_round = ctx.rework_round + 1,
+                    feedback = ", ".join(statechart_output(ev, TestReport).failing_tests),
+                ),
+            ),
+        ],
+        on_error = outcome(target = S.failed, assign = save_error),
+    ),
+)
+```
+
+### Parameters
+
+| Parameter | Type | Description |
+| :--- | :--- | :--- |
+| `chart` | `StateChart` *(required)* | Child statechart loaded via `load(...)` or defined in the same module. |
+| `id` | `str \| None` | Optional invoke identifier (used in `done.invoke.<id>`, traces, and Mermaid diagrams). |
+| `input` | `Record \| dict \| Callable[[Ctx], Record \| dict] \| None` | Context override merged onto the child's default context. Statically validated against the child's context `Record` schema. |
+| `budget` | `Budget \| None` | Optional child-scoped budget cap merged stricter with the child's own `budget(...)`; all spend automatically rolls up into the parent's `UsageTracker`. |
+| `max_depth` | `int \| None` | Explicit recursion bound (required for self/mutually recursive statechart graphs; hard safety ceiling is `32`). |
+| `on_done` | `StateId \| Outcome \| list[Outcome]` | Transitions taken when the child reaches any `final_state`. |
+| `on_error` | `StateId \| Outcome \| list[Outcome]` | Transitions taken if the child errors or hits a hard budget failure (`on_exceeded = "fail"`). |
+
+### Extracting Child Outcomes
+
+- **`statechart_output(ev, OutputRecord)`** — Extracts the child's evaluated terminal output from `ev` (or an `invoke_all` item) and instantiates/validates it as `OutputRecord`. Omit the second argument to return raw JSON/`dict`.
+- **`statechart_final_state(ev) -> str`** — Returns the terminal `StateId` string reached by the child (e.g. `"submitted"`, `"needs_rework"`).
+
+---
+
+## Parallel Fan-Out (`invoke_all` + `statechart_spec`)
+
+Use `statechart_spec(chart = ..., input = ..., budget = ..., max_depth = ...)` inside `invoke_all` / `batch_item` to run multiple child statecharts concurrently with bounded parallelism and deterministic result ordering:
+
+```python
+S.screen_batches: state(
+    invoke = invoke_all(
+        id = "screen_all",
+        max_concurrency = 4,
+        items = lambda ctx: [
+            batch_item(
+                id = "batch_" + str(i),
+                spec = statechart_spec(
+                    chart = screen_chart,
+                    input = BatchCtx(docs = batch),
+                ),
+            )
+            for i, batch in enumerate(ctx.batches)
+        ],
+        on_done = outcome(target = S.summarize, assign = collect_batch_outputs),
+        on_error = outcome(target = S.failed, assign = save_error),
+    ),
+)
+```
+
+---
+
+## Error Handling (`on_error` vs. Child `final_state`)
+
+Following SCXML / XState actor semantics, child failures fall into two distinct categories:
+
+1. **Unhandled runtime errors → parent `on_error`**:
+   - Triggered when the child aborts abnormally: a Starlark `fail(...)` in a child guard/reducer/input/output callable, an unhandled service error inside the child (an `invoke` with no `on_error` transition), exceeding `max_depth`, passing a `secret(...)` into child `input`, or tripping a hard budget cap (`on_exceeded = "fail"`).
+   - Any remaining in-flight child invokes are immediately cancelled (`kill_on_drop`), and the parent transitions via `on_error` with the error message in `ev["error"]`.
+
+2. **Handled failures (`S.failed: final_state(...)`) → parent `on_done`**:
+   - If the child catches an error via its own `on_error = S.failed` and transitions into a `final_state`, the child **completed normally**.
+   - The parent receives `on_done` (not `on_error`) and branches on `statechart_final_state(ev) == "failed"` or inspects fields of `statechart_output(ev, ...)`.
+
+```python
+on_done = [
+    outcome(target = S.done, guard = lambda _c, ev: statechart_final_state(ev) == "passed"),
+    outcome(target = S.handle_child_failure, guard = lambda _c, ev: statechart_final_state(ev) == "failed"),
+],
+on_error = outcome(
+    target = S.failed,
+    assign = lambda ctx, ev: update(ctx, error = str(ev.get("error", ""))),
+),
+```
+
+---
+
+## Static Analysis, Runtime & Testing Guarantees
+
+- **Check-time validation (`starness check` & `starness lsp`)**:
+  - Validates `input` fields/record types against the child's `Ctx` schema.
+  - Validates `statechart_output(ev, OutputRecord)` against the child's declared terminal output types.
+  - Validates `statechart_final_state(ev) == "..."` string checks against the child's actual `final_state` IDs.
+  - Rejects unbounded recursive cycles (`A -> B -> A`) unless `max_depth` is specified.
+- **In-process execution & cancellation**: Child statecharts run in-process on the parent's Tokio runtime with no subprocess overhead. Exiting the parent state (`INTERRUPT`, `after` timeout, or `starness.budget.exceeded`) immediately stops the child actor and cascades `kill_on_drop` to all in-flight child invokes.
+- **Nested tracing & ATIF**: Child trace records share the parent's monotonic `seq` counter and stamp `parent_invoke_id` and `machine_path` (e.g. `["multi_statechart_orchestrator", "verify_step"]`) in both `--trace` JSONL and `--atif` `trajectory.json`.
+- **Offline testing (`@starness/test`)**: Use `stub_statechart(target, final_state = ..., output = ..., context = ..., usage = ..., error = ...)` or `stub_statechart(target, real_statechart = True, stubs = [...])` for integration tests. See [`@starness/test`](/modules/test/).
