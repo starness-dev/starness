@@ -99,15 +99,22 @@ Provide exactly one of `path` or `base64`.
 
 ## Decision Providers
 
-All providers accept `model`, `api_key` (defaults to the provider's `@starness/secrets` env/keychain secret when `endpoint` is omitted), and optional custom `endpoint`:
+All providers accept `model` (omit or pass `None` to use the provider default), `api_key` (defaults to the provider's `@starness/secrets` env/keychain secret when `endpoint` is omitted), and optional custom `endpoint`:
 
 | Constructor | Default Model | Default Secret |
 | :--- | :--- | :--- |
-| `jev(model="jev-1.14.0", *, api_key=None, endpoint=None)` | `"jev-1.14.0"` | `TYPESAFE_API_KEY` |
-| `openai_decision(model="gpt-6-luna", *, api_key=None, endpoint=None)` | `"gpt-6-luna"` | `OPENAI_API_KEY` |
-| `gemini_decision(model="gemini-decision-1", *, api_key=None, endpoint=None)` | `"gemini-decision-1"` | `GEMINI_API_KEY` |
-| `openrouter_decision(model="typesafe/jev-1.14", *, api_key=None, endpoint=None)` | `"typesafe/jev-1.14"` | `OPENROUTER_API_KEY` |
-| `cloudflare_decision(model="clef", *, account_id=None, api_key=None, endpoint=None)` | `"clef"` | `CLOUDFLARE_ACCOUNT_ID` + `CLOUDFLARE_API_TOKEN` |
+| `jev(model=None, *, api_key=None, endpoint=None)` | `"jev-1.14.0"` | `TYPESAFE_API_KEY` |
+| `openai_decision(model=None, *, api_key=None, endpoint=None)` | `"gpt-6-luna"` | `OPENAI_API_KEY` |
+| `gemini_decision(model=None, *, api_key=None, endpoint=None)` | `"gemini-decision-1"` | `GEMINI_API_KEY` |
+| `openrouter_decision(model=None, *, api_key=None, endpoint=None)` | `"typesafe/jev-1.14"` | `OPENROUTER_API_KEY` |
+| `cloudflare_decision(model=None, *, account_id=None, api_key=None, endpoint=None)` | `"clef"` | `CLOUDFLARE_ACCOUNT_ID` + `CLOUDFLARE_API_TOKEN` |
+
+### Model Validation & Discovery
+
+Hosted Decisions API endpoints (such as OpenAI's `POST /v1/decisions`) only accept dedicated decision-capable models (e.g. `gpt-6-luna`), not general chat models like `gpt-5.4-mini`.
+
+- Run `starness models list --type decision` to browse all supported hosted decision models from the local `models.dev` catalog.
+- Both `starness check` and the runtime driver validate hosted decision models against the catalog: known non-decision models fail immediately with an actionable error listing supported models, while custom `endpoint` overrides bypass hosted validation and brand-new unknown models emit a non-fatal warning in `starness check`.
 
 ---
 

@@ -101,10 +101,10 @@ When `--out <DIR>` is passed, `starness eval` writes a Harbor-compatible directo
 
 ```text
 <DIR>/
-├── summary.json                  # Aggregate mean score, pass rate, cost, latency, per-case stats
+├── summary.json                  # Aggregate mean score, pass rate, cost, latency, per-case stats, service_error_counts
 └── <case_name>/
     └── attempt_<k>/
-        ├── result.json           # Trial outcome, usage totals, grader breakdown
+        ├── result.json           # Trial outcome, usage totals, grader breakdown, service_error_counts
         ├── agent/
         │   ├── trajectory.json   # ATIF-v1.6 trajectory (secret-scrubbed)
         │   └── trace.jsonl       # Native Starness lossless JSONL trace
@@ -112,6 +112,12 @@ When `--out <DIR>` is passed, `starness eval` writes a Harbor-compatible directo
             ├── reward.json       # Multi-metric Harbor reward map
             └── feedback.json     # Per-grader diagnostic feedback
 ```
+
+### Detecting Silent `on_error` Fallbacks
+
+If a workflow routes service failures via `on_error` to a fallback state, trials may still reach a final state without crashing. Whenever any traced service step finishes with `ok: false` (`starness_ok: false` in ATIF), `starness eval` records:
+- `service_error_counts` (e.g. `{"__starness_builtin_decide__": 149}`) and `service_error_samples` (first observed error message per service) in both `result.json` and top-level `summary.json` (omitted when zero errors occurred), and
+- a `WARN service errors detected across trials: ...` line in terminal output so misconfigurations are never buried inside raw trajectories.
 
 You can also export an ATIF trajectory from any single `starness run` invocation with `--atif`:
 
