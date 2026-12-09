@@ -159,7 +159,7 @@ pub fn trace_records_to_atif(
         .unwrap_or_else(|| format!("{machine_id}-run"));
 
     let mut steps: Vec<AtifStep> = Vec::new();
-    let mut in_flight: HashMap<String, InFlightService> = HashMap::new();
+    let mut in_flight: HashMap<(Option<Vec<String>>, String), InFlightService> = HashMap::new();
     let mut first_model: Option<String> = None;
     let mut total_prompt_tokens: u64 = 0;
     let mut total_completion_tokens: u64 = 0;
@@ -179,25 +179,27 @@ pub fn trace_records_to_atif(
                 status,
                 ..
             } => {
-                final_states = states.clone();
-                final_status = Some(status.clone());
-                // If context carries a clear user instruction/prompt/ticket field, record an
-                // initial user step so ATIF viewers show the task prompt immediately.
-                if let Some(prompt_text) = extract_initial_prompt(context) {
-                    let mut extra = Map::new();
-                    extra.insert("starness_states".to_owned(), json!(states));
-                    extra.insert("t_ms".to_owned(), json!(rec.t_ms));
-                    steps.push(AtifStep {
-                        step_id: (steps.len() + 1) as u64,
-                        source: "user".to_owned(),
-                        message: Some(prompt_text),
-                        model_name: None,
-                        reasoning_content: None,
-                        tool_calls: Vec::new(),
-                        observation: None,
-                        metrics: None,
-                        extra: Some(extra),
-                    });
+                if rec.machine_path.is_none() {
+                    final_states = states.clone();
+                    final_status = Some(status.clone());
+                    // If context carries a clear user instruction/prompt/ticket field, record an
+                    // initial user step so ATIF viewers show the task prompt immediately.
+                    if let Some(prompt_text) = extract_initial_prompt(context) {
+                        let mut extra = Map::new();
+                        extra.insert("starness_states".to_owned(), json!(states));
+                        extra.insert("t_ms".to_owned(), json!(rec.t_ms));
+                        steps.push(AtifStep {
+                            step_id: (steps.len() + 1) as u64,
+                            source: "user".to_owned(),
+                            message: Some(prompt_text),
+                            model_name: None,
+                            reasoning_content: None,
+                            tool_calls: Vec::new(),
+                            observation: None,
+                            metrics: None,
+                            extra: Some(extra),
+                        });
+                    }
                 }
             }
             TraceEvent::Transition {
@@ -210,23 +212,33 @@ pub fn trace_records_to_atif(
                 error,
                 ..
             } => {
-                final_states = to.clone();
-                final_status = Some(status.clone());
-                if !output.is_null() {
-                    final_output = Some(output.clone());
-                }
-                if error.is_some() {
-                    final_error = error.clone();
+                if rec.machine_path.is_none() {
+                    final_states = to.clone();
+                    final_status = Some(status.clone());
+                    if !output.is_null() {
+                        final_output = Some(output.clone());
+                    }
+                    if error.is_some() {
+                        final_error = error.clone();
+                    }
                 }
 
-                transitions_log.push(json!({
+                let mut tr_entry = json!({
                     "seq": rec.seq,
                     "t_ms": rec.t_ms,
+                    "machine": rec.machine,
                     "event": event.event_type,
                     "from": from,
                     "to": to,
                     "actions": actions,
-                }));
+                });
+                if let Some(path) = &rec.machine_path {
+                    tr_entry["machine_path"] = json!(path);
+                }
+                if let Some(pid) = &rec.parent_invoke_id {
+                    tr_entry["parent_invoke_id"] = json!(pid);
+                }
+                transitions_log.push(tr_entry);
 
                 // Record external user events (e.g. PROMPT) as user steps.
                 if event.origin == Value::String("external".to_owned()) {
@@ -256,7 +268,7 @@ pub fn trace_records_to_atif(
                 input,
             } => {
                 in_flight.insert(
-                    invoke_id.clone(),
+                    (rec.machine_path.clone(), invoke_id.clone()),
                     InFlightService {
                         state: state.clone(),
                         src: src.clone(),
@@ -272,7 +284,9 @@ pub fn trace_records_to_atif(
                 chunk,
                 ..
             } => {
-                if let Some(svc) = in_flight.get_mut(invoke_id) {
+                if let Some(svc) =
+                    in_flight.get_mut(&(rec.machine_path.clone(), invoke_id.clone()))
+                {
                     match stream {
                         ProgressKind::AgentText => svc.agent_text.push_str(chunk),
                         ProgressKind::AgentThought => svc.agent_thought.push_str(chunk),
@@ -319,7 +333,9 @@ pub fn trace_records_to_atif(
                     total_cost_usd += c;
                 }
 
-                if let Some(svc) = in_flight.get_mut(invoke_id) {
+                if let Some(svc) =
+                    in_flight.get_mut(&(rec.machine_path.clone(), invoke_id.clone()))
+                {
                     svc.model_name = Some(model.clone());
                     let entry = svc.metrics.get_or_insert_with(AtifStepMetrics::default);
                     entry.prompt_tokens =
@@ -343,14 +359,16 @@ pub fn trace_records_to_atif(
                 error,
                 duration_ms,
             } => {
-                let svc = in_flight.remove(invoke_id).unwrap_or_else(|| InFlightService {
-                    state: state.clone(),
-                    src: src.clone(),
-                    started_t_ms: rec.t_ms.saturating_sub(*duration_ms),
-                    ..Default::default()
-                });
+                let svc = in_flight
+                    .remove(&(rec.machine_path.clone(), invoke_id.clone()))
+                    .unwrap_or_else(|| InFlightService {
+                        state: state.clone(),
+                        src: src.clone(),
+                        started_t_ms: rec.t_ms.saturating_sub(*duration_ms),
+                        ..Default::default()
+                    });
 
-                let step = build_service_step(
+                let mut step = build_service_step(
                     (steps.len() + 1) as u64,
                     invoke_id,
                     svc,
@@ -359,14 +377,28 @@ pub fn trace_records_to_atif(
                     error.as_deref(),
                     *duration_ms,
                 );
+                if rec.machine_path.is_some() || rec.parent_invoke_id.is_some() {
+                    let extra = step.extra.get_or_insert_with(Map::new);
+                    extra.insert("starness_machine".to_owned(), json!(rec.machine));
+                    if let Some(path) = &rec.machine_path {
+                        extra.insert("starness_machine_path".to_owned(), json!(path));
+                    }
+                    if let Some(pid) = &rec.parent_invoke_id {
+                        extra.insert("starness_parent_invoke_id".to_owned(), json!(pid));
+                    }
+                }
                 steps.push(step);
             }
             TraceEvent::Error { message } => {
-                final_error = Some(message.clone());
+                if rec.machine_path.is_none() {
+                    final_error = Some(message.clone());
+                }
             }
             TraceEvent::Stopped { states, status } => {
-                final_states = states.clone();
-                final_status = Some(status.clone());
+                if rec.machine_path.is_none() {
+                    final_states = states.clone();
+                    final_status = Some(status.clone());
+                }
             }
             TraceEvent::EventDropped { .. } | TraceEvent::EventEmitted { .. } => {}
         }
@@ -644,6 +676,8 @@ mod tests {
             t_ms,
             machine: "coding_harness".to_owned(),
             instance_id: None,
+            parent_invoke_id: None,
+            machine_path: None,
             event,
         }
     }

@@ -179,6 +179,12 @@ pub struct TraceRecord {
     /// Optional instance id when running inside a multi-instance host (`starness serve`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub instance_id: Option<String>,
+    /// Parent statechart's invoke ID when this record was emitted by a nested child statechart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_invoke_id: Option<String>,
+    /// Full statechart nesting path (e.g. `["main", "verify_flow"]`) for nested child statecharts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_path: Option<Vec<String>>,
     #[serde(flatten)]
     pub event: TraceEvent,
 }
@@ -204,12 +210,15 @@ struct HubInner {
 pub struct TraceHub {
     machine_id: String,
     instance_id: Option<String>,
+    parent_invoke_id: Option<String>,
+    machine_path: Option<Vec<String>>,
+    parent_hub: Option<Arc<TraceHub>>,
     started: Instant,
     action_labels: HashMap<String, String>,
     final_outputs: HashMap<String, Value>,
     usage_tracker: Arc<UsageTracker>,
     budget_event_sink: Mutex<Option<BudgetEventSink>>,
-    inner: Mutex<HubInner>,
+    inner: Arc<Mutex<HubInner>>,
 }
 
 impl std::fmt::Debug for TraceHub {
@@ -266,19 +275,63 @@ impl TraceHub {
         Arc::new(Self {
             machine_id: machine_id.into(),
             instance_id,
+            parent_invoke_id: None,
+            machine_path: None,
+            parent_hub: None,
             started: Instant::now(),
             action_labels,
             final_outputs,
             usage_tracker: Arc::new(UsageTracker::with_parent(None, current_usage_tracker())),
             budget_event_sink: Mutex::new(None),
-            inner: Mutex::new(HubInner {
+            inner: Arc::new(Mutex::new(HubInner {
                 seq: base_seq,
                 history: VecDeque::new(),
                 history_cap,
                 subscribers: Vec::new(),
                 closed: false,
-            }),
+            })),
         })
+    }
+
+    /// Creates a child [`TraceHub`] sharing `parent`'s sequence counter, clock, history, and
+    /// subscribers, while stamping emitted records with `parent_invoke_id` and `machine_path`
+    /// and rolling usage up into `parent`'s [`UsageTracker`].
+    pub fn child_scope(
+        parent: &Arc<TraceHub>,
+        child_machine_id: impl Into<String>,
+        parent_invoke_id: impl Into<String>,
+        action_labels: HashMap<String, String>,
+        final_outputs: HashMap<String, Value>,
+    ) -> Arc<Self> {
+        let child_id = child_machine_id.into();
+        let mut path = parent
+            .machine_path
+            .clone()
+            .unwrap_or_else(|| vec![parent.machine_id.clone()]);
+        path.push(child_id.clone());
+        Arc::new(Self {
+            machine_id: child_id,
+            instance_id: parent.instance_id.clone(),
+            parent_invoke_id: Some(parent_invoke_id.into()),
+            machine_path: Some(path),
+            parent_hub: Some(Arc::clone(parent)),
+            started: parent.started,
+            action_labels,
+            final_outputs,
+            usage_tracker: Arc::new(UsageTracker::with_parent(
+                None,
+                Some(Arc::clone(&parent.usage_tracker)),
+            )),
+            budget_event_sink: Mutex::new(None),
+            inner: Arc::clone(&parent.inner),
+        })
+    }
+
+    /// Returns the nesting path for this hub (or `[machine_id]` if root).
+    pub fn machine_path(&self) -> Vec<String> {
+        self.machine_path
+            .clone()
+            .unwrap_or_else(|| vec![self.machine_id.clone()])
     }
 
     /// Records an external event emitted by an `emit_event(...)` action.
@@ -347,6 +400,8 @@ impl TraceHub {
             t_ms: u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX),
             machine: self.machine_id.clone(),
             instance_id: self.instance_id.clone(),
+            parent_invoke_id: self.parent_invoke_id.clone(),
+            machine_path: self.machine_path.clone(),
             event,
         };
         inner
@@ -381,7 +436,11 @@ impl TraceHub {
     }
 
     /// Stops accepting records and ends every subscriber's stream once drained.
+    /// Child-scoped hubs leave the shared parent stream open.
     pub fn close(&self) {
+        if self.parent_hub.is_some() {
+            return;
+        }
         let mut inner = self.lock();
         inner.closed = true;
         inner.subscribers.clear();
@@ -754,7 +813,7 @@ pub fn report_usage(sample: UsageSample) -> anyhow::Result<()> {
     let Some(scope) = current_scope() else {
         return Ok(());
     };
-    let (totals, outcome, unpriced_warn) = scope.hub.usage_tracker().record(
+    let (totals, outcome, unpriced_warn) = scope.hub.usage_tracker().record_local(
         &scope.meta.invoke_id,
         &scope.meta.state,
         &scope.meta.src,
@@ -764,8 +823,8 @@ pub fn report_usage(sample: UsageSample) -> anyhow::Result<()> {
         invoke_id: scope.meta.invoke_id.clone(),
         state: scope.meta.state.clone(),
         src: scope.meta.src.clone(),
-        provider: sample.provider,
-        model: sample.model,
+        provider: sample.provider.clone(),
+        model: sample.model.clone(),
         billing: sample.billing,
         tokens: sample.tokens,
         metered_cost_usd: sample.metered_cost_usd,
@@ -776,36 +835,64 @@ pub fn report_usage(sample: UsageSample) -> anyhow::Result<()> {
     if let Some(warn_msg) = unpriced_warn {
         scope.progress(ProgressKind::Log, warn_msg);
     }
-    match outcome {
-        BudgetCheckOutcome::Ok => Ok(()),
-        BudgetCheckOutcome::Warning(v) => {
-            scope.progress(ProgressKind::Log, v.message.clone());
-            scope.hub.raise_budget_event(
-                BUDGET_WARNING_EVENT,
-                serde_json::json!({
-                    "metric": v.metric,
-                    "limit": v.limit,
-                    "actual": v.actual,
-                    "message": v.message,
-                    "totals": totals,
-                }),
-            );
-            Ok(())
+
+    let mut hard_fail: Option<String> = None;
+    let mut handle_outcome = |hub: &TraceHub, totals: &UsageTotals, outcome: BudgetCheckOutcome| {
+        match outcome {
+            BudgetCheckOutcome::Ok => {}
+            BudgetCheckOutcome::Warning(v) => {
+                scope.progress(ProgressKind::Log, v.message.clone());
+                hub.raise_budget_event(
+                    BUDGET_WARNING_EVENT,
+                    serde_json::json!({
+                        "metric": v.metric,
+                        "limit": v.limit,
+                        "actual": v.actual,
+                        "message": v.message,
+                        "totals": totals,
+                    }),
+                );
+            }
+            BudgetCheckOutcome::ExceededEvent(v) => {
+                scope.progress(ProgressKind::Log, v.message.clone());
+                hub.raise_budget_event(
+                    BUDGET_EXCEEDED_EVENT,
+                    serde_json::json!({
+                        "metric": v.metric,
+                        "limit": v.limit,
+                        "actual": v.actual,
+                        "message": v.message,
+                        "totals": totals,
+                    }),
+                );
+            }
+            BudgetCheckOutcome::ExceededFail(v) => {
+                if hard_fail.is_none() {
+                    hard_fail = Some(v.message);
+                }
+            }
         }
-        BudgetCheckOutcome::ExceededEvent(v) => {
-            scope.progress(ProgressKind::Log, v.message.clone());
-            scope.hub.raise_budget_event(
-                BUDGET_EXCEEDED_EVENT,
-                serde_json::json!({
-                    "metric": v.metric,
-                    "limit": v.limit,
-                    "actual": v.actual,
-                    "message": v.message,
-                    "totals": totals,
-                }),
-            );
-            Ok(())
-        }
-        BudgetCheckOutcome::ExceededFail(v) => Err(anyhow::anyhow!("{}", v.message)),
+    };
+
+    handle_outcome(&scope.hub, &totals, outcome);
+
+    // Roll up usage to every ancestor TraceHub so parent budgets accumulate and fire
+    // warning/exceeded events on the parent actor immediately.
+    let mut ancestor = scope.hub.parent_hub.as_ref().map(Arc::clone);
+    while let Some(parent_hub) = ancestor {
+        let (p_totals, p_outcome, _) = parent_hub.usage_tracker().record_local(
+            &scope.meta.invoke_id,
+            &scope.meta.state,
+            &scope.meta.src,
+            sample.clone(),
+        );
+        handle_outcome(&parent_hub, &p_totals, p_outcome);
+        ancestor = parent_hub.parent_hub.as_ref().map(Arc::clone);
+    }
+
+    if let Some(msg) = hard_fail {
+        Err(anyhow::anyhow!("{msg}"))
+    } else {
+        Ok(())
     }
 }

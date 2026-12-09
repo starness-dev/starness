@@ -252,6 +252,7 @@ impl UsageTracker {
     }
 
     /// Records a completed service call's usage, rolls it up to any parent tracker,
+    /// Records one completed call's usage on this tracker and its ancestors (if any),
     /// and returns `(updated_totals, outcome, should_warn_unpriced)`.
     pub fn record(
         &self,
@@ -260,9 +261,33 @@ impl UsageTracker {
         src: &str,
         sample: UsageSample,
     ) -> (UsageTotals, BudgetCheckOutcome, Option<String>) {
-        if let Some(parent) = &self.parent {
-            let _ = parent.record(invoke_id, state, src, sample.clone());
-        }
+        let parent_fail = self.parent.as_ref().and_then(|parent| {
+            let (_, parent_outcome, _) = parent.record(invoke_id, state, src, sample.clone());
+            match parent_outcome {
+                BudgetCheckOutcome::ExceededFail(v) => Some(BudgetCheckOutcome::ExceededFail(v)),
+                _ => None,
+            }
+        });
+        let (totals, local_outcome, unpriced_warning) =
+            self.record_local(invoke_id, state, src, sample);
+        let effective_outcome = match (local_outcome, parent_fail) {
+            (BudgetCheckOutcome::ExceededFail(v), _) => BudgetCheckOutcome::ExceededFail(v),
+            (_, Some(fail)) => fail,
+            (other, None) => other,
+        };
+        (totals, effective_outcome, unpriced_warning)
+    }
+
+    /// Records one completed call's usage on this tracker only (without recursing to `parent`).
+    /// Used by `TraceHub` when walking the hub ancestor chain so each level fires its own
+    /// budget warning/exceeded event sink.
+    pub fn record_local(
+        &self,
+        invoke_id: &str,
+        state: &str,
+        src: &str,
+        sample: UsageSample,
+    ) -> (UsageTotals, BudgetCheckOutcome, Option<String>) {
 
         let unpriced = sample.billing == BillingMode::Api
             && sample.cost_source == CostSource::Unpriced

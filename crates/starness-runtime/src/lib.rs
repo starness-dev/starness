@@ -67,7 +67,8 @@ use starness_ir::{
 };
 use starness_starlark::{
     BUILTIN_ACP_SERVICE, BUILTIN_DECIDE_SERVICE, BUILTIN_EXEC_SERVICE, BUILTIN_HTTP_SERVICE,
-    BUILTIN_LLM_SERVICE, BUILTIN_MCP_SERVICE, CompiledChart, INVOKE_INPUT_SLOT_KEY,
+    BUILTIN_LLM_SERVICE, BUILTIN_MCP_SERVICE, BUILTIN_STATECHART_SERVICE, CompiledChart,
+    INVOKE_INPUT_SLOT_KEY, INVOKE_STATECHART_REF_KEY,
 };
 use starlark::environment::Module;
 use starlark::eval::Evaluator;
@@ -288,6 +289,12 @@ impl HostCallbacks {
         let machine = compile_ir_to_machine(&child.ir)?;
         self.child_machines.insert(name.into(), machine);
         Ok(self)
+    }
+
+    /// Returns a copy without `budget_override` (used when forwarding callbacks to child statecharts).
+    pub(crate) fn without_budget_override(mut self) -> Self {
+        self.budget_override = None;
+        self
     }
 }
 
@@ -735,6 +742,7 @@ fn format_invoke_id_label(inv: &InvokeDef) -> &str {
         BUILTIN_MCP_SERVICE => "mcp",
         BUILTIN_DECIDE_SERVICE => "decide",
         BUILTIN_LLM_SERVICE => "llm",
+        BUILTIN_STATECHART_SERVICE => "statechart",
         other => other,
     }
 }
@@ -809,6 +817,17 @@ fn format_invoke_src_label(inv: &InvokeDef) -> String {
                 return format!("llm {}", m.replace("::", "/"));
             }
             "llm".to_owned()
+        }
+        BUILTIN_STATECHART_SERVICE => {
+            if let Some(cid) = inv
+                .input
+                .get(INVOKE_STATECHART_REF_KEY)
+                .and_then(Value::as_str)
+                && !cid.is_empty()
+            {
+                return format!("statechart:{cid}");
+            }
+            "statechart".to_owned()
         }
         other => other.to_owned(),
     }
@@ -1196,6 +1215,15 @@ pub fn build_machine_logic_traced(
     callbacks: &HostCallbacks,
     trace: Option<Arc<TraceHub>>,
 ) -> MachineLogic<DynContext> {
+    build_machine_logic_traced_with_depth(chart, callbacks, trace, 0)
+}
+
+pub(crate) fn build_machine_logic_traced_with_depth(
+    chart: &CompiledChart,
+    callbacks: &HostCallbacks,
+    trace: Option<Arc<TraceHub>>,
+    nesting_depth: u32,
+) -> MachineLogic<DynContext> {
     let mut logic = MachineLogic::dynamic();
     let record_ctor = chart.context_record_type.clone();
     let type_registry = Arc::new(chart.type_registry.clone());
@@ -1381,11 +1409,15 @@ pub fn build_machine_logic_traced(
         });
     }
 
+    let child_charts = Arc::new(chart.child_charts.clone());
+    let callbacks_for_children = Arc::new(callbacks.clone());
     for (service_name, service_fn) in &callbacks.async_services {
         let service_fn = Arc::clone(service_fn);
         let sname = service_name.clone();
         let input_slots = Arc::clone(&input_slots);
         let tool_slots = Arc::clone(&tool_slots);
+        let child_charts = Arc::clone(&child_charts);
+        let callbacks_for_children = Arc::clone(&callbacks_for_children);
         let type_registry = Arc::clone(&type_registry);
         let rec_ctor = record_ctor.clone();
         let hub = trace.clone();
@@ -1409,16 +1441,32 @@ pub fn build_machine_logic_traced(
                 context_record_type: rec_ctor.clone(),
                 ctx_snapshot: ctx.clone(),
             });
+            let statechart_scope = (!child_charts.is_empty()).then(|| {
+                builtins::statechart::StateChartRuntimeScope {
+                    child_charts: Arc::clone(&child_charts),
+                    callbacks: Arc::clone(&callbacks_for_children),
+                    nesting_depth,
+                }
+            });
             let service_fn = Arc::clone(&service_fn);
             let sname = sname.clone();
             Box::pin(async move {
                 let resolved_input = resolved?;
                 let started = std::time::Instant::now();
                 let inner_fut = service_fn(ctx, resolved_input.clone());
-                let scoped_fut = async move {
+                let with_tools_fut = async move {
                     match tool_scope {
                         Some(ts) => builtins::mcp::with_tool_runtime_scope(ts, inner_fut).await,
                         None => inner_fut.await,
+                    }
+                };
+                let scoped_fut = async move {
+                    match statechart_scope {
+                        Some(ss) => {
+                            builtins::statechart::with_statechart_runtime_scope(ss, with_tools_fut)
+                                .await
+                        }
+                        None => with_tools_fut.await,
                     }
                 };
                 let result = match &scope {
@@ -1827,7 +1875,7 @@ fn state_matches_query(machine_id: &str, active_ids: &[String], query: &str) -> 
 }
 
 /// Readable labels for internal action names (Starlark reducer slots -> `assign <fn>`).
-fn trace_action_labels(chart: &CompiledChart) -> HashMap<String, String> {
+pub(crate) fn trace_action_labels(chart: &CompiledChart) -> HashMap<String, String> {
     chart
         .reducers
         .iter()
@@ -1933,9 +1981,97 @@ fn collect_top_level_final_outputs(ir: &MachineDef) -> HashMap<String, Value> {
     map
 }
 
+/// Merges a JSON object patch (or replaces `base` if either is not an object) into `base`.
+pub(crate) fn merge_context_patch(base: &mut Value, patch: Value) -> anyhow::Result<()> {
+    match (base, patch) {
+        (Value::Object(dst), Value::Object(src)) => {
+            for (k, v) in src {
+                dst.insert(k, v);
+            }
+            Ok(())
+        }
+        (dst, val) => {
+            *dst = val;
+            Ok(())
+        }
+    }
+}
+
+fn find_state_node<'a>(
+    states: &'a IndexMap<StateId, StateNodeDef>,
+    state_id: &str,
+) -> Option<&'a StateNodeDef> {
+    if let Some(node) = states.get(&StateId(state_id.to_owned())) {
+        return Some(node);
+    }
+    for node in states.values() {
+        match &node.kind {
+            StateKind::Compound { states: c, .. } | StateKind::Parallel { states: c } => {
+                if let Some(found) = find_state_node(c, state_id) {
+                    return Some(found);
+                }
+            }
+            StateKind::Atomic | StateKind::Final | StateKind::History { .. } => {}
+        }
+    }
+    None
+}
+
+/// Evaluates the static or dynamic (`output = lambda ctx: ...`) output of terminal `state_id`.
+pub fn eval_final_state_output(
+    chart: &CompiledChart,
+    state_id: &str,
+    ctx: &Value,
+) -> Result<Value, ChartRuntimeError> {
+    let Some(node) = find_state_node(&chart.ir.states, state_id) else {
+        return Ok(Value::Null);
+    };
+    if let Some(slot_name) = &node.output_fn {
+        let Some(frozen_fn) = chart.outputs.get(slot_name) else {
+            return Err(ChartRuntimeError::Execution(format!(
+                "missing frozen output callable `{slot_name}` for final state `{state_id}`"
+            )));
+        };
+        return starness_starlark::with_active_type_registry(&chart.type_registry, || {
+            Module::with_temp_heap(|module| {
+                let ctx_val = alloc_context_on_heap(
+                    &module,
+                    chart.context_record_type.as_ref(),
+                    Some(&chart.type_registry),
+                    ctx,
+                )
+                .map_err(|e| {
+                    ChartRuntimeError::Execution(format!("final_state `{state_id}` output: {e}"))
+                })?;
+                // SAFETY: `module.frozen_heap()` retains a reference to `frozen_fn.owner()` for `'v`.
+                let callable_val =
+                    unsafe { frozen_fn.owned_frozen_value(module.frozen_heap()) }.to_value();
+                let mut eval = Evaluator::new(&module);
+                let out_val = eval
+                    .eval_function(callable_val, &[ctx_val], &[])
+                    .map_err(|e| {
+                        ChartRuntimeError::Execution(format!(
+                            "final_state `{state_id}` output callable failed: {e}"
+                        ))
+                    })?;
+                out_val.to_json_value().map_err(|e| {
+                    ChartRuntimeError::Execution(format!(
+                        "final_state `{state_id}` output is not JSON-serializable: {e}"
+                    ))
+                })
+            })
+        });
+    }
+    if let Some(static_out) = &node.output {
+        return Ok(static_out.clone());
+    }
+    Ok(Value::Null)
+}
+
 /// Synchronous statechart runner backed by `xstate_statemachine::SyncInterpreter`.
 pub struct StarnessSyncRunner {
     machine_id: String,
+    chart: Arc<CompiledChart>,
     final_outputs: HashMap<String, Value>,
     sim_clock: Option<SimulatedClock>,
     trace: Arc<TraceHub>,
@@ -1970,8 +2106,18 @@ impl StarnessSyncRunner {
         clock: Arc<dyn xstate_statemachine::core::Clock>,
         sim_clock: Option<SimulatedClock>,
     ) -> Result<Self, ChartRuntimeError> {
-        let machine = compile_ir_to_machine(&chart.ir)?;
         let hub = new_trace_hub(chart);
+        Self::start_with_hub_and_clock(chart, callbacks, hub, clock, sim_clock)
+    }
+
+    pub(crate) fn start_with_hub_and_clock(
+        chart: &CompiledChart,
+        callbacks: HostCallbacks,
+        hub: Arc<TraceHub>,
+        clock: Arc<dyn xstate_statemachine::core::Clock>,
+        sim_clock: Option<SimulatedClock>,
+    ) -> Result<Self, ChartRuntimeError> {
+        let machine = compile_ir_to_machine(&chart.ir)?;
         if let Some(budget) = &chart.ir.budget {
             hub.apply_budget(budget);
         }
@@ -1994,6 +2140,7 @@ impl StarnessSyncRunner {
         inner.start()?;
         let mut runner = Self {
             machine_id: chart.ir.id.clone(),
+            chart: Arc::new(chart.clone()),
             final_outputs: collect_top_level_final_outputs(&chart.ir),
             sim_clock,
             trace: hub,
@@ -2128,6 +2275,20 @@ impl StarnessSyncRunner {
         &Value::Null
     }
 
+    /// Evaluates the terminal output (including dynamic `final_state(output = lambda ctx: ...)`).
+    pub fn resolved_output(&self) -> Result<Value, ChartRuntimeError> {
+        if self.is_done() {
+            let ctx = self.context();
+            for st in self.active_states() {
+                let out = eval_final_state_output(&self.chart, &st, ctx)?;
+                if !out.is_null() {
+                    return Ok(out);
+                }
+            }
+        }
+        Ok(self.output().clone())
+    }
+
     /// Drains events emitted by `emit_event(...)` actions.
     pub fn take_emitted(&mut self) -> Vec<Value> {
         self.inner.take_emitted()
@@ -2153,6 +2314,7 @@ impl StarnessSyncRunner {
 #[derive(Clone)]
 pub struct StarnessActor {
     machine_id: String,
+    chart: Arc<CompiledChart>,
     final_outputs: Arc<HashMap<String, Value>>,
     trace: Arc<TraceHub>,
     inner: AsyncInterpreter<DynContext>,
@@ -2188,6 +2350,15 @@ impl StarnessActor {
         callbacks: HostCallbacks,
         hub: Arc<TraceHub>,
     ) -> Result<Self, ChartRuntimeError> {
+        Self::spawn_with_hub_and_depth(chart, callbacks, hub, 0)
+    }
+
+    pub(crate) fn spawn_with_hub_and_depth(
+        chart: &CompiledChart,
+        callbacks: HostCallbacks,
+        hub: Arc<TraceHub>,
+        nesting_depth: u32,
+    ) -> Result<Self, ChartRuntimeError> {
         if let Some(budget) = &chart.ir.budget {
             hub.apply_budget(budget);
         }
@@ -2195,7 +2366,12 @@ impl StarnessActor {
             hub.apply_budget(override_b);
         }
         let machine = compile_ir_to_machine(&chart.ir)?;
-        let logic = build_machine_logic_traced(chart, &callbacks, Some(Arc::clone(&hub)));
+        let logic = build_machine_logic_traced_with_depth(
+            chart,
+            &callbacks,
+            Some(Arc::clone(&hub)),
+            nesting_depth,
+        );
         let observer: Arc<dyn xstate_statemachine::core::Observer<DynContext>> =
             trace::TraceObserver::new(Arc::clone(&hub));
         let inner = spawn_with_observers(machine, logic, ActorOptions::default(), vec![observer])?;
@@ -2212,6 +2388,7 @@ impl StarnessActor {
         }));
         Ok(Self {
             machine_id: chart.ir.id.clone(),
+            chart: Arc::new(chart.clone()),
             final_outputs: Arc::new(collect_top_level_final_outputs(&chart.ir)),
             trace: hub,
             inner,
@@ -2297,6 +2474,20 @@ impl StarnessActor {
             }
         }
         Value::Null
+    }
+
+    /// Evaluates the actor's terminal output (including dynamic `final_state(output = lambda ctx: ...)`).
+    pub async fn resolved_output(&self) -> Result<Value, ChartRuntimeError> {
+        if self.is_done() {
+            let ctx = self.context().await?;
+            for st in self.active_states() {
+                let out = eval_final_state_output(&self.chart, &st, &ctx)?;
+                if !out.is_null() {
+                    return Ok(out);
+                }
+            }
+        }
+        Ok(self.output())
     }
 
     /// Fetches a snapshot of the actor's current extended state context.

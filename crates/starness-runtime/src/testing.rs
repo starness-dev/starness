@@ -16,20 +16,21 @@ use starlark::environment::Module;
 use starlark::eval::Evaluator;
 use starlark::values::structs::AllocStruct;
 use starlark::values::{Heap, OwnedFrozenValue, Value as StarlarkValue};
-use starness_ir::{SECRET_MARKER_KEY, StateId, StateKind, StateNodeDef};
+use starness_ir::{BudgetDef, SECRET_MARKER_KEY, StateId, StateKind, StateNodeDef};
 use starness_starlark::{
     AcpStubOutput, ArtifactMode, BUILTIN_ACP_SERVICE, BUILTIN_BATCH_SERVICE,
     BUILTIN_DECIDE_SERVICE, BUILTIN_EXEC_SERVICE, BUILTIN_HTTP_SERVICE, BUILTIN_LLM_SERVICE,
-    BUILTIN_MCP_SERVICE, CompiledAgentTool, CompiledChart, CompiledTestSuite, DecideStubOutput,
-    DecisionAnswerVal, ExecStubOutput, Expectation, HttpStubOutput, INVOKE_TOOL_SLOT_KEY,
-    InvokeKind, LlmStubOutput, McpStubOutput, ScenarioSpec, ScenarioStep, StubError, StubKey,
-    StubPayload, StubPlan, StubResult, StubSpec, ToolCallVal, alloc_plain_json,
+    BUILTIN_MCP_SERVICE, BUILTIN_STATECHART_SERVICE, CompiledAgentTool, CompiledChart,
+    CompiledTestSuite, DecideStubOutput, DecisionAnswerVal, ExecStubOutput, Expectation,
+    HttpStubOutput, INVOKE_STATECHART_REF_KEY, INVOKE_STATECHART_SLOT_KEY, INVOKE_TOOL_SLOT_KEY,
+    InvokeKind, LlmStubOutput, McpStubOutput, ScenarioSpec, ScenarioStep, StateChartStubOutput,
+    StubError, StubKey, StubPayload, StubPlan, StubResult, StubSpec, ToolCallVal, alloc_plain_json,
     with_active_type_registry,
 };
 
 use crate::builtins::mcp::{ToolRuntimeScope, eval_and_validate_artifact};
-use crate::trace::{TraceEvent, current_scope};
-use crate::{HostCallbacks, StarnessSyncRunner};
+use crate::trace::{TraceEvent, TraceHub, current_scope};
+use crate::{HostCallbacks, StarnessSyncRunner, eval_final_state_output, merge_context_patch};
 
 /// Recorded invocation stored in [`StubInvoker`]'s append-only execution log.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -88,6 +89,10 @@ pub enum InvocationRequest {
         body: Option<String>,
         json: Option<JsonValue>,
     },
+    StateChart {
+        chart_id: String,
+        input: JsonValue,
+    },
 }
 
 impl InvocationRequest {
@@ -99,6 +104,7 @@ impl InvocationRequest {
             Self::Exec { .. } => "exec",
             Self::Mcp { .. } => "mcp",
             Self::Http { .. } => "http",
+            Self::StateChart { .. } => "statechart",
         }
     }
 }
@@ -359,6 +365,7 @@ impl StubInvoker {
                 InvocationRequest::Acp { agent_id, .. } => format!("agent `{agent_id}`"),
                 InvocationRequest::Exec { cmd, .. } => cmd.join(" "),
                 InvocationRequest::Http { method, url, .. } => format!("{method} {url}"),
+                InvocationRequest::StateChart { chart_id, .. } => format!("statechart:{chart_id}"),
                 InvocationRequest::Llm { model, .. } => format!("model `{model}`"),
                 InvocationRequest::Decide { provider, .. } => format!("provider `{provider}`"),
             };
@@ -1068,6 +1075,146 @@ impl StubInvoker {
         }))
     }
 
+    fn handle_statechart(
+        &self,
+        _ctx: &JsonValue,
+        input: &JsonValue,
+        batch_item_id: Option<&str>,
+    ) -> anyhow::Result<JsonValue> {
+        let (state, invoke_id) = current_invoke_meta("statechart");
+        let slot_key = input
+            .get("chart")
+            .and_then(|c| c.get(INVOKE_STATECHART_SLOT_KEY))
+            .and_then(JsonValue::as_str);
+        let ref_id = input
+            .get(INVOKE_STATECHART_REF_KEY)
+            .and_then(JsonValue::as_str);
+        let chart_id = ref_id.or(slot_key).unwrap_or("statechart").to_owned();
+        let child_input = input
+            .get("input")
+            .map(redact_secrets_json)
+            .unwrap_or(JsonValue::Null);
+
+        let req = InvocationRequest::StateChart {
+            chart_id: chart_id.clone(),
+            input: child_input.clone(),
+        };
+        let payload = self.resolve_and_invoke(
+            InvokeKind::StateChart,
+            &state,
+            invoke_id.as_deref(),
+            None,
+            batch_item_id,
+            None,
+            req,
+        )?;
+        let StubPayload::StateChart(st) = payload else {
+            bail!("expected statechart stub payload, got `{}`", payload.kind());
+        };
+
+        if st.real_statechart {
+            let child_chart_arc = slot_key
+                .and_then(|k| self.chart.child_charts.get(k))
+                .or_else(|| ref_id.and_then(|k| self.chart.child_charts.get(k)))
+                .cloned()
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "stub_statechart(real_statechart = True): child statechart `{chart_id}` not found"
+                    )
+                })?;
+
+            let mut run_chart: CompiledChart = (*child_chart_arc).clone();
+            if !child_input.is_null() {
+                merge_context_patch(&mut run_chart.ir.context, child_input)?;
+            }
+
+            let mut child_stubs_map: BTreeMap<StubKey, StubSpec> = BTreeMap::new();
+            for s in st.child_stubs {
+                child_stubs_map.insert(s.key.clone(), s);
+            }
+            let child_invoker = Arc::new(StubInvoker::new(
+                run_chart.clone(),
+                child_stubs_map,
+                self.callbacks.clone(),
+            ));
+            let mut child_callbacks = build_stubbed_callbacks(&child_invoker);
+            if let Some(budget_val) = input.get("budget")
+                && !budget_val.is_null()
+            {
+                let call_budget: BudgetDef = serde_json::from_value(budget_val.clone())
+                    .context("invalid `budget` on invoke_statechart")?;
+                child_callbacks = child_callbacks.with_budget(call_budget);
+            }
+
+            let child_hub = match current_scope() {
+                Some(svc_scope) => TraceHub::child_scope(
+                    &svc_scope.hub,
+                    run_chart.ir.id.clone(),
+                    svc_scope.meta.invoke_id.clone(),
+                    crate::trace_action_labels(&run_chart),
+                    crate::collect_top_level_final_outputs(&run_chart.ir),
+                ),
+                None => crate::new_trace_hub(&run_chart),
+            };
+            let clock = xstate_statemachine::core::SimulatedClock::new();
+            let runner = StarnessSyncRunner::start_with_hub_and_clock(
+                &run_chart,
+                child_callbacks,
+                child_hub,
+                Arc::new(clock.clone()),
+                Some(clock),
+            )
+            .map_err(|e| anyhow::anyhow!("child statechart `{chart_id}` failed: {e}"))?;
+
+            if let Some(abort) = child_invoker.take_abort() {
+                bail!("child statechart `{chart_id}` aborted: {abort:?}");
+            }
+            let final_state = runner
+                .active_states()
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "done".to_owned());
+            let final_ctx = runner.context().clone();
+            let evaluated_output = eval_final_state_output(&run_chart, &final_state, &final_ctx)
+                .map_err(|e| anyhow::anyhow!("child statechart `{chart_id}` output failed: {e}"))?;
+            return Ok(json!({
+                "statechart": run_chart.ir.id,
+                "final_state": final_state,
+                "output": evaluated_output,
+                "context": final_ctx,
+            }));
+        }
+
+        if let Some(u) = st.usage {
+            let input_tokens = u.input_tokens;
+            let output_tokens = u.output_tokens;
+            let total_tokens = input_tokens.saturating_add(output_tokens);
+            crate::trace::report_usage(crate::usage::UsageSample {
+                provider: "statechart".to_owned(),
+                model: chart_id.clone(),
+                billing: starness_ir::BillingMode::Api,
+                tokens: starness_ir::TokenUsage {
+                    input_tokens,
+                    output_tokens,
+                    cache_read_tokens: u.cached_tokens,
+                    cache_write_tokens: u.cache_write_tokens,
+                    reasoning_tokens: u.reasoning_tokens,
+                    total_tokens,
+                },
+                metered_cost_usd: u.reported_cost_usd,
+                equivalent_cost_usd: None,
+                cost_source: starness_ir::CostSource::ProviderReported,
+            })?;
+        }
+
+        Ok(json!({
+            "statechart": chart_id,
+            "final_state": st.final_state,
+            "output": st.output,
+            "context": st.context.unwrap_or_else(|| json!({})),
+        }))
+    }
+
     fn handle_batch(&self, ctx: &JsonValue, input: &JsonValue) -> anyhow::Result<JsonValue> {
         let raw_items = input
             .get("items")
@@ -1102,6 +1249,13 @@ impl StubInvoker {
                         "exec".to_owned()
                     } else if spec.get("url").is_some() {
                         "http".to_owned()
+                    } else if spec.get(INVOKE_STATECHART_REF_KEY).is_some()
+                        || spec
+                            .get("chart")
+                            .and_then(JsonValue::as_object)
+                            .is_some_and(|c| c.contains_key(INVOKE_STATECHART_SLOT_KEY))
+                    {
+                        "statechart".to_owned()
                     } else {
                         "mcp".to_owned()
                     }
@@ -1111,6 +1265,7 @@ impl StubInvoker {
                 "exec" => self.handle_exec(ctx, &spec, Some(&id)),
                 "http" => self.handle_http(ctx, &spec, Some(&id)),
                 "mcp" => self.handle_mcp(ctx, &spec, Some(&id)),
+                "statechart" => self.handle_statechart(ctx, &spec, Some(&id)),
                 other => Err(anyhow::anyhow!("unsupported batch item kind `{other}`")),
             };
 
@@ -1545,6 +1700,23 @@ fn parse_dynamic_stub_return(kind: InvokeKind, json: JsonValue) -> anyhow::Resul
                 json: json_val,
             })
         }
+        InvokeKind::StateChart => {
+            let final_state = json
+                .get("final_state")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("done")
+                .to_owned();
+            let output = json.get("output").cloned().unwrap_or(JsonValue::Null);
+            let context = json.get("context").filter(|v| !v.is_null()).cloned();
+            StubPayload::StateChart(StateChartStubOutput {
+                final_state,
+                output,
+                context,
+                usage: None,
+                real_statechart: false,
+                child_stubs: Vec::new(),
+            })
+        }
     };
 
     Ok(Ok(payload))
@@ -1646,6 +1818,12 @@ fn alloc_invocation_struct<'v>(
                     None => StarlarkValue::new_none(),
                 },
             ),
+        ])),
+        InvocationRequest::StateChart { chart_id, input } => heap.alloc(AllocStruct([
+            ("kind", kind),
+            ("state", st),
+            ("chart_id", heap.alloc_str(chart_id).to_value()),
+            ("input", alloc_plain_json(input, heap)),
         ])),
     }
 }
@@ -1804,6 +1982,7 @@ fn build_stubbed_callbacks(invoker: &Arc<StubInvoker>) -> HostCallbacks {
     let i_mcp = Arc::clone(invoker);
     let i_http = Arc::clone(invoker);
     let i_batch = Arc::clone(invoker);
+    let i_statechart = Arc::clone(invoker);
 
     HostCallbacks::new()
         .on_sync_service(BUILTIN_DECIDE_SERVICE, move |ctx, inp| {
@@ -1826,6 +2005,9 @@ fn build_stubbed_callbacks(invoker: &Arc<StubInvoker>) -> HostCallbacks {
         })
         .on_sync_service(BUILTIN_BATCH_SERVICE, move |ctx, inp| {
             i_batch.handle_batch(ctx, inp)
+        })
+        .on_sync_service(BUILTIN_STATECHART_SERVICE, move |ctx, inp| {
+            i_statechart.handle_statechart(ctx, inp, None)
         })
 }
 
