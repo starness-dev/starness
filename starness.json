@@ -2451,7 +2451,7 @@
         {
           "path": "catalog/knowledge/drive-docs-rag.star",
           "role": "chart",
-          "sha256": "7967d916035081e06adc2b67f3662c511b80a64158e23d0d377db43feb3496f6"
+          "sha256": "9c29e165d66dfdf0293bc149eed78976a15cc7cf07251421249f3b1a5f3b2f7f"
         },
         {
           "path": "catalog/knowledge/drive-docs-rag.ui.json",
@@ -2628,7 +2628,7 @@
         },
         "context_defaults": {
           "model": "gemini-2.5-flash",
-          "decision_model": "gemini-2.5-flash",
+          "decision_model": "gemini-decision-1",
           "pinecone_host": "",
           "namespace": "company-docs",
           "top_k": 6,

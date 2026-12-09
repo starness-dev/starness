@@ -20,7 +20,7 @@ GroundedAnswer = record(answer = str, citations = list[Quote])
 
 Ctx = record(
     model = field(str, "gemini-2.5-flash"),
-    decision_model = field(str, "gemini-2.5-flash"),
+    decision_model = field(str, "gemini-decision-1"),
     pinecone_host = field(str, ""),  # index host from the Pinecone console, without https://
     namespace = field(str, "company-docs"),
     top_k = field(int, 6),
