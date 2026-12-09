@@ -21,7 +21,8 @@ use crate::builtins::secrets::{
     SecretScrubber, parse_secret_descriptor, resolve_secret_descriptor, resolve_secrets_in_value,
 };
 use crate::pricing::{
-    DriverFamily, PricingService, parse_billing_mode_value, parse_model_pricing_value,
+    DecisionModelCheck, DriverFamily, PricingService, parse_billing_mode_value,
+    parse_model_pricing_value,
 };
 use crate::trace::{ProgressKind, check_budget_before_invoke, report_progress, report_usage};
 use crate::usage::UsageSample;
@@ -79,6 +80,35 @@ async fn execute_decision_inner(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
+
+    if endpoint_opt.is_none()
+        && let DecisionModelCheck::KnownNonDecision {
+            detected_type,
+            supported_examples,
+        } = PricingService::global().check_decision_model(provider_str, model_str)
+    {
+        let api_hint = match provider_str.trim().to_ascii_lowercase().as_str() {
+            "openai" => "OpenAI Decisions API (/v1/decisions)",
+            "gemini" | "google" => "Google Gemini Decisions API",
+            "openrouter" => "OpenRouter Decisions API",
+            "cloudflare" => "Cloudflare Decisions API",
+            "typesafe" | "jev" => "TypeSafe System One Decisions API",
+            _ => "Decisions API",
+        };
+        if supported_examples.is_empty() {
+            bail!(
+                "model `{model_str}` ({detected_type}) does not support {api_hint} (pass a custom `endpoint` to override)"
+            );
+        }
+        let supported_list = supported_examples
+            .iter()
+            .map(|m| format!("'{m}'"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        bail!(
+            "model `{model_str}` ({detected_type}) does not support {api_hint}; supported: [{supported_list}] (pass a custom `endpoint` to override)"
+        );
+    }
 
     let resolved_api_key =
         resolve_optional_secret_value(provider_obj.get("api_key"), "api_key", scrubber)?;
@@ -785,7 +815,11 @@ async fn execute_openai_without_flatten(
     let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
     if !status.is_success() {
-        bail!("OpenAI Decisions returned HTTP {status}");
+        let detail = extract_http_error_detail(&body_bytes);
+        if detail.is_empty() {
+            bail!("OpenAI Decisions returned HTTP {status}");
+        }
+        bail!("OpenAI Decisions returned HTTP {status}: {detail}");
     }
 
     let root: Value = serde_json::from_slice(&body_bytes)
@@ -1129,4 +1163,76 @@ fn valid_unit_prob(val: Option<&Value>, q_name: &str) -> anyhow::Result<f64> {
     let checked = decision_rs::Probability::try_from(p)
         .map_err(|_| anyhow::anyhow!("invalid probability `{p}` for `{q_name}`"))?;
     Ok(checked.get())
+}
+
+fn extract_http_error_detail(body: &[u8]) -> String {
+    if body.is_empty() {
+        return String::new();
+    }
+    if let Ok(val) = serde_json::from_slice::<Value>(body)
+        && let Some(msg) = val
+            .get("error")
+            .and_then(|e| e.get("message").or(Some(e)))
+            .and_then(Value::as_str)
+            .or_else(|| val.get("message").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        return truncate_error_detail(msg, 400);
+    }
+    let raw = String::from_utf8_lossy(body);
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        String::new()
+    } else {
+        truncate_error_detail(trimmed, 400)
+    }
+}
+
+fn truncate_error_detail(s: &str, max_chars: usize) -> String {
+    let compact: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = compact.chars();
+    let truncated: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{truncated}...")
+    } else {
+        truncated
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn hosted_openai_decision_rejects_chat_model_before_http() {
+        let input = json!({
+            "provider": {
+                "provider": "openai",
+                "model": "gpt-5.4-mini",
+                "api_key": "sk-test-fake"
+            },
+            "evidence": "test",
+            "questions": {
+                "ok": { "kind": "noul", "instructions": "is ok?" }
+            }
+        });
+        let err = execute_decision(Value::Null, input)
+            .await
+            .expect_err("chat model must be rejected for hosted openai_decision");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("gpt-5.4-mini") && msg.contains("/v1/decisions") && msg.contains("gpt-6-luna"),
+            "expected actionable error message, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn extract_http_error_detail_parses_openai_json_error() {
+        let body = br#"{"error":{"message":"The model `gpt-5.4-mini` does not exist","type":"invalid_request_error"}}"#;
+        assert_eq!(
+            extract_http_error_detail(body),
+            "The model `gpt-5.4-mini` does not exist"
+        );
+    }
 }

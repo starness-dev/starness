@@ -82,6 +82,10 @@ pub struct EvalTrialReport {
     pub error: Option<String>,
     #[serde(default)]
     pub skipped_budget: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub service_error_counts: BTreeMap<String, usize>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub service_error_samples: BTreeMap<String, String>,
 }
 
 /// Per-case aggregate across all `trials` attempts.
@@ -117,6 +121,10 @@ pub struct EvalSuiteReport {
     pub grader_means: BTreeMap<String, f64>,
     pub cases: Vec<EvalCaseSummary>,
     pub trials: Vec<EvalTrialReport>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub service_error_counts: BTreeMap<String, usize>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub service_error_samples: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_dir: Option<String>,
 }
@@ -477,6 +485,8 @@ pub async fn run_eval_suite(
                         graders: Vec::new(),
                         error: Some("skipped: suite max_cost_usd budget reached".to_owned()),
                         skipped_budget: true,
+                        service_error_counts: BTreeMap::new(),
+                        service_error_samples: BTreeMap::new(),
                     };
                 }
 
@@ -574,6 +584,8 @@ async fn run_single_trial(
                 graders: Vec::new(),
                 error: Some(format!("failed to spawn actor: {err}")),
                 skipped_budget: false,
+                service_error_counts: BTreeMap::new(),
+                service_error_samples: BTreeMap::new(),
             };
         }
     };
@@ -632,6 +644,25 @@ async fn run_single_trial(
     let hub = actor.trace_hub();
     hub.close();
     let trace_records = hub.history();
+
+    let mut service_error_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut service_error_samples: BTreeMap<String, String> = BTreeMap::new();
+    for rec in &trace_records {
+        if let crate::TraceEvent::ServiceFinished {
+            src,
+            ok: false,
+            error,
+            ..
+        } = &rec.event
+        {
+            *service_error_counts.entry(src.clone()).or_insert(0) += 1;
+            if let Some(err_msg) = error.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                service_error_samples
+                    .entry(src.clone())
+                    .or_insert_with(|| err_msg.to_owned());
+            }
+        }
+    }
 
     let atif = trace_records_to_atif(
         &trace_records,
@@ -707,6 +738,8 @@ async fn run_single_trial(
         graders: grader_outcomes,
         error: run_error,
         skipped_budget: false,
+        service_error_counts,
+        service_error_samples,
     };
 
     if let Some(out_dir) = &options.output_dir {
@@ -1158,6 +1191,19 @@ fn aggregate_suite_report(
         });
     }
 
+    let mut service_error_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut service_error_samples: BTreeMap<String, String> = BTreeMap::new();
+    for t in &completed {
+        for (src, cnt) in &t.service_error_counts {
+            *service_error_counts.entry(src.clone()).or_insert(0) += *cnt;
+        }
+        for (src, sample) in &t.service_error_samples {
+            service_error_samples
+                .entry(src.clone())
+                .or_insert_with(|| sample.clone());
+        }
+    }
+
     EvalSuiteReport {
         suite_name,
         machine_id,
@@ -1176,6 +1222,8 @@ fn aggregate_suite_report(
         grader_means,
         cases: case_summaries,
         trials,
+        service_error_counts,
+        service_error_samples,
         output_dir: output_dir.map(|p| p.to_string_lossy().into_owned()),
     }
 }
@@ -1322,8 +1370,87 @@ evals = eval_suite(
         assert!(tmp.join("accept_case/attempt_1/agent/trajectory.json").is_file());
         assert!(tmp.join("accept_case/attempt_1/verifier/reward.json").is_file());
 
+        assert!(report.service_error_counts.is_empty());
+        assert!(report.service_error_samples.is_empty());
+        let summary_raw = std::fs::read_to_string(tmp.join("summary.json")).unwrap();
+        assert!(!summary_raw.contains("service_error_counts"));
+
         let cmp = compare_eval_reports(&report, &report);
         assert!(cmp.mean_score_delta.abs() < 1e-9);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn eval_suite_surfaces_service_error_counts_on_silent_on_error_fallback() {
+        let src = r#"
+load("@starness/eval", "eval_case", "eval_suite", "grade_final_state")
+
+S = state_space("calling", "fallback")
+
+chart = machine(
+    id = "silent_fallback",
+    initial = S.calling,
+    states = {
+        S.calling: state(
+            invoke = invoke(
+                src = "flaky_decide",
+                on_done = S.fallback,
+                on_error = S.fallback,
+            ),
+        ),
+        S.fallback: final_state(),
+    },
+)
+
+suite = eval_suite(
+    name = "silent_fallback_eval",
+    machine = chart,
+    dataset = [
+        eval_case(name = "c1", expected = {"state": "fallback"}),
+        eval_case(name = "c2", expected = {"state": "fallback"}),
+    ],
+    graders = [grade_final_state()],
+)
+"#;
+        let compiled = compile_eval_suite_str("fallback_eval.star", src, None)
+            .expect("eval suite should compile");
+
+        let tmp = std::env::temp_dir().join(format!(
+            "starness_eval_svc_err_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        let report = run_eval_suite(
+            &compiled,
+            &EvalRunOptions {
+                output_dir: Some(tmp.clone()),
+                callbacks_factory: Some(Arc::new(|| {
+                    HostCallbacks::new().on_async_service("flaky_decide", |_ctx, _input| async {
+                        Err(anyhow::anyhow!("HTTP 404 Not Found"))
+                    })
+                })),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("eval suite should complete");
+
+        // Both trials hit fallback and technically passed the final_state grader,
+        // yet `service_error_counts` surfaces the silent service failures.
+        assert_eq!(report.completed_trials, 2);
+        assert_eq!(report.service_error_counts.get("flaky_decide"), Some(&2));
+        assert!(
+            report
+                .service_error_samples
+                .get("flaky_decide")
+                .is_some_and(|s| s.contains("HTTP 404"))
+        );
+
+        let summary_raw = std::fs::read_to_string(tmp.join("summary.json")).unwrap();
+        let summary_val: Value = serde_json::from_str(&summary_raw).unwrap();
+        assert_eq!(summary_val["service_error_counts"]["flaky_decide"], json!(2));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
