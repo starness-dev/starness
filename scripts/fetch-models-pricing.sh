@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Fetches https://models.dev/api.json and extracts a compact pricing-only snapshot
+# Fetches https://models.dev/api.json?type=all and extracts a compact pricing + capability snapshot
 # into crates/starness-runtime/data/models.dev.json.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -11,7 +11,7 @@ TMP_OUT="$(mktemp)"
 trap 'rm -f "$TMP_RAW" "$TMP_OUT"' EXIT
 
 mkdir -p "$(dirname "$OUT_FILE")"
-curl -fsSL "https://models.dev/api.json" -o "$TMP_RAW"
+curl -fsSL "https://models.dev/api.json?type=all" -o "$TMP_RAW"
 
 NOW_UNIX="$(date +%s)"
 jq -c --argjson now "$NOW_UNIX" '{
@@ -23,7 +23,10 @@ jq -c --argjson now "$NOW_UNIX" '{
         | (.value.models // {})
         | to_entries
         | map(
-            select(.value.cost != null and (.value.cost.input != null or .value.cost.output != null))
+            select(
+              (.value.cost != null and (.value.cost.input != null or .value.cost.output != null))
+              or (.value.type == "decision")
+            )
             | {
                 key: .key,
                 value: (
@@ -33,6 +36,15 @@ jq -c --argjson now "$NOW_UNIX" '{
                   }
                   + (if .value.cost.cache_read != null then { cache_read: .value.cost.cache_read } else {} end)
                   + (if .value.cost.cache_write != null then { cache_write: .value.cost.cache_write } else {} end)
+                  + (if (.value.type != null and .value.type != "" and .value.type != "chat") then { type: .value.type } else {} end)
+                  + (if (.value.release_date != null and .value.release_date != "") then { release_date: .value.release_date } else {} end)
+                  + (if (.value.status != null and .value.status != "") then { status: .value.status } else {} end)
+                  + (if .value.tool_call == true then { tool_call: true } else {} end)
+                  + (if .value.structured_output == true then { structured_output: true } else {} end)
+                  + (if .value.reasoning == true then { reasoning: true } else {} end)
+                  + (if ((.value.modalities.input // []) | length > 0 and . != ["text"]) then { input_modalities: .value.modalities.input } else {} end)
+                  + (if .value.limit.context != null then { context_limit: .value.limit.context } else {} end)
+                  + (if .value.limit.output != null then { output_limit: .value.limit.output } else {} end)
                 )
               }
           )
