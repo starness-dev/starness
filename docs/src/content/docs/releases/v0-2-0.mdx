@@ -1,0 +1,100 @@
+---
+title: "Starness v0.2.0: Multi-Statechart Composition, starness-channels, and Model Validation"
+description: "Starness v0.2.0 introduces typed vertical multi-statechart composition via invoke_statechart, the starness-channels bridge across 8 messaging platforms with dynamic emit_event payloads, and a unified models.dev catalog with static/runtime model validation and the starness models CLI."
+sidebar:
+  label: "v0.2.0 — 2026-12-09"
+  order: 999800
+---
+
+import { Tabs, TabItem } from "@astrojs/starlight/components";
+
+**Released:** 2026-12-09 · **Version:** `v0.2.0` · [GitHub Release](https://github.com/starness-dev/starness/releases/tag/v0.2.0) · [Full Diff (v0.1.8...v0.2.0)](https://github.com/starness-dev/starness/compare/v0.1.8...v0.2.0)
+
+### Install or upgrade Starness v0.2.0
+
+<Tabs>
+  <TabItem label="Homebrew">
+    ```bash
+    brew upgrade starness-dev/tap/starness
+    ```
+  </TabItem>
+  <TabItem label="Shell">
+    ```bash
+    curl -fsSL https://starness.dev/install.sh | sh
+    ```
+  </TabItem>
+  <TabItem label="Cargo">
+    ```bash
+    cargo install --git https://github.com/starness-dev/starness starness-cli
+    ```
+  </TabItem>
+</Tabs>
+
+See [Install & Agent Skill](/getting-started/install/) for checksum verification and coding-agent skill setup.
+
+Starness v0.2.0 ships vertical multi-statechart composition, a multi-channel messaging bridge for durable workflows, and unified model validation backed by `models.dev`. Together, these additions make it practical to factor large agent harnesses into reusable sub-workflows, connect them to chat platforms without leaking platform specifics into `.star` files, and catch invalid model references before spending tokens.
+
+## Typed Vertical Multi-Statechart Composition
+
+Workflows can now compose child statecharts vertically using `invoke_statechart(...)` and `statechart_spec(...)` from `[@starness/statechart](/modules/statechart/)`. Child statecharts run in-process and return statically typed terminal outputs via dynamic `final_state` `output_fn` callbacks, letting parent orchestrators branch on child results with full static typechecking.
+
+Key capabilities included in this release:
+
+- **In-process execution with automatic cancellation:** Leaving a parent state cancels the active child statechart cleanly.
+- **Budget roll-up & nested tracing:** Token usage and USD costs roll up automatically into the parent run, while execution traces and ATIF trajectories preserve the nested parent-child hierarchy.
+- **Deterministic offline testing:** Stub child workflows in `[@starness/test](/modules/test/)` with `stub_statechart`, backed by ahead-of-time static signature checks.
+- **CLI, TUI, and LSP visibility:** `starness inspect`, `starness run`, the terminal UI, and the Starlark LSP all surface child statechart graphs and terminal output types.
+
+Explore the new multi-statechart orchestrator workflow (`examples/07_multi_statechart_orchestrator.star`, invoking `examples/flows/implement_step.star` and `examples/flows/verify_step.star`) in the [Curated Examples Walkthrough](/examples/) or run it directly:
+
+```bash
+starness inspect examples/07_multi_statechart_orchestrator.star
+starness test examples/07_multi_statechart_orchestrator_test.star
+```
+
+See `[@starness/statechart](/modules/statechart/)` and the [Statechart DSL](/core/statecharts/) for full reference documentation.
+
+## Multi-Channel Bridge (`starness-channels`) & Dynamic `emit_event`
+
+v0.2.0 adds `[Multi-Channel Bridge (starness-channels)](/channels/overview/)`, an integration bridge that connects channel-agnostic workflows hosted on `[Durable Hosting (starness serve)](/operations/serve/)` to eight messaging transports:
+
+- [Telegram](/channels/telegram/), [Slack](/channels/slack/) (Socket Mode), [Discord](/channels/discord/), and [WhatsApp Cloud](/channels/whatsapp/)
+- [iMessage (macOS)](/channels/imessage/), [Matrix](/channels/matrix/), [Email (IMAP / SMTP)](/channels/email/), and [Generic HTTP Webhooks](/channels/webhook/)
+
+The bridge follows Starness's zero-trust secret model from `[Secrets & Hygiene](/core/secrets/)`, enforcing machine-scoped OS Keychain lookups that fail closed (with no global fallback) and validating webhook HMAC secrets at check time.
+
+### Dynamic `emit_event` Payloads
+
+Statecharts can now emit dynamically computed event payloads at runtime rather than static literals. Emitted events are recorded as `TraceEvent::EventEmitted` in the execution trace and map directly onto outbound `[Semantic Events & Channel Capabilities](/channels/semantic-events/)` when bridged through `starness-channels`.
+
+### Channel-Native `starness-claw` Catalog Workflow
+
+To demonstrate end-to-end channel-native workflows, v0.2.0 ships `catalog/personal/starness-claw.star` alongside its external UI sheet (`starness-claw.ui.json`) and deterministic test suite (`starness-claw_test.star`). It showcases decision screening, queued parallel LLM tool calls, and scoped secrets out of the box—see `[Catalogs & Sharing Workflows](/getting-started/catalogs-and-sharing/)` to pull and customize catalog workflows.
+
+## Unified `models.dev` Catalog, Model Validation & `starness models` CLI
+
+Starness now bundles an enriched `models.dev` catalog (`?type=all`) as the single source of truth for provider mappings, model capabilities, and pricing across `[Costs, Usage & Budgeting](/operations/costs-and-budgeting/)`, `[@starness/llm](/modules/llm/)`, and `[@starness/decide](/modules/decide/)`.
+
+### Static & Runtime Model Validation
+
+Both `[@starness/decide](/modules/decide/)` and `[@starness/llm](/modules/llm/)` now validate model identifiers against the catalog—statically during `starness inspect` and dynamically at runtime—catching mistyped or unsupported model IDs before requests hit an upstream provider.
+
+### Inspect Models from the CLI
+
+Two new subcommands in `[CLI Reference & Agent LSP](/operations/cli-and-lsp/)` let you browse available models and inspect per-model metadata and pricing directly from the terminal:
+
+```bash
+starness models list
+starness models show <model-id>
+```
+
+### Eval Service Error Counts
+
+`[@starness/eval](/modules/eval/)` now tracks and surfaces service error counts separately from task grading outcomes, making it immediately clear when an evaluation dip is caused by upstream provider or network errors rather than workflow regressions.
+
+## Improvements & Fixes
+
+- **Catalog (`drive-docs-rag.star`):** Updated the default decision model in `catalog/knowledge/drive-docs-rag.star` to `gemini-decision-1` to pass the new model validation checks.
+- **Catalog (`starness-claw.star`):** Queued all parallel LLM tool calls returned in a turn rather than dropping concurrent invocations, and added decision screening and scoped secret handling.
+- **Channels security:** Required webhook secrets at check time with documented HMAC signature header verification, and enforced fail-closed machine-scoped keychain lookups.
+- **Developer tooling:** Added `scripts/dev-sign.sh` for local macOS Keychain code-signing during development and kept the bundled `models.dev.json` catalog compact.
