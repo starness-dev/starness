@@ -61,6 +61,26 @@ pub struct StateChartInvokeAstHint {
     pub on_done_fn_refs: BTreeSet<String>,
 }
 
+/// A statically discovered `@starness/decide` model call site in user `.star` AST.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct DecisionModelSite {
+    /// Normalized provider (`"openai"`, `"gemini"`, `"typesafe"`, `"openrouter"`, `"cloudflare"`).
+    pub provider: String,
+    /// Literal model string passed by user code.
+    pub model: String,
+    /// True if a custom `endpoint = ...` argument (other than `None`) was supplied.
+    pub has_custom_endpoint: bool,
+}
+
+/// A statically discovered `@starness/llm` model call site in user `.star` AST.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct LlmModelSite {
+    /// Literal model string passed to `invoke_llm(...)` or `llm_model(...)`.
+    pub model: String,
+    /// True if a custom `endpoint = ...` argument (other than `None`) was supplied.
+    pub has_custom_endpoint: bool,
+}
+
 /// Static AST metadata gathered across the root `.star` module and its local `load(...)` graph.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AstScan {
@@ -83,6 +103,14 @@ pub struct AstScan {
     pub final_state_output_ctors: Vec<FinalStateOutputAstHint>,
     /// Best-effort `invoke_statechart(...)` call-site hints.
     pub statechart_invoke_sites: Vec<StateChartInvokeAstHint>,
+    /// Literal `@starness/decide` `(provider, model)` call sites for static validation.
+    pub decision_model_sites: BTreeSet<DecisionModelSite>,
+    /// Literal `@starness/llm` model call sites for static validation.
+    pub llm_model_sites: BTreeSet<LlmModelSite>,
+    /// True if `invoke_decision` dynamically references `ctx.decision_model`.
+    pub uses_ctx_decision_model: bool,
+    /// True if `invoke_llm` dynamically references `ctx.model`.
+    pub uses_ctx_llm_model: bool,
 }
 
 impl AstScan {
@@ -116,6 +144,12 @@ impl AstScan {
         }
         self.final_state_output_ctors
             .extend(other.final_state_output_ctors.iter().cloned());
+        self.decision_model_sites
+            .extend(other.decision_model_sites.iter().cloned());
+        self.llm_model_sites
+            .extend(other.llm_model_sites.iter().cloned());
+        self.uses_ctx_decision_model |= other.uses_ctx_decision_model;
+        self.uses_ctx_llm_model |= other.uses_ctx_llm_model;
     }
 }
 
@@ -203,6 +237,8 @@ pub fn scan_ast_module(ast: &AstModule) -> AstScan {
     let mut mcp_http_fns: HashSet<String> = HashSet::new();
     let mut http_fns: HashSet<String> = HashSet::new();
     let mut decide_fns: HashSet<String> = HashSet::new();
+    let mut decide_provider_fns: HashMap<String, String> = HashMap::new();
+    let mut decide_router_fns: HashSet<String> = HashSet::new();
 
     // First pass: collect `load(...)` statements to track `@starness/*` modules and local aliases.
     collect_loads(
@@ -216,6 +252,8 @@ pub fn scan_ast_module(ast: &AstModule) -> AstScan {
         &mut mcp_http_fns,
         &mut http_fns,
         &mut decide_fns,
+        &mut decide_provider_fns,
+        &mut decide_router_fns,
     );
 
     let ctx = CallScanCtx {
@@ -227,6 +265,8 @@ pub fn scan_ast_module(ast: &AstModule) -> AstScan {
         mcp_http_fns,
         http_fns,
         decide_fns,
+        decide_provider_fns,
+        decide_router_fns,
     };
 
     // Second pass: recursively walk all statements and expressions (including `def` and `lambda`).
@@ -243,6 +283,10 @@ struct CallScanCtx {
     mcp_http_fns: HashSet<String>,
     http_fns: HashSet<String>,
     decide_fns: HashSet<String>,
+    /// Local alias -> normalized provider (`"openai"`, `"gemini"`, `"typesafe"`, `"openrouter"`, `"cloudflare"`).
+    decide_provider_fns: HashMap<String, String>,
+    /// Local alias for `decision_model`.
+    decide_router_fns: HashSet<String>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -257,6 +301,8 @@ fn collect_loads(
     mcp_http_fns: &mut HashSet<String>,
     http_fns: &mut HashSet<String>,
     decide_fns: &mut HashSet<String>,
+    decide_provider_fns: &mut HashMap<String, String>,
+    decide_router_fns: &mut HashSet<String>,
 ) {
     if let StmtP::Load(LoadP { module, args, .. }) = &stmt.node {
         let raw_mod = module.node.as_str();
@@ -294,6 +340,24 @@ fn collect_loads(
                     ) => {
                         decide_fns.insert(local.to_owned());
                     }
+                    ("@starness/decide", "openai_decision") => {
+                        decide_provider_fns.insert(local.to_owned(), "openai".to_owned());
+                    }
+                    ("@starness/decide", "gemini_decision") => {
+                        decide_provider_fns.insert(local.to_owned(), "gemini".to_owned());
+                    }
+                    ("@starness/decide", "jev") => {
+                        decide_provider_fns.insert(local.to_owned(), "typesafe".to_owned());
+                    }
+                    ("@starness/decide", "openrouter_decision") => {
+                        decide_provider_fns.insert(local.to_owned(), "openrouter".to_owned());
+                    }
+                    ("@starness/decide", "cloudflare_decision") => {
+                        decide_provider_fns.insert(local.to_owned(), "cloudflare".to_owned());
+                    }
+                    ("@starness/decide", "decision_model") => {
+                        decide_router_fns.insert(local.to_owned());
+                    }
                     _ => {}
                 }
             }
@@ -311,6 +375,8 @@ fn collect_loads(
             mcp_http_fns,
             http_fns,
             decide_fns,
+            decide_provider_fns,
+            decide_router_fns,
         );
     });
 }
@@ -605,13 +671,25 @@ fn walk_expr(expr: &AstExpr, ctx: &CallScanCtx, scan: &mut AstScan) {
                     .insert(first.trim().to_owned());
             }
         } else if ctx.llm_fns.contains(fn_name) {
-            if let Some(model) = find_named_arg(&call_args.args, "model").and_then(expr_as_str)
-                && !model.trim().is_empty()
-            {
-                scan.capability_details
-                    .entry("llm".to_owned())
-                    .or_default()
-                    .insert(model.trim().to_owned());
+            let model_expr = find_named_arg(&call_args.args, "model")
+                .or_else(|| find_positional_arg(&call_args.args, 0));
+            let has_custom_endpoint = has_non_none_named_arg(&call_args.args, "endpoint");
+            if let Some(expr) = model_expr {
+                if let Some(model) = expr_as_str(expr)
+                    && !model.trim().is_empty()
+                {
+                    let trimmed = model.trim().to_owned();
+                    scan.capability_details
+                        .entry("llm".to_owned())
+                        .or_default()
+                        .insert(trimmed.clone());
+                    scan.llm_model_sites.insert(LlmModelSite {
+                        model: trimmed,
+                        has_custom_endpoint,
+                    });
+                } else if expr_references_ctx_attr(expr, "model") {
+                    scan.uses_ctx_llm_model = true;
+                }
             }
         } else if ctx.acp_fns.contains(fn_name) {
             for key in ["agent", "command", "preset"] {
@@ -665,14 +743,79 @@ fn walk_expr(expr: &AstExpr, ctx: &CallScanCtx, scan: &mut AstScan) {
                     .or_default()
                     .insert(summarize_url(url));
             }
-        } else if ctx.decide_fns.contains(fn_name)
-            && let Some(model) = find_named_arg(&call_args.args, "model").and_then(expr_as_str)
-            && !model.trim().is_empty()
-        {
-            scan.capability_details
-                .entry("decide".to_owned())
-                .or_default()
-                .insert(model.trim().to_owned());
+        } else if let Some(provider) = ctx.decide_provider_fns.get(fn_name) {
+            let has_custom_endpoint = has_non_none_named_arg(&call_args.args, "endpoint");
+            let model_expr = find_named_arg(&call_args.args, "model")
+                .or_else(|| find_positional_arg(&call_args.args, 0));
+            if let Some(expr) = model_expr {
+                if let Some(model) = expr_as_str(expr)
+                    && !model.trim().is_empty()
+                {
+                    let trimmed = model.trim().to_owned();
+                    scan.capability_details
+                        .entry("decide".to_owned())
+                        .or_default()
+                        .insert(trimmed.clone());
+                    scan.decision_model_sites.insert(DecisionModelSite {
+                        provider: provider.clone(),
+                        model: trimmed,
+                        has_custom_endpoint,
+                    });
+                } else if expr_references_ctx_attr(expr, "decision_model") {
+                    scan.uses_ctx_decision_model = true;
+                }
+            }
+        } else if ctx.decide_router_fns.contains(fn_name) {
+            let has_custom_endpoint = has_non_none_named_arg(&call_args.args, "endpoint");
+            let model_expr = find_named_arg(&call_args.args, "model")
+                .or_else(|| find_positional_arg(&call_args.args, 0));
+            if let Some(expr) = model_expr {
+                if let Some(model) = expr_as_str(expr)
+                    && !model.trim().is_empty()
+                {
+                    let trimmed = model.trim().to_owned();
+                    let inferred = infer_decision_provider(&trimmed).to_owned();
+                    scan.capability_details
+                        .entry("decide".to_owned())
+                        .or_default()
+                        .insert(trimmed.clone());
+                    scan.decision_model_sites.insert(DecisionModelSite {
+                        provider: inferred,
+                        model: trimmed,
+                        has_custom_endpoint,
+                    });
+                } else if expr_references_ctx_attr(expr, "decision_model") {
+                    scan.uses_ctx_decision_model = true;
+                }
+            }
+        } else if ctx.decide_fns.contains(fn_name) {
+            if let Some(model) = find_named_arg(&call_args.args, "model").and_then(expr_as_str)
+                && !model.trim().is_empty()
+            {
+                scan.capability_details
+                    .entry("decide".to_owned())
+                    .or_default()
+                    .insert(model.trim().to_owned());
+            }
+            if let Some(provider_expr) = find_named_arg(&call_args.args, "provider") {
+                if let Some(model) = expr_as_str(provider_expr)
+                    && !model.trim().is_empty()
+                {
+                    let trimmed = model.trim().to_owned();
+                    let inferred = infer_decision_provider(&trimmed).to_owned();
+                    scan.capability_details
+                        .entry("decide".to_owned())
+                        .or_default()
+                        .insert(trimmed.clone());
+                    scan.decision_model_sites.insert(DecisionModelSite {
+                        provider: inferred,
+                        model: trimmed,
+                        has_custom_endpoint: false,
+                    });
+                } else if expr_references_ctx_attr(provider_expr, "decision_model") {
+                    scan.uses_ctx_decision_model = true;
+                }
+            }
         }
     }
 
@@ -766,6 +909,47 @@ fn expr_as_bool(expr: &AstExpr) -> Option<bool> {
             _ => None,
         },
         _ => None,
+    }
+}
+
+fn has_non_none_named_arg(
+    args: &[starlark_syntax::syntax::ast::AstArgument],
+    name: &str,
+) -> bool {
+    let Some(expr) = find_named_arg(args, name) else {
+        return false;
+    };
+    !matches!(&expr.node, ExprP::Identifier(ident) if ident.node.ident.as_str() == "None")
+}
+
+/// Returns `true` if `expr` contains a `.attr_name` attribute access (e.g. `lambda ctx: ctx.decision_model`).
+fn expr_references_ctx_attr(expr: &AstExpr, attr_name: &str) -> bool {
+    let mut found = false;
+    fn visit(e: &AstExpr, target: &str, found: &mut bool) {
+        if *found {
+            return;
+        }
+        if let ExprP::Dot(_, attr) = &e.node
+            && attr.node.as_str() == target
+        {
+            *found = true;
+            return;
+        }
+        e.visit_expr(|child| visit(child, target, found));
+    }
+    visit(expr, attr_name, &mut found);
+    found
+}
+
+/// Mirrors `@starness/decide`'s `decision_model(model)` provider auto-inference.
+pub fn infer_decision_provider(model: &str) -> &'static str {
+    let lower = model.trim().to_ascii_lowercase();
+    if lower.starts_with("gemini") {
+        "gemini"
+    } else if lower.contains('/') {
+        "openrouter"
+    } else {
+        "openai"
     }
 }
 

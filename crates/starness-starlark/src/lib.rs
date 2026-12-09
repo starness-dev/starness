@@ -15,8 +15,9 @@ pub use eval::{
     EvalSuiteSpecData, FrozenStarlarkEvalSuite, StarlarkEvalSuite,
 };
 pub use inspect::{
-    AstScan, CapabilityInfo, ChartInspection, ChildStateChartInfo, SecretRequirement, StateStats,
-    TerminalOutputInfo, inspect_compiled_chart, scan_ast_module,
+    AstScan, CapabilityInfo, ChartInspection, ChildStateChartInfo, DecisionModelSite, LlmModelSite,
+    SecretRequirement, StateStats, TerminalOutputInfo, infer_decision_provider,
+    inspect_compiled_chart, scan_ast_module,
 };
 pub use loader::{
     ChartCompileError, CompiledAgentTool, CompiledArtifact, CompiledChart, CompiledFinalOutput,

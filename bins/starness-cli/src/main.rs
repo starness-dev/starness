@@ -18,8 +18,9 @@ use starness_runtime::builtins::secrets::{
     SecretAvailability, check_required_secrets, check_secret_available,
 };
 use starness_runtime::{
-    AtifExportMeta, EvalComparison, EvalRunOptions, EvalSuiteReport, HostCallbacks,
-    McpServerOptions, ServeDefinition, ServeOptions, StarnessActor, StarnessSyncRunner,
+    AtifExportMeta, DecisionModelCheck, EvalComparison, EvalRunOptions, EvalSuiteReport,
+    HostCallbacks, LlmModelCheck, McpServerOptions, ModelCatalogRow, ModelListFilter,
+    PricingService, ServeDefinition, ServeOptions, StarnessActor, StarnessSyncRunner,
     TestSuiteReport, TraceEvent, TraceReceiver, TraceRecord, active_states_have_autonomous_work,
     bind_serve_listener, compare_eval_reports, render_mermaid, run_eval_suite, run_test_suite,
     serve_chart_as_mcp_stdio, serve_charts_http, trace_records_to_atif,
@@ -29,7 +30,7 @@ use starness_starlark::{
     BUILTIN_HTTP_SERVICE, BUILTIN_LLM_SERVICE, BUILTIN_MCP_SERVICE, BUILTIN_STATECHART_SERVICE, CompiledArtifact,
     CompiledChart, chart_dialect, chart_globals, compile_eval_suite_file,
     compile_starlark_artifact_file, compile_starlark_file, compile_test_suite_file,
-    inspect_compiled_chart, is_builtin_service, resolve_builtin_module,
+    infer_decision_provider, inspect_compiled_chart, is_builtin_service, resolve_builtin_module,
 };
 use starlark::analysis::EvalMessage;
 use starlark::docs::DocModule;
@@ -352,6 +353,12 @@ enum Commands {
         action: PricingCommand,
     },
 
+    /// Discover and inspect LLM and Decisions API models from the local `models.dev` catalog.
+    Models {
+        #[command(subcommand)]
+        action: ModelsCommand,
+    },
+
     /// Internal stdio <-> localhost TCP bridge for turn-scoped MCP tools.
     #[command(name = "mcp-bridge", hide = true)]
     McpBridge {
@@ -360,6 +367,70 @@ enum Commands {
 
         #[arg(long)]
         token: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ModelsCommand {
+    /// List current LLM or Decisions API models from the `models.dev` catalog.
+    List {
+        /// Filter to one or more providers (comma-separated or repeated, e.g. `--provider openai,anthropic`).
+        #[arg(long, value_delimiter = ',')]
+        provider: Vec<String>,
+
+        /// Include all 300+ `models.dev` providers instead of only Starness-routable primary providers.
+        #[arg(long)]
+        all_providers: bool,
+
+        /// Filter by model type (`chat`, `decision`, `all`, or a specific `models.dev` type).
+        #[arg(long = "type")]
+        model_type: Option<String>,
+
+        /// Require capabilities (comma-separated or repeated: `structured_output`, `tool_call`, `reasoning`, `vision`, `pdf`, `decision`).
+        #[arg(long, value_delimiter = ',')]
+        capability: Vec<String>,
+
+        /// Case-insensitive substring filter against `provider/model`.
+        #[arg(long)]
+        search: Option<String>,
+
+        /// Maximum number of models to display (`0` for unlimited).
+        #[arg(long, default_value_t = 30)]
+        limit: usize,
+
+        /// Include models marked `deprecated`.
+        #[arg(long)]
+        include_deprecated: bool,
+
+        /// Include dated snapshot aliases (`-YYYYMMDD`, `-YYYY-MM-DD`).
+        #[arg(long)]
+        include_dated: bool,
+
+        /// Refresh the local `models.dev` cache from upstream before listing.
+        #[arg(long)]
+        refresh: bool,
+
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Show detailed pricing, limits, and capabilities for a specific model.
+    Show {
+        /// Model ID (e.g. `gpt-6-luna`, `claude-sonnet-4-5`, `typesafe/jev-1.14`).
+        model: String,
+
+        /// Optional provider filter (e.g. `openai`, `anthropic`, `google`, `openrouter`).
+        #[arg(long)]
+        provider: Option<String>,
+
+        /// Refresh the local `models.dev` cache from upstream before looking up.
+        #[arg(long)]
+        refresh: bool,
+
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -615,6 +686,7 @@ fn main() -> ExitCode {
         Commands::Secrets { action } => run_secrets(action),
         Commands::Auth { action } => run_auth(action),
         Commands::Pricing { action } => run_pricing(action),
+        Commands::Models { action } => run_models(action),
         Commands::McpBridge { addr, token } => run_mcp_bridge(&addr, &token),
     }
 }
@@ -635,6 +707,364 @@ fn build_cli_budget(
     };
     def.validate()?;
     Ok(Some(def))
+}
+
+fn run_models(action: ModelsCommand) -> ExitCode {
+    let maybe_refresh = |refresh: bool| -> Result<(), String> {
+        if !refresh {
+            return Ok(());
+        }
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| format!("building Tokio runtime: {e}"))?;
+        rt.block_on(PricingService::global().refresh_now())
+            .map(|_| ())
+            .map_err(|e| format!("refreshing models.dev catalog: {e:#}"))
+    };
+
+    match action {
+        ModelsCommand::List {
+            provider,
+            all_providers,
+            model_type,
+            capability,
+            search,
+            limit,
+            include_deprecated,
+            include_dated,
+            refresh,
+            json,
+        } => {
+            if let Err(msg) = maybe_refresh(refresh) {
+                eprintln!("ERROR {msg}");
+                return ExitCode::from(1);
+            }
+            let filter = ModelListFilter {
+                providers: provider,
+                all_providers,
+                model_type,
+                capabilities: capability,
+                search,
+                include_deprecated,
+                include_dated_aliases: include_dated,
+                limit,
+            };
+            let rows = PricingService::global().list_models(&filter);
+            if json {
+                match serde_json::to_string_pretty(&rows) {
+                    Ok(s) => println!("{s}"),
+                    Err(e) => {
+                        eprintln!("ERROR serializing models list: {e}");
+                        return ExitCode::from(1);
+                    }
+                }
+                return ExitCode::SUCCESS;
+            }
+            if rows.is_empty() {
+                println!("No matching models found (try `--all-providers`, `--type all`, or `--refresh`).");
+                return ExitCode::SUCCESS;
+            }
+            println!(
+                "{:<22} {:<38} {:<9} {:<10} {:<17} {:<8} CAPS",
+                "PROVIDER", "MODEL", "TYPE", "RELEASE", "COST $/1M (I/O)", "CTX"
+            );
+            for r in &rows {
+                let release = r.release_date.as_deref().unwrap_or("-");
+                let cost = format!(
+                    "${:.3}/${:.3}",
+                    r.pricing.input_per_million, r.pricing.output_per_million
+                );
+                let ctx = r
+                    .context_limit
+                    .map(format_compact_tokens)
+                    .unwrap_or_else(|| "-".to_owned());
+                let caps = format_model_caps(r);
+                println!(
+                    "{:<22} {:<38} {:<9} {:<10} {:<17} {:<8} {}",
+                    r.provider, r.model, r.model_type, release, cost, ctx, caps
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        ModelsCommand::Show {
+            model,
+            provider,
+            refresh,
+            json,
+        } => {
+            if let Err(msg) = maybe_refresh(refresh) {
+                eprintln!("ERROR {msg}");
+                return ExitCode::from(1);
+            }
+            let rows = PricingService::global().lookup_model(provider.as_deref(), &model);
+            if rows.is_empty() {
+                eprintln!(
+                    "ERROR model `{model}` not found in local catalog (try `starness models list --search {model}` or `--refresh`)"
+                );
+                return ExitCode::from(1);
+            }
+            if json {
+                match serde_json::to_string_pretty(&rows) {
+                    Ok(s) => println!("{s}"),
+                    Err(e) => {
+                        eprintln!("ERROR serializing model details: {e}");
+                        return ExitCode::from(1);
+                    }
+                }
+                return ExitCode::SUCCESS;
+            }
+            for (idx, r) in rows.iter().enumerate() {
+                if idx > 0 {
+                    println!("---");
+                }
+                println!("Provider           : {}", r.provider);
+                println!("Model              : {}", r.model);
+                println!("Type               : {}", r.model_type);
+                println!("Decisions API      : {}", if r.supports_decisions { "yes" } else { "no" });
+                if let Some(ref rd) = r.release_date {
+                    println!("Release date       : {rd}");
+                }
+                if let Some(ref st) = r.status {
+                    println!("Status             : {st}");
+                }
+                println!(
+                    "Pricing (per 1M)   : input=${:.4}, output=${:.4}{}{}",
+                    r.pricing.input_per_million,
+                    r.pricing.output_per_million,
+                    r.pricing
+                        .cache_read_per_million
+                        .map(|c| format!(", cache_read=${c:.4}"))
+                        .unwrap_or_default(),
+                    r.pricing
+                        .cache_write_per_million
+                        .map(|c| format!(", cache_write=${c:.4}"))
+                        .unwrap_or_default(),
+                );
+                if let Some(ctx) = r.context_limit {
+                    println!("Context limit      : {} ({})", ctx, format_compact_tokens(ctx));
+                }
+                if let Some(out) = r.output_limit {
+                    println!("Output limit       : {} ({})", out, format_compact_tokens(out));
+                }
+                println!("Capabilities       : {}", format_model_caps(r));
+                println!("Input modalities   : {}", r.input_modalities.join(", "));
+            }
+            ExitCode::SUCCESS
+        }
+    }
+}
+
+fn format_compact_tokens(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{}k", n / 1_000)
+    } else {
+        n.to_string()
+    }
+}
+
+fn format_model_caps(r: &ModelCatalogRow) -> String {
+    let mut caps = Vec::new();
+    if r.supports_decisions {
+        caps.push("decision");
+    }
+    if r.structured_output {
+        caps.push("schema");
+    }
+    if r.tool_call {
+        caps.push("tools");
+    }
+    if r.reasoning {
+        caps.push("reasoning");
+    }
+    if r.input_modalities
+        .iter()
+        .any(|m| m.eq_ignore_ascii_case("image"))
+    {
+        caps.push("vision");
+    }
+    if r.input_modalities
+        .iter()
+        .any(|m| m.eq_ignore_ascii_case("pdf"))
+    {
+        caps.push("pdf");
+    }
+    if caps.is_empty() {
+        "-".to_owned()
+    } else {
+        caps.join(",")
+    }
+}
+
+fn validate_chart_models(file: &Path, compiled: &CompiledChart) -> (Vec<String>, Vec<String>) {
+    let svc = PricingService::global();
+    let mut errors = Vec::new();
+    let mut warnings = Vec::new();
+
+    // 1. Literal `@starness/decide` call sites.
+    for site in &compiled.ast_scan.decision_model_sites {
+        if site.has_custom_endpoint {
+            continue;
+        }
+        match svc.check_decision_model(&site.provider, &site.model) {
+            DecisionModelCheck::Supported => {}
+            DecisionModelCheck::KnownNonDecision {
+                detected_type,
+                supported_examples,
+            } => {
+                let supported = if supported_examples.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "; supported: [{}]",
+                        supported_examples
+                            .iter()
+                            .map(|m| format!("'{m}'"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                };
+                errors.push(format!(
+                    "{}: `@starness/decide` provider `{}` does not support `{}` ({detected_type}){supported} (pass a custom `endpoint` to override, or run `starness models list --type decision`)",
+                    file.display(),
+                    site.provider,
+                    site.model
+                ));
+            }
+            DecisionModelCheck::Unknown { supported_examples } => {
+                let hint = if supported_examples.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        " (known `{}` decision models: [{}])",
+                        site.provider,
+                        supported_examples
+                            .iter()
+                            .map(|m| format!("'{m}'"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                };
+                warnings.push(format!(
+                    "{}: decision model `{}` for `{}` is not in the local models.dev catalog{hint}; run `starness models list --type decision --refresh` or pass a custom `endpoint`",
+                    file.display(),
+                    site.model,
+                    site.provider
+                ));
+            }
+        }
+    }
+
+    // 2. Golden Rule #10: `Ctx.decision_model` default when `invoke_decision` uses `ctx.decision_model`.
+    if compiled.ast_scan.uses_ctx_decision_model
+        && let Some(default_dm) = compiled
+            .ir
+            .context
+            .get("decision_model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        let inferred_prov = infer_decision_provider(default_dm);
+        match svc.check_decision_model(inferred_prov, default_dm) {
+            DecisionModelCheck::Supported => {}
+            DecisionModelCheck::KnownNonDecision {
+                detected_type,
+                supported_examples,
+            } => {
+                let supported = if supported_examples.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "; supported: [{}]",
+                        supported_examples
+                            .iter()
+                            .map(|m| format!("'{m}'"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                };
+                errors.push(format!(
+                    "{}: Ctx default `decision_model = \"{default_dm}\"` ({detected_type}) is not supported by `{inferred_prov}` Decisions API{supported} (run `starness models list --type decision`)",
+                    file.display()
+                ));
+            }
+            DecisionModelCheck::Unknown { .. } => {
+                warnings.push(format!(
+                    "{}: Ctx default `decision_model = \"{default_dm}\"` is not in the local models.dev catalog; run `starness models list --type decision --refresh`",
+                    file.display()
+                ));
+            }
+        }
+    }
+
+    // 3. Literal `@starness/llm` call sites.
+    for site in &compiled.ast_scan.llm_model_sites {
+        if site.has_custom_endpoint {
+            continue;
+        }
+        match svc.check_llm_model(&site.model) {
+            LlmModelCheck::Supported { deprecated: false } => {}
+            LlmModelCheck::Supported { deprecated: true } => {
+                warnings.push(format!(
+                    "{}: `@starness/llm` model `{}` is marked deprecated in models.dev (run `starness models list` for current models)",
+                    file.display(),
+                    site.model
+                ));
+            }
+            LlmModelCheck::KnownNonChat { detected_type } => {
+                errors.push(format!(
+                    "{}: `@starness/llm` model `{}` is a `{detected_type}` model and cannot be used with `invoke_llm` (pass a custom `endpoint` to override, or run `starness models list`)",
+                    file.display(),
+                    site.model
+                ));
+            }
+            LlmModelCheck::Unknown => {
+                warnings.push(format!(
+                    "{}: `@starness/llm` model `{}` is not in the local models.dev catalog (run `starness models list --refresh` or ignore if local/fine-tuned)",
+                    file.display(),
+                    site.model
+                ));
+            }
+        }
+    }
+
+    // 4. Golden Rule #10: `Ctx.model` default when `invoke_llm` uses `ctx.model`.
+    if compiled.ast_scan.uses_ctx_llm_model
+        && let Some(default_m) = compiled
+            .ir
+            .context
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        match svc.check_llm_model(default_m) {
+            LlmModelCheck::Supported { deprecated: false } => {}
+            LlmModelCheck::Supported { deprecated: true } => {
+                warnings.push(format!(
+                    "{}: Ctx default `model = \"{default_m}\"` is marked deprecated in models.dev (run `starness models list`)",
+                    file.display()
+                ));
+            }
+            LlmModelCheck::KnownNonChat { detected_type } => {
+                errors.push(format!(
+                    "{}: Ctx default `model = \"{default_m}\"` is a `{detected_type}` model and cannot be used with `invoke_llm` (run `starness models list`)",
+                    file.display()
+                ));
+            }
+            LlmModelCheck::Unknown => {
+                warnings.push(format!(
+                    "{}: Ctx default `model = \"{default_m}\"` is not in the local models.dev catalog (run `starness models list --refresh`)",
+                    file.display()
+                ));
+            }
+        }
+    }
+
+    (errors, warnings)
 }
 
 fn run_pricing(action: PricingCommand) -> ExitCode {
@@ -1077,6 +1507,17 @@ fn run_check(
         }
         match compile_starlark_artifact_file(file, export) {
             Ok(CompiledArtifact::Chart(compiled)) => {
+                let (model_errs, model_warns) = validate_chart_models(file, &compiled);
+                for w in &model_warns {
+                    eprintln!("WARN {w}");
+                }
+                if !model_errs.is_empty() {
+                    had_error = true;
+                    for e in &model_errs {
+                        eprintln!("ERROR {e}");
+                    }
+                    continue;
+                }
                 if let Some((ui_path, sheet)) = ui_sheets.remove(&compiled.ir.id) {
                     match sheet.validate_against(&compiled.ir) {
                         Ok(()) => {
@@ -1122,6 +1563,17 @@ fn run_check(
             }
             Ok(CompiledArtifact::EvalSuite(suite)) => {
                 if no_evals {
+                    continue;
+                }
+                let (model_errs, model_warns) = validate_chart_models(file, &suite.chart);
+                for w in &model_warns {
+                    eprintln!("WARN {w}");
+                }
+                if !model_errs.is_empty() {
+                    had_error = true;
+                    for e in &model_errs {
+                        eprintln!("ERROR {e}");
+                    }
                     continue;
                 }
                 println!(
@@ -1318,6 +1770,21 @@ fn run_eval(
                     "  NOTE {} trial(s) skipped due to suite max_cost_usd cap",
                     report.skipped_budget_trials
                 );
+            }
+            if !report.service_error_counts.is_empty() {
+                let summary = report
+                    .service_error_counts
+                    .iter()
+                    .map(|(src, cnt)| {
+                        if let Some(sample) = report.service_error_samples.get(src) {
+                            format!("{src}={cnt} (e.g. {sample})")
+                        } else {
+                            format!("{src}={cnt}")
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                eprintln!("  WARN service errors detected across trials: {summary}");
             }
             for c in &report.cases {
                 let status = if c.pass_at_k { "PASS" } else { "FAIL" };
