@@ -856,6 +856,7 @@ fn emit_outcome_mermaid(
         reenter: outcome.reenter,
         forbidden: false,
         description: outcome.description.clone(),
+        span: outcome.span.clone(),
     };
     let label = format_transition_label(&synthetic, guard_labels, reducer_labels);
     match &outcome.target {

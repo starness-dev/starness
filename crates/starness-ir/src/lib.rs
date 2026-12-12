@@ -1,4 +1,9 @@
+pub mod diagnostics;
 pub mod usage;
+pub use diagnostics::{
+    DiagnosticRenderOptions, DiagnosticSeverity, IrDiagnostic, SourceSpan, SpannedDiagnostic,
+    did_you_mean, format_ir_diagnostics, format_spanned_diagnostic, format_spanned_diagnostics,
+};
 pub use usage::{
     BUDGET_EXCEEDED_EVENT, BUDGET_WARNING_EVENT, BillingMode, BudgetDef, BudgetExceededAction,
     CostSource, ModelPricing, TokenUsage, UsageCost, UsageTotals,
@@ -6,6 +11,8 @@ pub use usage::{
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
+
+use diagnostics::{HintCandidates, collect_local_state_names, state_list_note};
 
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
@@ -219,6 +226,9 @@ pub struct TransitionDef {
     pub forbidden: bool,
     #[serde(default)]
     pub description: Option<String>,
+    /// Source call-site span captured when compiling from Starlark.
+    #[serde(skip)]
+    pub span: Option<SourceSpan>,
 }
 
 /// Transition branch used by `always`, `after`, `on_done`, and `invoke` (`on_done` / `on_error`).
@@ -233,6 +243,9 @@ pub struct OutcomeDef {
     pub reenter: bool,
     #[serde(default)]
     pub description: Option<String>,
+    /// Source call-site span captured when compiling from Starlark.
+    #[serde(skip)]
+    pub span: Option<SourceSpan>,
 }
 
 /// Delayed (`after`) timer transition attached to a state node.
@@ -240,6 +253,9 @@ pub struct OutcomeDef {
 pub struct AfterDef {
     pub delay: DelayRef,
     pub outcomes: Vec<OutcomeDef>,
+    /// Source call-site span captured when compiling from Starlark.
+    #[serde(skip)]
+    pub span: Option<SourceSpan>,
 }
 
 /// Service or child actor invoked on entry to a state and cancelled on exit.
@@ -255,6 +271,9 @@ pub struct InvokeDef {
     pub on_done: Vec<OutcomeDef>,
     /// Candidate transitions evaluated when the service fails (`event["error"]`).
     pub on_error: Vec<OutcomeDef>,
+    /// Source call-site span captured when compiling from Starlark.
+    #[serde(skip)]
+    pub span: Option<SourceSpan>,
 }
 
 /// Structural classification of a state node.
@@ -306,6 +325,9 @@ pub struct StateNodeDef {
     /// Human-readable description.
     #[serde(default)]
     pub description: Option<String>,
+    /// Source call-site span captured when compiling from Starlark.
+    #[serde(skip)]
+    pub span: Option<SourceSpan>,
 }
 
 impl StateNodeDef {
@@ -324,6 +346,7 @@ impl StateNodeDef {
             tags: Vec::new(),
             meta: None,
             description: None,
+            span: None,
         }
     }
 
@@ -342,6 +365,7 @@ impl StateNodeDef {
             tags: Vec::new(),
             meta: None,
             description: None,
+            span: None,
         }
     }
 }
@@ -359,6 +383,32 @@ pub struct MachineDef {
     pub description: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget: Option<BudgetDef>,
+    /// Source call-site span of `statechart(...)` / `machine(...)`.
+    #[serde(skip)]
+    pub span: Option<SourceSpan>,
+    /// Source call-site span of `budget(...)` when declared on this chart.
+    #[serde(skip)]
+    pub budget_span: Option<SourceSpan>,
+    /// Source call-site spans of `secret(...)` descriptors indexed by JSON path inside `context`.
+    #[serde(skip)]
+    pub secret_spans: HashMap<String, SourceSpan>,
+    /// Source call-site spans of `state_in(target)` guards keyed by `(from_state, target_state)`.
+    #[serde(skip)]
+    pub state_in_spans: HashMap<(StateId, StateId), SourceSpan>,
+}
+
+/// Structural metrics collected from a [`MachineDef`] for diagnostics and CLI summaries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct IrSummary {
+    pub total_states: usize,
+    pub atomic_states: usize,
+    pub compound_states: usize,
+    pub parallel_states: usize,
+    pub final_states: usize,
+    pub history_states: usize,
+    pub transitions: usize,
+    pub invokes: usize,
+    pub secrets_in_invokes: usize,
 }
 
 /// Graph and structural integrity errors reported by [`MachineDef::validate`].
@@ -438,33 +488,37 @@ pub const SECRET_MARKER_KEY: &str = "$starness_secret";
 
 /// Recursively inspects `val` for any object containing [`SECRET_MARKER_KEY`], returning its JSON path.
 pub fn find_secret_marker_path(val: &serde_json::Value) -> Option<String> {
-    find_secret_marker_inner(val, "context".to_owned())
+    find_all_secret_marker_paths(val).into_iter().next()
 }
 
-fn find_secret_marker_inner(val: &serde_json::Value, current_path: String) -> Option<String> {
+/// Recursively collects all JSON paths under `context` containing [`SECRET_MARKER_KEY`].
+pub fn find_all_secret_marker_paths(val: &serde_json::Value) -> Vec<String> {
+    let mut paths = Vec::new();
+    find_all_secret_markers_inner(val, "context".to_owned(), &mut paths);
+    paths
+}
+
+fn find_all_secret_markers_inner(
+    val: &serde_json::Value,
+    current_path: String,
+    out: &mut Vec<String>,
+) {
     match val {
         serde_json::Value::Object(map) => {
             if map.contains_key(SECRET_MARKER_KEY) {
-                return Some(current_path);
+                out.push(current_path);
+                return;
             }
             for (k, child) in map {
-                if let Some(found) = find_secret_marker_inner(child, format!("{current_path}.{k}")) {
-                    return Some(found);
-                }
+                find_all_secret_markers_inner(child, format!("{current_path}.{k}"), out);
             }
-            None
         }
         serde_json::Value::Array(items) => {
             for (idx, item) in items.iter().enumerate() {
-                if let Some(found) =
-                    find_secret_marker_inner(item, format!("{current_path}[{idx}]"))
-                {
-                    return Some(found);
-                }
+                find_all_secret_markers_inner(item, format!("{current_path}[{idx}]"), out);
             }
-            None
         }
-        _ => None,
+        _ => {}
     }
 }
 
@@ -476,6 +530,8 @@ fn format_missing_initial(parent: Option<&StateId>, initial: &StateId) -> String
         None => format!("machine root initial state `{initial}` does not exist in root `states`"),
     }
 }
+
+type RawValidationIssue = (IrValidationError, Option<SourceSpan>, Option<Vec<String>>);
 
 struct NodeRecord<'a> {
     node: &'a StateNodeDef,
@@ -501,6 +557,48 @@ impl MachineDef {
         out
     }
 
+    /// Computes structural counts of states, transitions, invocations, and outbound secret bindings.
+    pub fn ir_summary(&self) -> IrSummary {
+        fn walk(states: &IndexMap<StateId, StateNodeDef>, out: &mut IrSummary) {
+            for node in states.values() {
+                out.total_states += 1;
+                out.transitions += node.on.len()
+                    + node.always.len()
+                    + node.on_done.len()
+                    + node
+                        .after
+                        .iter()
+                        .map(|a| a.outcomes.len())
+                        .sum::<usize>()
+                    + node
+                        .invoke
+                        .iter()
+                        .map(|i| i.on_done.len() + i.on_error.len())
+                        .sum::<usize>();
+                out.invokes += node.invoke.len();
+                for inv in &node.invoke {
+                    out.secrets_in_invokes += find_all_secret_marker_paths(&inv.input).len();
+                }
+                match &node.kind {
+                    StateKind::Atomic => out.atomic_states += 1,
+                    StateKind::Compound { states: children, .. } => {
+                        out.compound_states += 1;
+                        walk(children, out);
+                    }
+                    StateKind::Parallel { states: children } => {
+                        out.parallel_states += 1;
+                        walk(children, out);
+                    }
+                    StateKind::Final => out.final_states += 1,
+                    StateKind::History { .. } => out.history_states += 1,
+                }
+            }
+        }
+        let mut out = IrSummary::default();
+        walk(&self.states, &mut out);
+        out
+    }
+
     /// Validates graph integrity of the statechart:
     /// - Unique `StateId`s across the entire state hierarchy
     /// - Valid root and compound `initial` state references
@@ -512,63 +610,94 @@ impl MachineDef {
     ///   only when never targeted? No—if a `History` pseudo-state is declared in a machine
     ///   and NO transition ever targets it, reporting `UnreachableState` catches unused dead history nodes too!)
     pub fn validate(&self) -> Result<(), Vec<IrValidationError>> {
-        let mut errors = Vec::new();
+        self.validate_spanned()
+            .map_err(|diags| diags.into_iter().map(|d| d.error).collect())
+    }
+
+    /// Validates graph integrity and returns rich [`IrDiagnostic`] entries with source spans,
+    /// stable error codes, fuzzy `"did you mean"` hints, and machine notes.
+    pub fn validate_spanned(&self) -> Result<(), Vec<IrDiagnostic>> {
+        let mut raw_errors: Vec<RawValidationIssue> = Vec::new();
         let mut registry: IndexMap<StateId, NodeRecord<'_>> = IndexMap::new();
         let mut has_duplicates = false;
 
-        if let Some(path) = find_secret_marker_path(&self.context) {
-            errors.push(IrValidationError::SecretInContext { path });
+        for path in find_all_secret_marker_paths(&self.context) {
+            let span = self
+                .secret_spans
+                .get(&path)
+                .cloned()
+                .or_else(|| self.span.clone());
+            raw_errors.push((IrValidationError::SecretInContext { path }, span, None));
         }
         if let Some(budget) = &self.budget
             && let Err(reason) = budget.validate()
         {
-            errors.push(IrValidationError::InvalidBudget { reason });
+            raw_errors.push((
+                IrValidationError::InvalidBudget { reason },
+                self.budget_span.clone().or_else(|| self.span.clone()),
+                None,
+            ));
         }
 
         Self::collect_states(
             &self.id,
             None,
             &self.states,
+            &self.span,
             &mut registry,
-            &mut errors,
+            &mut raw_errors,
             &mut has_duplicates,
         );
 
         let root_initial_valid = self.states.contains_key(&self.initial);
         if !root_initial_valid {
-            errors.push(IrValidationError::MissingInitialState {
-                parent: None,
-                initial: self.initial.clone(),
-            });
+            raw_errors.push((
+                IrValidationError::MissingInitialState {
+                    parent: None,
+                    initial: self.initial.clone(),
+                },
+                self.span.clone(),
+                Some(collect_local_state_names(self.states.keys())),
+            ));
         }
 
         // Validate node-local constraints, targets, and `state_in` guards in declaration order.
         for (state_id, record) in &registry {
+            let node_span = || record.node.span.clone().or_else(|| self.span.clone());
             match &record.node.kind {
                 StateKind::Compound { initial, states } => {
                     let has_non_history = states
                         .values()
                         .any(|child| !matches!(child.kind, StateKind::History { .. }));
                     if !has_non_history {
-                        errors.push(IrValidationError::EmptyCompoundState {
-                            state: state_id.clone(),
-                        });
+                        raw_errors.push((
+                            IrValidationError::EmptyCompoundState {
+                                state: state_id.clone(),
+                            },
+                            node_span(),
+                            None,
+                        ));
                     }
                     if !states.contains_key(initial) {
-                        errors.push(IrValidationError::MissingInitialState {
-                            parent: Some(state_id.clone()),
-                            initial: initial.clone(),
-                        });
+                        raw_errors.push((
+                            IrValidationError::MissingInitialState {
+                                parent: Some(state_id.clone()),
+                                initial: initial.clone(),
+                            },
+                            node_span(),
+                            Some(collect_local_state_names(states.keys())),
+                        ));
                     }
                 }
                 StateKind::Parallel { states } => {
                     if states.is_empty() {
-                        errors.push(IrValidationError::EmptyParallelState {
-                            state: state_id.clone(),
-                        });
-                    }
-                    if !record.node.on_done.is_empty() {
-                        // Valid on Parallel.
+                        raw_errors.push((
+                            IrValidationError::EmptyParallelState {
+                                state: state_id.clone(),
+                            },
+                            node_span(),
+                            None,
+                        ));
                     }
                 }
                 StateKind::Final => {
@@ -577,21 +706,48 @@ impl MachineDef {
                         || !record.node.after.is_empty()
                         || !record.node.on_done.is_empty()
                     {
-                        errors.push(IrValidationError::FinalStateHasTransitions {
-                            state: state_id.clone(),
-                        });
+                        let first_span = record
+                            .node
+                            .on
+                            .first()
+                            .and_then(|t| t.span.clone())
+                            .or_else(|| record.node.always.first().and_then(|o| o.span.clone()))
+                            .or_else(|| record.node.after.first().and_then(|a| a.span.clone()))
+                            .or_else(|| record.node.on_done.first().and_then(|o| o.span.clone()))
+                            .or_else(node_span);
+                        raw_errors.push((
+                            IrValidationError::FinalStateHasTransitions {
+                                state: state_id.clone(),
+                            },
+                            first_span,
+                            None,
+                        ));
                     }
                     if !record.node.invoke.is_empty() {
-                        errors.push(IrValidationError::FinalStateHasInvocations {
-                            state: state_id.clone(),
-                        });
+                        let first_span = record
+                            .node
+                            .invoke
+                            .first()
+                            .and_then(|i| i.span.clone())
+                            .or_else(node_span);
+                        raw_errors.push((
+                            IrValidationError::FinalStateHasInvocations {
+                                state: state_id.clone(),
+                            },
+                            first_span,
+                            None,
+                        ));
                     }
                     if record.node.output.is_some() && record.node.output_fn.is_some() {
-                        errors.push(IrValidationError::InvalidOutputFn {
-                            state: state_id.clone(),
-                            reason: "final state cannot declare both static `output` and dynamic `output_fn`"
-                                .to_owned(),
-                        });
+                        raw_errors.push((
+                            IrValidationError::InvalidOutputFn {
+                                state: state_id.clone(),
+                                reason: "final state cannot declare both static `output` and dynamic `output_fn`"
+                                    .to_owned(),
+                            },
+                            node_span(),
+                            None,
+                        ));
                     }
                 }
                 StateKind::History { default_target, .. } => {
@@ -601,9 +757,13 @@ impl MachineDef {
                         .and_then(|p| registry.get(p))
                         .is_some_and(|prec| matches!(prec.node.kind, StateKind::Compound { .. }));
                     if !valid_parent {
-                        errors.push(IrValidationError::InvalidHistoryPlacement {
-                            state: state_id.clone(),
-                        });
+                        raw_errors.push((
+                            IrValidationError::InvalidHistoryPlacement {
+                                state: state_id.clone(),
+                            },
+                            node_span(),
+                            None,
+                        ));
                     }
                     if !record.node.entry.is_empty()
                         || !record.node.exit.is_empty()
@@ -613,48 +773,81 @@ impl MachineDef {
                         || !record.node.invoke.is_empty()
                         || !record.node.on_done.is_empty()
                     {
-                        errors.push(IrValidationError::HistoryStateHasBehavior {
-                            state: state_id.clone(),
-                        });
+                        raw_errors.push((
+                            IrValidationError::HistoryStateHasBehavior {
+                                state: state_id.clone(),
+                            },
+                            node_span(),
+                            None,
+                        ));
                     }
                     if let Some(target) = default_target
                         && !registry.contains_key(target)
                     {
-                        errors.push(IrValidationError::UnknownTargetState {
-                            from: state_id.clone(),
-                            event: "history.target".to_owned(),
-                            target: target.clone(),
-                        });
+                        raw_errors.push((
+                            IrValidationError::UnknownTargetState {
+                                from: state_id.clone(),
+                                event: "history.target".to_owned(),
+                                target: target.clone(),
+                            },
+                            node_span(),
+                            None,
+                        ));
                     }
                 }
                 StateKind::Atomic => {
                     if !record.node.on_done.is_empty() {
-                        errors.push(IrValidationError::InvalidOnDoneState {
-                            state: state_id.clone(),
-                        });
+                        let first_span = record
+                            .node
+                            .on_done
+                            .first()
+                            .and_then(|o| o.span.clone())
+                            .or_else(node_span);
+                        raw_errors.push((
+                            IrValidationError::InvalidOnDoneState {
+                                state: state_id.clone(),
+                            },
+                            first_span,
+                            None,
+                        ));
                     }
                 }
             }
 
             if !matches!(record.node.kind, StateKind::Final) && record.node.output_fn.is_some() {
-                errors.push(IrValidationError::InvalidOutputFn {
-                    state: state_id.clone(),
-                    reason: "`output_fn` is only valid on `final_state(...)`".to_owned(),
-                });
+                raw_errors.push((
+                    IrValidationError::InvalidOutputFn {
+                        state: state_id.clone(),
+                        reason: "`output_fn` is only valid on `final_state(...)`".to_owned(),
+                    },
+                    node_span(),
+                    None,
+                ));
             }
 
             for transition in &record.node.on {
+                let tr_span = transition.span.clone().or_else(node_span);
                 if let Some(target) = &transition.target
                     && !registry.contains_key(target)
                 {
-                    errors.push(IrValidationError::UnknownTargetState {
-                        from: state_id.clone(),
-                        event: transition.event.clone(),
-                        target: target.clone(),
-                    });
+                    raw_errors.push((
+                        IrValidationError::UnknownTargetState {
+                            from: state_id.clone(),
+                            event: transition.event.clone(),
+                            target: target.clone(),
+                        },
+                        tr_span.clone(),
+                        None,
+                    ));
                 }
                 if let Some(g) = &transition.guard {
-                    Self::validate_guard_refs(state_id, g, &registry, &mut errors);
+                    self.validate_guard_refs(
+                        state_id,
+                        g,
+                        tr_span.as_ref(),
+                        &registry,
+                        &mut raw_errors,
+                    );
                 }
             }
 
@@ -663,34 +856,60 @@ impl MachineDef {
                 ("on_done", record.node.on_done.as_slice()),
             ] {
                 for outcome in outcomes {
+                    let out_span = outcome.span.clone().or_else(node_span);
                     if let Some(target) = &outcome.target
                         && !registry.contains_key(target)
                     {
-                        errors.push(IrValidationError::UnknownTargetState {
-                            from: state_id.clone(),
-                            event: label.to_owned(),
-                            target: target.clone(),
-                        });
+                        raw_errors.push((
+                            IrValidationError::UnknownTargetState {
+                                from: state_id.clone(),
+                                event: label.to_owned(),
+                                target: target.clone(),
+                            },
+                            out_span.clone(),
+                            None,
+                        ));
                     }
                     if let Some(g) = &outcome.guard {
-                        Self::validate_guard_refs(state_id, g, &registry, &mut errors);
+                        self.validate_guard_refs(
+                            state_id,
+                            g,
+                            out_span.as_ref(),
+                            &registry,
+                            &mut raw_errors,
+                        );
                     }
                 }
             }
 
             for after_def in &record.node.after {
                 for outcome in &after_def.outcomes {
+                    let out_span = outcome
+                        .span
+                        .clone()
+                        .or_else(|| after_def.span.clone())
+                        .or_else(node_span);
                     if let Some(target) = &outcome.target
                         && !registry.contains_key(target)
                     {
-                        errors.push(IrValidationError::UnknownTargetState {
-                            from: state_id.clone(),
-                            event: "after".to_owned(),
-                            target: target.clone(),
-                        });
+                        raw_errors.push((
+                            IrValidationError::UnknownTargetState {
+                                from: state_id.clone(),
+                                event: "after".to_owned(),
+                                target: target.clone(),
+                            },
+                            out_span.clone(),
+                            None,
+                        ));
                     }
                     if let Some(g) = &outcome.guard {
-                        Self::validate_guard_refs(state_id, g, &registry, &mut errors);
+                        self.validate_guard_refs(
+                            state_id,
+                            g,
+                            out_span.as_ref(),
+                            &registry,
+                            &mut raw_errors,
+                        );
                     }
                 }
             }
@@ -701,64 +920,133 @@ impl MachineDef {
                     ("on_error", inv.on_error.as_slice()),
                 ] {
                     for outcome in outcomes {
+                        let out_span = outcome
+                            .span
+                            .clone()
+                            .or_else(|| inv.span.clone())
+                            .or_else(node_span);
                         if let Some(target) = &outcome.target
                             && !registry.contains_key(target)
                         {
-                            errors.push(IrValidationError::UnknownTargetState {
-                                from: state_id.clone(),
-                                event: format!("invoke({}).{suffix}", inv.src),
-                                target: target.clone(),
-                            });
+                            raw_errors.push((
+                                IrValidationError::UnknownTargetState {
+                                    from: state_id.clone(),
+                                    event: format!("invoke({}).{suffix}", inv.src),
+                                    target: target.clone(),
+                                },
+                                out_span.clone(),
+                                None,
+                            ));
                         }
                         if let Some(g) = &outcome.guard {
-                            Self::validate_guard_refs(state_id, g, &registry, &mut errors);
+                            self.validate_guard_refs(
+                                state_id,
+                                g,
+                                out_span.as_ref(),
+                                &registry,
+                                &mut raw_errors,
+                            );
                         }
                     }
                 }
             }
-
         }
 
         if root_initial_valid && !has_duplicates {
             let reachable = self.compute_reachable_states(&registry);
-            for state_id in registry.keys() {
+            for (state_id, record) in &registry {
                 if !reachable.contains(state_id) {
-                    errors.push(IrValidationError::UnreachableState {
-                        state: state_id.clone(),
-                        initial: self.initial.clone(),
-                    });
+                    raw_errors.push((
+                        IrValidationError::UnreachableState {
+                            state: state_id.clone(),
+                            initial: self.initial.clone(),
+                        },
+                        record.node.span.clone().or_else(|| self.span.clone()),
+                        None,
+                    ));
                 }
             }
         }
 
-        if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(errors)
+        if raw_errors.is_empty() {
+            return Ok(());
         }
+
+        let all_state_names = collect_local_state_names(registry.keys());
+        let diagnostics = raw_errors
+            .into_iter()
+            .map(|(error, span, local_states)| {
+                let candidates = HintCandidates {
+                    all_states: &all_state_names,
+                    local_states: local_states.as_deref(),
+                };
+                let help = error.default_help(&candidates);
+                let mut diag = IrDiagnostic::new(error, span);
+                if let Some(h) = help {
+                    diag = diag.with_help(h);
+                }
+                let shown_list = local_states.as_deref().unwrap_or(&all_state_names);
+                let include_states = matches!(
+                    diag.error,
+                    IrValidationError::UnknownTargetState { .. }
+                        | IrValidationError::UnknownStateInGuard { .. }
+                        | IrValidationError::MissingInitialState { .. }
+                );
+                if let Some(note) = state_list_note(
+                    &self.id,
+                    self.span
+                        .as_ref()
+                        .filter(|mspan| diag.span.as_ref() != Some(*mspan)),
+                    if include_states { shown_list } else { &[] },
+                ) {
+                    diag = diag.with_note(note);
+                }
+                diag
+            })
+            .collect();
+        Err(diagnostics)
     }
 
     fn validate_guard_refs(
+        &self,
         from: &StateId,
         guard: &GuardRef,
+        fallback_span: Option<&SourceSpan>,
         registry: &IndexMap<StateId, NodeRecord<'_>>,
-        errors: &mut Vec<IrValidationError>,
+        errors: &mut Vec<RawValidationIssue>,
     ) {
         match guard {
             GuardRef::StateIn(target) => {
                 if !registry.contains_key(target) {
-                    errors.push(IrValidationError::UnknownStateInGuard {
-                        from: from.clone(),
-                        target: target.clone(),
-                    });
+                    let span = self
+                        .state_in_spans
+                        .get(&(from.clone(), target.clone()))
+                        .cloned()
+                        .or_else(|| fallback_span.cloned())
+                        .or_else(|| {
+                            registry
+                                .get(from)
+                                .and_then(|r| r.node.span.clone())
+                                .or_else(|| self.span.clone())
+                        });
+                    errors.push((
+                        IrValidationError::UnknownStateInGuard {
+                            from: from.clone(),
+                            target: target.clone(),
+                        },
+                        span,
+                        None,
+                    ));
                 }
             }
             GuardRef::AllOf(items) | GuardRef::AnyOf(items) => {
                 for item in items {
-                    Self::validate_guard_refs(from, item, registry, errors);
+                    self.validate_guard_refs(from, item, fallback_span, registry, errors);
                 }
             }
-            GuardRef::Not(inner) => Self::validate_guard_refs(from, inner, registry, errors),
+            GuardRef::Not(inner) => {
+                self.validate_guard_refs(from, inner, fallback_span, registry, errors);
+            }
             GuardRef::Named(_) | GuardRef::StarlarkSlot(_) => {}
         }
     }
@@ -767,17 +1055,22 @@ impl MachineDef {
         machine_id: &str,
         parent: Option<&StateId>,
         states: &'a IndexMap<StateId, StateNodeDef>,
+        machine_span: &Option<SourceSpan>,
         registry: &mut IndexMap<StateId, NodeRecord<'a>>,
-        errors: &mut Vec<IrValidationError>,
+        errors: &mut Vec<RawValidationIssue>,
         has_duplicates: &mut bool,
     ) {
         for (state_id, node) in states {
             if registry.contains_key(state_id) {
                 *has_duplicates = true;
-                errors.push(IrValidationError::DuplicateStateId {
-                    machine: machine_id.to_owned(),
-                    state: state_id.clone(),
-                });
+                errors.push((
+                    IrValidationError::DuplicateStateId {
+                        machine: machine_id.to_owned(),
+                        state: state_id.clone(),
+                    },
+                    node.span.clone().or_else(|| machine_span.clone()),
+                    None,
+                ));
             } else {
                 registry.insert(
                     state_id.clone(),
@@ -797,6 +1090,7 @@ impl MachineDef {
                         machine_id,
                         Some(state_id),
                         children,
+                        machine_span,
                         registry,
                         errors,
                         has_duplicates,
@@ -945,6 +1239,7 @@ impl MachineDef {
             &self.id,
             None,
             &self.states,
+            &self.span,
             &mut registry,
             &mut errors,
             &mut has_dups,
@@ -1085,20 +1380,46 @@ impl UiViewSheet {
     ///   transition on `state` or an ancestor (respecting `forbid`).
     /// - Every static action event in `tag_views[tag]` must be handled by every state carrying `tag`.
     pub fn validate_against(&self, ir: &MachineDef) -> Result<(), Vec<IrValidationError>> {
+        self.validate_against_spanned(ir)
+            .map_err(|diags| diags.into_iter().map(|d| d.error).collect())
+    }
+
+    /// Validates UI view-sheets and returns [`IrDiagnostic`] values with fuzzy suggestions and spans.
+    pub fn validate_against_spanned(&self, ir: &MachineDef) -> Result<(), Vec<IrDiagnostic>> {
         let registry = ir.build_registry();
-        let mut errors = Vec::new();
+        let all_states = collect_local_state_names(registry.keys());
+        let candidates = HintCandidates {
+            all_states: &all_states,
+            local_states: None,
+        };
+        let mut diagnostics = Vec::new();
+        let mut push_err = |err: IrValidationError, span: Option<SourceSpan>| {
+            let help = err.default_help(&candidates);
+            let mut diag = IrDiagnostic::new(err, span);
+            if let Some(h) = help {
+                diag = diag.with_help(h);
+            }
+            diagnostics.push(diag);
+        };
 
         for (state_id, ui_val) in &self.views {
             if !registry.contains_key(state_id) {
-                errors.push(IrValidationError::UnknownUiState {
-                    machine: ir.id.clone(),
-                    state: state_id.clone(),
-                });
+                push_err(
+                    IrValidationError::UnknownUiState {
+                        machine: ir.id.clone(),
+                        state: state_id.clone(),
+                    },
+                    ir.span.clone(),
+                );
                 continue;
             }
             let ui_events = collect_ui_spec_events(ui_val);
             if !ui_events.is_empty() {
                 let allowed = MachineDef::allowed_events_from_registry(state_id, &registry);
+                let state_span = registry
+                    .get(state_id)
+                    .and_then(|r| r.node.span.clone())
+                    .or_else(|| ir.span.clone());
                 for ev in ui_events {
                     if !allowed.iter().any(|a| a == &ev) {
                         let allowed_str = if allowed.is_empty() {
@@ -1106,11 +1427,14 @@ impl UiViewSheet {
                         } else {
                             allowed.join(", ")
                         };
-                        errors.push(IrValidationError::UnknownUiEvent {
-                            state: state_id.clone(),
-                            event: ev,
-                            allowed: allowed_str,
-                        });
+                        push_err(
+                            IrValidationError::UnknownUiEvent {
+                                state: state_id.clone(),
+                                event: ev,
+                                allowed: allowed_str,
+                            },
+                            state_span.clone(),
+                        );
                     }
                 }
             }
@@ -1126,6 +1450,7 @@ impl UiViewSheet {
                     continue;
                 }
                 let allowed = MachineDef::allowed_events_from_registry(state_id, &registry);
+                let state_span = rec.node.span.clone().or_else(|| ir.span.clone());
                 for ev in &ui_events {
                     if !allowed.iter().any(|a| a == ev) {
                         let allowed_str = if allowed.is_empty() {
@@ -1133,20 +1458,23 @@ impl UiViewSheet {
                         } else {
                             allowed.join(", ")
                         };
-                        errors.push(IrValidationError::UnknownUiEvent {
-                            state: state_id.clone(),
-                            event: ev.clone(),
-                            allowed: allowed_str,
-                        });
+                        push_err(
+                            IrValidationError::UnknownUiEvent {
+                                state: state_id.clone(),
+                                event: ev.clone(),
+                                allowed: allowed_str,
+                            },
+                            state_span.clone(),
+                        );
                     }
                 }
             }
         }
 
-        if errors.is_empty() {
+        if diagnostics.is_empty() {
             Ok(())
         } else {
-            Err(errors)
+            Err(diagnostics)
         }
     }
 }
@@ -1240,6 +1568,7 @@ mod tests {
             reenter: false,
             forbidden: false,
             description: None,
+            span: None,
         }
     }
 
@@ -1319,6 +1648,10 @@ mod tests {
             output: None,
             description: None,
             budget: None,
+            span: None,
+            budget_span: None,
+            secret_spans: HashMap::new(),
+            state_in_spans: HashMap::new(),
         }
     }
 
@@ -1472,6 +1805,10 @@ mod tests {
             output: None,
             description: None,
             budget: None,
+            span: None,
+            budget_span: None,
+            secret_spans: HashMap::new(),
+            state_in_spans: HashMap::new(),
         };
 
         assert_eq!(machine.validate(), Ok(()));
@@ -1495,6 +1832,7 @@ mod tests {
                         assign: None,
                         reenter: false,
                         description: None,
+                        span: None,
                     }],
                     on_error: vec![OutcomeDef {
                         target: Some(StateId::from("errored")),
@@ -1503,7 +1841,9 @@ mod tests {
                         assign: None,
                         reenter: false,
                         description: None,
+                        span: None,
                     }],
+                    span: None,
                 }],
                 ..StateNodeDef::atomic()
             },
@@ -1519,6 +1859,10 @@ mod tests {
             output: None,
             description: None,
             budget: None,
+            span: None,
+            budget_span: None,
+            secret_spans: HashMap::new(),
+            state_in_spans: HashMap::new(),
         };
         assert_eq!(machine.validate(), Ok(()));
 
@@ -1577,6 +1921,7 @@ mod tests {
                     assign: None,
                     reenter: false,
                     description: None,
+                    span: None,
                 }],
                 ..StateNodeDef::atomic()
             },
@@ -1607,6 +1952,10 @@ mod tests {
             output: None,
             description: None,
             budget: None,
+            span: None,
+            budget_span: None,
+            secret_spans: HashMap::new(),
+            state_in_spans: HashMap::new(),
         };
         assert_eq!(machine.validate(), Ok(()));
 
@@ -1639,6 +1988,7 @@ mod tests {
             reenter: false,
             description: None,
             forbidden: false,
+            span: None,
         });
         review.on.push(TransitionDef {
             event: "DELETE".to_owned(),
@@ -1649,6 +1999,7 @@ mod tests {
             reenter: false,
             description: None,
             forbidden: true,
+            span: None,
         });
         states.insert(StateId::from("review"), review);
         states.insert(StateId::from("done"), StateNodeDef::final_state());
@@ -1666,6 +2017,10 @@ mod tests {
             output: None,
             description: None,
             budget: None,
+            span: None,
+            budget_span: None,
+            secret_spans: HashMap::new(),
+            state_in_spans: HashMap::new(),
         };
 
         // Valid view-sheet (direct state view + tag_view + dynamic $state pointer)
@@ -1788,6 +2143,7 @@ mod tests {
             reenter: false,
             forbidden: false,
             description: None,
+            span: None,
         });
         let mut done = StateNodeDef::final_state();
         done.output = Some(json!({"ok": true}));
@@ -1803,6 +2159,10 @@ mod tests {
             output: None,
             description: None,
             budget: None,
+            span: None,
+            budget_span: None,
+            secret_spans: HashMap::new(),
+            state_in_spans: HashMap::new(),
         };
         let errs = def.validate().expect_err("expected InvalidOutputFn errors");
         assert!(errs.iter().any(|e| matches!(
@@ -1822,5 +2182,114 @@ mod tests {
             "recursive statechart invocation cycle detected: a -> b -> a"
         );
         assert_eq!(def.final_state_ids(), vec![StateId::from("done")]);
+    }
+
+    #[test]
+    fn spanned_diagnostics_include_codes_fuzzy_suggestions_and_snippets() {
+        let mut machine = sample_order_workflow();
+        machine.span = Some(SourceSpan::new("order.star", 4, 1, 16, 1));
+        machine.states.get_mut(&StateId::from("validating")).unwrap().on[0].target =
+            Some(StateId::from("processng"));
+        machine.states.get_mut(&StateId::from("validating")).unwrap().on[0].span =
+            Some(SourceSpan::new("order.star", 10, 17, 10, 58));
+
+        let mut orphan = StateNodeDef::atomic();
+        orphan.span = Some(SourceSpan::new("order.star", 12, 16, 12, 23));
+        machine.states.insert(StateId::from("orphaned"), orphan);
+
+        machine.context = json!({
+            "api_key": { "$starness_secret": { "source": "env", "name": "K1" } },
+            "nested": [{ "$starness_secret": { "source": "env", "name": "K2" } }]
+        });
+        machine
+            .secret_spans
+            .insert("context.api_key".to_owned(), SourceSpan::new("order.star", 6, 17, 6, 29));
+        machine.secret_spans.insert(
+            "context.nested[0]".to_owned(),
+            SourceSpan::new("order.star", 7, 16, 7, 28),
+        );
+
+        let diags = machine
+            .validate_spanned()
+            .expect_err("expected spanned diagnostics");
+        let codes: Vec<&str> = diags.iter().map(|d| d.code()).collect();
+        assert!(codes.contains(&"secret-taint"), "codes: {codes:?}");
+        assert!(codes.contains(&"unknown-target"), "codes: {codes:?}");
+        assert!(codes.contains(&"unreachable-state"), "codes: {codes:?}");
+
+        let secret_count = diags
+            .iter()
+            .filter(|d| d.code() == "secret-taint")
+            .count();
+        assert_eq!(secret_count, 2, "must report every secret in context");
+
+        let target_diag = diags
+            .iter()
+            .find(|d| d.code() == "unknown-target")
+            .expect("unknown-target diagnostic");
+        assert!(
+            target_diag
+                .help
+                .as_deref()
+                .is_some_and(|h| h.contains("did you mean `processing`?")),
+            "expected fuzzy suggestion in help: {:?}",
+            target_diag.help
+        );
+
+        let src = (1..=16)
+            .map(|n| match n {
+                4 => "chart = statechart(".to_owned(),
+                6 => "    \"api_key\": secret(\"K1\"),".to_owned(),
+                7 => "    \"nested\": [secret(\"K2\")],".to_owned(),
+                10 => "                transition(event = \"APPROVED\", target = processng)".to_owned(),
+                12 => "    \"orphaned\": state(),".to_owned(),
+                _ => format!("    # line {n}"),
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut sources = HashMap::new();
+        sources.insert("order.star".to_owned(), src);
+
+        let plain = format_ir_diagnostics(&diags, &sources, DiagnosticRenderOptions { color: false });
+        assert!(!plain.contains("\x1b["), "plain output must have no ANSI escapes:\n{plain}");
+        assert!(plain.contains("error[unknown-target]:"), "{plain}");
+        assert!(plain.contains("--> order.star:10:17"), "{plain}");
+        assert!(plain.contains("^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^"), "{plain}");
+        assert!(plain.contains("= help: did you mean `processing`?"), "{plain}");
+
+        let colored = format_ir_diagnostics(&diags, &sources, DiagnosticRenderOptions { color: true });
+        assert!(colored.contains("\x1b[1;31merror[unknown-target]\x1b[0m"), "{colored}");
+    }
+
+    #[test]
+    fn error_codes_cover_every_ir_validation_variant() {
+        let samples = vec![
+            IrValidationError::DuplicateStateId { machine: "m".into(), state: "s".into() },
+            IrValidationError::EmptyCompoundState { state: "s".into() },
+            IrValidationError::EmptyParallelState { state: "s".into() },
+            IrValidationError::MissingInitialState { parent: None, initial: "s".into() },
+            IrValidationError::FinalStateHasTransitions { state: "s".into() },
+            IrValidationError::FinalStateHasInvocations { state: "s".into() },
+            IrValidationError::InvalidHistoryPlacement { state: "s".into() },
+            IrValidationError::HistoryStateHasBehavior { state: "s".into() },
+            IrValidationError::InvalidOnDoneState { state: "s".into() },
+            IrValidationError::UnknownTargetState { from: "a".into(), event: "E".into(), target: "b".into() },
+            IrValidationError::UnknownStateInGuard { from: "a".into(), target: "b".into() },
+            IrValidationError::UnreachableState { state: "s".into(), initial: "i".into() },
+            IrValidationError::SecretInContext { path: "context.k".into() },
+            IrValidationError::UnknownUiState { machine: "m".into(), state: "s".into() },
+            IrValidationError::UnknownUiEvent { state: "s".into(), event: "E".into(), allowed: "A".into() },
+            IrValidationError::InvalidBudget { reason: "r".into() },
+            IrValidationError::InvalidOutputFn { state: "s".into(), reason: "r".into() },
+            IrValidationError::StateChartInvokeCycle { cycle: vec!["a".into(), "a".into()] },
+            IrValidationError::InvalidStateChartInvoke { state: "s".into(), reason: "r".into() },
+        ];
+        let mut seen = HashSet::new();
+        for err in samples {
+            let code = err.code();
+            assert!(!code.is_empty());
+            assert!(seen.insert(code), "duplicate error code `{code}`");
+        }
+        assert_eq!(seen.len(), 19);
     }
 }
