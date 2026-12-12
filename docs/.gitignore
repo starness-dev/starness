@@ -4,4 +4,4 @@ dist/
 public/install.sh
 public/llms.txt
 public/llms-full.txt
-public/starness.json
+public/starness.catalog.json

@@ -226,8 +226,8 @@ for (const section of SECTIONS) {
   indexLines.push("");
 }
 
-// 2. Append Verified Workflow Catalog from ../starness.json (GEO + discoverability)
-const catalogManifestPath = path.resolve(docsRoot, "..", "starness.json");
+// 2. Append Verified Workflow Catalog from ../starness.catalog.json (GEO + discoverability)
+const catalogManifestPath = path.resolve(docsRoot, "..", "starness.catalog.json");
 let catalogCount = 0;
 if (fs.existsSync(catalogManifestPath)) {
   const manifest = JSON.parse(fs.readFileSync(catalogManifestPath, "utf8"));
@@ -236,7 +236,7 @@ if (fs.existsSync(catalogManifestPath)) {
   if (workflows.length > 0) {
     indexLines.push("## Workflow Catalog", "");
     indexLines.push(
-      `- [Browse All Workflows](${SITE}/catalog/): ${workflows.length} statically verified, single-file Starness workflows & multi-agent ACP harnesses (also machine-readable at ${SITE}/starness.json)`,
+      `- [Browse All Workflows](${SITE}/catalog/): ${workflows.length} statically verified, single-file Starness workflows & multi-agent ACP harnesses (also machine-readable at ${SITE}/starness.catalog.json)`,
     );
     for (const w of workflows) {
       const url = `${SITE}/catalog/${w.category}/${w.slug}/`;

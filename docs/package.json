@@ -4,7 +4,7 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
-    "sync-install": "mkdir -p public && cp ../scripts/install.sh public/install.sh && cp ../starness.json public/starness.json",
+    "sync-install": "mkdir -p public && cp ../scripts/install.sh public/install.sh && cp ../starness.catalog.json public/starness.catalog.json",
     "generate-llms": "node scripts/generate-llms.mjs",
     "prepare-assets": "npm run sync-install && npm run generate-llms",
     "dev": "npm run prepare-assets && astro dev",
