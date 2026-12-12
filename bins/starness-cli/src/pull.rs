@@ -386,19 +386,19 @@ fn run_pull_list(
     let tmp = sparse_checkout(
         &parsed.clone_url,
         parsed.git_ref.as_deref(),
-        &["starness.json".to_owned()],
+        &["starness.catalog.json".to_owned()],
     )?;
-    let manifest_path = tmp.path().join("starness.json");
+    let manifest_path = tmp.path().join("starness.catalog.json");
     if !manifest_path.is_file() {
         bail!(
-            "`starness.json` not found in `{}` (you can still pull individual `.star` files directly by path)",
+            "`starness.catalog.json` not found in `{}` (you can still pull individual `.star` files directly by path)",
             parsed.display_repo
         );
     }
 
     let raw = std::fs::read_to_string(&manifest_path)?;
     let manifest: Value = serde_json::from_str(&raw)
-        .with_context(|| format!("failed to parse `starness.json` from `{}`", parsed.display_repo))?;
+        .with_context(|| format!("failed to parse `starness.catalog.json` from `{}`", parsed.display_repo))?;
 
     let workflows = manifest
         .get("workflows")

@@ -1,10 +1,10 @@
 #!/usr/bin/env node
-// Generates root `starness.json` from verified `catalog/*/*.star` workflows using
+// Generates root `starness.catalog.json` from verified `catalog/*/*.star` workflows using
 // `starness check --ui`, `starness test --json`, and `starness inspect --json`.
 //
 // Usage:
-//   node scripts/catalog/build-catalog.mjs           # writes ./starness.json
-//   node scripts/catalog/build-catalog.mjs --check   # exits non-zero if ./starness.json is stale
+//   node scripts/catalog/build-catalog.mjs           # writes ./starness.catalog.json
+//   node scripts/catalog/build-catalog.mjs --check   # exits non-zero if ./starness.catalog.json is stale
 
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -13,7 +13,7 @@ import { basename, join, relative, resolve } from "node:path";
 
 const REPO_ROOT = resolve(import.meta.dirname, "../..");
 const CATALOG_DIR = join(REPO_ROOT, "catalog");
-const OUTPUT_PATH = join(REPO_ROOT, "starness.json");
+const OUTPUT_PATH = join(REPO_ROOT, "starness.catalog.json");
 const CHECK_ONLY = process.argv.includes("--check");
 
 const STARNESS_BIN = resolveStarnessBin();
@@ -215,15 +215,15 @@ function main() {
 
   if (CHECK_ONLY) {
     if (!existsSync(OUTPUT_PATH)) {
-      console.error("ERROR: starness.json does not exist. Run: node scripts/catalog/build-catalog.mjs");
+      console.error("ERROR: starness.catalog.json does not exist. Run: node scripts/catalog/build-catalog.mjs");
       process.exit(1);
     }
     const current = readFileSync(OUTPUT_PATH, "utf8");
     if (current !== rendered) {
-      console.error("ERROR: starness.json is out of date. Run: node scripts/catalog/build-catalog.mjs");
+      console.error("ERROR: starness.catalog.json is out of date. Run: node scripts/catalog/build-catalog.mjs");
       process.exit(1);
     }
-    console.log(`OK starness.json is up to date (${workflows.length} workflows)`);
+    console.log(`OK starness.catalog.json is up to date (${workflows.length} workflows)`);
     return;
   }
 

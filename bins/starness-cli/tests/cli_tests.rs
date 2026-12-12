@@ -3588,7 +3588,7 @@ tests = suite(
     )
     .unwrap();
     std::fs::write(
-        repo.join("starness.json"),
+        repo.join("starness.catalog.json"),
         r#"{
   "schema_version": 1,
   "repo": "github.com/example/demo",
