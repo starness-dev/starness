@@ -3,7 +3,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use indexmap::IndexMap;
-use starness_ir::{AssignRef, DelayRef, GuardRef, IrValidationError, MachineDef, StateId, StateKind, StateNodeDef};
+use starness_ir::{
+    AssignRef, DelayRef, DiagnosticRenderOptions, GuardRef, IrDiagnostic, IrValidationError,
+    MachineDef, SourceSpan, StateId, StateKind, StateNodeDef, format_ir_diagnostics,
+};
 use dupe::{Dupe, OptionDupedExt};
 use starlark::environment::{FrozenModule, Module};
 use starlark::eval::{Evaluator, FileLoader};
@@ -21,8 +24,9 @@ use crate::stdlib::{BUILTIN_STATECHART_SERVICE, resolve_builtin_module};
 use crate::testing::{CompiledTestSuite, FrozenStarlarkTestSuite, validate_json_against_shape};
 use crate::types::{
     AgentToolDataGen, ArtifactMode, FrozenStarlarkMachine, INVOKE_INPUT_SLOT_KEY,
-    INVOKE_STATECHART_REF_KEY, INVOKE_STATECHART_SLOT_KEY, starlark_input_slot_name,
-    starlark_output_slot_name, starlark_statechart_slot_name, starlark_tool_slot_name,
+    INVOKE_STATECHART_REF_KEY, INVOKE_STATECHART_SLOT_KEY, IrValidationReport,
+    starlark_input_slot_name, starlark_output_slot_name, starlark_statechart_slot_name,
+    starlark_tool_slot_name,
 };
 
 /// Frozen, pre-validated MCP tool definition extracted from a `.star` statechart.
@@ -96,6 +100,8 @@ pub struct CompiledChart {
     pub context_record_type: Option<OwnedFrozenValue>,
     /// Static AST metadata (imported `@starness/*` modules, `secret(...)` sites, capability hints).
     pub ast_scan: AstScan,
+    /// Loaded user `.star` source text keyed by module identifier for diagnostic snippets.
+    pub loaded_sources: HashMap<String, String>,
 }
 
 /// Errors produced when parsing, typechecking, or evaluating a `.star` statechart.
@@ -119,6 +125,12 @@ pub enum ChartCompileError {
 
     #[error("evaluation error:\n{0}")]
     Eval(String),
+
+    #[error("{}", format_ir_diagnostics(.diagnostics, .sources, DiagnosticRenderOptions { color: false }))]
+    IrValidation {
+        diagnostics: Vec<IrDiagnostic>,
+        sources: HashMap<String, String>,
+    },
 
     #[error("freeze error:\n{0}")]
     Freeze(String),
@@ -344,6 +356,7 @@ pub fn compile_test_suite_with_resolver(
     let cache: Mutex<HashMap<String, CachedModule>> = Mutex::new(HashMap::new());
     let mut visiting: HashSet<String> = HashSet::new();
     let all_loaded_modules: Mutex<Vec<FrozenModule>> = Mutex::new(Vec::new());
+    let loaded_sources: Mutex<HashMap<String, String>> = Mutex::new(HashMap::new());
 
     let root = compile_module_recursive(
         module_id,
@@ -352,14 +365,17 @@ pub fn compile_test_suite_with_resolver(
         &cache,
         &mut visiting,
         &all_loaded_modules,
+        &loaded_sources,
     )?;
 
+    let sources = loaded_sources.into_inner().unwrap();
     extract_compiled_test_suite(
         module_id,
         export_symbol,
         &root.frozen,
         &all_loaded_modules.into_inner().unwrap(),
         root.ast_scan,
+        &sources,
     )
 }
 
@@ -407,6 +423,7 @@ pub fn compile_eval_suite_with_resolver(
     let cache: Mutex<HashMap<String, CachedModule>> = Mutex::new(HashMap::new());
     let mut visiting: HashSet<String> = HashSet::new();
     let all_loaded_modules: Mutex<Vec<FrozenModule>> = Mutex::new(Vec::new());
+    let loaded_sources: Mutex<HashMap<String, String>> = Mutex::new(HashMap::new());
 
     let root = compile_module_recursive(
         module_id,
@@ -415,8 +432,10 @@ pub fn compile_eval_suite_with_resolver(
         &cache,
         &mut visiting,
         &all_loaded_modules,
+        &loaded_sources,
     )?;
 
+    let sources = loaded_sources.into_inner().unwrap();
     extract_compiled_eval_suite(
         module_id,
         export_symbol,
@@ -424,6 +443,7 @@ pub fn compile_eval_suite_with_resolver(
         &all_loaded_modules.into_inner().unwrap(),
         root.ast_scan,
         None,
+        &sources,
     )
 }
 
@@ -432,19 +452,34 @@ pub fn compile_starlark_artifact_file(
     path: impl AsRef<Path>,
     export_symbol: Option<&str>,
 ) -> Result<CompiledArtifact, ChartCompileError> {
+    compile_starlark_artifact_file_with_source(path, None, export_symbol)
+}
+
+/// Compiles a `StateChart`, `TestSuite`, or `EvalSuite` with an optional unsaved in-memory
+/// source override for the root file (used by `starness lsp`), resolving relative `load(...)`
+/// dependencies from disk.
+pub fn compile_starlark_artifact_file_with_source(
+    path: impl AsRef<Path>,
+    source_override: Option<&str>,
+    export_symbol: Option<&str>,
+) -> Result<CompiledArtifact, ChartCompileError> {
     let raw_path = path.as_ref();
     let canonical: PathBuf =
         std::fs::canonicalize(raw_path).unwrap_or_else(|_| raw_path.to_path_buf());
     let base_dir = canonical.parent().map(Path::to_path_buf);
     let module_id = canonical.to_string_lossy().into_owned();
-    let source = std::fs::read_to_string(&canonical).map_err(|source| ChartCompileError::Io {
-        path: module_id.clone(),
-        source,
-    })?;
+    let source = match source_override {
+        Some(text) => text.to_owned(),
+        None => std::fs::read_to_string(&canonical).map_err(|source| ChartCompileError::Io {
+            path: module_id.clone(),
+            source,
+        })?,
+    };
 
     let cache: Mutex<HashMap<String, CachedModule>> = Mutex::new(HashMap::new());
     let mut visiting: HashSet<String> = HashSet::new();
     let all_loaded_modules: Mutex<Vec<FrozenModule>> = Mutex::new(Vec::new());
+    let loaded_sources: Mutex<HashMap<String, String>> = Mutex::new(HashMap::new());
 
     let root = compile_module_recursive(
         &module_id,
@@ -453,8 +488,10 @@ pub fn compile_starlark_artifact_file(
         &cache,
         &mut visiting,
         &all_loaded_modules,
+        &loaded_sources,
     )?;
     let loaded = all_loaded_modules.into_inner().unwrap();
+    let sources = loaded_sources.into_inner().unwrap();
 
     // If an explicit export symbol is requested, dispatch by its runtime type.
     if let Some(symbol) = export_symbol {
@@ -474,6 +511,7 @@ pub fn compile_starlark_artifact_file(
                 &loaded,
                 root.ast_scan,
                 base_dir,
+                &sources,
             )
             .map(|s| CompiledArtifact::EvalSuite(Box::new(s)));
         }
@@ -484,6 +522,7 @@ pub fn compile_starlark_artifact_file(
                 &root.frozen,
                 &loaded,
                 root.ast_scan,
+                &sources,
             )
             .map(|s| CompiledArtifact::TestSuite(Box::new(s)));
         }
@@ -493,6 +532,7 @@ pub fn compile_starlark_artifact_file(
             &root.frozen,
             &loaded,
             root.ast_scan,
+            &sources,
         )
         .map(|c| CompiledArtifact::Chart(Box::new(c)));
     }
@@ -513,6 +553,7 @@ pub fn compile_starlark_artifact_file(
             &loaded,
             root.ast_scan,
             base_dir,
+            &sources,
         )
         .map(|s| CompiledArtifact::EvalSuite(Box::new(s)));
     }
@@ -525,12 +566,26 @@ pub fn compile_starlark_artifact_file(
             .is_some_and(|v| v.value().downcast_ref::<FrozenStarlarkTestSuite>().is_some())
     });
     if has_test_suite {
-        return extract_compiled_test_suite(&module_id, None, &root.frozen, &loaded, root.ast_scan)
-            .map(|s| CompiledArtifact::TestSuite(Box::new(s)));
+        return extract_compiled_test_suite(
+            &module_id,
+            None,
+            &root.frozen,
+            &loaded,
+            root.ast_scan,
+            &sources,
+        )
+        .map(|s| CompiledArtifact::TestSuite(Box::new(s)));
     }
 
-    extract_compiled_chart(&module_id, None, &root.frozen, &loaded, root.ast_scan)
-        .map(|c| CompiledArtifact::Chart(Box::new(c)))
+    extract_compiled_chart(
+        &module_id,
+        None,
+        &root.frozen,
+        &loaded,
+        root.ast_scan,
+        &sources,
+    )
+    .map(|c| CompiledArtifact::Chart(Box::new(c)))
 }
 
 fn compile_with_resolver_opt(
@@ -542,6 +597,7 @@ fn compile_with_resolver_opt(
     let cache: Mutex<HashMap<String, CachedModule>> = Mutex::new(HashMap::new());
     let mut visiting: HashSet<String> = HashSet::new();
     let all_loaded_modules: Mutex<Vec<FrozenModule>> = Mutex::new(Vec::new());
+    let loaded_sources: Mutex<HashMap<String, String>> = Mutex::new(HashMap::new());
 
     let root = compile_module_recursive(
         module_id,
@@ -550,14 +606,17 @@ fn compile_with_resolver_opt(
         &cache,
         &mut visiting,
         &all_loaded_modules,
+        &loaded_sources,
     )?;
 
+    let sources = loaded_sources.into_inner().unwrap();
     extract_compiled_chart(
         module_id,
         export_symbol,
         &root.frozen,
         &all_loaded_modules.into_inner().unwrap(),
         root.ast_scan,
+        &sources,
     )
 }
 
@@ -568,6 +627,7 @@ fn compile_module_recursive(
     cache: &Mutex<HashMap<String, CachedModule>>,
     visiting: &mut HashSet<String>,
     all_loaded_modules: &Mutex<Vec<FrozenModule>>,
+    loaded_sources: &Mutex<HashMap<String, String>>,
 ) -> Result<CachedModule, ChartCompileError> {
     if let Some(existing) = cache.lock().unwrap().get(module_id).cloned() {
         return Ok(existing);
@@ -576,13 +636,20 @@ fn compile_module_recursive(
         return Err(ChartCompileError::LoadCycle(module_id.to_owned()));
     }
 
+    let is_builtin_mod = module_id.starts_with("@starness/");
+    if !is_builtin_mod {
+        loaded_sources
+            .lock()
+            .unwrap()
+            .insert(module_id.to_owned(), source.to_owned());
+    }
+
     let globals = chart_globals();
     let dialect = chart_dialect();
 
     let ast = AstModule::parse(module_id, source.to_owned(), &dialect)
         .map_err(|e| ChartCompileError::Parse(format!("{e:#}")))?;
 
-    let is_builtin_mod = module_id.starts_with("@starness/");
     let mut ast_scan = if is_builtin_mod {
         AstScan::default()
     } else {
@@ -605,6 +672,7 @@ fn compile_module_recursive(
             cache,
             visiting,
             all_loaded_modules,
+            loaded_sources,
         )?;
         if !is_builtin_mod && !dep_id.starts_with("@starness/") {
             ast_scan.merge(&dep_compiled.ast_scan);
@@ -650,8 +718,10 @@ fn compile_module_recursive(
         with_active_type_registry(&dep_registry, || {
             let mut eval = Evaluator::new(&module);
             eval.set_loader(&file_loader);
-            eval.eval_module(ast, &globals)
-                .map_err(ChartCompileError::from_starlark_eval)
+            eval.eval_module(ast, &globals).map_err(|err| {
+                let sources_snapshot = loaded_sources.lock().unwrap().clone();
+                ChartCompileError::from_starlark_eval_with_sources(err, sources_snapshot)
+            })
         })?;
         module
             .freeze()
@@ -688,8 +758,33 @@ fn compile_module_recursive(
 }
 
 impl ChartCompileError {
-    fn from_starlark_eval(err: starlark::Error) -> Self {
+    fn from_starlark_eval_with_sources(
+        err: starlark::Error,
+        sources: HashMap<String, String>,
+    ) -> Self {
+        match err.kind() {
+            starlark::ErrorKind::Native(inner) | starlark::ErrorKind::Other(inner) => {
+                if let Some(report) = inner.downcast_ref::<IrValidationReport>() {
+                    return Self::IrValidation {
+                        diagnostics: report.diagnostics.clone(),
+                        sources,
+                    };
+                }
+            }
+            _ => {}
+        }
         Self::Eval(format!("{err:#}"))
+    }
+
+    /// Returns structured IR diagnostics when this failure is an IR/statechart validation error.
+    pub fn ir_diagnostics(&self) -> Option<(&[IrDiagnostic], &HashMap<String, String>)> {
+        match self {
+            Self::IrValidation {
+                diagnostics,
+                sources,
+            } => Some((diagnostics.as_slice(), sources)),
+            _ => None,
+        }
     }
 }
 
@@ -699,6 +794,7 @@ fn extract_compiled_chart(
     frozen_module: &FrozenModule,
     loaded_modules: &[FrozenModule],
     ast_scan: AstScan,
+    loaded_sources: &HashMap<String, String>,
 ) -> Result<CompiledChart, ChartCompileError> {
     let exported: OwnedFrozenValue = match export_symbol {
         Some(symbol) => {
@@ -763,6 +859,7 @@ fn extract_compiled_chart(
         frozen_module.frozen_heap(),
         loaded_modules,
         ast_scan,
+        loaded_sources,
     )
 }
 
@@ -772,6 +869,7 @@ fn extract_compiled_test_suite(
     frozen_module: &FrozenModule,
     loaded_modules: &[FrozenModule],
     ast_scan: AstScan,
+    loaded_sources: &HashMap<String, String>,
 ) -> Result<CompiledTestSuite, ChartCompileError> {
     let exported: OwnedFrozenValue = match export_symbol {
         Some(symbol) => {
@@ -839,7 +937,7 @@ fn extract_compiled_test_suite(
         .ok_or_else(|| ChartCompileError::Eval("TestSuite machine is not a FrozenStarlarkMachine".to_owned()))?;
 
     let heap = frozen_module.frozen_heap();
-    let chart = compile_frozen_machine(machine, heap, loaded_modules, ast_scan)?;
+    let chart = compile_frozen_machine(machine, heap, loaded_modules, ast_scan, loaded_sources)?;
 
     let mut callbacks = Vec::with_capacity(suite.callbacks.len());
     for cb in &suite.callbacks {
@@ -863,6 +961,7 @@ fn extract_compiled_eval_suite(
     loaded_modules: &[FrozenModule],
     ast_scan: AstScan,
     base_dir: Option<PathBuf>,
+    loaded_sources: &HashMap<String, String>,
 ) -> Result<CompiledEvalSuite, ChartCompileError> {
     let exported: OwnedFrozenValue = match export_symbol {
         Some(symbol) => {
@@ -932,7 +1031,7 @@ fn extract_compiled_eval_suite(
         })?;
 
     let heap = frozen_module.frozen_heap();
-    let chart = compile_frozen_machine(machine, heap, loaded_modules, ast_scan)?;
+    let chart = compile_frozen_machine(machine, heap, loaded_modules, ast_scan, loaded_sources)?;
 
     let mut callbacks = Vec::with_capacity(suite.callbacks.len());
     for cb in &suite.callbacks {
@@ -954,9 +1053,18 @@ fn compile_frozen_machine(
     heap: &starlark::values::FrozenHeapRef,
     loaded_modules: &[FrozenModule],
     ast_scan: AstScan,
+    loaded_sources: &HashMap<String, String>,
 ) -> Result<CompiledChart, ChartCompileError> {
     let mut visiting = Vec::new();
-    compile_frozen_machine_inner(machine, heap, loaded_modules, ast_scan, &mut visiting, true)
+    compile_frozen_machine_inner(
+        machine,
+        heap,
+        loaded_modules,
+        ast_scan,
+        loaded_sources,
+        &mut visiting,
+        true,
+    )
 }
 
 fn compile_frozen_machine_inner(
@@ -964,6 +1072,7 @@ fn compile_frozen_machine_inner(
     heap: &starlark::values::FrozenHeapRef,
     loaded_modules: &[FrozenModule],
     ast_scan: AstScan,
+    loaded_sources: &HashMap<String, String>,
     visiting: &mut Vec<String>,
     include_loaded_module_charts: bool,
 ) -> Result<CompiledChart, ChartCompileError> {
@@ -1103,9 +1212,16 @@ fn compile_frozen_machine_inner(
                 let mut cycle = visiting[pos..].to_vec();
                 cycle.push(child_id);
                 visiting.pop();
-                return Err(ChartCompileError::Eval(
-                    IrValidationError::StateChartInvokeCycle { cycle }.to_string(),
-                ));
+                let span = find_statechart_slot_span(&machine.ir.0.states, &slot_key)
+                    .or_else(|| machine.ir.0.span.clone());
+                let diag = IrDiagnostic::new(IrValidationError::StateChartInvokeCycle { cycle }, span)
+                    .with_help(
+                        "break the cycle or pass `max_depth = <n>` on `invoke_statechart(...)` if bounded recursion is intended",
+                    );
+                return Err(ChartCompileError::IrValidation {
+                    diagnostics: vec![diag],
+                    sources: loaded_sources.clone(),
+                });
             }
             // Bounded recursive reference: skip re-compiling to avoid infinite compile recursion.
             continue;
@@ -1115,6 +1231,7 @@ fn compile_frozen_machine_inner(
             heap,
             loaded_modules,
             ast_scan.clone(),
+            loaded_sources,
             visiting,
             false,
         )?);
@@ -1140,6 +1257,7 @@ fn compile_frozen_machine_inner(
                             heap,
                             loaded_modules,
                             ast_scan.clone(),
+                            loaded_sources,
                             visiting,
                             false,
                         )?);
@@ -1166,6 +1284,7 @@ fn compile_frozen_machine_inner(
         type_registry,
         context_record_type,
         ast_scan,
+        loaded_sources: loaded_sources.clone(),
     };
 
     // Statically validate all `invoke_statechart(...)` call sites against their child schemas.
@@ -1322,16 +1441,67 @@ fn extract_context_record_shape(chart: &CompiledChart) -> Option<(String, TypeSh
     Some((name, shape))
 }
 
+fn find_statechart_slot_span(
+    states: &IndexMap<StateId, StateNodeDef>,
+    slot_key: &str,
+) -> Option<SourceSpan> {
+    for node in states.values() {
+        for inv in &node.invoke {
+            if inv.src == BUILTIN_STATECHART_SERVICE
+                && inv
+                    .input
+                    .get("chart")
+                    .and_then(|c| c.get(INVOKE_STATECHART_SLOT_KEY))
+                    .and_then(serde_json::Value::as_str)
+                    == Some(slot_key)
+            {
+                return inv.span.clone().or_else(|| node.span.clone());
+            }
+        }
+        match &node.kind {
+            StateKind::Compound { states: c, .. } | StateKind::Parallel { states: c } => {
+                if let Some(found) = find_statechart_slot_span(c, slot_key) {
+                    return Some(found);
+                }
+            }
+            StateKind::Atomic | StateKind::Final | StateKind::History { .. } => {}
+        }
+    }
+    None
+}
+
 fn validate_statechart_invokes(compiled: &CompiledChart) -> Result<(), ChartCompileError> {
+    fn push_invoke_diag(
+        diagnostics: &mut Vec<IrDiagnostic>,
+        state_id: &StateId,
+        reason: String,
+        span: Option<SourceSpan>,
+        help: Option<String>,
+    ) {
+        let mut diag = IrDiagnostic::new(
+            IrValidationError::InvalidStateChartInvoke {
+                state: state_id.clone(),
+                reason,
+            },
+            span,
+        );
+        if let Some(h) = help {
+            diag = diag.with_help(h);
+        }
+        diagnostics.push(diag);
+    }
+
     fn walk_states(
         states: &IndexMap<StateId, StateNodeDef>,
         compiled: &CompiledChart,
-    ) -> Result<(), ChartCompileError> {
+        diagnostics: &mut Vec<IrDiagnostic>,
+    ) {
         for (state_id, node) in states {
             for inv in &node.invoke {
                 if inv.src != BUILTIN_STATECHART_SERVICE {
                     continue;
                 }
+                let inv_span = inv.span.clone().or_else(|| node.span.clone());
                 let slot_key = inv
                     .input
                     .get("chart")
@@ -1357,46 +1527,50 @@ fn validate_statechart_invokes(compiled: &CompiledChart) -> Result<(), ChartComp
                         .as_object()
                         .is_some_and(|o| o.contains_key(INVOKE_INPUT_SLOT_KEY));
                     if !raw_input.is_null() && !is_dynamic_slot {
-                        let Some(obj) = raw_input.as_object() else {
-                            return Err(ChartCompileError::Eval(
-                                IrValidationError::InvalidStateChartInvoke {
-                                    state: state_id.clone(),
-                                    reason: format!(
-                                        "input for child statechart `{}` must be `{ctx_rec_name}` or a dict matching its fields",
-                                        child.ir.id
-                                    ),
-                                }
-                                .to_string(),
-                            ));
-                        };
-                        for (k, v) in obj {
-                            let Some(field_shape) = fields.iter().find(|f| f.name == *k) else {
-                                let valid_fields: Vec<&str> =
-                                    fields.iter().map(|f| f.name.as_str()).collect();
-                                return Err(ChartCompileError::Eval(
-                                    IrValidationError::InvalidStateChartInvoke {
-                                        state: state_id.clone(),
-                                        reason: format!(
+                        if let Some(obj) = raw_input.as_object() {
+                            for (k, v) in obj {
+                                let Some(field_shape) = fields.iter().find(|f| f.name == *k) else {
+                                    let valid_fields: Vec<&str> =
+                                        fields.iter().map(|f| f.name.as_str()).collect();
+                                    let help = starness_ir::did_you_mean(k, valid_fields.iter().copied())
+                                        .map(|s| format!("did you mean `{s}`?"));
+                                    push_invoke_diag(
+                                        diagnostics,
+                                        state_id,
+                                        format!(
                                             "unknown input field `{k}` for child statechart `{}` (`{ctx_rec_name}`); valid fields: {}",
                                             child.ir.id,
                                             valid_fields.join(", ")
                                         ),
-                                    }
-                                    .to_string(),
-                                ));
-                            };
-                            if let Err(err) = validate_json_against_shape(v, &field_shape.shape) {
-                                return Err(ChartCompileError::Eval(
-                                    IrValidationError::InvalidStateChartInvoke {
-                                        state: state_id.clone(),
-                                        reason: format!(
+                                        inv_span.clone(),
+                                        help,
+                                    );
+                                    continue;
+                                };
+                                if let Err(err) = validate_json_against_shape(v, &field_shape.shape) {
+                                    push_invoke_diag(
+                                        diagnostics,
+                                        state_id,
+                                        format!(
                                             "invalid input field `{k}` for child statechart `{}` (`{ctx_rec_name}`): {err}",
                                             child.ir.id
                                         ),
-                                    }
-                                    .to_string(),
-                                ));
+                                        inv_span.clone(),
+                                        Some(format!("ensure `{k}` matches `{ctx_rec_name}` field type")),
+                                    );
+                                }
                             }
+                        } else {
+                            push_invoke_diag(
+                                diagnostics,
+                                state_id,
+                                format!(
+                                    "input for child statechart `{}` must be `{ctx_rec_name}` or a dict matching its fields",
+                                    child.ir.id
+                                ),
+                                inv_span.clone(),
+                                Some(format!("pass `{ctx_rec_name}(...)` or a dict with matching fields")),
+                            );
                         }
                     }
                 }
@@ -1441,33 +1615,35 @@ fn validate_statechart_invokes(compiled: &CompiledChart) -> Result<(), ChartComp
                             if compiled.type_registry.shapes.contains_key(resolved_ctor)
                                 && resolved_ctor != &ctx_rec_name
                             {
-                                return Err(ChartCompileError::Eval(
-                                    IrValidationError::InvalidStateChartInvoke {
-                                        state: state_id.clone(),
-                                        reason: format!(
-                                            "`input` produces `{resolved_ctor}`, but child statechart `{}` expects context record `{ctx_rec_name}`",
-                                            child.ir.id
-                                        ),
-                                    }
-                                    .to_string(),
-                                ));
+                                push_invoke_diag(
+                                    diagnostics,
+                                    state_id,
+                                    format!(
+                                        "`input` produces `{resolved_ctor}`, but child statechart `{}` expects context record `{ctx_rec_name}`",
+                                        child.ir.id
+                                    ),
+                                    inv_span.clone(),
+                                    Some(format!("construct and return `{ctx_rec_name}(...)` from the input mapping")),
+                                );
                             }
                         }
                         for key in &hint.input_dict_keys {
                             if !fields.iter().any(|f| f.name == *key) {
                                 let valid_fields: Vec<&str> =
                                     fields.iter().map(|f| f.name.as_str()).collect();
-                                return Err(ChartCompileError::Eval(
-                                    IrValidationError::InvalidStateChartInvoke {
-                                        state: state_id.clone(),
-                                        reason: format!(
-                                            "unknown input dict key `{key}` for child statechart `{}` (`{ctx_rec_name}`); valid fields: {}",
-                                            child.ir.id,
-                                            valid_fields.join(", ")
-                                        ),
-                                    }
-                                    .to_string(),
-                                ));
+                                let help = starness_ir::did_you_mean(key, valid_fields.iter().copied())
+                                    .map(|s| format!("did you mean `{s}`?"));
+                                push_invoke_diag(
+                                    diagnostics,
+                                    state_id,
+                                    format!(
+                                        "unknown input dict key `{key}` for child statechart `{}` (`{ctx_rec_name}`); valid fields: {}",
+                                        child.ir.id,
+                                        valid_fields.join(", ")
+                                    ),
+                                    inv_span.clone(),
+                                    help,
+                                );
                             }
                         }
                     }
@@ -1489,17 +1665,19 @@ fn validate_statechart_invokes(compiled: &CompiledChart) -> Result<(), ChartComp
                             if !child_output_type_names.contains(checked_type) {
                                 let expected: Vec<&str> =
                                     child_output_type_names.iter().map(String::as_str).collect();
-                                return Err(ChartCompileError::Eval(
-                                    IrValidationError::InvalidStateChartInvoke {
-                                        state: state_id.clone(),
-                                        reason: format!(
-                                            "`statechart_output(ev, {checked_type})` does not match child statechart `{}` declared terminal output type(s): {}",
-                                            child.ir.id,
-                                            expected.join(", ")
-                                        ),
-                                    }
-                                    .to_string(),
-                                ));
+                                let help = starness_ir::did_you_mean(checked_type, expected.iter().copied())
+                                    .map(|s| format!("did you mean `{s}`?"));
+                                push_invoke_diag(
+                                    diagnostics,
+                                    state_id,
+                                    format!(
+                                        "`statechart_output(ev, {checked_type})` does not match child statechart `{}` declared terminal output type(s): {}",
+                                        child.ir.id,
+                                        expected.join(", ")
+                                    ),
+                                    inv_span.clone(),
+                                    help,
+                                );
                             }
                         }
                     }
@@ -1508,17 +1686,19 @@ fn validate_statechart_invokes(compiled: &CompiledChart) -> Result<(), ChartComp
                         if !child_final_ids.contains(checked_state) {
                             let valid: Vec<&str> =
                                 child_final_ids.iter().map(String::as_str).collect();
-                            return Err(ChartCompileError::Eval(
-                                IrValidationError::InvalidStateChartInvoke {
-                                    state: state_id.clone(),
-                                    reason: format!(
-                                        "`statechart_final_state(ev)` checks `{checked_state}`, which is not a `final_state` of child statechart `{}` (valid final states: {})",
-                                        child.ir.id,
-                                        valid.join(", ")
-                                    ),
-                                }
-                                .to_string(),
-                            ));
+                            let help = starness_ir::did_you_mean(checked_state, valid.iter().copied())
+                                .map(|s| format!("did you mean final state `{s}`?"));
+                            push_invoke_diag(
+                                diagnostics,
+                                state_id,
+                                format!(
+                                    "`statechart_final_state(ev)` checks `{checked_state}`, which is not a `final_state` of child statechart `{}` (valid final states: {})",
+                                    child.ir.id,
+                                    valid.join(", ")
+                                ),
+                                inv_span.clone(),
+                                help,
+                            );
                         }
                     }
                 }
@@ -1526,14 +1706,22 @@ fn validate_statechart_invokes(compiled: &CompiledChart) -> Result<(), ChartComp
 
             match &node.kind {
                 StateKind::Compound { states: c, .. } | StateKind::Parallel { states: c } => {
-                    walk_states(c, compiled)?;
+                    walk_states(c, compiled, diagnostics);
                 }
                 StateKind::Atomic | StateKind::Final | StateKind::History { .. } => {}
             }
         }
-        Ok(())
     }
-    walk_states(&compiled.ir.states, compiled)
+    let mut diagnostics = Vec::new();
+    walk_states(&compiled.ir.states, compiled, &mut diagnostics);
+    if diagnostics.is_empty() {
+        Ok(())
+    } else {
+        Err(ChartCompileError::IrValidation {
+            diagnostics,
+            sources: compiled.loaded_sources.clone(),
+        })
+    }
 }
 
 fn find_matching_record_type(

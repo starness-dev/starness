@@ -3910,3 +3910,122 @@ fn models_cli_lists_and_shows_chat_and_decision_models() {
     assert_eq!(show_rows[0]["model"], "gpt-6-luna");
     assert_eq!(show_rows[0]["supports_decisions"], true);
 }
+
+#[test]
+fn check_renders_spanned_ir_diagnostics_and_respects_color_env_policy() {
+    let tmp_bad = std::env::temp_dir().join("starness_spanned_diag_cli_test.star");
+    std::fs::write(
+        &tmp_bad,
+        r#"load("@starness/secrets", "secret")
+S = state_space("idle", "complete", "compelte", "orphan")
+
+chart = statechart(
+    id = "broken_spanned",
+    initial = S.idle,
+    context = {
+        "api_key": secret("API_KEY"),
+    },
+    states = {
+        S.idle: state(
+            on = [
+                transition(event = "DONE", target = S.compelte),
+            ],
+        ),
+        S.complete: final_state(),
+        S.orphan: state(),
+    },
+)
+"#,
+    )
+    .expect("write invalid star file");
+
+    // 1. Piped output stays clean plain text with Rust-style spanned diagnostics.
+    let plain_bad = Command::new(bin_path())
+        .args(["check", tmp_bad.to_str().unwrap()])
+        .env_remove("CLICOLOR_FORCE")
+        .env_remove("NO_COLOR")
+        .output()
+        .expect("run plain check");
+    assert!(!plain_bad.status.success());
+    let plain_err = String::from_utf8_lossy(&plain_bad.stderr);
+    assert!(!plain_err.contains("\x1b["), "piped output must stay plain:\n{plain_err}");
+    assert!(plain_err.contains("error[secret-taint]:"), "{plain_err}");
+    assert!(plain_err.contains("error[unknown-target]:"), "{plain_err}");
+    assert!(plain_err.contains("error[unreachable-state]:"), "{plain_err}");
+    assert!(plain_err.contains("--> "), "{plain_err}");
+    assert!(plain_err.contains(":8:"), "secret span line expected:\n{plain_err}");
+    assert!(plain_err.contains(":13:"), "transition span line expected:\n{plain_err}");
+    assert!(plain_err.contains(":17:"), "unreachable state span line expected:\n{plain_err}");
+    assert!(plain_err.contains("^^^"), "{plain_err}");
+    assert!(plain_err.contains("= help: did you mean `complete`?"), "{plain_err}");
+
+    // 2. CLICOLOR_FORCE=1 enables ANSI colors even when piped.
+    let forced_bad = Command::new(bin_path())
+        .args(["check", tmp_bad.to_str().unwrap()])
+        .env("CLICOLOR_FORCE", "1")
+        .env_remove("NO_COLOR")
+        .output()
+        .expect("run forced color check");
+    let _ = std::fs::remove_file(&tmp_bad);
+    assert!(!forced_bad.status.success());
+    let forced_err = String::from_utf8_lossy(&forced_bad.stderr);
+    assert!(
+        forced_err.contains("\x1b["),
+        "CLICOLOR_FORCE=1 should emit ANSI colors:\n{forced_err}"
+    );
+    assert!(forced_err.contains("unknown-target"), "{forced_err}");
+
+    // 3. NO_COLOR overrides CLICOLOR_FORCE=1 on passing `starness check` & `starness test`.
+    let order_star = workspace_file("tests/fixtures/order_workflow.star");
+    let no_color_ok = Command::new(bin_path())
+        .args(["check", order_star.to_str().unwrap()])
+        .env("CLICOLOR_FORCE", "1")
+        .env("NO_COLOR", "1")
+        .output()
+        .expect("run NO_COLOR check");
+    assert!(no_color_ok.status.success());
+    let no_color_out = String::from_utf8_lossy(&no_color_ok.stdout);
+    assert!(!no_color_out.contains("\x1b["), "NO_COLOR must suppress ANSI:\n{no_color_out}");
+    assert!(no_color_out.contains("states"), "{no_color_out}");
+    assert!(no_color_out.contains("transitions"), "{no_color_out}");
+    assert!(no_color_out.contains("reachability & Harel ok"), "{no_color_out}");
+    assert!(no_color_out.contains("secrets: context isolation ok"), "{no_color_out}");
+    assert!(no_color_out.contains("$0 spent"), "{no_color_out}");
+
+    // 4. CLICOLOR_FORCE=1 emits ANSI colors on passing `starness check` and `starness test`.
+    let color_ok = Command::new(bin_path())
+        .args(["check", order_star.to_str().unwrap()])
+        .env("CLICOLOR_FORCE", "1")
+        .env_remove("NO_COLOR")
+        .output()
+        .expect("run color check");
+    assert!(color_ok.status.success());
+    let color_out = String::from_utf8_lossy(&color_ok.stdout);
+    assert!(color_out.contains("\x1b["), "{color_out}");
+
+    let test_file = workspace_file("examples/01_chat_harness_test.star");
+    let test_plain = Command::new(bin_path())
+        .args(["test", test_file.to_str().unwrap()])
+        .env_remove("CLICOLOR_FORCE")
+        .env_remove("NO_COLOR")
+        .output()
+        .expect("run plain test");
+    assert!(test_plain.status.success());
+    let test_plain_out = String::from_utf8_lossy(&test_plain.stdout);
+    assert!(!test_plain_out.contains("\x1b["), "{test_plain_out}");
+    assert!(test_plain_out.contains("SUITE"), "{test_plain_out}");
+    assert!(test_plain_out.contains("PASS"), "{test_plain_out}");
+    assert!(test_plain_out.contains("Summary:"), "{test_plain_out}");
+
+    let test_color = Command::new(bin_path())
+        .args(["test", test_file.to_str().unwrap()])
+        .env("CLICOLOR_FORCE", "1")
+        .env_remove("NO_COLOR")
+        .output()
+        .expect("run color test");
+    assert!(test_color.status.success());
+    let test_color_out = String::from_utf8_lossy(&test_color.stdout);
+    assert!(test_color_out.contains("\x1b[1;36mSUITE\x1b[0m"), "{test_color_out}");
+    assert!(test_color_out.contains("\x1b[1;32mPASS\x1b[0m"), "{test_color_out}");
+    assert!(test_color_out.contains("\x1b[1mSummary:\x1b[0m"), "{test_color_out}");
+}

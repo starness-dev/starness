@@ -1,4 +1,5 @@
 mod pull;
+mod term;
 mod tui;
 mod tui_ratatui;
 
@@ -7,12 +8,15 @@ use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
 use indexmap::IndexMap;
 use serde_json::Value;
-use starness_ir::{ActionDef, StateId, StateKind, StateNodeDef, UiViewSheet};
+use starness_ir::{
+    ActionDef, DiagnosticRenderOptions, IrDiagnostic, StateId, StateKind, StateNodeDef,
+    UiViewSheet, format_ir_diagnostics,
+};
 use starness_runtime::builtins::acp::serve_chart_as_acp_agent;
 use starness_runtime::builtins::secrets::{
     SecretAvailability, check_required_secrets, check_secret_available,
@@ -27,12 +31,13 @@ use starness_runtime::{
 };
 use starness_starlark::{
     BUILTIN_ACP_SERVICE, BUILTIN_BATCH_SERVICE, BUILTIN_DECIDE_SERVICE, BUILTIN_EXEC_SERVICE,
-    BUILTIN_HTTP_SERVICE, BUILTIN_LLM_SERVICE, BUILTIN_MCP_SERVICE, BUILTIN_STATECHART_SERVICE, CompiledArtifact,
-    CompiledChart, chart_dialect, chart_globals, compile_eval_suite_file,
-    compile_starlark_artifact_file, compile_starlark_file, compile_test_suite_file,
+    BUILTIN_HTTP_SERVICE, BUILTIN_LLM_SERVICE, BUILTIN_MCP_SERVICE, BUILTIN_STATECHART_SERVICE,
+    ChartCompileError, CompiledArtifact, CompiledChart, chart_dialect, chart_globals,
+    compile_eval_suite_file, compile_starlark_artifact_file,
+    compile_starlark_artifact_file_with_source, compile_starlark_file, compile_test_suite_file,
     infer_decision_provider, inspect_compiled_chart, is_builtin_service, resolve_builtin_module,
 };
-use starlark::analysis::EvalMessage;
+use starlark::analysis::{EvalMessage, EvalSeverity};
 use starlark::docs::DocModule;
 use starlark::environment::Module;
 use starlark::eval::Evaluator;
@@ -42,6 +47,8 @@ use starlark_lsp::error::eval_message_to_lsp_diagnostic;
 use starlark_lsp::server::{
     LspContext, LspEvalResult, LspUri, StringLiteralResult, stdio_server,
 };
+use starlark_syntax::codemap::{ResolvedPos, ResolvedSpan};
+use term::{Paint, format_chart_check_details, format_elapsed};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -1480,6 +1487,23 @@ fn load_ui_view_sheets(paths: &[PathBuf]) -> Result<HashMap<String, (PathBuf, Ui
     Ok(map)
 }
 
+fn eprint_compile_error(file: &Path, err: &ChartCompileError, err_paint: Paint) {
+    if let Some((diagnostics, sources)) = err.ir_diagnostics() {
+        eprintln!(
+            "{}",
+            format_ir_diagnostics(
+                diagnostics,
+                sources,
+                DiagnosticRenderOptions {
+                    color: err_paint.enabled,
+                },
+            )
+        );
+    } else {
+        eprintln!("{} {}:\n{err}", err_paint.red_bold("ERROR"), file.display());
+    }
+}
+
 fn run_check(
     files: &[PathBuf],
     export: Option<&str>,
@@ -1487,15 +1511,22 @@ fn run_check(
     no_tests: bool,
     no_evals: bool,
 ) -> ExitCode {
+    let out_paint = Paint::stdout();
+    let err_paint = Paint::stderr();
+    let total_start = Instant::now();
+
     let mut ui_sheets = match load_ui_view_sheets(ui_paths) {
         Ok(m) => m,
         Err(msg) => {
-            eprintln!("ERROR {msg}");
+            eprintln!("{} {msg}", err_paint.red_bold("ERROR"));
             return ExitCode::from(1);
         }
     };
 
     let mut had_error = false;
+    let mut passed_count = 0usize;
+    let mut failed_count = 0usize;
+
     for file in files {
         if let Some(name) = file.file_name().and_then(|n| n.to_str()) {
             if no_tests && name.ends_with("_test.star") {
@@ -1505,48 +1536,68 @@ fn run_check(
                 continue;
             }
         }
+        let file_start = Instant::now();
         match compile_starlark_artifact_file(file, export) {
             Ok(CompiledArtifact::Chart(compiled)) => {
                 let (model_errs, model_warns) = validate_chart_models(file, &compiled);
                 for w in &model_warns {
-                    eprintln!("WARN {w}");
+                    eprintln!("{} {w}", err_paint.yellow_bold("WARN"));
                 }
                 if !model_errs.is_empty() {
                     had_error = true;
+                    failed_count += 1;
                     for e in &model_errs {
-                        eprintln!("ERROR {e}");
+                        eprintln!("{} {e}", err_paint.red_bold("ERROR"));
                     }
                     continue;
                 }
                 if let Some((ui_path, sheet)) = ui_sheets.remove(&compiled.ir.id) {
-                    match sheet.validate_against(&compiled.ir) {
+                    match sheet.validate_against_spanned(&compiled.ir) {
                         Ok(()) => {
+                            passed_count += 1;
                             println!(
-                                "OK {} (machine `{}`, initial `{}`, ui `{}`)",
-                                file.display(),
+                                "{} {} (machine `{}`, initial `{}`, ui `{}`)",
+                                out_paint.green_bold("OK"),
+                                out_paint.bold(&file.display().to_string()),
                                 compiled.ir.id,
                                 compiled.ir.initial,
                                 ui_path.display()
                             );
-                        }
-                        Err(errs) => {
-                            had_error = true;
-                            eprintln!(
-                                "ERROR {} (ui `{}`):",
-                                file.display(),
-                                ui_path.display()
+                            println!(
+                                "{}",
+                                format_chart_check_details(&compiled, file_start.elapsed(), out_paint)
                             );
-                            for e in errs {
-                                eprintln!("  {e}");
-                            }
+                        }
+                        Err(diags) => {
+                            had_error = true;
+                            failed_count += 1;
+                            eprintln!(
+                                "{} {} (ui `{}`):\n{}",
+                                err_paint.red_bold("ERROR"),
+                                file.display(),
+                                ui_path.display(),
+                                format_ir_diagnostics(
+                                    &diags,
+                                    &compiled.loaded_sources,
+                                    DiagnosticRenderOptions {
+                                        color: err_paint.enabled,
+                                    },
+                                )
+                            );
                         }
                     }
                 } else {
+                    passed_count += 1;
                     println!(
-                        "OK {} (machine `{}`, initial `{}`)",
-                        file.display(),
+                        "{} {} (machine `{}`, initial `{}`)",
+                        out_paint.green_bold("OK"),
+                        out_paint.bold(&file.display().to_string()),
                         compiled.ir.id,
                         compiled.ir.initial
+                    );
+                    println!(
+                        "{}",
+                        format_chart_check_details(&compiled, file_start.elapsed(), out_paint)
                     );
                 }
             }
@@ -1554,12 +1605,23 @@ fn run_check(
                 if no_tests {
                     continue;
                 }
+                passed_count += 1;
+                let stats = suite.chart.ir.ir_summary();
                 println!(
-                    "OK {} (test suite for `{}`, {} scenario(s))",
-                    file.display(),
+                    "{} {} (test suite for `{}`, {} scenario(s))",
+                    out_paint.green_bold("OK"),
+                    out_paint.bold(&file.display().to_string()),
                     suite.chart.ir.id,
                     suite.scenarios.len()
                 );
+                let elapsed = format_elapsed(file_start.elapsed());
+                let detail = format!(
+                    "{} states · {} transitions · {} scenarios · stubbed static check · {elapsed} · $0 spent",
+                    stats.total_states,
+                    stats.transitions,
+                    suite.scenarios.len(),
+                );
+                println!("   {} {}", out_paint.green_bold("✓"), out_paint.dim(&detail));
             }
             Ok(CompiledArtifact::EvalSuite(suite)) => {
                 if no_evals {
@@ -1567,36 +1629,67 @@ fn run_check(
                 }
                 let (model_errs, model_warns) = validate_chart_models(file, &suite.chart);
                 for w in &model_warns {
-                    eprintln!("WARN {w}");
+                    eprintln!("{} {w}", err_paint.yellow_bold("WARN"));
                 }
                 if !model_errs.is_empty() {
                     had_error = true;
+                    failed_count += 1;
                     for e in &model_errs {
-                        eprintln!("ERROR {e}");
+                        eprintln!("{} {e}", err_paint.red_bold("ERROR"));
                     }
                     continue;
                 }
+                passed_count += 1;
                 println!(
-                    "OK {} (eval suite for `{}`, {} grader(s), {} trial(s)/case)",
-                    file.display(),
+                    "{} {} (eval suite for `{}`, {} grader(s), {} trial(s)/case)",
+                    out_paint.green_bold("OK"),
+                    out_paint.bold(&file.display().to_string()),
                     suite.chart.ir.id,
                     suite.spec.graders.len(),
                     suite.spec.trials
                 );
+                println!(
+                    "{}",
+                    format_chart_check_details(&suite.chart, file_start.elapsed(), out_paint)
+                );
             }
             Err(err) => {
                 had_error = true;
-                eprintln!("ERROR {}:\n{err}", file.display());
+                failed_count += 1;
+                eprint_compile_error(file, &err, err_paint);
             }
         }
     }
     for (machine_id, (ui_path, _)) in ui_sheets {
         had_error = true;
+        failed_count += 1;
         eprintln!(
-            "ERROR UI view-sheet `{}` targets machine `{machine_id}`, which was not among the checked `.star` files",
+            "{} UI view-sheet `{}` targets machine `{machine_id}`, which was not among the checked `.star` files",
+            err_paint.red_bold("ERROR"),
             ui_path.display()
         );
     }
+
+    let total_checked = passed_count + failed_count;
+    if total_checked > 1 {
+        let elapsed = format_elapsed(total_start.elapsed());
+        let p_str = if passed_count > 0 {
+            out_paint.green_bold(&format!("{passed_count} passed"))
+        } else {
+            format!("{passed_count} passed")
+        };
+        let f_str = if failed_count > 0 {
+            out_paint.red_bold(&format!("{failed_count} failed"))
+        } else {
+            out_paint.dim(&format!("{failed_count} failed"))
+        };
+        println!(
+            "\n{} {total_checked} files checked: {p_str}, {f_str} {}",
+            out_paint.bold("Summary:"),
+            out_paint.dim(&format!("in {elapsed} ($0 spent)"))
+        );
+    }
+
     if had_error {
         ExitCode::from(1)
     } else {
@@ -1877,15 +1970,18 @@ fn run_test(
     filter: Option<&str>,
     json_output: bool,
 ) -> ExitCode {
+    let out_paint = Paint::stdout();
+    let err_paint = Paint::stderr();
+
     let files = match collect_test_files(paths) {
         Ok(f) => f,
         Err(msg) => {
-            eprintln!("ERROR {msg}");
+            eprintln!("{} {msg}", err_paint.red_bold("ERROR"));
             return ExitCode::from(1);
         }
     };
     if files.is_empty() {
-        eprintln!("ERROR no `*_test.star` files found");
+        eprintln!("{} no `*_test.star` files found", err_paint.red_bold("ERROR"));
         return ExitCode::from(1);
     }
 
@@ -1899,7 +1995,7 @@ fn run_test(
             Ok(s) => s,
             Err(err) => {
                 had_failure = true;
-                eprintln!("ERROR {}:\n{err}", file.display());
+                eprint_compile_error(file, &err, err_paint);
                 continue;
             }
         };
@@ -1910,21 +2006,39 @@ fn run_test(
             had_failure = true;
         }
         if !json_output {
+            let suite_tag = out_paint.cyan_bold("SUITE");
+            let passed_str = if report.passed > 0 {
+                out_paint.green_bold(&format!("{} passed", report.passed))
+            } else {
+                format!("{} passed", report.passed)
+            };
+            let failed_str = if report.failed > 0 {
+                out_paint.red_bold(&format!("{} failed", report.failed))
+            } else {
+                out_paint.dim(&format!("{} failed", report.failed))
+            };
+            let suite_ms = out_paint.dim(&format!("{}ms", report.duration_ms));
             println!(
-                "SUITE {} (machine `{}`, {} passed, {} failed, {}ms)",
-                file.display(),
+                "{suite_tag} {} (machine `{}`, {passed_str}, {failed_str}, {suite_ms})",
+                out_paint.bold(&file.display().to_string()),
                 report.machine_id,
-                report.passed,
-                report.failed,
-                report.duration_ms
             );
             for sc in &report.scenarios {
+                let stats = out_paint.dim(&format!(
+                    "({}ms, {} transitions)",
+                    sc.duration_ms, sc.transitions
+                ));
                 if sc.passed {
-                    println!("  PASS {} ({}ms, {} transitions)", sc.name, sc.duration_ms, sc.transitions);
+                    println!("  {} {} {}", out_paint.green_bold("PASS"), sc.name, stats);
                 } else {
-                    println!("  FAIL {} ({}ms, {} transitions)", sc.name, sc.duration_ms, sc.transitions);
+                    println!(
+                        "  {} {} {}",
+                        out_paint.red_bold("FAIL"),
+                        out_paint.bold(&sc.name),
+                        stats
+                    );
                     for fail in &sc.failures {
-                        println!("       - {fail}");
+                        println!("       {} {fail}", out_paint.red_bold("-"));
                     }
                 }
             }
@@ -1945,7 +2059,18 @@ fn run_test(
         });
         println!("{}", serde_json::to_string_pretty(&payload).unwrap_or_default());
     } else {
-        println!("\nSummary: {total_passed} passed, {total_failed} failed");
+        let summary_lbl = out_paint.bold("Summary:");
+        let passed_str = if total_passed > 0 {
+            out_paint.green_bold(&format!("{total_passed} passed"))
+        } else {
+            format!("{total_passed} passed")
+        };
+        let failed_str = if total_failed > 0 {
+            out_paint.red_bold(&format!("{total_failed} failed"))
+        } else {
+            out_paint.dim(&format!("{total_failed} failed"))
+        };
+        println!("\n{summary_lbl} {passed_str}, {failed_str}");
     }
 
     if had_failure {
@@ -3431,17 +3556,28 @@ impl LspContext for StarnessLspContext {
                     .collect();
 
                 // When syntax + static types pass, run Starness's semantic/IR/statechart-composition
-                // check on local files so child input/output/final-state/cycle/stub errors surface in LSP.
+                // check on local buffers so statechart/secret/cycle/stub errors surface with exact spans in LSP.
                 if diagnostics.is_empty()
                     && matches!(uri, LspUri::File(_))
-                    && uri.path().exists()
-                    && let Err(err) = starness_starlark::compile_starlark_artifact_file(uri.path(), None)
-                {
-                    let star_err = starlark::Error::new_other(anyhow::anyhow!("{err}"));
-                    diagnostics.push(eval_message_to_lsp_diagnostic(EvalMessage::from_error(
+                    && let Err(err) = compile_starlark_artifact_file_with_source(
                         uri.path(),
-                        &star_err,
-                    )));
+                        Some(&content),
+                        None,
+                    )
+                {
+                    if let Some((ir_diags, _sources)) = err.ir_diagnostics() {
+                        for diag in ir_diags {
+                            diagnostics.push(eval_message_to_lsp_diagnostic(
+                                eval_message_from_ir(diag, uri.path()),
+                            ));
+                        }
+                    } else {
+                        let star_err = starlark::Error::new_other(anyhow::anyhow!("{err}"));
+                        diagnostics.push(eval_message_to_lsp_diagnostic(EvalMessage::from_error(
+                            uri.path(),
+                            &star_err,
+                        )));
+                    }
                 }
 
                 LspEvalResult {
@@ -3531,6 +3667,57 @@ impl LspContext for StarnessLspContext {
     }
 }
 
+fn eval_message_from_ir(diag: &IrDiagnostic, current_file: &Path) -> EvalMessage {
+    let canonical_cur = std::fs::canonicalize(current_file)
+        .unwrap_or_else(|_| current_file.to_path_buf())
+        .to_string_lossy()
+        .into_owned();
+    let raw_cur = current_file.to_string_lossy().into_owned();
+    let resolved_span = diag.span.as_ref().and_then(|s| {
+        let s_canon = std::fs::canonicalize(&s.file)
+            .unwrap_or_else(|_| PathBuf::from(&s.file))
+            .to_string_lossy()
+            .into_owned();
+        if s.file == raw_cur || s.file == canonical_cur || s_canon == canonical_cur {
+            Some(ResolvedSpan {
+                begin: ResolvedPos {
+                    line: s.line.saturating_sub(1) as usize,
+                    column: s.col.saturating_sub(1) as usize,
+                },
+                end: ResolvedPos {
+                    line: s.end_line.saturating_sub(1) as usize,
+                    column: s.end_col.saturating_sub(1) as usize,
+                },
+            })
+        } else {
+            None
+        }
+    });
+
+    let mut description = diag.error.to_string();
+    if resolved_span.is_none()
+        && let Some(sp) = &diag.span
+    {
+        description.push_str(&format!("\nlocation: {sp}"));
+    }
+    if let Some(help) = &diag.help {
+        description.push_str(&format!("\nhelp: {help}"));
+    }
+    for note in &diag.notes {
+        description.push_str(&format!("\nnote: {note}"));
+    }
+
+    EvalMessage {
+        path: raw_cur,
+        span: resolved_span,
+        severity: EvalSeverity::Error,
+        name: diag.code().to_owned(),
+        description,
+        full_error_with_span: None,
+        original: None,
+    }
+}
+
 fn run_lsp() -> ExitCode {
     match stdio_server(StarnessLspContext::new()) {
         Ok(()) => ExitCode::SUCCESS,
@@ -3538,5 +3725,70 @@ fn run_lsp() -> ExitCode {
             eprintln!("LSP server error: {err:#}");
             ExitCode::from(1)
         }
+    }
+}
+
+#[cfg(test)]
+mod lsp_tests {
+    use super::*;
+    use starlark_lsp::server::{LspContext, LspUri};
+
+    #[test]
+    fn lsp_surfaces_multiple_spanned_ir_diagnostics_for_unsaved_buffer() {
+        let ctx = StarnessLspContext::new();
+        let path = std::env::temp_dir().join("starness_lsp_unsaved_ir_test.star");
+        let uri = LspUri::File(path);
+        let content = r#"load("@starness/secrets", "secret")
+S = state_space("start", "complete", "compelte", "orphan")
+
+chart = statechart(
+    id = "lsp_demo",
+    initial = S.start,
+    context = {
+        "tok": secret("MY_TOKEN"),
+    },
+    states = {
+        S.start: state(
+            on = [
+                transition(event = "DONE", target = S.compelte),
+            ],
+        ),
+        S.complete: final_state(),
+        S.orphan: state(),
+    },
+)
+"#;
+        let res = ctx.parse_file_with_contents(&uri, content.to_owned());
+        assert!(
+            res.diagnostics.len() >= 3,
+            "expected multiple spanned diagnostics in LSP, got: {:?}",
+            res.diagnostics
+        );
+        let by_line: Vec<(u32, String, String)> = res
+            .diagnostics
+            .iter()
+            .map(|d| {
+                let code = serde_json::to_value(&d.code)
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_owned))
+                    .unwrap_or_default();
+                (d.range.start.line + 1, code, d.message.clone())
+            })
+            .collect();
+
+        assert!(
+            by_line.iter().any(|(l, code, _)| *l == 8 && code == "secret-taint"),
+            "expected secret-taint on line 8, got: {by_line:?}"
+        );
+        assert!(
+            by_line.iter().any(|(l, code, msg)| *l == 13
+                && code == "unknown-target"
+                && msg.contains("did you mean `complete`?")),
+            "expected unknown-target on line 13 with fuzzy hint, got: {by_line:?}"
+        );
+        assert!(
+            by_line.iter().any(|(l, code, _)| *l == 17 && code == "unreachable-state"),
+            "expected unreachable-state on line 17, got: {by_line:?}"
+        );
     }
 }
