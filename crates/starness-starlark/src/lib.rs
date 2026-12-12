@@ -22,9 +22,10 @@ pub use inspect::{
 pub use loader::{
     ChartCompileError, CompiledAgentTool, CompiledArtifact, CompiledChart, CompiledFinalOutput,
     FsResolver, InMemoryResolver, SourceResolver, compile_eval_suite_file, compile_eval_suite_str,
-    compile_eval_suite_with_resolver, compile_starlark_artifact_file, compile_starlark_file,
-    compile_starlark_str, compile_test_suite_file, compile_test_suite_str,
-    compile_test_suite_with_resolver, compile_with_resolver,
+    compile_eval_suite_with_resolver, compile_starlark_artifact_file,
+    compile_starlark_artifact_file_with_source, compile_starlark_file, compile_starlark_str,
+    compile_test_suite_file, compile_test_suite_str, compile_test_suite_with_resolver,
+    compile_with_resolver,
 };
 pub use schema::{
     RecordFieldShape, TypeRegistry, TypeShape, alloc_plain_json, instantiate_record_with_registry,
@@ -45,10 +46,10 @@ pub use testing::{
 };
 pub use types::{
     ArtifactMode, FrozenStarlarkMachine, INVOKE_INPUT_SLOT_KEY, INVOKE_STATECHART_REF_KEY,
-    INVOKE_STATECHART_SLOT_KEY, INVOKE_TOOL_SLOT_KEY, StarlarkAction, StarlarkAfter,
-    StarlarkAgentTool, StarlarkGuard, StarlarkInvoke, StarlarkMachine, StarlarkOutcome,
-    StarlarkSecret, StarlarkStateId, StarlarkStateNode, StarlarkStateSpace, StarlarkTransition,
-    SymbolOrEnum, starlark_input_slot_name, starlark_output_slot_name,
+    INVOKE_STATECHART_SLOT_KEY, INVOKE_TOOL_SLOT_KEY, IrValidationReport, StarlarkAction,
+    StarlarkAfter, StarlarkAgentTool, StarlarkGuard, StarlarkInvoke, StarlarkMachine,
+    StarlarkOutcome, StarlarkSecret, StarlarkStateId, StarlarkStateNode, StarlarkStateSpace,
+    StarlarkTransition, SymbolOrEnum, starlark_input_slot_name, starlark_output_slot_name,
     starlark_statechart_slot_name, starlark_tool_slot_name,
 };
 
@@ -1426,5 +1427,66 @@ outer = statechart(
         );
         compile_starlark_str("bounded.star", &bounded_src, Some("outer"))
             .expect("bounded recursive statechart with max_depth should compile");
+    }
+
+    #[test]
+    fn captures_exact_source_spans_hints_and_multiple_errors_in_one_pass() {
+        let src = r#"load("@starness/secrets", "secret")
+S = state_space("idle", "complete", "compelte", "complet", "orphan")
+
+chart = statechart(
+    id = "spanned_multi",
+    initial = S.idle,
+    context = {
+        "api_key": secret("API_KEY"),
+    },
+    states = {
+        S.idle: state(
+            on = [
+                transition(event = "FINISH", target = S.compelte, guard = state_in(S.complet)),
+            ],
+        ),
+        S.complete: final_state(),
+        S.orphan: state(),
+    },
+)
+"#;
+        let err = compile_starlark_str("spanned.star", src, None)
+            .expect_err("expected spanned IR validation errors");
+        let (diags, sources) = err
+            .ir_diagnostics()
+            .expect("expected ChartCompileError::IrValidation");
+        assert!(sources.contains_key("spanned.star"));
+
+        let rendered = err.to_string();
+        assert!(rendered.contains("error[secret-taint]:"), "{rendered}");
+        assert!(
+            rendered.contains("spanned.star:8:"),
+            "secret line must point to secret(...) call:\n{rendered}"
+        );
+        assert!(rendered.contains("error[unknown-target]:"), "{rendered}");
+        assert!(
+            rendered.contains("spanned.star:13:"),
+            "unknown target must point to transition(...):\n{rendered}"
+        );
+        assert!(rendered.contains("did you mean `complete`?"), "{rendered}");
+        assert!(
+            rendered.contains("error[unknown-state-in-guard]:"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("did you mean `state_in(complete)`?"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("error[unreachable-state]:"), "{rendered}");
+        assert!(
+            rendered.contains("spanned.star:17:"),
+            "unreachable state must point to orphan state:\n{rendered}"
+        );
+        assert!(
+            diags.len() >= 4,
+            "expected all 4 errors in one pass, got {}",
+            diags.len()
+        );
     }
 }

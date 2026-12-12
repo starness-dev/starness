@@ -1,12 +1,13 @@
+use std::collections::HashMap;
 use std::fmt::{self, Display};
-use std::hash::Hash;
+use std::hash::{Hash, Hasher};
 
 use allocative::Allocative;
 use indexmap::{IndexMap, IndexSet};
 use serde::ser::SerializeMap;
 use starness_ir::{
-    ActionDef, AfterDef, AssignRef, DelayRef, GuardRef, InvokeDef, IrValidationError, MachineDef,
-    OutcomeDef, SECRET_MARKER_KEY, StateId, StateKind, StateNodeDef, TransitionDef,
+    ActionDef, AfterDef, AssignRef, DelayRef, GuardRef, InvokeDef, IrDiagnostic, MachineDef,
+    OutcomeDef, SECRET_MARKER_KEY, SourceSpan, StateId, StateKind, StateNodeDef, TransitionDef,
 };
 use starlark::any::ProvidesStaticType;
 use starlark::coerce::Coerce;
@@ -158,6 +159,41 @@ impl Freeze for JsonHolder {
     }
 }
 
+/// Wrapper around `Option<SourceSpan>` skipping `Allocative` traversal.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Allocative)]
+pub struct SpanHolder(#[allocative(skip)] pub Option<SourceSpan>);
+
+impl Freeze for SpanHolder {
+    type Frozen = Self;
+
+    fn freeze(self, _freezer: &Freezer) -> FreezeResult<Self::Frozen> {
+        Ok(self)
+    }
+}
+
+/// Spanned IR validation failure surfaced from DSL machine construction.
+#[derive(Debug, Clone)]
+pub struct IrValidationReport {
+    pub machine_id: String,
+    pub machine_span: Option<SourceSpan>,
+    pub diagnostics: Vec<IrDiagnostic>,
+}
+
+impl Display for IrValidationReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(f, "invalid statechart `{}`:", self.machine_id)?;
+        for (idx, diag) in self.diagnostics.iter().enumerate() {
+            if idx > 0 {
+                writeln!(f)?;
+            }
+            write!(f, "  - {diag}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for IrValidationReport {}
+
 /// Strongly typed Starlark wrapper around [`StateId`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Allocative, ProvidesStaticType, NoSerialize)]
 pub struct StarlarkStateId(#[allocative(skip)] pub StateId);
@@ -201,6 +237,7 @@ impl<'v> StarlarkValue<'v> for StarlarkStateId {
 #[derive(Debug, Clone, PartialEq, ProvidesStaticType)]
 pub struct StarlarkBudget {
     pub inner: starness_ir::BudgetDef,
+    pub span: Option<SourceSpan>,
 }
 
 impl Allocative for StarlarkBudget {
@@ -228,13 +265,37 @@ impl<'v> StarlarkValue<'v> for StarlarkBudget {}
 
 /// Never resolves environment variables, files, or OS keychains during Starlark evaluation;
 /// serializes to an opaque `$starness_secret` descriptor resolved inside outbound Rust drivers.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Allocative, ProvidesStaticType)]
+#[derive(Debug, Clone, Allocative, ProvidesStaticType)]
 pub struct StarlarkSecret {
     pub source: String,
     pub name: String,
     pub service: String,
     pub prefix: String,
     pub optional: bool,
+    #[allocative(skip)]
+    pub span: Option<SourceSpan>,
+}
+
+impl PartialEq for StarlarkSecret {
+    fn eq(&self, other: &Self) -> bool {
+        self.source == other.source
+            && self.name == other.name
+            && self.service == other.service
+            && self.prefix == other.prefix
+            && self.optional == other.optional
+    }
+}
+
+impl Eq for StarlarkSecret {}
+
+impl Hash for StarlarkSecret {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.source.hash(state);
+        self.name.hash(state);
+        self.service.hash(state);
+        self.prefix.hash(state);
+        self.optional.hash(state);
+    }
 }
 
 starlark_simple_value!(StarlarkSecret);
@@ -364,7 +425,11 @@ impl<'v> StarlarkValue<'v> for StarlarkStateSpace {
 pub enum GuardExprGen<V: ValueLifetimeless> {
     Callable(V),
     Named(String),
-    StateIn(String),
+    StateIn {
+        state_id: String,
+        #[trace(unsafe_ignore)]
+        span: SpanHolder,
+    },
     AllOf(Vec<GuardExprGen<V>>),
     AnyOf(Vec<GuardExprGen<V>>),
     Not(Box<GuardExprGen<V>>),
@@ -431,7 +496,10 @@ pub fn clone_guard_expr_to_value<'v, V: ValueLike<'v>>(
     match expr {
         GuardExprGen::Callable(v) => GuardExprGen::Callable(v.to_value()),
         GuardExprGen::Named(name) => GuardExprGen::Named(name.clone()),
-        GuardExprGen::StateIn(sid) => GuardExprGen::StateIn(sid.clone()),
+        GuardExprGen::StateIn { state_id, span } => GuardExprGen::StateIn {
+            state_id: state_id.clone(),
+            span: span.clone(),
+        },
         GuardExprGen::AllOf(items) => {
             GuardExprGen::AllOf(items.iter().map(clone_guard_expr_to_value).collect())
         }
@@ -654,6 +722,8 @@ pub struct TransitionDataGen<V: ValueLifetimeless> {
     pub reenter: bool,
     pub forbidden: bool,
     pub description: Option<String>,
+    #[trace(unsafe_ignore)]
+    pub span: SpanHolder,
 }
 
 unsafe impl<'v> Coerce<TransitionDataGen<Value<'v>>> for TransitionDataGen<FrozenValue> {}
@@ -701,6 +771,7 @@ pub fn clone_transition_to_value<'v, V: ValueLike<'v>>(
         reenter: tr.reenter,
         forbidden: tr.forbidden,
         description: tr.description.clone(),
+        span: tr.span.clone(),
     }
 }
 
@@ -712,6 +783,8 @@ pub struct OutcomeDataGen<V: ValueLifetimeless> {
     pub assign: Option<V>,
     pub reenter: bool,
     pub description: Option<String>,
+    #[trace(unsafe_ignore)]
+    pub span: SpanHolder,
 }
 
 unsafe impl<'v> Coerce<OutcomeDataGen<Value<'v>>> for OutcomeDataGen<FrozenValue> {}
@@ -726,6 +799,7 @@ pub fn clone_outcome_to_value<'v, V: ValueLike<'v>>(
         assign: out.assign.map(|v| v.to_value()),
         reenter: out.reenter,
         description: out.description.clone(),
+        span: out.span.clone(),
     }
 }
 
@@ -779,6 +853,7 @@ impl<'v> UnpackValue<'v> for OutcomeBranchInput<'v> {
                 assign: None,
                 reenter: false,
                 description: None,
+                span: SpanHolder::default(),
             })));
         }
         if let Some(outcome) = StarlarkOutcome::from_value(value) {
@@ -821,6 +896,8 @@ impl<'v> UnpackValue<'v> for InvokeOutcomesInput<'v> {
 pub struct AfterDataGen<V: ValueLifetimeless> {
     pub delay: DelayExprGen<V>,
     pub outcomes: Vec<OutcomeDataGen<V>>,
+    #[trace(unsafe_ignore)]
+    pub span: SpanHolder,
 }
 
 unsafe impl<'v> Coerce<AfterDataGen<Value<'v>>> for AfterDataGen<FrozenValue> {}
@@ -831,6 +908,7 @@ pub fn clone_after_to_value<'v, V: ValueLike<'v>>(
     AfterDataGen {
         delay: clone_delay_to_value(&a.delay),
         outcomes: a.outcomes.iter().map(clone_outcome_to_value).collect(),
+        span: a.span.clone(),
     }
 }
 
@@ -1172,6 +1250,8 @@ pub struct InvokeDataGen<V: ValueLifetimeless> {
     pub input: InvokeInputGen<V>,
     pub on_done: Vec<OutcomeDataGen<V>>,
     pub on_error: Vec<OutcomeDataGen<V>>,
+    #[trace(unsafe_ignore)]
+    pub span: SpanHolder,
 }
 
 unsafe impl<'v> Coerce<InvokeDataGen<Value<'v>>> for InvokeDataGen<FrozenValue> {}
@@ -1185,6 +1265,7 @@ pub fn clone_invoke_to_value<'v, V: ValueLike<'v>>(
         input: clone_invoke_input_to_value(&inv.input),
         on_done: inv.on_done.iter().map(clone_outcome_to_value).collect(),
         on_error: inv.on_error.iter().map(clone_outcome_to_value).collect(),
+        span: inv.span.clone(),
     }
 }
 
@@ -1279,6 +1360,8 @@ pub struct StateNodeDataGen<V: ValueLifetimeless> {
     #[trace(unsafe_ignore)]
     pub meta: Option<JsonHolder>,
     pub description: Option<String>,
+    #[trace(unsafe_ignore)]
+    pub span: SpanHolder,
 }
 
 unsafe impl<'v> Coerce<NodeKindDataGen<Value<'v>>> for NodeKindDataGen<FrozenValue> {}
@@ -1327,6 +1410,7 @@ pub fn clone_node_to_value<'v, V: ValueLike<'v>>(
         tags: node.tags.clone(),
         meta: node.meta.clone(),
         description: node.description.clone(),
+        span: node.span.clone(),
     }
 }
 
@@ -1443,7 +1527,7 @@ where
 starlark_complex_value!(pub StarlarkMachine);
 
 /// Lowers Starlark state node data into [`MachineDef`], assigning callable slots
-/// and running [`MachineDef::validate`].
+/// and running [`MachineDef::validate_spanned`].
 #[allow(clippy::too_many_arguments)]
 pub fn build_and_validate_machine<'v>(
     id: String,
@@ -1453,8 +1537,11 @@ pub fn build_and_validate_machine<'v>(
     output: Option<serde_json::Value>,
     description: Option<String>,
     budget: Option<starness_ir::BudgetDef>,
+    machine_span: Option<SourceSpan>,
+    budget_span: Option<SourceSpan>,
+    secret_spans: HashMap<String, SourceSpan>,
     entries: Vec<(StateId, StateNodeDataGen<Value<'v>>)>,
-) -> Result<StarlarkMachine<'v>, Vec<IrValidationError>> {
+) -> Result<StarlarkMachine<'v>, IrValidationReport> {
     let mut guard_slots: Vec<Value<'v>> = Vec::new();
     let mut reducer_slots: Vec<Value<'v>> = Vec::new();
     let mut delay_slots: Vec<Value<'v>> = Vec::new();
@@ -1464,6 +1551,7 @@ pub fn build_and_validate_machine<'v>(
     let mut tool_slots: Vec<AgentToolDataGen<Value<'v>>> = Vec::new();
     let mut child_chart_slots: Vec<Value<'v>> = Vec::new();
     let mut final_output_meta: Vec<FinalOutputMetaGen<Value<'v>>> = Vec::new();
+    let mut state_in_spans: HashMap<(StateId, StateId), SourceSpan> = HashMap::new();
 
     let mut states = IndexMap::new();
     for (state_id, node_data) in entries {
@@ -1479,21 +1567,32 @@ pub fn build_and_validate_machine<'v>(
             &mut tool_slots,
             &mut child_chart_slots,
             &mut final_output_meta,
+            &mut state_in_spans,
         );
         states.insert(state_id, ir_node);
     }
 
     let machine_def = MachineDef {
-        id,
+        id: id.clone(),
         initial,
         context,
         states,
         output,
         description,
         budget,
+        span: machine_span.clone(),
+        budget_span,
+        secret_spans,
+        state_in_spans,
     };
 
-    machine_def.validate()?;
+    if let Err(diagnostics) = machine_def.validate_spanned() {
+        return Err(IrValidationReport {
+            machine_id: id,
+            machine_span,
+            diagnostics,
+        });
+    }
 
     Ok(StarlarkMachine {
         ir: IrHolder(machine_def),
@@ -1510,7 +1609,12 @@ pub fn build_and_validate_machine<'v>(
     })
 }
 
-fn lower_guard<'v>(expr: GuardExprGen<Value<'v>>, guard_slots: &mut Vec<Value<'v>>) -> GuardRef {
+fn lower_guard<'v>(
+    from_state: &StateId,
+    expr: GuardExprGen<Value<'v>>,
+    guard_slots: &mut Vec<Value<'v>>,
+    state_in_spans: &mut HashMap<(StateId, StateId), SourceSpan>,
+) -> GuardRef {
     match expr {
         GuardExprGen::Callable(val) => {
             let slot = guard_slots.len();
@@ -1518,20 +1622,33 @@ fn lower_guard<'v>(expr: GuardExprGen<Value<'v>>, guard_slots: &mut Vec<Value<'v
             GuardRef::StarlarkSlot(slot)
         }
         GuardExprGen::Named(name) => GuardRef::Named(name),
-        GuardExprGen::StateIn(sid) => GuardRef::StateIn(StateId(sid)),
+        GuardExprGen::StateIn { state_id, span } => {
+            let target_id = StateId(state_id);
+            if let Some(sp) = span.0 {
+                state_in_spans
+                    .entry((from_state.clone(), target_id.clone()))
+                    .or_insert(sp);
+            }
+            GuardRef::StateIn(target_id)
+        }
         GuardExprGen::AllOf(items) => GuardRef::AllOf(
             items
                 .into_iter()
-                .map(|g| lower_guard(g, guard_slots))
+                .map(|g| lower_guard(from_state, g, guard_slots, state_in_spans))
                 .collect(),
         ),
         GuardExprGen::AnyOf(items) => GuardRef::AnyOf(
             items
                 .into_iter()
-                .map(|g| lower_guard(g, guard_slots))
+                .map(|g| lower_guard(from_state, g, guard_slots, state_in_spans))
                 .collect(),
         ),
-        GuardExprGen::Not(inner) => GuardRef::Not(Box::new(lower_guard(*inner, guard_slots))),
+        GuardExprGen::Not(inner) => GuardRef::Not(Box::new(lower_guard(
+            from_state,
+            *inner,
+            guard_slots,
+            state_in_spans,
+        ))),
     }
 }
 
@@ -1604,13 +1721,17 @@ fn lower_action<'v>(
 }
 
 fn lower_transition<'v>(
+    from_state: &StateId,
     tr: TransitionDataGen<Value<'v>>,
     guard_slots: &mut Vec<Value<'v>>,
     reducer_slots: &mut Vec<Value<'v>>,
     delay_slots: &mut Vec<Value<'v>>,
     emit_slots: &mut Vec<Value<'v>>,
+    state_in_spans: &mut HashMap<(StateId, StateId), SourceSpan>,
 ) -> TransitionDef {
-    let guard = tr.guard.map(|g| lower_guard(g, guard_slots));
+    let guard = tr
+        .guard
+        .map(|g| lower_guard(from_state, g, guard_slots, state_in_spans));
     let assign = tr.assign.map(|val| {
         let slot = reducer_slots.len();
         reducer_slots.push(val);
@@ -1629,17 +1750,22 @@ fn lower_transition<'v>(
         reenter: tr.reenter,
         forbidden: tr.forbidden,
         description: tr.description,
+        span: tr.span.0,
     }
 }
 
 fn lower_outcome<'v>(
+    from_state: &StateId,
     out: OutcomeDataGen<Value<'v>>,
     guard_slots: &mut Vec<Value<'v>>,
     reducer_slots: &mut Vec<Value<'v>>,
     delay_slots: &mut Vec<Value<'v>>,
     emit_slots: &mut Vec<Value<'v>>,
+    state_in_spans: &mut HashMap<(StateId, StateId), SourceSpan>,
 ) -> OutcomeDef {
-    let guard = out.guard.map(|g| lower_guard(g, guard_slots));
+    let guard = out
+        .guard
+        .map(|g| lower_guard(from_state, g, guard_slots, state_in_spans));
     let assign = out.assign.map(|val| {
         let slot = reducer_slots.len();
         reducer_slots.push(val);
@@ -1656,6 +1782,7 @@ fn lower_outcome<'v>(
         assign,
         reenter: out.reenter,
         description: out.description,
+        span: out.span.0,
     }
 }
 
@@ -1709,6 +1836,7 @@ fn lower_invoke_input<'v>(
 
 #[allow(clippy::too_many_arguments)]
 fn lower_invoke<'v>(
+    from_state: &StateId,
     inv: InvokeDataGen<Value<'v>>,
     guard_slots: &mut Vec<Value<'v>>,
     reducer_slots: &mut Vec<Value<'v>>,
@@ -1717,6 +1845,7 @@ fn lower_invoke<'v>(
     emit_slots: &mut Vec<Value<'v>>,
     tool_slots: &mut Vec<AgentToolDataGen<Value<'v>>>,
     child_chart_slots: &mut Vec<Value<'v>>,
+    state_in_spans: &mut HashMap<(StateId, StateId), SourceSpan>,
 ) -> InvokeDef {
     InvokeDef {
         id: inv.id,
@@ -1725,30 +1854,37 @@ fn lower_invoke<'v>(
         on_done: inv
             .on_done
             .into_iter()
-            .map(|o| lower_outcome(o, guard_slots, reducer_slots, delay_slots, emit_slots))
+            .map(|o| lower_outcome(from_state, o, guard_slots, reducer_slots, delay_slots, emit_slots, state_in_spans))
             .collect(),
         on_error: inv
             .on_error
             .into_iter()
-            .map(|o| lower_outcome(o, guard_slots, reducer_slots, delay_slots, emit_slots))
+            .map(|o| lower_outcome(from_state, o, guard_slots, reducer_slots, delay_slots, emit_slots, state_in_spans))
             .collect(),
+        span: inv.span.0,
     }
 }
 
 fn lower_after<'v>(
+    from_state: &StateId,
     after: AfterDataGen<Value<'v>>,
     guard_slots: &mut Vec<Value<'v>>,
     reducer_slots: &mut Vec<Value<'v>>,
     delay_slots: &mut Vec<Value<'v>>,
     emit_slots: &mut Vec<Value<'v>>,
+    state_in_spans: &mut HashMap<(StateId, StateId), SourceSpan>,
 ) -> AfterDef {
     let delay = lower_delay(after.delay, delay_slots);
     let outcomes = after
         .outcomes
         .into_iter()
-        .map(|o| lower_outcome(o, guard_slots, reducer_slots, delay_slots, emit_slots))
+        .map(|o| lower_outcome(from_state, o, guard_slots, reducer_slots, delay_slots, emit_slots, state_in_spans))
         .collect();
-    AfterDef { delay, outcomes }
+    AfterDef {
+        delay,
+        outcomes,
+        span: after.span.0,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1764,6 +1900,7 @@ fn lower_node<'v>(
     tool_slots: &mut Vec<AgentToolDataGen<Value<'v>>>,
     child_chart_slots: &mut Vec<Value<'v>>,
     final_output_meta: &mut Vec<FinalOutputMetaGen<Value<'v>>>,
+    state_in_spans: &mut HashMap<(StateId, StateId), SourceSpan>,
 ) -> StateNodeDef {
     let kind = match node.kind {
         NodeKindDataGen::Atomic => StateKind::Atomic,
@@ -1783,6 +1920,7 @@ fn lower_node<'v>(
                     tool_slots,
                     child_chart_slots,
                     final_output_meta,
+                    state_in_spans,
                 );
                 map.insert(child_state_id, lowered);
             }
@@ -1807,6 +1945,7 @@ fn lower_node<'v>(
                     tool_slots,
                     child_chart_slots,
                     final_output_meta,
+                    state_in_spans,
                 );
                 map.insert(child_state_id, lowered);
             }
@@ -1835,23 +1974,54 @@ fn lower_node<'v>(
     let on = node
         .on
         .into_iter()
-        .map(|tr| lower_transition(tr, guard_slots, reducer_slots, delay_slots, emit_slots))
+        .map(|tr| {
+            lower_transition(
+                state_id,
+                tr,
+                guard_slots,
+                reducer_slots,
+                delay_slots,
+                emit_slots,
+                state_in_spans,
+            )
+        })
         .collect();
     let always = node
         .always
         .into_iter()
-        .map(|o| lower_outcome(o, guard_slots, reducer_slots, delay_slots, emit_slots))
+        .map(|o| {
+            lower_outcome(
+                state_id,
+                o,
+                guard_slots,
+                reducer_slots,
+                delay_slots,
+                emit_slots,
+                state_in_spans,
+            )
+        })
         .collect();
     let after = node
         .after
         .into_iter()
-        .map(|a| lower_after(a, guard_slots, reducer_slots, delay_slots, emit_slots))
+        .map(|a| {
+            lower_after(
+                state_id,
+                a,
+                guard_slots,
+                reducer_slots,
+                delay_slots,
+                emit_slots,
+                state_in_spans,
+            )
+        })
         .collect();
     let invoke = node
         .invoke
         .into_iter()
         .map(|inv| {
             lower_invoke(
+                state_id,
                 inv,
                 guard_slots,
                 reducer_slots,
@@ -1860,13 +2030,24 @@ fn lower_node<'v>(
                 emit_slots,
                 tool_slots,
                 child_chart_slots,
+                state_in_spans,
             )
         })
         .collect();
     let on_done = node
         .on_done
         .into_iter()
-        .map(|o| lower_outcome(o, guard_slots, reducer_slots, delay_slots, emit_slots))
+        .map(|o| {
+            lower_outcome(
+                state_id,
+                o,
+                guard_slots,
+                reducer_slots,
+                delay_slots,
+                emit_slots,
+                state_in_spans,
+            )
+        })
         .collect();
 
     let output_fn = node.output_fn.map(|callable| {
@@ -1903,5 +2084,6 @@ fn lower_node<'v>(
         tags: node.tags,
         meta: node.meta.map(|j| j.0),
         description: node.description,
+        span: node.span.0,
     }
 }

@@ -23,6 +23,18 @@ description: Every starness subcommand plus the built-in Starlark Language Serve
 | `starness mcp <file.star> [--ephemeral]` | Expose a `.star` workflow as a stdio MCP server. |
 | `starness lsp` | Launch the Starness Starlark Language Server over stdio so your coding agent (or any LSP client) gets real-time static typechecking, diagnostics, and symbol completion on `.star` files. |
 
+## Static Verification & Diagnostics (`starness check`)
+
+`starness check` reports every static IR validation issue in a single pass with exact `file:line:col` spans, stable error codes (`secret-taint`, `unknown-target`, `unknown-state-in-guard`, `unreachable-state`, `missing-initial-state`, etc.), source snippets, and actionable `= help:` hints (including fuzzy `"did you mean"` suggestions). The same spanned diagnostics surface live as editor squiggles in `starness lsp`.
+
+![starness check spanned IR diagnostics showing secret-taint, unknown-target with fuzzy did-you-mean suggestion, and unreachable-state errors with line numbers and caret underlines](../../../assets/cli-check-errors.png)
+
+When checks pass, `starness check` prints a concise verification breakdown covering states/hierarchy, transitions, invokes, reachability & Harel structure, record/output schemas, context secret isolation, elapsed time, and `$0 spent`:
+
+![starness check passing output with per-file graph, Harel, schema, secret isolation, timing, and summary breakdown](../../../assets/cli-check-success.png)
+
+ANSI colors are automatically enabled on interactive terminals and disabled when piped so CI logs and scripts stay plain text (`NO_COLOR` disables color; `CLICOLOR_FORCE=1` forces color).
+
 ## Pulling & Sharing Workflows (`starness pull`)
 
 Every Starness workflow is a plain `.star` file (optionally paired with `*_test.star` and `*.ui.json`), so you can pull and remix workflows directly from Git without a central registry:
