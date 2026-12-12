@@ -70,7 +70,7 @@ export interface LoadedWorkflowFile extends CatalogFileEntry {
 }
 
 const REPO_ROOT = path.resolve(process.cwd(), "..");
-const MANIFEST_PATH = path.join(REPO_ROOT, "starness.json");
+const MANIFEST_PATH = path.join(REPO_ROOT, "starness.catalog.json");
 
 export function loadCatalog(): CatalogManifest {
   const raw = fs.readFileSync(MANIFEST_PATH, "utf8");

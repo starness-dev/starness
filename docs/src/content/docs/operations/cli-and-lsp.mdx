@@ -13,7 +13,7 @@ description: Every starness subcommand plus the built-in Starlark Language Serve
 | `starness test <paths...> [--filter <substr>] [--json]` | Run deterministic offline `@starness/test` suites (`*_test.star` files or directories) with sealed stubs and virtual clocks. |
 | `starness eval <paths...> [--filter <substr>] [--trials N] [--max-cost-usd X] [--context '{...}'] [--out <dir>] [--compare <summary.json>] [--json]` | Run live, budgeted `@starness/eval` suites (`*_eval.star` files or directories) and emit Harbor-compatible `reward.json` + ATIF `trajectory.json` artifacts. |
 | `starness inspect <file.star> [--json]` | Statically audit a workflow's modules, capabilities, declared secrets, `--context` schema/defaults, external events, and Mermaid diagram (zero I/O). |
-| `starness pull <repo/path[@ref]> [--dir <path>] [--minimal] [--force] [--json]` | Pull a workflow directly from any public or private Git repository (Go-style `github.com/<owner>/<repo>/<path>[@ref]`) using your local `git` credentials. Pass `--list [repo]` (with optional `--category` / `--search`) to browse a repo's `starness.json` catalog. |
+| `starness pull <repo/path[@ref]> [--dir <path>] [--minimal] [--force] [--json]` | Pull a workflow directly from any public or private Git repository (Go-style `github.com/<owner>/<repo>/<path>[@ref]`) using your local `git` credentials. Pass `--list [repo]` (with optional `--category` / `--search`) to browse a repo's `starness.catalog.json` catalog. |
 | `starness diagram <file.star>` | Output the verified control flow as a Mermaid `stateDiagram-v2`. |
 | `starness models <list\|show>` | Discover current LLM and Decisions API models from the local `models.dev` catalog (`--provider`, `--type chat\|decision\|all`, `--capability`, `--search`, `--limit`, `--all-providers`, `--json`, `--refresh`). |
 | `starness pricing <status\|update\|lookup>` | Inspect or refresh the local `models.dev` pricing & capability cache, or look up per-1M-token rates for a `(provider, model)` pair. |
@@ -28,7 +28,7 @@ description: Every starness subcommand plus the built-in Starlark Language Serve
 Every Starness workflow is a plain `.star` file (optionally paired with `*_test.star` and `*.ui.json`), so you can pull and remix workflows directly from Git without a central registry:
 
 ```bash
-# List curated workflows from the official catalog (or any repo with a root starness.json)
+# List curated workflows from the official catalog (or any repo with a root starness.catalog.json)
 starness pull --list
 starness pull --list --category acp --search review
 starness pull --list github.com/your-org/your-workflows
@@ -40,7 +40,7 @@ starness pull github.com/your-org/internal-flows/triage@v1.2.0 --dir ./triage --
 
 - **Public & private repos**: `starness pull` runs shallow sparse `git` fetches using your existing local SSH/HTTPS `git` credentials — private team repositories work out of the box.
 - **Safety first**: Existing local directories are never overwritten unless you pass `--force`, and after pulling, Starness automatically inspects the downloaded `.star` file to show its required secrets, modules, and ready-to-run `test`/`run` commands.
-- **Full guide**: See [Catalogs & Sharing Workflows](/getting-started/catalogs-and-sharing/) for details on publishing your own `starness.json` catalog, pinning versions, and verifying workflows in CI.
+- **Full guide**: See [Catalogs & Sharing Workflows](/getting-started/catalogs-and-sharing/) for details on publishing your own `starness.catalog.json` catalog, pinning versions, and verifying workflows in CI.
 
 ## Discovering Models (`starness models`)
 

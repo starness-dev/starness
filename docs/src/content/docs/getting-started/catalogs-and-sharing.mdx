@@ -1,6 +1,6 @@
 ---
 title: Catalogs & Sharing Workflows
-description: Pull, customize, and share single-file Starness workflows from any public or private Git repository — and publish your own team catalog with starness.json.
+description: Pull, customize, and share single-file Starness workflows from any public or private Git repository — and publish your own team catalog with starness.catalog.json.
 ---
 
 One of Starness's core design goals is making AI workflows and coding harnesses **as easy to share as a single file**.
@@ -68,11 +68,11 @@ starness pull github.com/acme-corp/internal-workflows/deploy-gate@v1.2.0
 starness pull https://git.internal.acme.com/platform/workflows/oncall-triage
 ```
 
-Direct pulls work **even if the repository has no `starness.json` manifest** — point `starness pull` at any directory or `.star` file path in any Git repo and Starness will fetch it and run the local static audit.
+Direct pulls work **even if the repository has no `starness.catalog.json` manifest** — point `starness pull` at any directory or `.star` file path in any Git repo and Starness will fetch it and run the local static audit.
 
-## Publishing Your Own Catalog (`starness.json`)
+## Publishing Your Own Catalog (`starness.catalog.json`)
 
-Any team or open-source project can turn a Git repository into a browsable Starness catalog by placing a `starness.json` manifest at the repository root. Teammates can then discover and pull your workflows with:
+Any team or open-source project can turn a Git repository into a browsable Starness catalog by placing a `starness.catalog.json` manifest at the repository root. Teammates can then discover and pull your workflows with:
 
 ```bash
 starness pull --list github.com/acme-corp/internal-workflows
@@ -85,7 +85,7 @@ Organize each workflow in its own folder (or flat `<slug>.star` files) alongside
 
 ```text
 internal-workflows/
-├── starness.json
+├── starness.catalog.json
 └── catalog/
     ├── ops/
     │   └── deploy-gate/
@@ -99,7 +99,7 @@ internal-workflows/
             └── pr-reviewer_test.star
 ```
 
-### Minimal `starness.json` Format
+### Minimal `starness.catalog.json` Format
 
 ```json
 {
@@ -140,7 +140,7 @@ starness test catalog/
 starness inspect catalog/ops/deploy-gate/deploy-gate.star --json
 ```
 
-For a full reference implementation of an automated `starness.json` generator and CI check, see [`scripts/catalog/build-catalog.mjs`](https://github.com/starness-dev/starness/blob/main/scripts/catalog/build-catalog.mjs) in the Starness repository.
+For a full reference implementation of an automated `starness.catalog.json` generator and CI check, see [`scripts/catalog/build-catalog.mjs`](https://github.com/starness-dev/starness/blob/main/scripts/catalog/build-catalog.mjs) in the Starness repository.
 
 ## Inspecting Before You Run (`starness inspect`)
 

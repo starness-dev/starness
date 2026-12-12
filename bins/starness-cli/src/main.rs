@@ -178,7 +178,7 @@ enum Commands {
         /// Workflow or repo reference (`github.com/<owner>/<repo>/<path>[@ref]`, `https://...`, or `file://...`).
         target: Option<String>,
 
-        /// List workflows from a repository's `starness.json` (defaults to `github.com/starness-dev/starness`).
+        /// List workflows from a repository's `starness.catalog.json` (defaults to `github.com/starness-dev/starness`).
         #[arg(long)]
         list: bool,
 
