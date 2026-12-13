@@ -1,6 +1,8 @@
 ---
-title: "@starness/llm"
+title: "Structured LLM Calls & Tool Loops (@starness/llm)"
 description: Complete reference for @starness/llm — provider-neutral LLMs, typed messages, native tool loops, structured Record extraction, attachments, and prompt caching.
+sidebar:
+  label: "@starness/llm"
 ---
 
 `@starness/llm` provides provider-neutral LLM invocations powered by [`genai`](https://github.com/jeremychone/rust-genai). Use it for:
@@ -180,3 +182,9 @@ invoke_llm(
   Exiting the state cancels the underlying HTTP stream immediately — no zombie requests or orphaned tokens.
 - **Can I combine `schema` and `tools` on the same call?**
   Prefer using `schema` for structured extraction states and `tools` for tool-calling states; many providers disallow constrained JSON schema output and function calling in the same request.
+
+## See Also
+
+- [Modules Overview](/modules/) for choosing between `@starness/llm`, `@starness/decide`, and `@starness/acp`.
+- [Secrets & Hygiene](/core/secrets/) for storing provider API keys safely.
+- [Costs, Usage & Budgeting](/operations/costs-and-budgeting/) for tracking token spend and enforcing USD caps.

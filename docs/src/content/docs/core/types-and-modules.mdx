@@ -1,11 +1,13 @@
 ---
-title: Types, Context & Modules
-description: Typed records, enums, state_space handles, immutable updates, and multi-file load().
+title: Types, Context & Modules in Starness Starlark
+description: Typed records, enums, state_space handles, immutable updates, complete .star and _test.star anatomy, and multi-file load().
+sidebar:
+  label: Types, Context & Modules
 ---
 
 ## Core Type Declarations
 
-Declare all state identifiers, event enums, and context records upfront so Starness verifies every reference statically before execution:
+Declare all state identifiers, event enums, and context records upfront so `starness check` verifies every reference statically before execution:
 
 ```python
 ChatEvent = enum("PROMPT", "INTERRUPT")
@@ -20,12 +22,93 @@ S = state_space("gather_input", "thinking", "done", "failed")
 ```
 
 - **No raw string targets**: Passing `"thinking"` instead of `S.thinking` fails static typechecking before evaluation.
-- **Immutable `update(ctx, ...)`**: Starlark values are immutable; `assign` reducers always return `update(ctx, field = new_val)`, which validates field names and types immediately.
+- **Immutable `update(ctx, ...)`**: Starlark values are immutable. `assign` reducers always return `update(ctx, field = new_val)`, which validates field names and types immediately.
 - **Enum values**: Use `MyEnum.VALUE.value` when comparing against raw JSON strings or storing in a `str` field.
 
-## Top-Down File Layout (`build_machine()`)
+## Complete `.star` Workflow Anatomy
 
-For workflows with helper functions, put `def build_chart() -> StateChart:` near the top right after your type declarations, followed by named guards and reducers, ending with `chart: StateChart = build_chart()`. Readers immediately see the full statechart on screen 1, and named functions render cleanly in `starness diagram` (`[has_quorum]` instead of `[lambda]`). Any single exported `StateChart` is auto-discovered by the CLI.
+Every runnable workflow declares its imports, types, `state_space`, and one exported `StateChart`:
+
+```python
+load("@starness/llm", "invoke_llm", "LlmMessage", "user_msg", "assistant_msg")
+
+# 1. Closed state space and typed context
+S = state_space("idle", "answering", "done", "failed")
+
+Ctx = record(
+    model = field(str, "gpt-6-luna"),
+    question = field(str, ""),
+    answer = field(str, ""),
+    error = field(str, ""),
+)
+
+# 2. Named guards and reducers (render cleanly in diagrams)
+def has_question(ctx, ev):
+    return ev.get("text", "").strip() != ""
+
+def save_question(ctx, ev):
+    return update(ctx, question = ev["text"].strip())
+
+def save_answer(ctx, ev):
+    return update(ctx, answer = ev.get("text", ""))
+
+def save_error(ctx, ev):
+    return update(ctx, error = str(ev))
+
+# 3. Exported statechart (auto-discovered by `starness check` / `run` / `serve`)
+def build_chart() -> StateChart:
+    return statechart(
+        id = "qa_flow",
+        initial = S.idle,
+        context = Ctx(),
+        states = {
+            S.idle: state(
+                on = [transition(event = "ASK", target = S.answering, guard = has_question, assign = save_question)],
+            ),
+            S.answering: state(
+                invoke = invoke_llm(
+                    model = lambda ctx: ctx.model,
+                    messages = lambda ctx: [user_msg(ctx.question)],
+                    on_done = outcome(target = S.done, assign = save_answer),
+                    on_error = outcome(target = S.failed, assign = save_error),
+                ),
+            ),
+            S.done: final_state(),
+            S.failed: final_state(),
+        },
+    )
+
+chart: StateChart = build_chart()
+```
+
+Pair it with a sealed offline test suite (`qa_flow_test.star`) using [`@starness/test`](/modules/test/):
+
+```python
+load("./qa_flow.star", "chart", "S")
+load("@starness/test", "suite", "scenario", "send_event", "stub_llm", "assert_terminal", "assert_context_where")
+
+tests = suite(
+    machine = chart,
+    scenarios = [
+        scenario(
+            name = "answers_question_cleanly",
+            stubs = [stub_llm(S.answering, text = "Harel statecharts add hierarchy and parallelism.")],
+            steps = [send_event("ASK", {"text": "What are Harel statecharts?"})],
+            expect = [
+                assert_terminal(S.done),
+                assert_context_where(
+                    lambda ctx: "hierarchy" in ctx.answer,
+                    label = "answer stored on context",
+                ),
+            ],
+        ),
+    ],
+)
+```
+
+## Top-Down File Layout (`build_chart()`)
+
+For larger workflows with helper functions, put `def build_chart() -> StateChart:` near the top right after your type declarations, followed by named guards and reducers, ending with `chart: StateChart = build_chart()`. Readers immediately see the full statechart on screen 1, and named functions render cleanly in `starness diagram` (`[has_question]` instead of `[lambda]`). Any single exported `StateChart` is auto-discovered by the CLI.
 
 ## Multi-File Modularity (`load`)
 
@@ -37,3 +120,9 @@ load("./guards.star", "has_quorum")
 ```
 
 Starness resolves and statically typechecks the entire `load(...)` dependency graph together.
+
+## Next Steps
+
+- Learn every state node, transition, timer, and parallel pattern in [Statechart DSL](/core/statecharts/).
+- Keep credentials out of persisted context with [Secrets & Hygiene](/core/secrets/).
+- Compare built-in effect modules in [Modules Overview](/modules/).

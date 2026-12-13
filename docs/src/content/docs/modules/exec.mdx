@@ -1,6 +1,8 @@
 ---
-title: "@starness/exec"
+title: "Shell & CLI Command Execution (@starness/exec)"
 description: Complete reference for @starness/exec — deterministic CLI commands, ExecSpec, exit code handling, automatic cancellation, and parallel invoke_all batches.
+sidebar:
+  label: "@starness/exec"
 ---
 
 `@starness/exec` runs local shell commands, builds, test suites, and CLIs deterministically inside a state. Every child process is bound to the lifetime of its state (`kill_on_drop`) — exiting or interrupting the state kills the subprocess immediately.
@@ -138,3 +140,9 @@ invoke_all(
   When `cmd` is a `lambda ctx: ...`, `invoke_cmd` passes that lambda directly as the runtime input builder. Return `exec_spec(cmd = [...], cwd = ..., check = False)` from the lambda so every option is evaluated together.
 - **What happens on `INTERRUPT` or state exit?**
   Starness spawns child processes with `kill_on_drop(true)` — transitioning out of the state terminates the running command immediately.
+
+## See Also
+
+- [Modules Overview](/modules/) for choosing between `@starness/exec` and `@starness/acp`.
+- [Statechart DSL](/core/statecharts/) for `invoke_all` bounded-concurrency command batches.
+- [`@starness/test`](/modules/test/) for stubbing command exit codes and stdout/stderr offline.

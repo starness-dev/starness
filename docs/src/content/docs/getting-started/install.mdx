@@ -1,11 +1,13 @@
 ---
-title: Install & Agent Skill
-description: Install the signed Starness CLI binary via shell installer, Homebrew, or Cargo, plus the built-in Agent Skill.
+title: Install Starness CLI & Agent Skill
+description: Install the signed Starness CLI binary via shell installer, Homebrew, or Cargo, plus the built-in Agent Skill for Claude Code, Codex, Antigravity, and Cursor.
+sidebar:
+  label: Install & Agent Skill
 ---
 
 import { Tabs, TabItem } from "@astrojs/starlight/components";
 
-Starness ships as a **single, self-contained binary** (bundled SQLite, `rustls` TLS, and built-in Web UI — zero runtime dependencies). macOS release binaries are signed with Apple Developer ID and notarized.
+Starness ships as a **single, self-contained binary** for macOS and Linux (bundled SQLite, `rustls` TLS, and built-in Web UI with zero runtime dependencies). macOS release binaries are signed with Apple Developer ID and notarized.
 
 ## Install the CLI
 
@@ -14,7 +16,7 @@ Starness ships as a **single, self-contained binary** (bundled SQLite, `rustls` 
     ```bash
     curl -fsSL https://starness.dev/install.sh | sh
     ```
-    Verifies the SHA256 checksum and installs `starness` to `~/.local/bin` (override with `STARNESS_INSTALL_DIR`).
+    Verifies the SHA256 checksum, installs `starness` to `~/.local/bin` (override with `STARNESS_INSTALL_DIR`), and installs the Starness Agent Skill automatically.
   </TabItem>
   <TabItem label="Homebrew">
     ```bash
@@ -36,26 +38,28 @@ starness --version
 
 ## Install the Starness Agent Skill
 
-Give your coding agent (Antigravity, Claude Code, Codex, Cursor, etc.) built-in knowledge of the Starness DSL, `@starness/*` modules, and verification loop:
+Give your coding agent (Antigravity, Claude Code, Codex, Cursor, or OpenCode) built-in knowledge of the Starness DSL, `@starness/*` modules, and verification loop. If you installed via Homebrew or Cargo, add the skill with:
 
 ```bash
 npx skills add starness-dev/starness
 ```
 
-Or copy `skills/starness` directly from the repository:
+If you prefer not to use Node (`npx`), clone the repository and copy `skills/starness` directly:
 
 ```bash
+git clone --depth 1 https://github.com/starness-dev/starness.git
 # Antigravity (global)
-cp -r skills/starness ~/.gemini/antigravity/skills/starness
+cp -r starness/skills/starness ~/.gemini/antigravity/skills/starness
 
 # Claude Code (global)
-cp -r skills/starness ~/.claude/skills/starness
+cp -r starness/skills/starness ~/.claude/skills/starness
 
 # Project-local (.agents/skills)
-cp -r skills/starness .agents/skills/starness
+cp -r starness/skills/starness .agents/skills/starness
 ```
 
 ## Next Steps
 
-- Set up API keys safely using the OS Keychain or environment variables — see [Secrets & Hygiene](/core/secrets/).
-- Run your first interactive workflow in [Quickstart](/getting-started/quickstart/).
+- Run and verify your first workflow in under two minutes in [Quickstart](/getting-started/quickstart/).
+- Browse ready-to-pull workflows in the [Workflow Catalog](/catalog/).
+- Store provider API keys safely in the OS Keychain with [Secrets & Hygiene](/core/secrets/).

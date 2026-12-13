@@ -28,6 +28,7 @@ With `--db starness.db`, waiting and active instances survive restarts and autom
 | `POST /machines/:machine/instances/:id/events` | Dispatch an event (non-blocking; returns updated snapshot immediately) |
 | `POST /machines/:machine/instances/:id/files` | Upload an attachment (`X-Filename`, raw bytes up to 16 MiB); returns `{path, name, mime, size}` |
 | `GET /machines/:machine/instances/:id/trace` | Per-instance SSE stream (`text/event-stream`, or `?format=jsonl`) |
+| `GET /machines/:machine/instances/:id/usage` | Token counts, USD cost breakdown, and remaining budget for the instance |
 | `DELETE /machines/:machine/instances/:id` | Cancel an instance (`?purge=true` also deletes from SQLite & removes uploaded temp files) |
 
 ## Example `curl` Session
@@ -45,3 +46,9 @@ curl -s -X POST http://127.0.0.1:8080/machines/chat_harness/instances/$ID/events
   -H 'content-type: application/json' \
   -d '{"type":"PROMPT","text":"Summarize Harel statecharts."}' | jq '{status, active_states}'
 ```
+
+## See Also
+
+- [External UI View-Sheets](/operations/ui-view-sheets/) for configuring `/ui`.
+- [Costs, Usage & Budgeting](/operations/costs-and-budgeting/) for inspecting `/usage` and setting hard USD caps.
+- [Multi-Channel Bridge (`starness-channels`)](/channels/overview/) for connecting Telegram, Slack, Discord, WhatsApp, and Email to `starness serve`.

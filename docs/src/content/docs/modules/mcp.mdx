@@ -1,6 +1,8 @@
 ---
-title: "@starness/mcp"
+title: "MCP Tool Servers & OAuth (@starness/mcp)"
 description: Complete reference for @starness/mcp — calling local stdio and remote Streamable HTTP MCP servers, result helpers, and OAuth 2.1 PKCE authentication.
+sidebar:
+  label: "@starness/mcp"
 ---
 
 `@starness/mcp` lets a statechart call tools on external **Model Context Protocol (MCP)** servers directly — with deterministic arguments, typed results, and zero LLM required in the loop. Use it to fetch tickets from Linear/GitHub before an LLM turn, write approved results back to a tracker, or mix remote MCP calls with local shell commands inside `invoke_all`.
@@ -153,3 +155,9 @@ Modern hosted MCP servers (like Linear, Notion, Sentry, and GitHub's hosted MCP 
 - **401 Unauthorized on first run**: Run `starness auth login <MCP_URL>` first, or pass an explicit `headers = {"Authorization": secret("MY_TOKEN", prefix = "Bearer ")}` if the server uses static bearer tokens instead of OAuth 2.1.
 - **Headless / CI environments**: Interactive browser login requires a local browser. In CI or servers without a browser/keychain, prefer a static bearer token via `@starness/secrets` (`headers = {"Authorization": secret("MCP_TOKEN", prefix = "Bearer ")}`).
 - **Exposing a Starness workflow as an MCP server**: You can also go the other direction with `starness mcp workflow.star [--ephemeral]` to serve any `.star` statechart as a stdio MCP server.
+
+## See Also
+
+- [Modules Overview](/modules/) for comparing `@starness/mcp` with `@starness/http` and `@starness/acp`.
+- [Secrets & Hygiene](/core/secrets/) for static bearer tokens and OS Keychain OAuth storage.
+- [CLI Reference & Agent LSP](/operations/cli-and-lsp/) for `starness auth login`.

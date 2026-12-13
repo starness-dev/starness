@@ -1,7 +1,11 @@
 ---
-title: Reflective Optimization (GEPA)
+title: Reflective Prompt & Statechart Optimization (GEPA)
 description: Automatically improve Starness prompts, decision thresholds, and statechart graphs using GEPA, ATIF trajectories, and $0 static/test safety gates.
+sidebar:
+  label: Reflective Optimization (GEPA)
 ---
+
+> **When to use GEPA:** Start with [`@starness/test`](/modules/test/) for control flow and [`@starness/eval`](/modules/eval/) for baseline scoring. Reach for **GEPA** once you have a repeatable eval suite and want automated, trace-driven prompt or graph optimization along a cost-vs-accuracy Pareto frontier. *(Requires a local clone of the Starness repository for `integrations/gepa`.)*
 
 Once you have a [`@starness/eval`](/modules/eval/) suite emitting `reward.json`, `feedback.json`, and ATIF `trajectory.json`, you can close the optimization loop with **standalone [GEPA](https://github.com/gepa-ai/gepa)** (Genetic-Pareto reflective evolution) via `integrations/gepa`.
 

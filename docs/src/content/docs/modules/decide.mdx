@@ -1,6 +1,8 @@
 ---
-title: "@starness/decide"
+title: "Calibrated Decision Routing (@starness/decide)"
 description: Complete reference for @starness/decide — calibrated decision models, noul/choice/score questions, providers, probability gates, and refusal handling.
+sidebar:
+  label: "@starness/decide"
 ---
 
 `@starness/decide` powers fast, calibrated routing gates using [`decision-rs`](https://crates.io/crates/decision-rs). Unlike free-form LLM prompts, decision models return **calibrated probabilities** and explicit **refusals** — letting you gate autonomous actions (like auto-refunds or auto-running shell commands) on numeric confidence thresholds and fail safe to a human whenever certainty is too low.
@@ -192,3 +194,9 @@ invoke_decision(
   For safety-critical gates (like auto-running shell commands or issuing refunds), always wire `on_error` to your human-approval state (`S.awaiting_human`) rather than silently approving.
 - **Should I ask 3 separate `invoke_decision` calls or put 3 questions in one `questions` dict?**
   Put them in one `questions` dict whenever they share the same `evidence` — Starness evaluates them in a single round-trip.
+
+## See Also
+
+- [Modules Overview](/modules/) for when to use `@starness/decide` vs `@starness/llm`.
+- [Secrets & Hygiene](/core/secrets/) for storing decision provider API keys.
+- [`@starness/test`](/modules/test/) for stubbing decision confidence scores offline.

@@ -1,15 +1,19 @@
 ---
 title: Curated Examples Walkthrough
-description: Progressive, pure-Starlark workflows from a minimal chat harness to multi-harness ACP peer review.
+description: Progressive, pure-Starlark learning examples from a minimal chat workflow to multi-agent ACP peer review and sub-statechart orchestration.
+sidebar:
+  label: Curated Examples Walkthrough
 ---
 
-Every example in [`examples/`](https://github.com/starness-dev/starness/tree/main/examples) is pure Starlark — zero custom Rust required — passes `starness check examples/*.star`, and ships with a deterministic offline [`@starness/test`](/modules/test/) suite (`starness test examples/`).
+> **Examples vs. Workflow Catalog:** Use these numbered **Examples** as a progressive learning track when reading the source repo (`examples/`). If you want ready-to-pull production workflows you can run with one `starness pull` command (without cloning the repo), browse the [Workflow Catalog](/catalog/).
+
+Every example in [`examples/`](https://github.com/starness-dev/starness/tree/main/examples) is pure Starlark with zero custom Rust, passes `starness check examples/*.star`, and ships with a deterministic offline [`@starness/test`](/modules/test/) suite (`starness test examples/`).
 
 ---
 
-## 01 — Multi-Turn AI Chat Harness (`01_chat_harness.star`)
+## 01 — Multi-Turn AI Chat Workflow (`01_chat_harness.star`)
 
-**Modules:** `@starness/llm`, `@starness/secrets`, `--ui`
+**Modules:** [`@starness/llm`](/modules/llm/), [`@starness/secrets`](/core/secrets/), [`--ui`](/operations/ui-view-sheets/)
 
 The cleanest starting point: typed `list[LlmMessage]` history, streaming tokens, drag-and-drop file attachments via `attachments_from(ev.get("files", []))`, `Esc` interrupt shortcut, and visible `failed` error alerts.
 
@@ -22,10 +26,10 @@ stateDiagram-v2
     [*] --> gather_input
     thinking : invoke / llm
 
-    gather_input --> done : PROMPT [lambda]
-    gather_input --> thinking : PROMPT [lambda] / assign lambda
-    thinking --> gather_input : done.invoke.chat_turn / assign lambda
-    thinking --> failed : error.invoke.chat_turn / assign lambda
+    gather_input --> done : PROMPT [is_exit]
+    gather_input --> thinking : PROMPT [has_prompt] / assign append_prompt
+    thinking --> gather_input : done.invoke.chat_turn / assign append_reply
+    thinking --> failed : error.invoke.chat_turn / assign record_error
     thinking --> gather_input : INTERRUPT
     done --> [*]
     failed --> [*]
@@ -33,9 +37,9 @@ stateDiagram-v2
 
 ---
 
-## 02 — Coding Harness with Permission Gate (`02_coding_harness.star`)
+## 02 — Coding Workflow with Permission Gate (`02_coding_harness.star`)
 
-**Modules:** `@starness/llm`, `@starness/decide`, `@starness/exec`, `invoke_all`, `@starness/secrets`, `--ui`
+**Modules:** [`@starness/llm`](/modules/llm/), [`@starness/decide`](/modules/decide/), [`@starness/exec`](/modules/exec/), `invoke_all`, [`@starness/secrets`](/core/secrets/), [`--ui`](/operations/ui-view-sheets/)
 
 Builds on `01` by adding a `working` compound state (`thinking` → `classifying_permission` → `acting` / `awaiting_approval`). Safe read-only bash batches auto-run concurrently via `invoke_all`; destructive commands are denied; anything uncertain pauses for human approval. One `INTERRUPT` on `working` cancels whichever child invoke is active.
 
@@ -49,14 +53,14 @@ stateDiagram-v2
     state working {
         [*] --> thinking
         thinking : invoke / llm
-        classifying_permission : invoke / decide decide
-        acting : invoke / __starness_builtin_batch__
+        classifying_permission : invoke / decide
+        acting : invoke / batch (exec)
     }
 
     gather_input --> done : PROMPT [is_exit_prompt]
     gather_input --> working : PROMPT [has_prompt] / assign append_user_prompt
     gather_input --> done : EXIT
-    thinking --> classifying_permission : done.invoke.coding_turn [lambda] / assign queue_tool_calls
+    thinking --> classifying_permission : done.invoke.coding_turn [has_tool_calls] / assign queue_tool_calls
     thinking --> gather_input : done.invoke.coding_turn / assign record_final_reply
     thinking --> failed : error.invoke.coding_turn / assign record_error
     classifying_permission --> acting : done.invoke.permission_gate [decision_allows] / assign record_decision_allow
@@ -75,19 +79,23 @@ stateDiagram-v2
 
 ---
 
-## 03 — Coding Harness + Remote MCP Server (`03_coding_harness_mcp.star`)
+## 03 — Coding Workflow + Remote MCP Server (`03_coding_harness_mcp.star`)
 
-**Modules:** `@starness/llm`, `@starness/decide`, `@starness/exec`, `@starness/mcp`, `invoke_all`, `@starness/secrets`, `--ui`
+**Modules:** [`@starness/llm`](/modules/llm/), [`@starness/decide`](/modules/decide/), [`@starness/exec`](/modules/exec/), [`@starness/mcp`](/modules/mcp/), `invoke_all`, [`@starness/secrets`](/core/secrets/), [`--ui`](/operations/ui-view-sheets/)
 
 Extends `02` by connecting a remote Streamable HTTP MCP server (such as Linear via `starness auth login https://mcp.linear.app/mcp`) and executing mixed local `bash` + remote `mcp_call` batches concurrently inside `invoke_all`, all gated by `@starness/decide`.
 
+```bash
+starness run -i examples/03_coding_harness_mcp.star --ui examples/03_coding_harness_mcp.ui.json
+```
+
 ---
 
-## 04 — Multi-Harness Coding + Peer Review over ACP (`04_coding_review_acp.star`)
+## 04 — Multi-Agent Coding + Peer Review over ACP (`04_coding_review_acp.star`)
 
-**Modules:** `@starness/acp`, `@starness/exec`, `--ui`
+**Modules:** [`@starness/acp`](/modules/acp/), [`@starness/exec`](/modules/exec/), [`--ui`](/operations/ui-view-sheets/)
 
-Connects two independent ACP coding harnesses: Harness #1 implements the task and submits a typed `ImplementationReport`, `git diff` runs deterministically, Harness #2 peer-reviews in read-only mode submitting typed `Finding`s + `ReviewVerdict` (auto-looping on rejection up to `max_attempts`), and humans sign off in `DiffReview`.
+Connects two independent ACP coding agents: Agent #1 implements the task and submits a typed `ImplementationReport`, `git diff` runs deterministically, Agent #2 peer-reviews in read-only mode submitting typed `Finding`s and `ReviewVerdict` (auto-looping on rejection up to `max_attempts`), and humans sign off in [`DiffReview`](/operations/ui-view-sheets/).
 
 ```bash
 starness run -i examples/04_coding_review_acp.star --ui examples/04_coding_review_acp.ui.json
@@ -119,7 +127,16 @@ stateDiagram-v2
 
 ---
 
-## 07. Vertical Multi-StateChart Orchestrator (`07_multi_statechart_orchestrator.star`)
+## 05 & 06 — Budget Fallbacks & Harbor Sandboxed Evals
+
+- **`05_budget_fallback.star`** ([Costs, Usage & Budgeting](/operations/costs-and-budgeting/), [`@starness/eval`](/modules/eval/)): Enforces a hard USD budget cap (`starness.budget.exceeded`) and pairs with `05_budget_fallback_eval.star` for dataset evaluation.
+- **`06_harbor_coding_harness.star`** ([Harbor Sandboxed Evals](/operations/harbor/)): Runs a coding workflow inside containerized Harbor benchmarks with ATIF trajectory export.
+
+---
+
+## 07 — Multi-StateChart Orchestrator (`07_multi_statechart_orchestrator.star`)
+
+**Modules:** [`@starness/statechart`](/modules/statechart/), [`@starness/test`](/modules/test/)
 
 Composes two independent child `.star` statecharts (`examples/flows/implement_step.star` and `examples/flows/verify_step.star`) via `invoke_statechart(...)` with statically checked `Record` inputs, dynamic typed `final_state(output = lambda ctx: ...)` outputs, `statechart_output` / `statechart_final_state` branching, rework loops, scoped per-child USD budgets, and offline `stub_statechart` / `real_statechart` tests (`07_multi_statechart_orchestrator_test.star`).
 
@@ -136,11 +153,11 @@ stateDiagram-v2
     implement : invoke / statechart:implement_step
     verify : invoke / statechart:verify_step
 
-    implement --> verify : done.invoke.run_implement_flow [lambda] / assign save_impl
+    implement --> verify : done.invoke.run_implement_flow [impl_ok] / assign save_impl
     implement --> failed : done.invoke.run_implement_flow
     implement --> failed : error.invoke.run_implement_flow / assign save_error
     implement --> failed : starness.budget.exceeded
-    verify --> done : done.invoke.run_verify_flow [lambda] / assign mark_submitted
+    verify --> done : done.invoke.run_verify_flow [verify_passed] / assign mark_submitted
     verify --> implement : done.invoke.run_verify_flow [can_rework] / assign save_rework
     verify --> failed : done.invoke.run_verify_flow
     verify --> failed : error.invoke.run_verify_flow / assign save_error
@@ -149,4 +166,4 @@ stateDiagram-v2
     failed --> [*]
 ```
 
-*(Looking for the widget catalog example `ui_showcase.star`? See [External UI View-Sheets](/operations/ui-view-sheets/#ui-showcase-ui_showcasestar).)*
+Looking for the widget showcase `ui_showcase.star`? See [External UI View-Sheets](/operations/ui-view-sheets/). Ready to pull production workflows? Visit the [Workflow Catalog](/catalog/).

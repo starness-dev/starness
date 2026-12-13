@@ -20,6 +20,20 @@ flowchart LR
     Serve -->|"GET /instances/:id/trace (SSE)<br/>service_started + transition"| Bridge
 ```
 
+## Install `starness-channels`
+
+Install the companion binary alongside `starness`:
+
+```bash
+curl -fsSL https://starness.dev/install.sh | sh -s -- --with-channels
+```
+
+Or build from a local repository clone:
+
+```bash
+cargo install --path integrations/channels
+```
+
 ## Quickstart
 
 1. **Host your workflow** with `starness serve`:
@@ -28,7 +42,26 @@ flowchart LR
    starness serve workflow.star --bind 127.0.0.1:8080 --db starness.db
    ```
 
-2. **Create `channels.toml`** (start from `integrations/channels/channels.example.toml`) and enable one or more channels.
+2. **Create `channels.toml`** with `[server]`, `[routing]`, and one or more `[channels.*]` blocks (replace `machine` with the `id` of your `.star` workflow):
+
+   ```toml
+   [server]
+   url = "http://127.0.0.1:8080"
+   machine = "starness_claw"
+
+   [routing]
+   message_event = "MESSAGE"
+   reply_event = "REPLY"
+   typing_indicators = true
+   slash_commands = true
+   thread_sessions = true
+
+   [channels.telegram]
+   enabled = true
+   alias = "default"
+   bot_token = "keychain:TELEGRAM_BOT_TOKEN"
+   allowed_users = [] # Empty enables one-time 6-digit pairing code
+   ```
 
 3. **Store channel tokens safely** in the OS Keychain, namespaced to the target machine (`--machine <machine_id>`):
 
@@ -36,12 +69,11 @@ flowchart LR
    starness secrets set --machine starness_claw TELEGRAM_BOT_TOKEN
    ```
 
-4. **Validate config & start the bridge:**
+4. **Validate config and start the bridge:**
 
    ```bash
-   cd integrations/channels
-   cargo run -- check --config channels.toml
-   cargo run -- run --config channels.toml
+   starness-channels check --config channels.toml
+   starness-channels run --config channels.toml
    ```
 
 ## Semantic Events Contract
@@ -64,7 +96,7 @@ flowchart LR
 | **`REPLY`** *(configurable)* | `{"text": "..."}` or `"..."` | Sends a threaded reply (`SendMessage::reply_to`) on the originating channel (preserving Slack/Discord `thread_ts` and Email `Re:` / `References`). |
 | **`TYPING`** | `{"active": true \| false}` | Calls `start_typing` / `stop_typing` where supported (`ServiceStarted` also triggers `start_typing` automatically when `typing_indicators = true`). |
 | **`REACT`** | `{"emoji": "<any Unicode emoji>"}` *(e.g. `"👀"`, `"⏳"`, `"✅"`, `"⚠️"`, `"❌"`)* | Calls `add_reaction` with any Unicode emoji on the triggering message where supported; graceful no-op elsewhere. |
-| **`CHOICE`** / **`APPROVAL_PROMPT`** | `{"prompt": "...", "options": [{"id": "approve", "label": "Approve"}, ...]}` | Calls `send_choice` — interactive buttons on WhatsApp/Telegram/Slack, native polls on Signal, numbered text list fallback on Email/Matrix/iMessage. |
+| **`CHOICE`** / **`APPROVAL_PROMPT`** | `{"prompt": "...", "options": [{"id": "approve", "label": "Approve"}, ...]}` | Calls `send_choice` — interactive buttons on WhatsApp/Telegram/Slack/Discord and numbered text list fallback on Email/Matrix/iMessage. |
 | **`CHANNEL_SEND`** | `{"channel": "telegram", "to": "123456", "text": "...", "subject"?, "thread_id"?}` | Proactive outbound message to **any** connected channel (e.g., escalating an Email approval prompt to Telegram or notifying `#ops` on Slack). |
 
 *(Legacy fallback: if a workflow writes to `ctx.reply` / `ctx.reply_text` instead of calling `emit_event(event = "REPLY", ...)`, `routing.reply_fields` still delivers it.)*
