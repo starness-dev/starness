@@ -1,0 +1,1231 @@
+---
+import type { NodeKind, ServiceIcon, SimplifiedGraph, SimplifiedNode } from "../lib/simplify-diagram";
+
+interface Props {
+  graph: SimplifiedGraph;
+  variant: "constellation" | "cards" | "hybrid" | "mini";
+  uid?: string;
+  animate?: boolean;
+  transparent?: boolean;
+}
+
+const {
+  graph,
+  variant,
+  uid = `${variant}-${graph.workflowId.replace(/[^a-z0-9]/gi, "-")}`,
+  animate = false,
+  transparent = false,
+} = Astro.props;
+
+const KIND_META: Record<
+  NodeKind,
+  {
+    color: string;
+    bg: string;
+    border: string;
+    role: string;
+    planetHi: string;
+    planetMid: string;
+    planetDark: string;
+    iconColor: string;
+  }
+> = {
+  acp: {
+    color: "#38bdf8",
+    bg: "rgba(56, 189, 248, 0.14)",
+    border: "rgba(56, 189, 248, 0.45)",
+    role: "Coding Agent",
+    planetHi: "#7dd3fc",
+    planetMid: "#0c4a6e",
+    planetDark: "#051829",
+    iconColor: "#e0f2fe",
+  },
+  llm: {
+    color: "#818cf8",
+    bg: "rgba(129, 140, 248, 0.15)",
+    border: "rgba(129, 140, 248, 0.45)",
+    role: "LLM",
+    planetHi: "#c7d2fe",
+    planetMid: "#312e81",
+    planetDark: "#111033",
+    iconColor: "#eef2ff",
+  },
+  decide: {
+    color: "#facc15",
+    bg: "rgba(250, 204, 21, 0.14)",
+    border: "rgba(250, 204, 21, 0.5)",
+    role: "Decision",
+    planetHi: "#fef08a",
+    planetMid: "#ca8a04",
+    planetDark: "#3b2804",
+    iconColor: "#fefce8",
+  },
+  exec: {
+    color: "#2dd4bf",
+    bg: "rgba(45, 212, 191, 0.13)",
+    border: "rgba(45, 212, 191, 0.42)",
+    role: "Terminal",
+    planetHi: "#99f6e4",
+    planetMid: "#134e4a",
+    planetDark: "#051e1d",
+    iconColor: "#ccfbf1",
+  },
+  http: {
+    color: "#60a5fa",
+    bg: "rgba(96, 165, 250, 0.14)",
+    border: "rgba(96, 165, 250, 0.42)",
+    role: "Browser / API",
+    planetHi: "#bfdbfe",
+    planetMid: "#1e3a8a",
+    planetDark: "#091538",
+    iconColor: "#dbeafe",
+  },
+  mcp: {
+    color: "#c084fc",
+    bg: "rgba(192, 132, 252, 0.14)",
+    border: "rgba(192, 132, 252, 0.45)",
+    role: "MCP Tool",
+    planetHi: "#e9d5ff",
+    planetMid: "#581c87",
+    planetDark: "#1c0830",
+    iconColor: "#f3e8ff",
+  },
+  human: {
+    color: "#e879f9",
+    bg: "rgba(232, 121, 249, 0.15)",
+    border: "rgba(232, 121, 249, 0.52)",
+    role: "Human",
+    planetHi: "#f5d0fe",
+    planetMid: "#701a75",
+    planetDark: "#240938",
+    iconColor: "#fdf4ff",
+  },
+  outcome: {
+    color: "#34d399",
+    bg: "rgba(52, 211, 153, 0.15)",
+    border: "rgba(52, 211, 153, 0.5)",
+    role: "Outcome",
+    planetHi: "#a7f3d0",
+    planetMid: "#065f46",
+    planetDark: "#032119",
+    iconColor: "#d1fae5",
+  },
+  stopped: {
+    color: "#94a3b8",
+    bg: "rgba(148, 163, 184, 0.12)",
+    border: "rgba(148, 163, 184, 0.42)",
+    role: "Stopped",
+    planetHi: "#cbd5e1",
+    planetMid: "#334155",
+    planetDark: "#0f172a",
+    iconColor: "#e2e8f0",
+  },
+  step: {
+    color: "#94a3b8",
+    bg: "rgba(148, 163, 184, 0.12)",
+    border: "rgba(148, 163, 184, 0.35)",
+    role: "Step",
+    planetHi: "#cbd5e1",
+    planetMid: "#334155",
+    planetDark: "#0f172a",
+    iconColor: "#f1f5f9",
+  },
+};
+
+// Deterministic PRNG seeded by workflowId so each machine gets its own unique starfield & nebula
+function hashString(str: string): number {
+  let h = 2166136261 >>> 0;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  return h >>> 0;
+}
+function mulberry32(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a |= 0;
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+const isMini = variant === "mini";
+const isConstellation = variant === "constellation";
+const isCards = variant === "cards";
+const isHybrid = variant === "hybrid";
+
+const maxRank = Math.max(0, ...graph.nodes.map((n) => n.rank));
+const minLane = Math.min(0, ...graph.nodes.map((n) => n.lane));
+const maxLane = Math.max(0, ...graph.nodes.map((n) => n.lane));
+
+// Keep mini-constellations compact horizontally so icons stay crisp even on 7-8 step workflows
+const colGap = isMini
+  ? maxRank >= 6
+    ? 44
+    : 54
+  : isConstellation
+    ? 186
+    : isCards
+      ? 236
+      : 230;
+const rowGap = isMini ? 32 : isConstellation ? 104 : isCards ? 86 : 92;
+const cardW = isCards ? 168 : 164;
+const cardH = isCards ? 52 : 50;
+const nodeR = isMini ? (maxRank >= 6 ? 9.5 : 10.5) : 23;
+const halfW = isMini ? nodeR + 2 : isConstellation ? nodeR + 4 : cardW / 2 + 2;
+const halfH = isMini ? nodeR + 2 : isConstellation ? nodeR + 4 : cardH / 2 + 2;
+const textBelow = isConstellation ? 38 : 0;
+
+const padLeft = isMini ? 22 : isConstellation ? 92 : 108;
+const padRight = isMini ? 22 : isConstellation ? 92 : 108;
+
+const laneSpan = maxLane - minLane;
+const centerY = 120 + (laneSpan * rowGap) / 2;
+
+const nodeById = new Map<string, SimplifiedNode>();
+const nodePos = new Map<string, { x: number; y: number }>();
+for (const n of graph.nodes) {
+  nodeById.set(n.id, n);
+  nodePos.set(n.id, {
+    x: padLeft + n.rank * colGap,
+    y: centerY + (n.lane - (minLane + maxLane) / 2) * rowGap,
+  });
+}
+
+const width = padLeft + maxRank * colGap + padRight;
+
+const allPts = Array.from(nodePos.values());
+const topMostNodeY = Math.min(...allPts.map((p) => p.y - halfH));
+const bottomMostNodeY = Math.max(...allPts.map((p) => p.y + halfH + textBelow));
+
+// Parallel group rectangles
+const groupBoxes = graph.parallelGroups.map((g) => {
+  const pts = g.memberIds.map((id) => nodePos.get(id)!).filter(Boolean);
+  const xs = pts.map((p) => p.x);
+  const ys = pts.map((p) => p.y);
+  const headerText = `PARALLEL · ${g.label.toUpperCase()}`;
+  const minHeaderW = isMini ? 0 : headerText.length * 6.8 + 26;
+  const padBoxX = isMini ? 15 : isConstellation ? Math.max(66, minHeaderW / 2) : Math.max(cardW / 2 + 18, minHeaderW / 2);
+  const padBoxTop = isMini ? 14 : isConstellation ? 50 : cardH / 2 + 28;
+  const padBoxBottom = isMini ? 14 : isConstellation ? 66 : cardH / 2 + 18;
+  return {
+    ...g,
+    headerText,
+    x: Math.min(...xs) - padBoxX,
+    y: Math.min(...ys) - padBoxTop,
+    w: Math.max(...xs) - Math.min(...xs) + padBoxX * 2,
+    h: Math.max(...ys) - Math.min(...ys) + padBoxTop + padBoxBottom,
+  };
+});
+
+// Detect forward edges that skip ranks and would pass through intermediate nodes
+const needsTopBypass = (fromId: string, toId: string): boolean => {
+  const n1 = nodeById.get(fromId);
+  const n2 = nodeById.get(toId);
+  const p1 = nodePos.get(fromId);
+  const p2 = nodePos.get(toId);
+  if (!n1 || !n2 || !p1 || !p2) return false;
+  if (n2.rank - n1.rank < 2) return false;
+  for (const mid of graph.nodes) {
+    if (mid.rank <= n1.rank || mid.rank >= n2.rank) continue;
+    const pm = nodePos.get(mid.id)!;
+    const t = (pm.x - p1.x) / Math.max(1, p2.x - p1.x);
+    const chordY = p1.y + t * (p2.y - p1.y);
+    if (Math.abs(pm.y - chordY) < (isMini ? 18 : 54)) {
+      return true;
+    }
+  }
+  return false;
+};
+
+const bypassEdges = graph.edges
+  .filter((e) => !e.isLoopBack && needsTopBypass(e.from, e.to))
+  .sort((a, b) => {
+    const spanA = Math.abs((nodeById.get(a.to)?.rank ?? 0) - (nodeById.get(a.from)?.rank ?? 0));
+    const spanB = Math.abs((nodeById.get(b.to)?.rank ?? 0) - (nodeById.get(b.from)?.rank ?? 0));
+    return spanA - spanB;
+  });
+
+const loopEdges = graph.edges
+  .filter((e) => e.isLoopBack)
+  .sort((a, b) => {
+    const spanA = Math.abs((nodeById.get(a.from)?.rank ?? 0) - (nodeById.get(a.to)?.rank ?? 0));
+    const spanB = Math.abs((nodeById.get(b.from)?.rank ?? 0) - (nodeById.get(b.to)?.rank ?? 0));
+    return spanA - spanB;
+  });
+
+const bypassIdxMap = new Map(bypassEdges.map((e, i) => [`${e.from}-->${e.to}`, i]));
+const loopIdxMap = new Map(loopEdges.map((e, i) => [`${e.from}-->${e.to}`, i]));
+
+const topLimit = Math.min(topMostNodeY, ...groupBoxes.map((g) => g.y));
+const bottomLimit = Math.max(bottomMostNodeY, ...groupBoxes.map((g) => g.y + g.h));
+
+let minVisualY = topLimit;
+let maxVisualY = bottomLimit;
+
+const renderedEdges = graph.edges
+  .map((e) => {
+    const p1 = nodePos.get(e.from);
+    const p2 = nodePos.get(e.to);
+    if (!p1 || !p2) return null;
+    const key = `${e.from}-->${e.to}`;
+
+    if (e.isLoopBack) {
+      const idx = loopIdxMap.get(key) ?? 0;
+      const sy = p1.y + halfH + (isConstellation ? 36 : 2);
+      const ty = p2.y + halfH + (isConstellation ? 36 : 4);
+      const peakTargetY =
+        bottomLimit + (isMini ? 14 : 34) + idx * (isMini ? 12 : 34);
+      const avgY = (sy + ty) / 2;
+      const ctrlY = (peakTargetY - 0.25 * avgY) / 0.75;
+      const sx = p1.x;
+      const tx = p2.x;
+      const d = `M ${sx} ${sy} C ${sx} ${ctrlY}, ${tx} ${ctrlY}, ${tx} ${ty}`;
+      const lx = (sx + tx) / 2;
+      const ly = peakTargetY;
+      maxVisualY = Math.max(maxVisualY, peakTargetY + (isMini ? 6 : 16));
+      return { ...e, d, lx, ly, isBypass: false };
+    }
+
+    if (bypassIdxMap.has(key)) {
+      const idx = bypassIdxMap.get(key)!;
+      const sy = p1.y - halfH - (isMini ? 1 : 2);
+      const ty = p2.y - halfH - (isMini ? 1 : 5);
+      const peakTargetY =
+        topLimit - (isMini ? 14 : 32) - idx * (isMini ? 12 : 34);
+      const avgY = (sy + ty) / 2;
+      const ctrlY = (peakTargetY - 0.25 * avgY) / 0.75;
+      const sx = p1.x;
+      const tx = p2.x;
+      const d = `M ${sx} ${sy} C ${sx} ${ctrlY}, ${tx} ${ctrlY}, ${tx} ${ty}`;
+      const lx = (sx + tx) / 2;
+      const ly = peakTargetY;
+      minVisualY = Math.min(minVisualY, peakTargetY - (isMini ? 6 : 16));
+      return { ...e, d, lx, ly, isBypass: true };
+    }
+
+    const sx = p1.x + halfW;
+    const sy = p1.y;
+    const tx = p2.x - halfW - (isMini ? 0 : 4);
+    const ty = p2.y;
+    const dx = Math.max(20, (tx - sx) * 0.5);
+    const d = `M ${sx} ${sy} C ${sx + dx} ${sy}, ${tx - dx} ${ty}, ${tx} ${ty}`;
+    const lx = (sx + tx) / 2;
+    const ly = (sy + ty) / 2 - (Math.abs(ty - sy) < 6 ? 14 : 0);
+    if (!isMini && e.label) {
+      minVisualY = Math.min(minVisualY, ly - 14);
+      maxVisualY = Math.max(maxVisualY, ly + 14);
+    }
+    return { ...e, d, lx, ly, isBypass: false };
+  })
+  .filter((x): x is NonNullable<typeof x> => x !== null);
+
+const vbPadY = isMini ? 12 : 24;
+const vbTop = Math.floor(minVisualY - vbPadY);
+const vbHeight = Math.ceil(maxVisualY - minVisualY + vbPadY * 2);
+
+// Generate unique deterministic starfield & subtle nebula per machine!
+const rand = mulberry32(hashString(graph.workflowId));
+const starPalette = ["#bae6fd", "#e0f2fe", "#fde68a", "#c7d2fe", "#f8fafc", "#a7f3d0"];
+const starCount = isMini ? 16 : 28;
+const bgStars = Array.from({ length: starCount }, () => ({
+  x: Number((rand() * width).toFixed(1)),
+  y: Number((vbTop + rand() * vbHeight).toFixed(1)),
+  r: Number((isMini ? 0.45 + rand() * 0.85 : 0.65 + rand() * 1.35).toFixed(2)),
+  opacity: Number((0.22 + rand() * 0.65).toFixed(2)),
+  fill: starPalette[Math.floor(rand() * starPalette.length)],
+}));
+const twinkleStars = Array.from({ length: isMini ? 1 : 2 }, () => ({
+  x: Number((width * (0.1 + rand() * 0.8)).toFixed(1)),
+  y: Number((vbTop + vbHeight * (0.12 + rand() * 0.76)).toFixed(1)),
+  size: isMini ? 3.2 : 5.5,
+  fill: rand() > 0.5 ? "#fde68a" : "#bae6fd",
+}));
+const nebulaPalettes = [
+  ["#38bdf8", "#818cf8"],
+  ["#818cf8", "#c084fc"],
+  ["#2dd4bf", "#38bdf8"],
+  ["#fbbf24", "#38bdf8"],
+  ["#60a5fa", "#34d399"],
+];
+const [nebColorA, nebColorB] = nebulaPalettes[hashString(graph.workflowId) % nebulaPalettes.length];
+const nebAx = Number((18 + rand() * 64).toFixed(0));
+const nebAy = Number((18 + rand() * 64).toFixed(0));
+const nebBx = Number((18 + rand() * 64).toFixed(0));
+const nebBy = Number((18 + rand() * 64).toFixed(0));
+// Trace ONE coherent animated story path from start -> outcome:
+// - Splits simultaneously ONLY on true parallel_state branches
+// - Demonstrates at most 1 outer retry loop-back (when the workflow has a loop)
+// - Uses outer top bypass arches (e.g. Approved / Confident / Consensus) when they lead to progress/outcome
+const stoppedIds = new Set(graph.nodes.filter((n) => n.kind === "stopped").map((n) => n.id));
+const happyNodeSteps = new Map<string, number[]>();
+const happyEdgeSteps = new Map<string, number[]>();
+
+const addStep = (map: Map<string, number[]>, key: string, step: number) => {
+  const list = map.get(key);
+  if (list) list.push(step);
+  else map.set(key, [step]);
+};
+
+let totalSteps = 1;
+
+if (animate && graph.nodes.length > 0) {
+  const fwdByFrom = new Map<string, typeof renderedEdges>();
+  const loopByFrom = new Map<string, typeof renderedEdges>();
+  for (const e of renderedEdges) {
+    if (stoppedIds.has(e.to) || stoppedIds.has(e.from)) continue;
+    if (e.isLoopBack) {
+      if (!loopByFrom.has(e.from)) loopByFrom.set(e.from, []);
+      loopByFrom.get(e.from)!.push(e);
+    } else {
+      if (!fwdByFrom.has(e.from)) fwdByFrom.set(e.from, []);
+      fwdByFrom.get(e.from)!.push(e);
+    }
+  }
+
+  // Pick at most ONE clean loop-back edge to showcase per workflow (prefer shortest retry loop, or main cycle end)
+  const allLoops = renderedEdges.filter((e) => e.isLoopBack && !stoppedIds.has(e.from) && !stoppedIds.has(e.to));
+  let showcaseLoopKey: string | null = null;
+  if (allLoops.length > 0) {
+    // Prefer a loop from a terminal/apply/check step (e.g. Run Checks -> Build, Apply Label -> Next Message)
+    const sortedLoops = [...allLoops].sort((a, b) => {
+      const aEnd = (fwdByFrom.get(a.from)?.length ?? 0) === 0 ? 0 : 1;
+      const bEnd = (fwdByFrom.get(b.from)?.length ?? 0) === 0 ? 0 : 1;
+      if (aEnd !== bEnd) return aEnd - bEnd;
+      const spanA = Math.abs((nodeById.get(a.from)?.rank ?? 0) - (nodeById.get(a.to)?.rank ?? 0));
+      const spanB = Math.abs((nodeById.get(b.from)?.rank ?? 0) - (nodeById.get(b.to)?.rank ?? 0));
+      return spanA - spanB;
+    });
+    showcaseLoopKey = `${sortedLoops[0].from}-->${sortedLoops[0].to}`;
+  }
+
+  // A queue hub is specifically a node that is the TARGET of a loop-back edge (e.g. Next Message)
+  const loopTargetIds = new Set(allLoops.map((e) => e.to));
+
+  let frontier = graph.nodes.filter((n) => n.isInitial && !stoppedIds.has(n.id)).map((n) => n.id);
+  if (frontier.length === 0) frontier = [graph.nodes[0].id];
+
+  let stepIdx = 0;
+  let usedLoop = false;
+  const maxStorySteps = 12;
+
+  while (frontier.length > 0 && stepIdx < maxStorySteps) {
+    for (const id of frontier) {
+      addStep(happyNodeSteps, id, stepIdx);
+    }
+    totalSteps = stepIdx;
+
+    // Stop cleanly once we reach an outcome node
+    if (frontier.every((id) => nodeById.get(id)?.kind === "outcome")) break;
+
+    const nextFrontier = new Set<string>();
+    for (const id of frontier) {
+      // 1. If this node owns the chosen showcase loop-back and we haven't taken it yet, take the outer gold loop once!
+      const loops = loopByFrom.get(id) ?? [];
+      const chosenLoop = !usedLoop
+        ? loops.find((e) => `${e.from}-->${e.to}` === showcaseLoopKey)
+        : undefined;
+      if (chosenLoop) {
+        usedLoop = true;
+        addStep(happyEdgeSteps, `${chosenLoop.from}-->${chosenLoop.to}`, stepIdx);
+        nextFrontier.add(chosenLoop.to);
+        continue;
+      }
+
+      const candidates = fwdByFrom.get(id) ?? [];
+      if (candidates.length === 0) continue;
+
+      // 2. Parallel fan-out: follow ALL branches together!
+      const parallelTargets = candidates.filter((e) => Boolean(nodeById.get(e.to)?.parallelGroup));
+      if (parallelTargets.length > 1) {
+        for (const e of parallelTargets) {
+          addStep(happyEdgeSteps, `${e.from}-->${e.to}`, stepIdx);
+          nextFrontier.add(e.to);
+        }
+        continue;
+      }
+
+      // 3. Single forward choice:
+      const isQueueHub = loopTargetIds.has(id);
+      const showcaseLoopOwner = showcaseLoopKey ? showcaseLoopKey.split("-->")[0] : null;
+      candidates.sort((a, b) => {
+        const toA = nodeById.get(a.to);
+        const toB = nodeById.get(b.to);
+        const aIsOutcome = toA?.kind === "outcome";
+        const bIsOutcome = toB?.kind === "outcome";
+        const aIsHuman = toA?.kind === "human";
+        const bIsHuman = toB?.kind === "human";
+
+        // On a queue hub (like Next Message): go into work before looping, exit to Done after looping
+        if (isQueueHub && aIsOutcome !== bIsOutcome) {
+          return usedLoop ? (aIsOutcome ? -1 : 1) : (aIsOutcome ? 1 : -1);
+        }
+        // Showcase Human-in-the-Loop whenever available instead of bypassing past it!
+        if (aIsHuman !== bIsHuman) {
+          return aIsHuman ? -1 : 1;
+        }
+        // If we are leaving a Human node (or have no human choice) and an edge reaches our loop owner (e.g. Human -> Apply Label), take that outer arch!
+        if (showcaseLoopOwner && !usedLoop) {
+          const aToLoop = a.to === showcaseLoopOwner;
+          const bToLoop = b.to === showcaseLoopOwner;
+          if (aToLoop !== bToLoop) return aToLoop ? -1 : 1;
+          const ownerRank = nodeById.get(showcaseLoopOwner)?.rank ?? 99;
+          const aSkips = (toA?.rank ?? 0) > ownerRank;
+          const bSkips = (toB?.rank ?? 0) > ownerRank;
+          if (aSkips !== bSkips) return aSkips ? 1 : -1;
+        }
+        // Otherwise, if an edge reaches Outcome directly, take it
+        if (aIsOutcome !== bIsOutcome) {
+          return aIsOutcome ? -1 : 1;
+        }
+        if (a.isBypass !== b.isBypass) return a.isBypass ? 1 : -1;
+        return (toA?.rank ?? 0) - (toB?.rank ?? 0);
+      });
+
+      const chosen = candidates[0];
+      addStep(happyEdgeSteps, `${chosen.from}-->${chosen.to}`, stepIdx);
+      nextFrontier.add(chosen.to);
+    }
+
+    frontier = Array.from(nextFrontier);
+    stepIdx++;
+  }
+}
+---
+
+<div
+  class:list={[`sd-wrap`, `sd-${variant}`, animate && "sd-anim", transparent && "sd-transparent"]}
+  data-sd-steps={animate ? totalSteps : undefined}
+>
+  <svg
+    viewBox={`0 ${vbTop} ${width} ${vbHeight}`}
+    preserveAspectRatio="xMidYMid meet"
+    width="100%"
+    class="sd-svg"
+    role="img"
+    aria-label={`Simplified ${variant} diagram for ${graph.title}`}
+  >
+    <defs>
+      <marker
+        id={`arr-fwd-${uid}`}
+        viewBox="0 0 10 10"
+        refX="8"
+        refY="5"
+        markerWidth="6"
+        markerHeight="6"
+        orient="auto-start-reverse"
+      >
+        <path d="M 1 2 L 8 5 L 1 8 z" fill={isConstellation ? "#7dd3fc" : "#94a3b8"} />
+      </marker>
+      <marker
+        id={`arr-loop-${uid}`}
+        viewBox="0 0 10 10"
+        refX="8"
+        refY="5"
+        markerWidth="6"
+        markerHeight="6"
+        orient="auto-start-reverse"
+      >
+        <path d="M 1 2 L 8 5 L 1 8 z" fill="#fbbf24" />
+      </marker>
+      <marker
+        id={`arr-human-${uid}`}
+        viewBox="0 0 10 10"
+        refX="8"
+        refY="5"
+        markerWidth="6"
+        markerHeight="6"
+        orient="auto-start-reverse"
+      >
+        <path d="M 1 2 L 8 5 L 1 8 z" fill="#e879f9" />
+      </marker>
+
+      {/* Per-machine nebula backdrop gradients */}
+      <radialGradient id={`neb-a-${uid}`} cx={`${nebAx}%`} cy={`${nebAy}%`} r="52%">
+        <stop offset="0%" stop-color={nebColorA} stop-opacity="0.14" />
+        <stop offset="100%" stop-color={nebColorA} stop-opacity="0" />
+      </radialGradient>
+      <radialGradient id={`neb-b-${uid}`} cx={`${nebBx}%`} cy={`${nebBy}%`} r="46%">
+        <stop offset="0%" stop-color={nebColorB} stop-opacity="0.11" />
+        <stop offset="100%" stop-color={nebColorB} stop-opacity="0" />
+      </radialGradient>
+
+      {/* Per-role atmospheric aura + clean opaque planetary body gradients */}
+      {Object.entries(KIND_META).map(([k, m]) => (
+        <>
+          <radialGradient id={`glow-${k}-${uid}`} cx="50%" cy="50%" r="50%">
+            <stop offset="0%" stop-color={m.color} stop-opacity="0.34" />
+            <stop offset="58%" stop-color={m.color} stop-opacity="0.09" />
+            <stop offset="100%" stop-color={m.color} stop-opacity="0" />
+          </radialGradient>
+          <radialGradient id={`planet-${k}-${uid}`} cx="32%" cy="28%" r="72%" fx="28%" fy="24%">
+            <stop offset="0%" stop-color={m.color} stop-opacity="1" />
+            <stop offset="45%" stop-color={m.planetMid} stop-opacity="1" />
+            <stop offset="100%" stop-color={m.planetDark} stop-opacity="1" />
+          </radialGradient>
+        </>
+      ))}
+    </defs>
+
+    {/* Per-machine unique nebula + starfield (omitted when transparent=true) */}
+    {!isCards && !transparent && (
+      <g pointer-events="none">
+        <rect x="0" y={vbTop} width={width} height={vbHeight} fill={`url(#neb-a-${uid})`} />
+        <rect x="0" y={vbTop} width={width} height={vbHeight} fill={`url(#neb-b-${uid})`} />
+        {bgStars.map((s) => (
+          <circle cx={s.x} cy={s.y} r={s.r} fill={s.fill} opacity={s.opacity} />
+        ))}
+        {twinkleStars.map((ts) => (
+          <path
+            d={`M ${ts.x} ${ts.y - ts.size} L ${ts.x + ts.size * 0.24} ${ts.y - ts.size * 0.24} L ${ts.x + ts.size} ${ts.y} L ${ts.x + ts.size * 0.24} ${ts.y + ts.size * 0.24} L ${ts.x} ${ts.y + ts.size} L ${ts.x - ts.size * 0.24} ${ts.y + ts.size * 0.24} L ${ts.x - ts.size} ${ts.y} L ${ts.x - ts.size * 0.24} ${ts.y - ts.size * 0.24} Z`}
+            fill={ts.fill}
+            opacity="0.72"
+          />
+        ))}
+      </g>
+    )}
+
+    {/* Parallel Group Containers (kept visually distinct!) */}
+    {groupBoxes.map((gb) => (
+      <g class="sd-parallel-group">
+        <rect
+          x={gb.x}
+          y={gb.y}
+          width={gb.w}
+          height={gb.h}
+          rx={isMini ? 9 : isConstellation ? 22 : 14}
+          fill={isConstellation ? "rgba(56, 189, 248, 0.045)" : "rgba(15, 23, 42, 0.45)"}
+          stroke="rgba(125, 211, 252, 0.3)"
+          stroke-width={isMini ? 1 : 1.25}
+          stroke-dasharray={isMini ? "3 3" : "5 4"}
+        />
+        {!isMini && (
+          <text
+            x={gb.x + gb.w / 2}
+            y={gb.y + 16}
+            text-anchor="middle"
+            class="sd-group-label"
+          >
+            {gb.headerText}
+          </text>
+        )}
+      </g>
+    ))}
+
+    {/* Edges */}
+    {renderedEdges.map((e) => {
+      const stroke = e.isLoopBack
+        ? "#fbbf24"
+        : e.isHuman
+          ? "#e879f9"
+          : isConstellation || isHybrid
+            ? "rgba(125, 211, 252, 0.62)"
+            : "rgba(148, 163, 184, 0.55)";
+      const marker = isMini
+        ? undefined
+        : e.isLoopBack
+          ? `url(#arr-loop-${uid})`
+          : e.isHuman
+            ? `url(#arr-human-${uid})`
+            : `url(#arr-fwd-${uid})`;
+      const edgeSteps = happyEdgeSteps.get(`${e.from}-->${e.to}`);
+      const isHappyEdge = animate && Boolean(edgeSteps && edgeSteps.length > 0);
+      return (
+        <g class="sd-edge">
+          <path
+            d={e.d}
+            fill="none"
+            stroke={stroke}
+            stroke-width={isMini ? 1.45 : e.isLoopBack ? 1.6 : 1.75}
+            stroke-dasharray={e.isLoopBack ? "5 4" : undefined}
+            marker-end={marker}
+          />
+          {isHappyEdge && (
+            <path
+              d={e.d}
+              fill="none"
+              stroke={e.isLoopBack ? "#fde68a" : e.isHuman ? "#f5d0fe" : "#e0f2fe"}
+              stroke-width={isMini ? 2.2 : 2.8}
+              stroke-linecap="round"
+              opacity="0"
+              class="sd-happy-comet"
+              data-happy-steps={edgeSteps!.join(",")}
+            />
+          )}
+          {isHybrid && !e.isLoopBack && !e.isBypass && (
+            <path
+              d={e.d}
+              fill="none"
+              stroke="#e0f2fe"
+              stroke-width="2"
+              stroke-linecap="round"
+              class="sd-pulse-line"
+            />
+          )}
+        </g>
+      );
+    })}
+
+    {/* Nodes */}
+    {graph.nodes.map((n) => {
+      const pos = nodePos.get(n.id)!;
+      const meta = KIND_META[n.kind];
+      const roleText = n.roleLabel ?? meta.role;
+      const iconScale = isMini ? 0.62 : isConstellation ? 0.94 : 0.82;
+      const sw = isMini ? 2.1 : 1.9;
+
+      const renderIcon = (icon: ServiceIcon, color: string) => {
+        switch (icon) {
+          case "claude": // Authentic Claude 12-ray asymmetric sunburst mark (scaled to -9..9)
+            return (
+              <g fill={color} transform="scale(0.76)">
+                <path d="M -0.8 -11.2 L 0.8 -11.2 L 1.2 -2.6 L 6.4 -9.5 L 7.8 -8.4 L 2.2 -1.7 L 10.6 -4.6 L 11.1 -3.0 L 2.6 -0.2 L 10.8 2.8 L 10.2 4.4 L 2.1 1.4 L 7.5 8.2 L 6.1 9.3 L 1.0 2.6 L 0.6 11.2 L -1.0 11.2 L -1.4 2.6 L -6.6 9.4 L -8.0 8.3 L -2.3 1.5 L -10.7 4.4 L -11.2 2.8 L -2.6 0.1 L -10.8 -2.9 L -10.2 -4.5 L -2.1 -1.5 L -7.4 -8.3 L -6.0 -9.4 L -1.0 -2.6 Z" />
+              </g>
+            );
+          case "openai": // Authentic OpenAI 6-petal interlocking blossom (scaled to -9..9)
+            return (
+              <g fill={color} transform="translate(-9.2, -9.2) scale(0.766)">
+                <path d="M22.282 9.821a5.985 5.985 0 0 0-.516-4.91 6.046 6.046 0 0 0-6.51-2.9A6.065 6.065 0 0 0 4.981 4.18a5.985 5.985 0 0 0-3.998 2.9 6.046 6.046 0 0 0 .743 7.097 5.98 5.98 0 0 0 .51 4.911 6.051 6.051 0 0 0 6.515 2.9A5.985 5.985 0 0 0 13.26 24a6.056 6.056 0 0 0 5.772-4.206 5.99 5.99 0 0 0 3.997-2.9 6.056 6.056 0 0 0-.747-7.073zM13.26 22.43a4.476 4.476 0 0 1-2.876-1.04l.141-.081 4.779-2.758a.795.795 0 0 0 .392-.681v-6.737l2.02 1.168a.071.071 0 0 1 .038.052v5.583a4.504 4.504 0 0 1-4.494 4.494zM3.6 18.304a4.47 4.47 0 0 1-.535-3.014l.142.085 4.783 2.759a.771.771 0 0 0 .78 0l5.843-3.369v2.332a.08.08 0 0 1-.033.062L9.74 19.95a4.5 4.5 0 0 1-6.14-1.646zM2.34 7.896a4.485 4.485 0 0 1 2.366-1.973V11.6a.766.766 0 0 0 .388.676l5.815 3.355-2.02 1.168a.076.076 0 0 1-.071 0l-4.83-2.786A4.504 4.504 0 0 1 2.34 7.872zm16.597 3.855l-5.833-3.387L15.119 7.2a.076.076 0 0 1 .071 0l4.83 2.791a4.494 4.494 0 0 1-.676 8.105v-5.678a.79.79 0 0 0-.407-.667zm2.01-3.023l-.141-.085-4.774-2.782a.776.776 0 0 0-.785 0L9.409 9.23V6.897a.066.066 0 0 1 .028-.061l4.83-2.787a4.5 4.5 0 0 1 6.68 4.66zm-12.64 4.135l-2.02-1.164a.08.08 0 0 1-.038-.057V6.075a4.5 4.5 0 0 1 7.375-3.453l-.142.08L8.704 5.46a.795.795 0 0 0-.393.681zm1.097-2.365l2.602-1.5 2.607 1.5v2.999l-2.597 1.5-2.607-1.5z" />
+              </g>
+            );
+          case "gemini": // Gemini 4-point star
+            return (
+              <g fill={color}>
+                <path d="M 0 -9.4 C 0.9 -3.2, 3.2 -0.9, 9.4 0 C 3.2 0.9, 0.9 3.2, 0 9.4 C -0.9 3.2, -3.2 0.9, -9.4 0 C -3.2 -0.9, -0.9 -3.2, 0 -9.4 Z" />
+              </g>
+            );
+          case "agy": // Antigravity sleek sculpted inverted-U / rising arch mark
+            return (
+              <g fill={color}>
+                <path d="M -7.6 6.8 C -5.6 1.6, -2.9 -7.4, 0 -7.4 C 2.9 -7.4, 5.6 1.6, 7.6 6.8 C 5.8 7.5, 4.1 6.2, 2.8 3.6 C 1.8 1.5, 1.0 -1.2, 0 -1.2 C -1.0 -1.2, -1.8 1.5, -2.8 3.6 C -4.1 6.2, -5.8 7.5, -7.6 6.8 Z" />
+              </g>
+            );
+          case "github": // GitHub Octocat silhouette (clean geometric mark)
+            return (
+              <g fill={color}>
+                <path d="M 0 -8.6 C -4.8 -8.6 -8.6 -4.8 -8.6 0 C -8.6 3.8 -6.1 7.1 -2.7 8.2 C -2.3 8.3 -2.1 8.0 -2.1 7.8 L -2.1 6.2 C -4.5 6.7 -5.0 5.1 -5.0 5.1 C -5.4 4.1 -6.0 3.8 -6.0 3.8 C -6.8 3.3 -5.9 3.3 -5.9 3.3 C -5.0 3.4 -4.6 4.2 -4.6 4.2 C -3.8 5.5 -2.6 5.1 -2.1 4.9 C -2.0 4.3 -1.8 3.9 -1.5 3.7 C -3.4 3.5 -5.4 2.7 -5.4 -0.6 C -5.4 -1.5 -5.1 -2.3 -4.5 -2.9 C -4.6 -3.1 -4.9 -4.0 -4.4 -5.1 C -4.4 -5.1 -3.7 -5.4 -2.1 -4.3 C -1.4 -4.5 -0.7 -4.6 0 -4.6 C 0.7 -4.6 1.4 -4.5 2.1 -4.3 C 3.7 -5.4 4.4 -5.1 4.4 -5.1 C 4.9 -4.0 4.6 -3.1 4.5 -2.9 C 5.1 -2.3 5.4 -1.5 5.4 -0.6 C 5.4 2.7 3.4 3.5 1.5 3.7 C 1.8 4.0 2.1 4.5 2.1 5.3 L 2.1 7.8 C 2.1 8.0 2.3 8.3 2.7 8.2 C 6.1 7.1 8.6 3.8 8.6 0 C 8.6 -4.8 4.8 -8.6 0 -8.6 Z" />
+              </g>
+            );
+          case "git": // Git branch icon
+            return (
+              <g stroke={color} stroke-width={sw} stroke-linecap="round" stroke-linejoin="round" fill="none">
+                <circle cx="-4.2" cy="-5.2" r="2.2" />
+                <circle cx="-4.2" cy="5.4" r="2.2" />
+                <circle cx="4.5" cy="-1.2" r="2.2" />
+                <path d="M -4.2 -3 L -4.2 3.2" />
+                <path d="M 4.5 1 C 4.5 4.2, -1 4.8, -2.2 5.2" />
+              </g>
+            );
+          case "gmail": // Gmail envelope M
+            return (
+              <g stroke={color} stroke-width={sw} stroke-linecap="round" stroke-linejoin="round" fill="none">
+                <rect x="-8.2" y="-6" width="16.4" height="12" rx="2.2" />
+                <path d="M -7.5 -5.2 L 0 1 L 7.5 -5.2" />
+              </g>
+            );
+          case "postgres": // Database cylinder
+            return (
+              <g stroke={color} stroke-width={sw} stroke-linecap="round" stroke-linejoin="round" fill="none">
+                <ellipse cx="0" cy="-5.2" rx="7" ry="2.8" />
+                <path d="M -7 -5.2 L -7 5.2 C -7 6.8, -3.9 8, 0 8 C 3.9 8, 7 6.8, 7 5.2 L 7 -5.2" />
+                <path d="M -7 0 C -7 1.6, -3.9 2.8, 0 2.8 C 3.9 2.8, 7 1.6, 7 0" />
+              </g>
+            );
+          case "discord": // Chat / game-controller style mark
+            return (
+              <g stroke={color} stroke-width={sw} stroke-linecap="round" stroke-linejoin="round" fill="none">
+                <path d="M -6.5 -4.5 C -3 -6, 3 -6, 6.5 -4.5 L 8 4.2 C 5.5 6, 3.2 6, 2.2 4.5 L -2.2 4.5 C -3.2 6, -5.5 6, -8 4.2 Z" />
+                <circle cx="-2.8" cy="0.2" r="1.2" fill={color} stroke="none" />
+                <circle cx="2.8" cy="0.2" r="1.2" fill={color} stroke="none" />
+              </g>
+            );
+          case "gdrive": // Drive triangle
+            return (
+              <g stroke={color} stroke-width={sw} stroke-linecap="round" stroke-linejoin="round" fill="none">
+                <path d="M -2.5 -7 L 2.5 -7 L 8.2 3.2 L 5.6 7 L -5.6 7 L -8.2 3.2 Z" />
+                <path d="M -2.5 -7 L 3.2 3.2 M -5.6 7 L 0 -2.6 M -8.2 3.2 L 8.2 3.2" opacity="0.7" />
+              </g>
+            );
+          case "gdocs": // Document lines
+            return (
+              <g stroke={color} stroke-width={sw} stroke-linecap="round" stroke-linejoin="round" fill="none">
+                <rect x="-6.2" y="-7.8" width="12.4" height="15.6" rx="2" />
+                <path d="M -3.2 -2.8 L 3.2 -2.8 M -3.2 0.8 L 3.2 0.8 M -3.2 4.2 L 1.2 4.2" />
+              </g>
+            );
+          case "gcalendar": // Calendar
+            return (
+              <g stroke={color} stroke-width={sw} stroke-linecap="round" stroke-linejoin="round" fill="none">
+                <rect x="-7.2" y="-5.8" width="14.4" height="13" rx="2" />
+                <path d="M -7.2 -1.2 L 7.2 -1.2 M -3.5 -8 L -3.5 -4.2 M 3.5 -8 L 3.5 -4.2" />
+              </g>
+            );
+          case "telegram": // Paper plane
+            return (
+              <g stroke={color} stroke-width={sw} stroke-linecap="round" stroke-linejoin="round" fill="none">
+                <path d="M 8 -6.5 L -8 0.2 L -2 2.4 L 0.5 7.5 L 3.2 3.4 L 8 -6.5 Z" />
+                <path d="M -2 2.4 L 8 -6.5" />
+              </g>
+            );
+          case "whatsapp": // Speech bubble + phone
+            return (
+              <g stroke={color} stroke-width={sw} stroke-linecap="round" stroke-linejoin="round" fill="none">
+                <path d="M -6.8 6.8 L -5.5 3.4 A 7.2 7.2 0 1 1 -3.4 5.5 Z" />
+                <path d="M -2.5 -2.2 C -1.5 0.5, 0.5 2, 2.8 2.6" />
+              </g>
+            );
+          case "search": // Magnifying glass
+            return (
+              <g stroke={color} stroke-width={sw} stroke-linecap="round" stroke-linejoin="round" fill="none">
+                <circle cx="-1.5" cy="-1.5" r="5.8" />
+                <path d="M 3 3 L 7.5 7.5" />
+              </g>
+            );
+          case "exec":
+            return (
+              <g stroke={color} stroke-width={sw} stroke-linecap="round" stroke-linejoin="round" fill="none">
+                <rect x="-8.5" y="-7" width="17" height="14" rx="2.5" opacity="0.65" />
+                <path d="M -4.8 -2.3 L -1.3 0.5 L -4.8 3.3" />
+                <path d="M 1 3.3 L 5.2 3.3" />
+              </g>
+            );
+          case "http":
+            return (
+              <g stroke={color} stroke-width={sw} stroke-linecap="round" stroke-linejoin="round" fill="none">
+                <circle cx="0" cy="0" r="8" />
+                <ellipse cx="0" cy="0" rx="3.7" ry="8" />
+                <path d="M -7.8 0 L 7.8 0" />
+              </g>
+            );
+          case "mcp":
+            return (
+              <g stroke={color} stroke-width={sw} stroke-linecap="round" stroke-linejoin="round" fill="none">
+                <path d="M 4.5 -4.5 A 4.5 4.5 0 0 1 -1.5 1.5 L -6.5 6.5 A 1.5 1.5 0 0 1 -8.5 4.5 L -3.5 -0.5 A 4.5 4.5 0 0 1 2.5 -6.5 L 0.5 -4.5 L 2.5 -2.5 Z" />
+              </g>
+            );
+          case "acp": // Sleek Coding Agent (< /> code brackets + AI spark)
+            return (
+              <g stroke={color} stroke-width={sw} stroke-linecap="round" stroke-linejoin="round" fill="none">
+                <path d="M -3.4 -4.5 L -7.8 0 L -3.4 4.5" />
+                <path d="M 3.4 -4.5 L 7.8 0 L 3.4 4.5" />
+                <path d="M 1.4 -5.8 L -1.4 5.8" opacity="0.85" />
+              </g>
+            );
+          case "llm":
+            return (
+              <g fill={color}>
+                <path d="M 0 -9.2 L 2.2 -2.2 L 9.2 0 L 2.2 2.2 L 0 9.2 L -2.2 2.2 L -9.2 0 L -2.2 -2.2 Z" />
+              </g>
+            );
+          case "decide":
+            return (
+              <g stroke={color} stroke-width={sw} stroke-linecap="round" stroke-linejoin="round" fill="none">
+                <path d="M 0 -8.2 L 8.2 0 L 0 8.2 L -8.2 0 Z" />
+                <circle cx="0" cy="0" r="2.1" fill={color} stroke="none" />
+              </g>
+            );
+          case "human":
+            return (
+              <g stroke={color} stroke-width={sw} stroke-linecap="round" stroke-linejoin="round" fill="none">
+                <circle cx="0" cy="-3.4" r="3.4" />
+                <path d="M -6.5 7.2 C -6.5 3.1, -3.3 1.7, 0 1.7 C 3.3 1.7, 6.5 3.1, 6.5 7.2" />
+              </g>
+            );
+          case "outcome":
+            return (
+              <g stroke={color} stroke-width={sw + 0.25} stroke-linecap="round" stroke-linejoin="round" fill="none">
+                <path d="M -5.4 0.5 L -1.5 4.4 L 5.8 -4.4" />
+              </g>
+            );
+          case "stopped":
+            return (
+              <g stroke={color} stroke-width={sw + 0.15} stroke-linecap="round" stroke-linejoin="round" fill="none">
+                <path d="M -4.5 -4.5 L 4.5 4.5" />
+                <path d="M 4.5 -4.5 L -4.5 4.5" />
+              </g>
+            );
+          default:
+            return <circle cx="0" cy="0" r="4.2" fill={color} />;
+        }
+      };
+
+      const nodeSteps = happyNodeSteps.get(n.id);
+      const isHappyNode = animate && Boolean(nodeSteps && nodeSteps.length > 0);
+
+      // Mini-Constellation planetary orbs
+      if (isMini) {
+        return (
+          <g transform={`translate(${pos.x}, ${pos.y})`}>
+            <title>{`${n.label} (${roleText})`}</title>
+            <circle cx="0" cy="0" r={nodeR + 6} fill={`url(#glow-${n.kind}-${uid})`} />
+            {isHappyNode && (
+              <circle
+                cx="0"
+                cy="0"
+                r={nodeR}
+                fill="none"
+                stroke={meta.color}
+                stroke-width="1.6"
+                opacity="0"
+                class="sd-happy-ring"
+                data-happy-steps={nodeSteps!.join(",")}
+                data-base-r={nodeR}
+              />
+            )}
+            {n.kind === "human" && (
+              <ellipse
+                cx="0"
+                cy="0"
+                rx={nodeR + 5}
+                ry={nodeR * 0.42}
+                transform="rotate(-22)"
+                fill="none"
+                stroke={meta.color}
+                stroke-width="1"
+                opacity="0.72"
+              />
+            )}
+            <circle
+              cx="0"
+              cy="0"
+              r={nodeR}
+              fill={`url(#planet-${n.kind}-${uid})`}
+              stroke={meta.color}
+              stroke-width="1.35"
+            />
+            <g transform={`scale(${iconScale})`}>{renderIcon(n.icon, meta.iconColor)}</g>
+          </g>
+        );
+      }
+
+      // Pure Constellation — Matte-velvet planets under icons!
+      if (isConstellation) {
+        return (
+          <g transform={`translate(${pos.x}, ${pos.y})`} class="sd-node">
+            <title>{`${n.label} · ${roleText}`}</title>
+            <circle cx="0" cy="0" r={nodeR + 18} fill={`url(#glow-${n.kind}-${uid})`} />
+
+            {isHappyNode && (
+              <circle
+                cx="0"
+                cy="0"
+                r={nodeR}
+                fill="none"
+                stroke={meta.color}
+                stroke-width="2"
+                opacity="0"
+                class="sd-happy-ring"
+                data-happy-steps={nodeSteps!.join(",")}
+                data-base-r={nodeR}
+              />
+            )}
+
+            {n.kind === "human" && (
+              <ellipse
+                cx="0"
+                cy="0"
+                rx={nodeR + 12}
+                ry={nodeR * 0.4}
+                transform="rotate(-20)"
+                fill="none"
+                stroke={meta.color}
+                stroke-width="1.35"
+                opacity="0.58"
+              />
+            )}
+
+            <circle
+              cx="0"
+              cy="0"
+              r={nodeR}
+              fill={`url(#planet-${n.kind}-${uid})`}
+              stroke={meta.color}
+              stroke-width="1.5"
+            />
+
+            <g transform={`scale(${iconScale})`}>{renderIcon(n.icon, meta.iconColor)}</g>
+
+            <text x="0" y={nodeR + 18} text-anchor="middle" class="sd-star-title">
+              {n.label}
+            </text>
+            <text x="0" y={nodeR + 31} text-anchor="middle" class="sd-star-role" fill={meta.color}>
+              {roleText}
+            </text>
+          </g>
+        );
+      }
+
+      // Direction B (cards) & Direction C (hybrid)
+      return (
+        <g transform={`translate(${pos.x}, ${pos.y})`} class="sd-node">
+          <title>{`${n.label} · ${roleText}`}</title>
+          {isHybrid && (
+            <ellipse
+              cx="0"
+              cy="0"
+              rx={cardW / 2 + 16}
+              ry={cardH / 2 + 14}
+              fill={`url(#glow-${n.kind}-${uid})`}
+              opacity="0.6"
+            />
+          )}
+          <rect
+            x={-cardW / 2}
+            y={-cardH / 2}
+            width={cardW}
+            height={cardH}
+            rx={isHybrid ? 13 : 10}
+            fill="rgba(8, 15, 32, 0.94)"
+            stroke={meta.border}
+            stroke-width={isHybrid ? 1.45 : 1.25}
+          />
+          <rect
+            x={-cardW / 2 + 8}
+            y={-16}
+            width="32"
+            height="32"
+            rx={isHybrid ? 16 : 8}
+            fill={isHybrid ? `url(#planet-${n.kind}-${uid})` : meta.bg}
+            stroke={meta.border}
+            stroke-width="1"
+          />
+          <g transform={`translate(${-cardW / 2 + 24}, 0) scale(${iconScale})`}>
+            {renderIcon(n.icon, isHybrid ? meta.iconColor : meta.color)}
+          </g>
+          {isHybrid && (
+            <>
+              <circle cx={-cardW / 2} cy="0" r="3" fill="#070d1c" stroke={meta.color} stroke-width="1.4" />
+              <circle cx={cardW / 2} cy="0" r="3" fill="#070d1c" stroke={meta.color} stroke-width="1.4" />
+            </>
+          )}
+          <text x={-cardW / 2 + 48} y="-3" class="sd-card-title">
+            {n.label.length > 18 ? n.label.slice(0, 17) + "…" : n.label}
+          </text>
+          <text x={-cardW / 2 + 48} y="12" class="sd-card-role" fill={meta.color}>
+            {roleText}
+          </text>
+        </g>
+      );
+    })}
+
+    {/* Edge Labels in top layer */}
+    {!isMini &&
+      renderedEdges.map((e) => {
+        if (!e.label) return null;
+        const pillW = Math.max(46, e.label.length * 6.8 + 18);
+        return (
+          <g transform={`translate(${e.lx}, ${e.ly})`} class="sd-edge-pill">
+            <rect
+              x={-pillW / 2}
+              y="-10"
+              width={pillW}
+              height="20"
+              rx="10"
+              fill="rgba(7, 13, 28, 0.96)"
+              stroke={
+                e.isLoopBack
+                  ? "rgba(251, 191, 36, 0.5)"
+                  : e.isHuman
+                    ? "rgba(232, 121, 249, 0.5)"
+                    : "rgba(125, 211, 252, 0.34)"
+              }
+              stroke-width="1"
+            />
+            <text
+              x="0"
+              y="3.5"
+              text-anchor="middle"
+              class="sd-edge-label"
+              fill={e.isLoopBack ? "#fde68a" : e.isHuman ? "#f5d0fe" : "#e2e8f0"}
+            >
+              {e.label}
+            </text>
+          </g>
+        );
+      })}
+  </svg>
+</div>
+
+<style>
+  .sd-wrap {
+    width: 100%;
+    overflow-x: auto;
+    border-radius: 0.9rem;
+    background: linear-gradient(180deg, rgba(6, 12, 26, 0.96), rgba(4, 8, 18, 0.98));
+    border: 1px solid rgba(125, 211, 252, 0.18);
+    padding: 0.75rem 0.5rem;
+  }
+  .sd-mini {
+    padding: 0.35rem 0.35rem;
+    border-radius: 0.7rem;
+    background: linear-gradient(180deg, rgba(6, 12, 26, 0.95), rgba(4, 8, 18, 0.98));
+  }
+  .sd-svg {
+    display: block;
+    margin: 0 auto;
+    width: 100%;
+    height: auto;
+    min-width: 0;
+  }
+  .sd-mini .sd-svg {
+    min-width: 0;
+  }
+  .sd-group-label {
+    font-family: "JetBrains Mono", ui-monospace, monospace;
+    font-size: 9.5px;
+    letter-spacing: 0.11em;
+    fill: rgba(186, 230, 253, 0.78);
+    font-weight: 600;
+  }
+  .sd-edge-label {
+    font-family: "Plus Jakarta Sans", -apple-system, sans-serif;
+    font-size: 10.5px;
+    font-weight: 600;
+  }
+  .sd-star-title {
+    font-family: "Space Grotesk", -apple-system, sans-serif;
+    font-size: 12.5px;
+    font-weight: 600;
+    fill: #f8fafc;
+  }
+  .sd-star-role {
+    font-family: "JetBrains Mono", ui-monospace, monospace;
+    font-size: 9.5px;
+    font-weight: 500;
+    opacity: 0.9;
+  }
+  .sd-card-title {
+    font-family: "Space Grotesk", -apple-system, sans-serif;
+    font-size: 12px;
+    font-weight: 600;
+    fill: #f8fafc;
+  }
+  .sd-card-role {
+    font-family: "JetBrains Mono", ui-monospace, monospace;
+    font-size: 9.5px;
+    font-weight: 500;
+    opacity: 0.92;
+  }
+  .sd-pulse-line {
+    stroke-dasharray: 10 180;
+    stroke-dashoffset: 190;
+    animation: sd-travel 3.2s linear infinite;
+    opacity: 0.75;
+  }
+  @keyframes sd-travel {
+    to {
+      stroke-dashoffset: 0;
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .sd-pulse-line {
+      animation: none;
+      opacity: 0;
+    }
+  }
+</style>
+
+<script>
+  // Cross-browser (incl. iOS Safari) happy-path pulse driver using requestAnimationFrame + getTotalLength()
+  if (!window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    interface AnimatedGraph {
+      root: HTMLElement;
+      cycleSec: number;
+      startMs: number;
+      comets: Array<{ el: SVGPathElement; steps: number[]; len: number }>;
+      rings: Array<{ el: SVGCircleElement; steps: number[]; baseR: number }>;
+    }
+
+    const LEAD_IN_SEC = 0.35;
+    const HOP_SEC = 0.82;
+    const COMET_DUR = 0.68;
+    const RING_DUR = 0.64;
+    const instances: AnimatedGraph[] = [];
+
+    const parseSteps = (raw: string | null): number[] =>
+      (raw || "")
+        .split(",")
+        .map((s) => Number(s.trim()))
+        .filter((n) => !Number.isNaN(n));
+
+    document.querySelectorAll<HTMLElement>(".sd-anim").forEach((root) => {
+      const steps = Number(root.getAttribute("data-sd-steps") || "4");
+      const cycleSec = LEAD_IN_SEC + (steps + 1) * HOP_SEC + 1.4;
+      const comets = Array.from(root.querySelectorAll<SVGPathElement>(".sd-happy-comet")).map((el) => ({
+        el,
+        steps: parseSteps(el.getAttribute("data-happy-steps")),
+        len: 0,
+      }));
+      const rings = Array.from(root.querySelectorAll<SVGCircleElement>(".sd-happy-ring")).map((el) => ({
+        el,
+        steps: parseSteps(el.getAttribute("data-happy-steps")),
+        baseR: Number(el.getAttribute("data-base-r") || "12"),
+      }));
+
+      const inst: AnimatedGraph = { root, cycleSec, startMs: performance.now(), comets, rings };
+      instances.push(inst);
+
+      root.addEventListener("sd-restart", () => {
+        inst.startMs = performance.now();
+      });
+    });
+
+    if (instances.length > 0) {
+      const tick = (now: number) => {
+        for (const inst of instances) {
+          if (inst.root.offsetParent === null) continue;
+          const t = ((now - inst.startMs) / 1000) % inst.cycleSec;
+
+          for (const c of inst.comets) {
+            if (c.len <= 0) {
+              const measured = c.el.getTotalLength();
+              if (measured <= 0) continue;
+              c.len = measured;
+              c.el.style.strokeDasharray = `${(c.len * 0.26).toFixed(1)} ${(c.len * 2.4).toFixed(1)}`;
+            }
+            let activeP = -1;
+            for (const step of c.steps) {
+              const p = (t - (LEAD_IN_SEC + step * HOP_SEC + 0.12)) / COMET_DUR;
+              if (p > 0 && p < 1) {
+                activeP = p;
+                break;
+              }
+            }
+            if (activeP < 0) {
+              c.el.setAttribute("opacity", "0");
+            } else {
+              const dash = c.len * 0.26;
+              const offset = dash - activeP * (c.len + dash);
+              c.el.style.strokeDashoffset = offset.toFixed(1);
+              const fade = activeP < 0.1 ? activeP / 0.1 : activeP > 0.85 ? (1 - activeP) / 0.15 : 1;
+              c.el.setAttribute("opacity", (0.95 * fade).toFixed(2));
+            }
+          }
+
+          for (const r of inst.rings) {
+            let activeP = -1;
+            for (const step of r.steps) {
+              const p = (t - (LEAD_IN_SEC + step * HOP_SEC)) / RING_DUR;
+              if (p > 0 && p < 1) {
+                activeP = p;
+                break;
+              }
+            }
+            if (activeP < 0) {
+              r.el.setAttribute("opacity", "0");
+            } else {
+              const eased = 1 - Math.pow(1 - activeP, 2);
+              r.el.setAttribute("r", (r.baseR * (1 + eased * 0.72)).toFixed(1));
+              r.el.setAttribute("opacity", ((1 - eased) * 0.92).toFixed(2));
+            }
+          }
+        }
+        requestAnimationFrame(tick);
+      };
+      requestAnimationFrame(tick);
+    }
+  }
+</script>
