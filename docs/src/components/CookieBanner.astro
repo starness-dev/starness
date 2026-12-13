@@ -158,7 +158,16 @@
         try {
           localStorage.setItem(KEY, "granted");
         } catch {}
-        window.location.reload();
+        try {
+          window.posthog?.set_config?.({
+            cookieless_mode: undefined,
+            person_profiles: "identified_only",
+          });
+          window.posthog?.opt_in_capturing?.();
+          if (window.__STARNESS_POSTHOG__) {
+            window.__STARNESS_POSTHOG__.consent = "granted";
+          }
+        } catch {}
       } else if (action === "decline") {
         try {
           localStorage.setItem(KEY, "denied");

@@ -1,7 +1,10 @@
 ---
 import { getCollection } from "astro:content";
+import { Code } from "astro:components";
 import BaseLayout from "../layouts/BaseLayout.astro";
 import SpaceBackdrop from "../components/SpaceBackdrop.astro";
+import SiteNav from "../components/SiteNav.astro";
+import SiteFooter from "../components/SiteFooter.astro";
 import UpdatesSignup from "../components/UpdatesSignup.astro";
 import SimplifiedDiagram from "../components/SimplifiedDiagram.astro";
 import FeatureVisual from "../components/FeatureVisual.astro";
@@ -57,28 +60,28 @@ const heroWorkflows = heroWorkflowIds
 
 const featuredLibrary = [
   {
-    id: "acp/pr-specialist-review",
-    summary: "Security, correctness, and maintainability agents review in parallel before you approve.",
-  },
-  {
-    id: "acp/builder-verifier-loop",
-    summary: "One agent builds, tests run, and an independent agent critiques until it passes.",
-  },
-  {
-    id: "acp/council-of-models",
-    summary: "Consult Claude, Codex, and Antigravity in parallel to synthesize consensus vs. dissent.",
-  },
-  {
     id: "acp/super-team-loop",
     summary: "Plan with human sign-off, build, verify tests, and pass parallel review.",
   },
   {
-    id: "ops/gmail-label-triage",
-    summary: "Auto-label routine Gmail threads when confident; pause for you when uncertain.",
+    id: "acp/parallel-work-lanes",
+    summary: "Split independent coding tasks across concurrent agent lanes and join cleanly.",
   },
   {
     id: "data/postgres-natural-language-analyst",
     summary: "Ask Postgres in plain English with safety-checked, read-only queries and clear answers.",
+  },
+  {
+    id: "personal/starness-claw",
+    summary: "Channel-native personal assistant with decision screening, tool calls, and scoped secrets.",
+  },
+  {
+    id: "knowledge/drive-docs-rag",
+    summary: "Answer questions from Google Drive docs with confidence gates and source grounding.",
+  },
+  {
+    id: "content/release-post-generator",
+    summary: "Draft release announcements from git history and diffs with human review before publish.",
   },
 ];
 
@@ -95,27 +98,81 @@ const featuredCards = featuredLibrary
   })
   .filter((x): x is NonNullable<typeof x> => x !== null);
 
-const totalWorkflows = catalog.workflows.length;
-const totalTests = catalog.workflows.reduce((acc, w) => acc + w.test_scenarios, 0);
+const basicStarSnippet = `load("@starness/acp", "invoke_agent", "claude_agent")
+load("@starness/exec", "invoke_cmd")
+
+# 1. Closed state space and typed context (checked before anything runs)
+S = state_space("build", "test", "approve", "done", "failed")
+Ctx = record(task = field(str, ""), attempts = field(int, 0), error = field(str, ""))
+
+# 2. One diffable statechart with bounded retries and human sign-off
+chart = statechart(
+    id = "builder_loop",
+    initial = S.build,
+    context = Ctx(),
+    states = {
+        S.build: state(
+            invoke = invoke_agent(
+                agent = claude_agent(id = "builder"),
+                prompt = lambda ctx: "Implement: " + ctx.task,
+                on_done = S.test,
+                on_error = S.failed,
+            ),
+        ),
+        S.test: state(
+            invoke = invoke_cmd(
+                cmd = ["cargo", "test"],
+                on_done = S.approve,
+                on_error = [
+                    outcome(target = S.build, guard = lambda ctx: ctx.attempts < 3,
+                            assign = lambda ctx, _: update(ctx, attempts = ctx.attempts + 1)),
+                    outcome(target = S.failed),
+                ],
+            ),
+        ),
+        S.approve: state(on = [
+            transition(event = "APPROVE", target = S.done),
+            transition(event = "REJECT", target = S.build),
+        ]),
+        S.done: final_state(),
+        S.failed: final_state(),
+    },
+)`;
 
 const softwareJsonLd = {
   "@context": "https://schema.org",
-  "@type": "SoftwareApplication",
-  name: "Starness",
-  applicationCategory: "DeveloperApplication",
-  operatingSystem: "macOS, Linux",
-  url: "https://starness.dev",
-  downloadUrl: "https://starness.dev/install.sh",
-  softwareVersion: latestRelease?.version?.replace(/^v/, "") ?? "0.1.8",
-  license: "https://www.apache.org/licenses/LICENSE-2.0",
-  description:
-    "Verified workflows for AI agents, coding harnesses, and tools. Mapped visually, checked before they run, and shared as a single file.",
-  codeRepository: "https://github.com/starness-dev/starness",
-  offers: {
-    "@type": "Offer",
-    price: "0",
-    priceCurrency: "USD",
-  },
+  "@graph": [
+    {
+      "@type": "Organization",
+      name: "Starness",
+      url: "https://starness.dev",
+      logo: "https://starness.dev/favicon.svg",
+      sameAs: ["https://github.com/starness-dev/starness"],
+    },
+    {
+      "@type": "WebSite",
+      name: "Starness",
+      url: "https://starness.dev",
+    },
+    {
+      "@type": "SoftwareApplication",
+      name: "Starness",
+      applicationCategory: "DeveloperApplication",
+      operatingSystem: "macOS, Linux",
+      url: "https://starness.dev",
+      downloadUrl: "https://starness.dev/install.sh",
+      softwareVersion: latestRelease?.version?.replace(/^v/, "") ?? "0.2.0",
+      license: "https://www.apache.org/licenses/LICENSE-2.0",
+      description:
+        "Verified workflows for AI agents, coding harnesses, and tools. Mapped visually, checked before they run, and shared as a single file.",
+      codeRepository: "https://github.com/starness-dev/starness",
+      offers: {
+        "@type": "Offer",
+        price: "0",
+        priceCurrency: "USD",
+      },
+    },
+  ],
 };
 ---
 
@@ -617,70 +674,94 @@ const softwareJsonLd = {
       -webkit-box-orient: vertical;
       overflow: hidden;
     }
-    .sn-cat-meta {
+    .sn-pillar-head {
       display: flex;
-      align-items: center;
+      align-items: baseline;
       justify-content: space-between;
-      gap: 0.5rem;
-      margin-top: auto;
-      padding-top: 0.35rem;
-      font-family: "JetBrains Mono", monospace;
-      font-size: 0.72rem;
+      gap: 1rem;
+      margin: 2rem 0 0.85rem;
+      padding-bottom: 0.45rem;
+      border-bottom: 1px solid rgba(125, 211, 252, 0.14);
     }
-    .sn-cat-tag-hitl { color: #f5d0fe; }
-    .sn-cat-tag-ok { color: #a7f3d0; }
+    .sn-pillar-head h3 {
+      margin: 0;
+      font-family: "Space Grotesk", sans-serif;
+      font-size: 1.05rem;
+      letter-spacing: -0.01em;
+      color: var(--sn-cyan-hi);
+      white-space: nowrap;
+    }
+    .sn-pillar-head span {
+      font-size: 0.84rem;
+      color: var(--sn-muted);
+    }
+    @media (max-width: 680px) {
+      .sn-pillar-head {
+        flex-direction: column;
+        align-items: flex-start;
+        gap: 0.25rem;
+      }
+      #sn-cli-cmd {
+        white-space: nowrap;
+        overflow-x: auto;
+        font-size: 0.78rem;
+      }
+    }
+
+    /* Basic .star code showcase below Static Guarantees */
+    .sn-code-showcase {
+      margin-top: 2rem;
+      padding: clamp(1.25rem, 3vw, 1.75rem);
+      border-radius: 1rem;
+      background: var(--sn-surface-strong);
+      border: 1px solid var(--sn-border);
+      backdrop-filter: blur(14px);
+    }
+    .sn-code-showcase-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: 0.75rem 1.25rem;
+      margin-bottom: 1rem;
+    }
+    .sn-code-showcase-head h3 {
+      margin: 0 0 0.25rem;
+      font-family: "Space Grotesk", sans-serif;
+      font-size: 1.18rem;
+      color: #f8fafc;
+    }
+    .sn-code-showcase-head p {
+      margin: 0;
+      font-size: 0.9rem;
+      color: var(--sn-muted);
+    }
+    .sn-code-showcase-links {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.85rem;
+      font-size: 0.86rem;
+      font-weight: 600;
+    }
+    .sn-code-box {
+      border-radius: 0.7rem;
+      overflow: hidden;
+      border: 1px solid rgba(125, 211, 252, 0.18);
+    }
+    .sn-code-box pre {
+      margin: 0 !important;
+      padding: 1rem 1.1rem !important;
+      font-size: 0.8rem !important;
+      line-height: 1.55 !important;
+      overflow-x: auto;
+    }
 
     /* Bento Grids */
-    .sn-bento {
-      display: grid;
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-      gap: 1.1rem;
-      margin-top: 1.5rem;
-    }
     .sn-bento-3 {
       display: grid;
       grid-template-columns: repeat(3, minmax(0, 1fr));
       gap: 1.1rem;
-      margin-top: 1.5rem;
-    }
-    .sn-bento-3 .sn-feat-extra {
-      display: none;
-    }
-    .sn-bento-3.is-expanded .sn-feat-extra {
-      display: flex;
-    }
-    .sn-feat-toggle-row {
-      display: flex;
-      justify-content: center;
-      margin-top: 1.25rem;
-    }
-    .sn-feat-toggle {
-      display: inline-flex;
-      align-items: center;
-      gap: 0.45rem;
-      padding: 0.58rem 1.2rem;
-      border-radius: 999px;
-      border: 1px solid var(--sn-border-bright);
-      background: rgba(15, 23, 42, 0.72);
-      color: var(--sn-cyan-hi);
-      font-family: inherit;
-      font-size: 0.86rem;
-      font-weight: 600;
-      cursor: pointer;
-      backdrop-filter: blur(10px);
-      transition: all 150ms ease;
-    }
-    .sn-feat-toggle:hover {
-      border-color: var(--sn-cyan);
-      background: rgba(56, 189, 248, 0.16);
-      color: #fff;
-    }
-    .sn-feat-swipe-hint {
-      display: none;
-      margin: 0.85rem 0 0;
-      font-size: 0.78rem;
-      color: #64748b;
-      text-align: center;
+      margin-top: 0;
     }
     @media (max-width: 920px) {
       .sn-bento-3 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -1048,50 +1129,7 @@ const softwareJsonLd = {
   <SpaceBackdrop />
 
   <div class="sn-content">
-    <nav class="sn-nav">
-      <a href="/" class="sn-brand">
-        <svg width="28" height="28" viewBox="0 0 40 40" fill="none" aria-hidden="true">
-          <path d="M28.5 10.5 L20 6 L11.5 10.5 L11.5 16 L28.5 24 L28.5 29.5 L20 34 L11.5 29.5" stroke="#7dd3fc" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" />
-          <circle cx="20" cy="6" r="2.2" fill="#f8fafc" />
-          <circle cx="11.5" cy="10.5" r="2.2" fill="#f8fafc" />
-          <circle cx="11.5" cy="16" r="2.2" fill="#f8fafc" />
-          <circle cx="28.5" cy="24" r="2.2" fill="#f8fafc" />
-          <circle cx="28.5" cy="29.5" r="2.2" fill="#f8fafc" />
-          <circle cx="20" cy="34" r="2.2" fill="#f8fafc" />
-          <circle cx="11.5" cy="29.5" r="2.2" fill="#f8fafc" />
-          <path d="M28.5 5.2 L29.7 9.3 L33.8 10.5 L29.7 11.7 L28.5 15.8 L27.3 11.7 L23.2 10.5 L27.3 9.3 Z" fill="#fbbf24" />
-        </svg>
-        <span>STARNESS</span>
-      </a>
-      <div class="sn-nav-links">
-        <a href="/catalog/">Catalog</a>
-        <a href="/getting-started/install/">Docs</a>
-        <a
-          href="https://discord.gg/2u5eqBRjKA"
-          target="_blank"
-          rel="noopener noreferrer"
-          aria-label="Join Starness on Discord"
-          title="Join Discord"
-          class="sn-discord-btn"
-        >
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-            <path d="M20.317 4.37a19.791 19.791 0 0 0-4.885-1.515.074.074 0 0 0-.079.037c-.21.375-.444.864-.608 1.25a18.27 18.27 0 0 0-5.487 0 12.64 12.64 0 0 0-.617-1.25.077.077 0 0 0-.079-.037A19.736 19.736 0 0 0 3.677 4.37a.07.07 0 0 0-.032.027C.533 9.046-.32 13.58.099 18.057a.082.082 0 0 0 .031.057 19.9 19.9 0 0 0 5.993 3.03.078.078 0 0 0 .084-.028c.462-.63.874-1.295 1.226-1.994.021-.041.001-.09-.041-.106a13.107 13.107 0 0 1-1.872-.892.077.077 0 0 1-.008-.128 10.2 10.2 0 0 0 .372-.292.074.074 0 0 1 .077-.01c3.928 1.793 8.18 1.793 12.062 0a.074.074 0 0 1 .078.01c.12.098.246.198.373.292a.077.077 0 0 1-.006.127 12.299 12.299 0 0 1-1.873.892.077.077 0 0 0-.041.107c.36.698.772 1.362 1.225 1.993a.076.076 0 0 0 .084.028 19.839 19.839 0 0 0 6.002-3.03.077.077 0 0 0 .032-.054c.5-5.177-.838-9.674-3.549-13.66a.061.061 0 0 0-.031-.028zM8.02 15.33c-1.183 0-2.157-1.085-2.157-2.419 0-1.333.956-2.419 2.157-2.419 1.21 0 2.176 1.096 2.157 2.42 0 1.333-.956 2.418-2.157 2.418zm7.975 0c-1.183 0-2.157-1.085-2.157-2.419 0-1.333.955-2.419 2.157-2.419 1.21 0 2.176 1.096 2.157 2.42 0 1.333-.946 2.418-2.157 2.418z" />
-          </svg>
-          <span class="sn-discord-label">Join Discord</span>
-        </a>
-        <a
-          href="https://github.com/starness-dev/starness"
-          target="_blank"
-          rel="noopener noreferrer"
-          aria-label="Starness on GitHub"
-          title="GitHub"
-        >
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-            <path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0112 6.844c.85.004 1.705.115 2.504.337 1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0022 12.017C22 6.484 17.522 2 12 2z" />
-          </svg>
-        </a>
-      </div>
-    </nav>
+    <SiteNav active="home" />
 
     <!-- HERO: Clean editorial intro + hero install + frameless floating constellation -->
     <header class="sn-hero" id="install">
@@ -1124,7 +1162,13 @@ const softwareJsonLd = {
       <div class="sn-stage" id="sn-hero-rotator">
         <div class="sn-stage-canvas">
           {heroWorkflows.map((item, idx) => (
-            <div class={`sn-rot-slide ${idx === 0 ? "is-active" : ""}`} data-rot-slide={idx}>
+            <div
+              id={`hero-panel-${idx}`}
+              role="tabpanel"
+              aria-labelledby={`hero-tab-${idx}`}
+              class={`sn-rot-slide ${idx === 0 ? "is-active" : ""}`}
+              data-rot-slide={idx}
+            >
               <div class="sn-diag-desktop">
                 <SimplifiedDiagram graph={item.graph} variant="constellation" uid={`hero-d-${idx}`} animate={true} transparent={true} />
               </div>
@@ -1140,8 +1184,10 @@ const softwareJsonLd = {
             {heroWorkflows.map((item, idx) => (
               <button
                 type="button"
+                id={`hero-tab-${idx}`}
                 role="tab"
                 aria-selected={idx === 0 ? "true" : "false"}
+                aria-controls={`hero-panel-${idx}`}
                 class={`sn-rot-pill ${idx === 0 ? "is-active" : ""}`}
                 data-rot-btn={idx}
               >
@@ -1192,7 +1238,12 @@ const softwareJsonLd = {
       <p class="sn-lead">
         Every workflow compiles to a checked statechart in a single diffable file, with typed hand-offs, human checkpoints, parallel runs, and offline tests.
       </p>
-      <div class="sn-bento-3" id="sn-features-grid">
+      <!-- Pillar 1: Orchestrate -->
+      <div class="sn-pillar-head">
+        <h3>Orchestrate</h3>
+        <span>Combine LLMs, decision models, coding agents, tools, and human checkpoints</span>
+      </div>
+      <div class="sn-bento-3">
         <a href="/modules/llm/" class="sn-magic-card">
           <FeatureVisual kind="llm" />
           <h3>Structured LLM calls</h3>
@@ -1237,17 +1288,36 @@ const softwareJsonLd = {
             <span class="sn-card-doc-link">Docs →</span>
           </div>
         </a>
-        <a href="/core/secrets/" class="sn-magic-card">
-          <FeatureVisual kind="secrets" />
-          <h3>Secrets hygiene</h3>
+        <a href="/core/statecharts/" class="sn-magic-card">
+          <FeatureVisual kind="parallel" />
+          <h3>Parallel fan-out &amp; quorum</h3>
           <p>
-            Load keys from env, files, or the OS Keychain. Static taint checks block leaks into state and traces scrub them automatically.
+            Run Claude Code, Codex, Antigravity, or specialist models concurrently and join once branches finish.
           </p>
           <div class="sn-card-foot">
-            <span class="sn-prim-pill">@starness/secrets</span>
+            <span class="sn-prim-pill">parallel_state</span>
             <span class="sn-card-doc-link">Docs →</span>
           </div>
         </a>
+        <a href="/modules/mcp/" class="sn-magic-card">
+          <FeatureVisual kind="tools" />
+          <h3>MCP, HTTP &amp; shell tools</h3>
+          <p>
+            Connect any MCP server, REST API, or local CLI command directly as lifecycle-bound, typed workflow steps.
+          </p>
+          <div class="sn-card-foot">
+            <span class="sn-prim-pill">@starness/mcp</span>
+            <span class="sn-card-doc-link">Docs →</span>
+          </div>
+        </a>
+      </div>
+
+      <!-- Pillar 2: Verify & Test -->
+      <div class="sn-pillar-head">
+        <h3>Verify &amp; Test</h3>
+        <span>Catch graph, schema, secret, and regression bugs before spending live tokens</span>
+      </div>
+      <div class="sn-bento-3">
         <a href="/getting-started/why-statecharts/#what-starness-check-proves" class="sn-magic-card">
           <FeatureVisual kind="verify" />
           <h3>Static verification</h3>
@@ -1259,62 +1329,18 @@ const softwareJsonLd = {
             <span class="sn-card-doc-link">Docs →</span>
           </div>
         </a>
-        <a href="/core/statecharts/" class="sn-magic-card sn-feat-extra">
-          <FeatureVisual kind="parallel" />
-          <h3>Parallel fan-out &amp; quorum</h3>
+        <a href="/core/secrets/" class="sn-magic-card">
+          <FeatureVisual kind="secrets" />
+          <h3>Secrets hygiene</h3>
           <p>
-            Run Claude Code, Codex, Antigravity, or specialist models concurrently and join once branches finish.
+            Load keys from env, files, or the OS Keychain. Static taint checks block leaks into state and traces scrub them automatically.
           </p>
           <div class="sn-card-foot">
-            <span class="sn-prim-pill">parallel_state</span>
+            <span class="sn-prim-pill">@starness/secrets</span>
             <span class="sn-card-doc-link">Docs →</span>
           </div>
         </a>
-        <a href="/core/statecharts/" class="sn-magic-card sn-feat-extra">
-          <FeatureVisual kind="loop" />
-          <h3>Safe loops, retries &amp; timeouts</h3>
-          <p>
-            Run builder-verifier loops, backoff, and timeouts that cancel when another event wins.
-          </p>
-          <div class="sn-card-foot">
-            <span class="sn-prim-pill">after</span>
-            <span class="sn-card-doc-link">Docs →</span>
-          </div>
-        </a>
-        <a href="/modules/statechart/" class="sn-magic-card sn-feat-extra">
-          <FeatureVisual kind="compose" />
-          <h3>Composable sub-workflows</h3>
-          <p>
-            Nest and reuse verified <code>.star</code> statecharts inside larger workflows with typed inputs and outputs.
-          </p>
-          <div class="sn-card-foot">
-            <span class="sn-prim-pill">@starness/statechart</span>
-            <span class="sn-card-doc-link">Docs →</span>
-          </div>
-        </a>
-        <a href="/modules/mcp/" class="sn-magic-card sn-feat-extra">
-          <FeatureVisual kind="tools" />
-          <h3>MCP, HTTP &amp; shell tools</h3>
-          <p>
-            Connect any MCP server, REST API, or local CLI command directly as lifecycle-bound, typed workflow steps.
-          </p>
-          <div class="sn-card-foot">
-            <span class="sn-prim-pill">@starness/mcp</span>
-            <span class="sn-card-doc-link">Docs →</span>
-          </div>
-        </a>
-        <a href="/operations/costs-and-budgeting/" class="sn-magic-card sn-feat-extra">
-          <FeatureVisual kind="budget" />
-          <h3>Cost tracking &amp; hard budgets</h3>
-          <p>
-            Track token spend per step and enforce hard dollar or turn limits so runaway loops stop automatically.
-          </p>
-          <div class="sn-card-foot">
-            <span class="sn-prim-pill">budgets</span>
-            <span class="sn-card-doc-link">Docs →</span>
-          </div>
-        </a>
-        <a href="/modules/test/" class="sn-magic-card sn-feat-extra">
+        <a href="/modules/test/" class="sn-magic-card">
           <FeatureVisual kind="tests" />
           <h3>Stub-based offline testing</h3>
           <p>
@@ -1325,7 +1351,7 @@ const softwareJsonLd = {
             <span class="sn-card-doc-link">Docs →</span>
           </div>
         </a>
-        <a href="/modules/eval/" class="sn-magic-card sn-feat-extra">
+        <a href="/modules/eval/" class="sn-magic-card">
           <FeatureVisual kind="eval" />
           <h3>Evals &amp; benchmarks</h3>
           <p>
@@ -1336,7 +1362,7 @@ const softwareJsonLd = {
             <span class="sn-card-doc-link">Docs →</span>
           </div>
         </a>
-        <a href="/operations/gepa-optimization/" class="sn-magic-card sn-feat-extra">
+        <a href="/operations/gepa-optimization/" class="sn-magic-card">
           <FeatureVisual kind="gepa" />
           <h3>Self-improving workflows</h3>
           <p>
@@ -1347,29 +1373,7 @@ const softwareJsonLd = {
             <span class="sn-card-doc-link">Docs →</span>
           </div>
         </a>
-        <a href="/channels/overview/" class="sn-magic-card sn-feat-extra">
-          <FeatureVisual kind="channels" />
-          <h3>Messaging channels</h3>
-          <p>
-            Trigger workflows and route approvals over Slack, Telegram, Discord, WhatsApp, Email, Matrix, or iMessage.
-          </p>
-          <div class="sn-card-foot">
-            <span class="sn-prim-pill">channels</span>
-            <span class="sn-card-doc-link">Docs →</span>
-          </div>
-        </a>
-        <a href="/operations/ui-view-sheets/" class="sn-magic-card sn-feat-extra">
-          <FeatureVisual kind="ui" />
-          <h3>Generative UI view-sheets</h3>
-          <p>
-            Attach a view-sheet to render a terminal TUI or web UI while keeping <code>.star</code> files headless.
-          </p>
-          <div class="sn-card-foot">
-            <span class="sn-prim-pill">*.ui.json</span>
-            <span class="sn-card-doc-link">Docs →</span>
-          </div>
-        </a>
-        <a href="/operations/cli-and-lsp/" class="sn-magic-card sn-feat-extra">
+        <a href="/operations/cli-and-lsp/" class="sn-magic-card">
           <FeatureVisual kind="lsp" />
           <h3>IDE &amp; Agent LSP</h3>
           <p>
@@ -1380,7 +1384,70 @@ const softwareJsonLd = {
             <span class="sn-card-doc-link">Docs →</span>
           </div>
         </a>
-        <a href="/getting-started/catalogs-and-sharing/" class="sn-magic-card sn-feat-extra">
+      </div>
+
+      <!-- Pillar 3: Operate -->
+      <div class="sn-pillar-head">
+        <h3>Operate</h3>
+        <span>Compose, budget, host, and share workflows across teams and chat channels</span>
+      </div>
+      <div class="sn-bento-3">
+        <a href="/core/statecharts/" class="sn-magic-card">
+          <FeatureVisual kind="loop" />
+          <h3>Safe loops, retries &amp; timeouts</h3>
+          <p>
+            Run builder-verifier loops, backoff, and timeouts that cancel when another event wins.
+          </p>
+          <div class="sn-card-foot">
+            <span class="sn-prim-pill">after</span>
+            <span class="sn-card-doc-link">Docs →</span>
+          </div>
+        </a>
+        <a href="/modules/statechart/" class="sn-magic-card">
+          <FeatureVisual kind="compose" />
+          <h3>Composable sub-workflows</h3>
+          <p>
+            Nest and reuse verified <code>.star</code> statecharts inside larger workflows with typed inputs and outputs.
+          </p>
+          <div class="sn-card-foot">
+            <span class="sn-prim-pill">@starness/statechart</span>
+            <span class="sn-card-doc-link">Docs →</span>
+          </div>
+        </a>
+        <a href="/operations/costs-and-budgeting/" class="sn-magic-card">
+          <FeatureVisual kind="budget" />
+          <h3>Cost tracking &amp; hard budgets</h3>
+          <p>
+            Track token spend per step and enforce hard dollar or turn limits so runaway loops stop automatically.
+          </p>
+          <div class="sn-card-foot">
+            <span class="sn-prim-pill">budgets</span>
+            <span class="sn-card-doc-link">Docs →</span>
+          </div>
+        </a>
+        <a href="/channels/overview/" class="sn-magic-card">
+          <FeatureVisual kind="channels" />
+          <h3>Messaging channels</h3>
+          <p>
+            Trigger workflows and route approvals over Slack, Telegram, Discord, WhatsApp, Email, Matrix, or iMessage.
+          </p>
+          <div class="sn-card-foot">
+            <span class="sn-prim-pill">channels</span>
+            <span class="sn-card-doc-link">Docs →</span>
+          </div>
+        </a>
+        <a href="/operations/ui-view-sheets/" class="sn-magic-card">
+          <FeatureVisual kind="ui" />
+          <h3>Generative UI view-sheets</h3>
+          <p>
+            Attach a view-sheet to render a terminal TUI or web UI while keeping <code>.star</code> files headless.
+          </p>
+          <div class="sn-card-foot">
+            <span class="sn-prim-pill">*.ui.json</span>
+            <span class="sn-card-doc-link">Docs →</span>
+          </div>
+        </a>
+        <a href="/getting-started/catalogs-and-sharing/" class="sn-magic-card">
           <FeatureVisual kind="catalog" />
           <h3>Single-file sharing &amp; catalogs</h3>
           <p>
@@ -1391,13 +1458,6 @@ const softwareJsonLd = {
             <span class="sn-card-doc-link">Docs →</span>
           </div>
         </a>
-      </div>
-
-      <p class="sn-feat-swipe-hint">Swipe horizontally to explore all 18 features →</p>
-      <div class="sn-feat-toggle-row">
-        <button type="button" class="sn-feat-toggle" id="sn-feat-toggle" aria-expanded="false" aria-controls="sn-features-grid">
-          Show 12 more features ↓
-        </button>
       </div>
 
       <div class="sn-guarantees" id="guarantees">
@@ -1483,6 +1543,23 @@ const softwareJsonLd = {
           </div>
         </div>
       </div>
+      <!-- Basic .star workflow example right after Static Guarantees -->
+      <div class="sn-code-showcase">
+        <div class="sn-code-showcase-head">
+          <div>
+            <h3>What a Starness workflow looks like</h3>
+            <p>One typed, diffable <code>.star</code> file with bounded retries and a human approval gate.</p>
+          </div>
+          <div class="sn-code-showcase-links">
+            <a href="/core/types-and-modules/">Core Language Docs →</a>
+            <a href="/modules/">Modules Overview →</a>
+          </div>
+        </div>
+        <div class="sn-code-box">
+          <Code code={basicStarSnippet} lang="python" theme="github-dark" />
+        </div>
+      </div>
+
       <div class="sn-bottom-cta">
         <div>
           <h3 style="margin: 0 0 0.25rem; font-family: 'Space Grotesk', sans-serif;">Run your first workflow</h3>
@@ -1499,47 +1576,12 @@ const softwareJsonLd = {
       </div>
     </section>
 
-    <footer class="sn-footer">
-      <span>
-        Licensed under the <a href="https://github.com/starness-dev/starness/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">Apache License, Version 2.0</a>
-      </span>
-      <div class="sn-footer-links">
-        <a href="/catalog/">Catalog</a>
-        <a href="/getting-started/install/">Docs</a>
-        <a href="/examples/">Examples</a>
-        <a href="/llms.txt">llms.txt</a>
-        <a href="/llms-full.txt">llms-full.txt</a>
-        <a href="https://github.com/starness-dev/starness" target="_blank" rel="noopener noreferrer">GitHub</a>
-      </div>
-    </footer>
+    <SiteFooter />
   </div>
 
   <script>
-    // Install CLI tabs & copy buttons
-    const cliCommands: Record<string, string> = {
-      shell: "curl -fsSL https://starness.dev/install.sh | sh",
-      brew: "brew install starness-dev/tap/starness",
-      cargo: "cargo install --git https://github.com/starness-dev/starness starness-cli",
-    };
-    const cliCodeEl = document.getElementById("sn-cli-cmd");
     const copyCliBtn = document.getElementById("sn-copy-cli");
-    let activeCliMethod = "shell";
-    let activeCliCmd = cliCommands.shell;
-
-    document.querySelectorAll<HTMLButtonElement>("[data-install-tab]").forEach((tab) => {
-      tab.addEventListener("click", () => {
-        const id = tab.getAttribute("data-install-tab");
-        if (!id || !cliCommands[id]) return;
-        activeCliMethod = id;
-        activeCliCmd = cliCommands[id];
-        if (cliCodeEl) cliCodeEl.textContent = activeCliCmd;
-        document.querySelectorAll("[data-install-tab]").forEach((t) => {
-          const selected = t === tab;
-          t.classList.toggle("is-active", selected);
-          t.setAttribute("aria-selected", String(selected));
-        });
-      });
-    });
+    const activeCliCmd = "curl -fsSL https://starness.dev/install.sh | sh";
 
     const wireCopy = (btn: Element | null, getText: () => string, method?: () => string) => {
       btn?.addEventListener("click", async () => {
@@ -1557,13 +1599,13 @@ const softwareJsonLd = {
         } catch {}
       });
     };
-    wireCopy(copyCliBtn, () => activeCliCmd, () => activeCliMethod);
+    wireCopy(copyCliBtn, () => activeCliCmd, () => "shell");
 
     document.querySelectorAll<HTMLButtonElement>("[data-copy-text]").forEach((btn) => {
       wireCopy(btn, () => btn.getAttribute("data-copy-text") || "");
     });
 
-    // Rotating Hero Stage (auto-rotates every 6.5s; pauses on hover or click)
+    // Rotating Hero Stage (auto-rotates every 9s; pauses on hover or click)
     const heroCatalogHrefs = [
       "/catalog/acp/pr-specialist-review/",
       "/catalog/acp/builder-verifier-loop/",
@@ -1584,6 +1626,7 @@ const softwareJsonLd = {
         const active = i === rotIndex;
         b.classList.toggle("is-active", active);
         b.setAttribute("aria-selected", String(active));
+        b.setAttribute("tabindex", active ? "0" : "-1");
       });
       rotSlides.forEach((s, i) => {
         const active = i === rotIndex;
@@ -1601,6 +1644,15 @@ const softwareJsonLd = {
       btn.addEventListener("click", () => {
         rotPaused = true;
         showSlide(i);
+      });
+      btn.addEventListener("keydown", (e) => {
+        if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
+          e.preventDefault();
+          rotPaused = true;
+          const next = e.key === "ArrowRight" ? i + 1 : i - 1;
+          showSlide(next);
+          rotBtns[rotIndex]?.focus();
+        }
       });
     });
 
@@ -1634,6 +1686,7 @@ const softwareJsonLd = {
           const active = i === diagIdx;
           t.classList.toggle("is-active", active);
           t.setAttribute("aria-selected", String(active));
+          t.setAttribute("tabindex", active ? "0" : "-1");
         });
 
         diagPanes.forEach((p) => {
@@ -1646,7 +1699,6 @@ const softwareJsonLd = {
             return;
           }
           lines.forEach((l) => l.classList.remove("is-shown"));
-          // Show command prompt first, then stream output lines crisply
           lines.forEach((l, li) => {
             const delay = li === 0 ? 40 : 220 + (li - 1) * 85;
             lineTimers.push(window.setTimeout(() => l.classList.add("is-shown"), delay));
@@ -1659,6 +1711,15 @@ const softwareJsonLd = {
           diagPaused = true;
           activateDiag(i, true);
         });
+        tab.addEventListener("keydown", (e) => {
+          if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
+            e.preventDefault();
+            diagPaused = true;
+            const next = e.key === "ArrowRight" ? i + 1 : i - 1;
+            activateDiag(next, true);
+            diagTabs[diagIdx]?.focus();
+          }
+        });
       });
 
       diagRoot.addEventListener("mouseenter", () => { diagHovered = true; });
@@ -1670,15 +1731,6 @@ const softwareJsonLd = {
         }, 5200);
       }
     }
-
-    // Features grid expand/collapse on desktop
-    const featGrid = document.getElementById("sn-features-grid");
-    const featToggle = document.getElementById("sn-feat-toggle");
-    featToggle?.addEventListener("click", () => {
-      const expanded = featGrid?.classList.toggle("is-expanded") ?? false;
-      featToggle.setAttribute("aria-expanded", String(expanded));
-      featToggle.textContent = expanded ? "Show fewer features ↑" : "Show 12 more features ↓";
-    });
 
     // MagicCard cursor spotlight
     document.querySelectorAll<HTMLElement>(".sn-magic-card").forEach((card) => {

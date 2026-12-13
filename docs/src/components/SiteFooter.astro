@@ -1,0 +1,46 @@
+---
+---
+
+<footer class="sn-site-footer">
+  <span>
+    Licensed under the <a href="https://github.com/starness-dev/starness/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">Apache License, Version 2.0</a>
+  </span>
+  <div class="sn-site-footer-links">
+    <a href="/catalog/">Catalog</a>
+    <a href="/getting-started/install/">Docs</a>
+    <a href="/examples/">Examples</a>
+    <a href="/releases/">Releases</a>
+    <a href="/llms.txt">llms.txt</a>
+    <a href="/llms-full.txt">llms-full.txt</a>
+    <a href="/starness.catalog.json">catalog.json</a>
+    <a href="https://github.com/starness-dev/starness" target="_blank" rel="noopener noreferrer">GitHub</a>
+  </div>
+</footer>
+
+<style is:global>
+  .sn-site-footer {
+    max-width: 1140px;
+    margin: 3.5rem auto 0;
+    padding: 1.5rem clamp(1.25rem, 4vw, 2.5rem) 2.5rem;
+    border-top: 1px solid var(--sn-border, rgba(125, 211, 252, 0.16));
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.9rem 1.5rem;
+    color: var(--sn-muted, #94a3b8);
+    font-size: 0.84rem;
+  }
+  .sn-site-footer-links {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.75rem 1.2rem;
+  }
+  .sn-site-footer a {
+    color: var(--sn-cyan-hi, #bae6fd);
+    text-decoration: none;
+  }
+  .sn-site-footer a:hover {
+    text-decoration: underline;
+  }
+</style>

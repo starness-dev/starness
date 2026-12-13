@@ -51,10 +51,38 @@ const { subtle = false } = Astro.props;
   } from "@paper-design/shaders";
 
   const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const IDLE_PAUSE_MS = 20_000;
+  let isPaused = reducedMotion || document.hidden;
+  let idleTimer: number | null = null;
+  let shaderMount: ShaderMount | null = null;
+  let starRafId: number | null = null;
+  let drawStars: ((now: number) => void) | null = null;
+
+  const setPaused = (paused: boolean) => {
+    if (reducedMotion) return;
+    isPaused = paused;
+    shaderMount?.setSpeed(paused ? 0 : 0.16);
+    if (paused) {
+      if (starRafId !== null) {
+        cancelAnimationFrame(starRafId);
+        starRafId = null;
+      }
+    } else if (drawStars && starRafId === null) {
+      starRafId = requestAnimationFrame(drawStars);
+    }
+  };
+
+  const resetIdleTimer = () => {
+    if (reducedMotion || document.hidden) return;
+    if (isPaused) setPaused(false);
+    if (idleTimer !== null) clearTimeout(idleTimer);
+    idleTimer = window.setTimeout(() => setPaused(true), IDLE_PAUSE_MS);
+  };
+
   const shaderHost = document.getElementById("sn-paper-shader");
   if (shaderHost && !shaderHost.dataset.mounted) {
     shaderHost.dataset.mounted = "1";
-    new ShaderMount(
+    shaderMount = new ShaderMount(
       shaderHost,
       meshGradientFragmentShader,
       {
@@ -75,7 +103,7 @@ const { subtle = false } = Astro.props;
         u_worldHeight: 0,
       },
       undefined,
-      reducedMotion ? 0 : 0.16,
+      isPaused ? 0 : 0.16,
     );
   }
 
@@ -120,7 +148,8 @@ const { subtle = false } = Astro.props;
     resize();
     window.addEventListener("resize", resize);
 
-    const draw = (now: number) => {
+    drawStars = (now: number) => {
+      starRafId = null;
       const t = now * 0.001;
       ctx.clearRect(0, 0, width, height);
       for (const s of stars) {
@@ -134,8 +163,25 @@ const { subtle = false } = Astro.props;
         ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2);
         ctx.fill();
       }
-      if (!reducedMotion) requestAnimationFrame(draw);
+      if (!reducedMotion && !isPaused) {
+        starRafId = requestAnimationFrame(drawStars!);
+      }
     };
-    requestAnimationFrame(draw);
+    starRafId = requestAnimationFrame(drawStars);
+  }
+
+  if (!reducedMotion) {
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) {
+        if (idleTimer !== null) clearTimeout(idleTimer);
+        setPaused(true);
+      } else {
+        resetIdleTimer();
+      }
+    });
+    for (const ev of ["pointermove", "scroll", "keydown", "touchstart"] as const) {
+      window.addEventListener(ev, resetIdleTimer, { passive: true });
+    }
+    resetIdleTimer();
   }
 </script>

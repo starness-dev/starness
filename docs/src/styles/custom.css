@@ -12,11 +12,11 @@
   --sl-color-gray-4: #475569;
   --sl-color-gray-5: #1e293b;
   --sl-color-gray-6: #0d1424;
-  --sl-color-black: #070b14;
+  --sl-color-black: #030712;
 
-  --sl-color-bg: #070b14;
-  --sl-color-bg-nav: #0a101e;
-  --sl-color-bg-sidebar: #090f1c;
+  --sl-color-bg: #030712;
+  --sl-color-bg-nav: #070d1c;
+  --sl-color-bg-sidebar: #070d1c;
   --sl-color-hairline: rgba(125, 211, 252, 0.14);
   --sl-color-hairline-light: rgba(125, 211, 252, 0.1);
 
@@ -28,33 +28,6 @@
   --starness-gold-soft: rgba(251, 191, 36, 0.16);
   --starness-cyan-soft: rgba(56, 189, 248, 0.14);
   --starness-grid-dot: rgba(125, 211, 252, 0.16);
-}
-
-:root[data-theme="light"] {
-  /* Star Almanac Light Palette */
-  --sl-color-white: #0f172a;
-  --sl-color-gray-1: #1e293b;
-  --sl-color-gray-2: #334155;
-  --sl-color-gray-3: #475569;
-  --sl-color-gray-4: #94a3b8;
-  --sl-color-gray-5: #e2e0d6;
-  --sl-color-gray-6: #f2f0e8;
-  --sl-color-black: #fafaf7;
-
-  --sl-color-bg: #fafaf7;
-  --sl-color-bg-nav: #f4f3ec;
-  --sl-color-bg-sidebar: #f6f5ef;
-  --sl-color-hairline: rgba(15, 23, 42, 0.11);
-  --sl-color-hairline-light: rgba(15, 23, 42, 0.07);
-
-  --sl-color-accent-low: #e0f2fe;
-  --sl-color-accent: #0284c7;
-  --sl-color-accent-high: #0c4a6e;
-
-  --starness-gold: #b45309;
-  --starness-gold-soft: rgba(180, 83, 9, 0.12);
-  --starness-cyan-soft: rgba(2, 132, 199, 0.1);
-  --starness-grid-dot: rgba(15, 23, 42, 0.12);
 }
 
 /* Headings & Navbar brand consistency with landing page */
@@ -107,12 +80,6 @@ header.header {
   background-repeat: no-repeat;
 }
 
-:root[data-theme="light"] [data-has-hero] .page {
-  background-image:
-    radial-gradient(ellipse 75% 45% at 72% 8%, var(--starness-cyan-soft), transparent 70%),
-    radial-gradient(ellipse 45% 30% at 20% 4%, var(--starness-gold-soft), transparent 65%);
-}
-
 /* Hero layout & CTA polish */
 .hero {
   padding-block: clamp(2.5rem, 6vw, 4.5rem);
@@ -127,12 +94,6 @@ header.header {
   color: transparent;
 }
 
-:root[data-theme="light"] .hero h1 {
-  background: linear-gradient(135deg, #0f172a 40%, #0369a1 100%);
-  -webkit-background-clip: text;
-  background-clip: text;
-}
-
 .hero .tagline {
   font-size: clamp(1.05rem, 1.8vw, 1.25rem);
   line-height: 1.55;
@@ -141,10 +102,6 @@ header.header {
 
 .hero img {
   filter: drop-shadow(0 20px 44px rgba(2, 8, 23, 0.55));
-}
-
-:root[data-theme="light"] .hero img {
-  filter: drop-shadow(0 16px 32px rgba(15, 23, 42, 0.1));
 }
 
 /* Primary CTA in Polaris Gold */
@@ -157,10 +114,6 @@ header.header {
 
 .sl-link-button.primary:hover {
   filter: brightness(1.08);
-}
-
-:root[data-theme="light"] .sl-link-button.primary {
-  color: #ffffff;
 }
 
 /* Feature cards with subtle starlight top sheen */
@@ -199,11 +152,9 @@ header.header {
   font-weight: 500;
 }
 
-:root[data-theme="light"] .sl-markdown-content :not(pre) > code,
-:root[data-theme="light"] .card :not(pre) > code {
-  background: #e6eff7;
-  border: 1px solid #cbd9e6;
-  color: #0c4a6e;
+/* Keep module names and function signatures intact inside Markdown tables */
+.sl-markdown-content table :not(pre) > code {
+  white-space: nowrap;
 }
 
 /* Inline [?] tooltip (hover, keyboard focus, and mobile tap) */
@@ -244,11 +195,6 @@ header.header {
   outline: none;
 }
 
-:root[data-theme="light"] .starness-tip-btn:hover,
-:root[data-theme="light"] .starness-tip-btn:focus-visible {
-  color: #ffffff;
-}
-
 .starness-tip-popup {
   position: absolute;
   left: 0;
@@ -272,13 +218,6 @@ header.header {
   pointer-events: none;
 }
 
-:root[data-theme="light"] .starness-tip-popup {
-  background: #ffffff;
-  color: #0f172a;
-  border-color: #cbd5e1;
-  box-shadow: 0 14px 32px rgba(15, 23, 42, 0.14);
-}
-
 .starness-tip:hover .starness-tip-popup,
 .starness-tip:focus-within .starness-tip-popup {
   opacity: 1;
@@ -296,11 +235,6 @@ header.header {
   overflow-x: auto;
   display: flex;
   justify-content: center;
-}
-
-:root[data-theme="light"] .starness-mermaid {
-  background-color: #ffffff;
-  border-color: #cbd5e1;
 }
 
 .starness-mermaid pre.mermaid {
