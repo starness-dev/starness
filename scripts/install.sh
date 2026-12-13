@@ -81,3 +81,9 @@ case ":${PATH}:" in
     echo "  export PATH=\"${INSTALL_DIR}:\$PATH\""
     ;;
 esac
+
+if [ "${STARNESS_SKIP_SKILL:-0}" != "1" ] && command -v npx >/dev/null 2>&1; then
+  echo ""
+  echo "Installing Starness Agent Skill (set STARNESS_SKIP_SKILL=1 to skip)..."
+  npx -y skills add "${REPO}" -y || echo "Note: Agent Skill install skipped (run 'npx skills add ${REPO}' anytime)."
+fi

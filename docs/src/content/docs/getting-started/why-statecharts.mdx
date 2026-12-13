@@ -17,4 +17,21 @@ Starness models every workflow as a **Harel statechart** (the same formalism beh
 - **Pause & resume (`shallow_history` / `deep_history`)**: Leave a multi-step flow to wait for a human or external event, then resume in the exact substate you left off.
 - **Lifecycle-bound timers & invokes (`after`, `invoke`)**: Every subprocess, HTTP call, streaming LLM, and ACP agent is bound to the lifetime of its state — exiting the state tears it down automatically.
 
+## What `starness check` proves
+
+No tool can guarantee what an LLM will say at runtime, and Starness does not claim "formally proven AI." Instead, `starness check` verifies the workflow around the model: its state graph, schemas, and secret boundaries. The guarantee is similar to Rust's borrow checker, which proves memory safety without proving your business logic has zero bugs.
+
+Because Starlark evaluation is deterministic, terminating, and side-effect-free (unlike Python or TypeScript frameworks where the workflow graph is only known once runtime code executes), `starness check` verifies five concrete properties at load time before a single live token burns:
+
+1. **Closed state-space and target soundness (Graph Theory)**
+   Every transition target `T ∈ S` resolves to a declared state in the statechart. Dangling transitions and string-typo targets are impossible.
+2. **Reachability and dead-end freedom (Directed Graph Traversal)**
+   From `initial`, every declared state is reachable, and every non-final state has a valid outbound path toward a `final_state`. Orphan states and inescapable sinks fail at check time.
+3. **Hierarchical and orthogonal well-formedness (Harel Semantics)**
+   Every `compound_state` has a valid child `initial` state, `parallel_state` branches cannot make cross-region jumps, and `shallow_history` / `deep_history` pseudo-states resolve to real targets.
+4. **Schema and context type safety (Static Typechecking)**
+   `record(...)` and `enum(...)` definitions enforce exact field types across `update(ctx, ...)` reducers, initial defaults, and `required = True` MCP `artifact_tool` boundaries. An agent cannot advance along `on_done` without satisfying the typed schema contract.
+5. **Secret non-interference and taint isolation (Static Taint Analysis)**
+   Values wrapped in `secret(...)` carry a distinct secret type that cannot flow into persisted `Ctx` fields or unredacted outputs, so credentials cannot be serialized to SQLite or leaked into checkpoints.
+
 To see why Starness pairs statecharts with Starlark, read [Starlark Language](/core/starlark/).

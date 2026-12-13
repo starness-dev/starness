@@ -2,7 +2,9 @@
 import { Code } from "astro:components";
 import BaseLayout from "../../../layouts/BaseLayout.astro";
 import SpaceBackdrop from "../../../components/SpaceBackdrop.astro";
-import { categoryLabel, loadCatalog, loadWorkflowFiles, type CatalogWorkflow } from "../../../lib/catalog";
+import SimplifiedDiagram from "../../../components/SimplifiedDiagram.astro";
+import { categoryLabel, displayTitle, loadCatalog, loadWorkflowFiles, type CatalogWorkflow } from "../../../lib/catalog";
+import { simplifyWorkflow, styleHighFidelityMermaid } from "../../../lib/simplify-diagram";
 
 export function getStaticPaths() {
   const catalog = loadCatalog();
@@ -20,6 +22,8 @@ const { workflow } = Astro.props;
 const files = loadWorkflowFiles(workflow);
 const hasUi = files.some((f) => f.role === "ui");
 const hasTest = files.some((f) => f.role === "test");
+const simpleGraph = simplifyWorkflow(workflow);
+const styledMermaid = styleHighFidelityMermaid(workflow);
 
 const pullCmd = `starness pull ${workflow.pull}`;
 const testCmd = hasTest ? `starness test ${workflow.slug}/${workflow.slug}_test.star` : null;
@@ -29,7 +33,7 @@ const runCmd = hasUi
 
 const githubUrl = `https://github.com/starness-dev/starness/blob/main/catalog/${workflow.category}/${workflow.slug}.star`;
 const canonicalUrl = `https://starness.dev/catalog/${workflow.category}/${workflow.slug}/`;
-const pageTitle = `${workflow.title} — Starness Workflow Catalog`;
+const pageTitle = `${displayTitle(workflow)} — Starness Workflow Catalog`;
 const pageDescription = `${workflow.description} (${workflow.lines} lines, ${workflow.inspection.state_stats?.total ?? 0} states, ${workflow.test_scenarios} verified offline tests). Pull via \`${pullCmd}\`.`;
 
 const ctxProps = workflow.inspection.context_schema?.properties ?? {};
@@ -123,12 +127,23 @@ const roleLabel: Record<string, string> = {
         font-weight: 700; font-size: 1.1rem; letter-spacing: 0.05em;
       }
       .sn-nav-links {
-        display: flex; align-items: center; gap: clamp(0.9rem, 2.5vw, 1.75rem);
-        font-size: 0.92rem;
+        display: flex; align-items: center; gap: clamp(0.65rem, 2.2vw, 1.5rem);
+        font-size: 0.9rem;
       }
-      .sn-nav-links a { color: var(--sn-muted); font-weight: 500; text-decoration: none; }
+      .sn-nav-links a { color: var(--sn-muted); font-weight: 500; text-decoration: none; white-space: nowrap; }
       .sn-nav-links a:hover { color: var(--sn-text); }
       .sn-nav-links a.active { color: var(--sn-cyan); }
+      .sn-discord-btn {
+        display: inline-flex; align-items: center; gap: 0.4rem;
+        padding: 0.32rem 0.72rem; border-radius: 999px;
+        background: rgba(88, 101, 242, 0.16);
+        border: 1px solid rgba(129, 140, 248, 0.38);
+        color: #e0e7ff !important; font-size: 0.82rem; font-weight: 600;
+      }
+      @media (max-width: 560px) {
+        .sn-discord-label { display: none; }
+        .sn-discord-btn { padding: 0.34rem 0.46rem; }
+      }
 
       .wf-wrap {
         max-width: 1140px;
@@ -381,6 +396,12 @@ const roleLabel: Record<string, string> = {
         overflow-x: auto;
         max-height: 680px;
       }
+      .wf-diag-desktop { display: block; }
+      .wf-diag-mobile { display: none; }
+      @media (max-width: 680px) {
+        .wf-diag-desktop { display: none; }
+        .wf-diag-mobile { display: block; }
+      }
     </style>
     <SpaceBackdrop />
     <div class="sn-content">
@@ -392,6 +413,19 @@ const roleLabel: Record<string, string> = {
         <div class="sn-nav-links">
           <a href="/catalog/" class="active">Catalog</a>
           <a href="/getting-started/install/">Docs</a>
+          <a
+            href="https://discord.gg/2u5eqBRjKA"
+            target="_blank"
+            rel="noopener noreferrer"
+            aria-label="Join Starness on Discord"
+            title="Join Discord"
+            class="sn-discord-btn"
+          >
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+              <path d="M20.317 4.37a19.791 19.791 0 0 0-4.885-1.515.074.074 0 0 0-.079.037c-.21.375-.444.864-.608 1.25a18.27 18.27 0 0 0-5.487 0 12.64 12.64 0 0 0-.617-1.25.077.077 0 0 0-.079-.037A19.736 19.736 0 0 0 3.677 4.37a.07.07 0 0 0-.032.027C.533 9.046-.32 13.58.099 18.057a.082.082 0 0 0 .031.057 19.9 19.9 0 0 0 5.993 3.03.078.078 0 0 0 .084-.028c.462-.63.874-1.295 1.226-1.994.021-.041.001-.09-.041-.106a13.107 13.107 0 0 1-1.872-.892.077.077 0 0 1-.008-.128 10.2 10.2 0 0 0 .372-.292.074.074 0 0 1 .077-.01c3.928 1.793 8.18 1.793 12.062 0a.074.074 0 0 1 .078.01c.12.098.246.198.373.292a.077.077 0 0 1-.006.127 12.299 12.299 0 0 1-1.873.892.077.077 0 0 0-.041.107c.36.698.772 1.362 1.225 1.993a.076.076 0 0 0 .084.028 19.839 19.839 0 0 0 6.002-3.03.077.077 0 0 0 .032-.054c.5-5.177-.838-9.674-3.549-13.66a.061.061 0 0 0-.031-.028zM8.02 15.33c-1.183 0-2.157-1.085-2.157-2.419 0-1.333.956-2.419 2.157-2.419 1.21 0 2.176 1.096 2.157 2.42 0 1.333-.956 2.418-2.157 2.418zm7.975 0c-1.183 0-2.157-1.085-2.157-2.419 0-1.333.955-2.419 2.157-2.419 1.21 0 2.176 1.096 2.157 2.42 0 1.333-.946 2.418-2.157 2.418z" />
+            </svg>
+            <span class="sn-discord-label">Join Discord</span>
+          </a>
           <a
             href="https://github.com/starness-dev/starness"
             target="_blank"
@@ -424,7 +458,7 @@ const roleLabel: Record<string, string> = {
               <span class="wf-badge ok">Interactive UI (.ui.json)</span>
             )}
           </div>
-          <h1>{workflow.title}</h1>
+          <h1>{displayTitle(workflow)}</h1>
           <p>{workflow.description}</p>
         </header>
 
@@ -461,20 +495,40 @@ const roleLabel: Record<string, string> = {
         </section>
 
         {workflow.inspection.diagram && (
-          <section class="wf-panel" aria-label="Statechart diagram">
+          <section class="wf-panel" aria-label="Workflow diagram">
             <div class="wf-panel-head">
-              <h2>Statechart Diagram</h2>
-              <div class="wf-zoom-controls">
+              <h2>Workflow Diagram</h2>
+              <div class="wf-tabs" role="tablist" aria-label="Diagram detail level">
+                <button class="wf-tab active" type="button" role="tab" aria-selected="true" data-diag-tab="simple">
+                  Visual Flow
+                </button>
+                <button class="wf-tab" type="button" role="tab" aria-selected="false" data-diag-tab="hifi">
+                  High-Fidelity Statechart
+                </button>
+              </div>
+            </div>
+
+            <div data-diag-pane="simple">
+              <div class="wf-diag-desktop">
+                <SimplifiedDiagram graph={simpleGraph} variant="constellation" uid={`detail-d-${workflow.slug}`} animate={true} />
+              </div>
+              <div class="wf-diag-mobile">
+                <SimplifiedDiagram graph={simpleGraph} variant="mini" uid={`detail-m-${workflow.slug}`} animate={true} />
+              </div>
+            </div>
+
+            <div data-diag-pane="hifi" style="display:none;">
+              <div class="wf-zoom-controls" style="margin-bottom:0.75rem; justify-content:flex-end;">
                 <button class="sn-btn ghost" type="button" id="mz-out" aria-label="Zoom out">−</button>
                 <span class="wf-zoom-readout" id="mz-level">100%</span>
                 <button class="sn-btn ghost" type="button" id="mz-in" aria-label="Zoom in">+</button>
                 <button class="sn-btn ghost" type="button" id="mz-reset">Fit</button>
                 <button class="sn-btn ghost" type="button" data-copy={workflow.inspection.diagram}>Copy Mermaid</button>
               </div>
-            </div>
-            <div class="wf-mermaid-viewport" id="mz-viewport" title="Drag to pan · Scroll to zoom">
-              <div class="wf-mermaid-stage" id="mz-stage">
-                <pre class="mermaid">{workflow.inspection.diagram}</pre>
+              <div class="wf-mermaid-viewport" id="mz-viewport" title="Drag to pan · Scroll to zoom">
+                <div class="wf-mermaid-stage" id="mz-stage">
+                  <pre class="mermaid">{styledMermaid}</pre>
+                </div>
               </div>
             </div>
           </section>
@@ -675,108 +729,130 @@ const roleLabel: Record<string, string> = {
         },
       });
 
-      await mermaid.run();
+      let hifiInitialized = false;
+      const initHiFiDiagram = async () => {
+        if (hifiInitialized) return;
+        hifiInitialized = true;
+        await mermaid.run();
 
-      // True vector pan + zoom via SVG viewBox (stays razor-sharp at any zoom level)
-      const viewport = document.getElementById("mz-viewport");
-      const stage = document.getElementById("mz-stage");
-      const levelEl = document.getElementById("mz-level");
-      const svg = stage?.querySelector("svg");
+        // True vector pan + zoom via SVG viewBox (stays razor-sharp at any zoom level)
+        const viewport = document.getElementById("mz-viewport");
+        const stage = document.getElementById("mz-stage");
+        const levelEl = document.getElementById("mz-level");
+        const svg = stage?.querySelector("svg");
 
-      if (viewport && stage && svg) {
-        svg.removeAttribute("width");
-        svg.removeAttribute("height");
-        svg.style.removeProperty("max-width");
-        svg.setAttribute("preserveAspectRatio", "xMidYMid meet");
+        if (viewport && stage && svg) {
+          svg.removeAttribute("width");
+          svg.removeAttribute("height");
+          svg.style.removeProperty("max-width");
+          svg.setAttribute("preserveAspectRatio", "xMidYMid meet");
 
-        const rawVb = (svg.getAttribute("viewBox") || "").trim().split(/[\s,]+/).map(Number);
-        const bbox = svg.getBBox();
-        const baseX = rawVb.length === 4 && !Number.isNaN(rawVb[0]) ? rawVb[0] : bbox.x;
-        const baseY = rawVb.length === 4 && !Number.isNaN(rawVb[1]) ? rawVb[1] : bbox.y;
-        const baseW = rawVb.length === 4 && rawVb[2] > 0 ? rawVb[2] : Math.max(bbox.width, 400);
-        const baseH = rawVb.length === 4 && rawVb[3] > 0 ? rawVb[3] : Math.max(bbox.height, 300);
+          const rawVb = (svg.getAttribute("viewBox") || "").trim().split(/[\s,]+/).map(Number);
+          const bbox = svg.getBBox();
+          const baseX = rawVb.length === 4 && !Number.isNaN(rawVb[0]) ? rawVb[0] : bbox.x;
+          const baseY = rawVb.length === 4 && !Number.isNaN(rawVb[1]) ? rawVb[1] : bbox.y;
+          const baseW = rawVb.length === 4 && rawVb[2] > 0 ? rawVb[2] : Math.max(bbox.width, 400);
+          const baseH = rawVb.length === 4 && rawVb[3] > 0 ? rawVb[3] : Math.max(bbox.height, 300);
 
-        const padX = baseW * 0.04;
-        const padY = baseH * 0.04;
-        const initX = baseX - padX;
-        const initY = baseY - padY;
-        const initW = baseW + padX * 2;
-        const initH = baseH + padY * 2;
+          const padX = baseW * 0.04;
+          const padY = baseH * 0.04;
+          const initX = baseX - padX;
+          const initY = baseY - padY;
+          const initW = baseW + padX * 2;
+          const initH = baseH + padY * 2;
 
-        let vx = initX;
-        let vy = initY;
-        let vw = initW;
-        let vh = initH;
-        let dragging = false;
-        let lastClientX = 0;
-        let lastClientY = 0;
+          let vx = initX;
+          let vy = initY;
+          let vw = initW;
+          let vh = initH;
+          let dragging = false;
+          let lastClientX = 0;
+          let lastClientY = 0;
 
-        const apply = () => {
-          svg.setAttribute("viewBox", `${vx} ${vy} ${vw} ${vh}`);
-          if (levelEl) levelEl.textContent = `${Math.round((initW / vw) * 100)}%`;
-        };
+          const apply = () => {
+            svg.setAttribute("viewBox", `${vx} ${vy} ${vw} ${vh}`);
+            if (levelEl) levelEl.textContent = `${Math.round((initW / vw) * 100)}%`;
+          };
 
-        const fitToView = () => {
-          vx = initX;
-          vy = initY;
-          vw = initW;
-          vh = initH;
-          apply();
-        };
+          const fitToView = () => {
+            vx = initX;
+            vy = initY;
+            vw = initW;
+            vh = initH;
+            apply();
+          };
 
-        const zoomAt = (factor, fracX, fracY) => {
-          const nextZoom = Math.min(12, Math.max(0.4, (initW / vw) * factor));
-          const nextW = initW / nextZoom;
-          const nextH = initH / nextZoom;
-          vx += (vw - nextW) * fracX;
-          vy += (vh - nextH) * fracY;
-          vw = nextW;
-          vh = nextH;
-          apply();
-        };
+          const zoomAt = (factor, fracX, fracY) => {
+            const nextZoom = Math.min(12, Math.max(0.4, (initW / vw) * factor));
+            const nextW = initW / nextZoom;
+            const nextH = initH / nextZoom;
+            vx += (vw - nextW) * fracX;
+            vy += (vh - nextH) * fracY;
+            vw = nextW;
+            vh = nextH;
+            apply();
+          };
 
-        fitToView();
+          fitToView();
 
-        viewport.addEventListener("wheel", (e) => {
-          e.preventDefault();
-          const rect = viewport.getBoundingClientRect();
-          const fracX = (e.clientX - rect.left) / rect.width;
-          const fracY = (e.clientY - rect.top) / rect.height;
-          const factor = e.deltaY < 0 ? 1.18 : 1 / 1.18;
-          zoomAt(factor, fracX, fracY);
-        }, { passive: false });
+          viewport.addEventListener("wheel", (e) => {
+            e.preventDefault();
+            const rect = viewport.getBoundingClientRect();
+            const fracX = (e.clientX - rect.left) / rect.width;
+            const fracY = (e.clientY - rect.top) / rect.height;
+            const factor = e.deltaY < 0 ? 1.18 : 1 / 1.18;
+            zoomAt(factor, fracX, fracY);
+          }, { passive: false });
 
-        viewport.addEventListener("pointerdown", (e) => {
-          dragging = true;
-          lastClientX = e.clientX;
-          lastClientY = e.clientY;
-          viewport.classList.add("dragging");
-          viewport.setPointerCapture(e.pointerId);
+          viewport.addEventListener("pointerdown", (e) => {
+            dragging = true;
+            lastClientX = e.clientX;
+            lastClientY = e.clientY;
+            viewport.classList.add("dragging");
+            viewport.setPointerCapture(e.pointerId);
+          });
+
+          viewport.addEventListener("pointermove", (e) => {
+            if (!dragging) return;
+            const rect = viewport.getBoundingClientRect();
+            const dx = e.clientX - lastClientX;
+            const dy = e.clientY - lastClientY;
+            lastClientX = e.clientX;
+            lastClientY = e.clientY;
+            const scalePerPx = Math.max(vw / rect.width, vh / rect.height);
+            vx -= dx * scalePerPx;
+            vy -= dy * scalePerPx;
+            apply();
+          });
+
+          const endDrag = () => {
+            dragging = false;
+            viewport.classList.remove("dragging");
+          };
+          viewport.addEventListener("pointerup", endDrag);
+          viewport.addEventListener("pointercancel", endDrag);
+
+          document.getElementById("mz-in")?.addEventListener("click", () => zoomAt(1.3, 0.5, 0.5));
+          document.getElementById("mz-out")?.addEventListener("click", () => zoomAt(1 / 1.3, 0.5, 0.5));
+          document.getElementById("mz-reset")?.addEventListener("click", fitToView);
+        }
+      };
+
+      document.querySelectorAll("[data-diag-tab]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const target = btn.getAttribute("data-diag-tab");
+          document.querySelectorAll("[data-diag-tab]").forEach((b) => {
+            const active = b === btn;
+            b.classList.toggle("active", active);
+            b.setAttribute("aria-selected", String(active));
+          });
+          document.querySelectorAll("[data-diag-pane]").forEach((pane) => {
+            pane.style.display = pane.getAttribute("data-diag-pane") === target ? "block" : "none";
+          });
+          if (target === "hifi") {
+            await initHiFiDiagram();
+          }
         });
-
-        viewport.addEventListener("pointermove", (e) => {
-          if (!dragging) return;
-          const rect = viewport.getBoundingClientRect();
-          const dx = e.clientX - lastClientX;
-          const dy = e.clientY - lastClientY;
-          lastClientX = e.clientX;
-          lastClientY = e.clientY;
-          const scalePerPx = Math.max(vw / rect.width, vh / rect.height);
-          vx -= dx * scalePerPx;
-          vy -= dy * scalePerPx;
-          apply();
-        });
-
-        const endDrag = () => {
-          dragging = false;
-          viewport.classList.remove("dragging");
-        };
-        viewport.addEventListener("pointerup", endDrag);
-        viewport.addEventListener("pointercancel", endDrag);
-
-        document.getElementById("mz-in")?.addEventListener("click", () => zoomAt(1.3, 0.5, 0.5));
-        document.getElementById("mz-out")?.addEventListener("click", () => zoomAt(1 / 1.3, 0.5, 0.5));
-        document.getElementById("mz-reset")?.addEventListener("click", fitToView);
-      }
+      });
     </script>
 </BaseLayout>

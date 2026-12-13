@@ -108,3 +108,28 @@ export const CATEGORY_LABELS: Record<string, string> = {
 export function categoryLabel(cat: string): string {
   return CATEGORY_LABELS[cat] ?? cat.charAt(0).toUpperCase() + cat.slice(1);
 }
+
+export const SHORT_TITLES: Record<string, string> = {
+  "acp/pr-specialist-review": "PR Review",
+  "acp/builder-verifier-loop": "Build & Verify",
+  "acp/council-of-models": "Council of Models",
+  "acp/super-team-loop": "Plan to Ship",
+  "acp/best-of-n-eval": "Best of N",
+  "acp/parallel-work-lanes": "Parallel Work Lanes",
+  "ops/gmail-label-triage": "Inbox Triage",
+  "data/postgres-natural-language-analyst": "SQL Analyst",
+  "content/release-post-generator": "Release Post Generator",
+  "content/webpage-digest": "Webpage Digest",
+  "finance/market-stock-brief": "Market Stock Brief",
+  "knowledge/drive-docs-rag": "Drive Docs Q&A",
+  "marketing/landing-page-conversion-audit": "Landing Page Audit",
+  "personal/starness-claw": "Starness Claw",
+  "personal/telegram-personal-assistant": "Telegram Assistant",
+  "research/web-research-chat": "Web Research Chat",
+  "scheduling/meeting-slot-proposals": "Meeting Proposals",
+  "support/whatsapp-docs-support": "WhatsApp Docs Support",
+};
+
+export function displayTitle(workflow: Pick<CatalogWorkflow, "id" | "title">): string {
+  return SHORT_TITLES[workflow.id] ?? workflow.title;
+}
