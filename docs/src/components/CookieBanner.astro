@@ -137,7 +137,7 @@
   (function () {
     const KEY = "sn_cookie_consent";
     const banner = document.getElementById("sn-cookie-banner");
-    if (!banner) return;
+    if (!banner || !window.__STARNESS_POSTHOG__?.enabled) return;
 
     let saved = null;
     try {
