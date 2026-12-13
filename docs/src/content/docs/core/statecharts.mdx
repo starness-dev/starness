@@ -1,14 +1,20 @@
 ---
-title: Statechart DSL
-description: Complete reference for state, compound_state, parallel_state, history, transitions, outcomes, timers, and invoke_all.
+title: Statechart DSL Reference (States, Transitions, Parallel & History)
+description: Complete reference for state, compound_state, parallel_state, shallow_history, deep_history, transitions, outcomes, timers, guards, and invoke_all.
+sidebar:
+  label: Statechart DSL
 ---
+
+This page covers the core statechart primitives available in every `.star` file. If you have not read [Types, Context & Modules](/core/types-and-modules/) yet, read that first for `state_space`, `record`, and complete file anatomy.
 
 ## State Nodes
 
 ### `state(...)` — Atomic State
+
 Waits for external events (`on`), runs one or more `invoke` services, or fires `always` / `after` transitions.
 
 ### `compound_state(...)` — Nested Hierarchy
+
 Groups related child states under a shared parent with an `initial` child. Transitions on the parent (`INTERRUPT`, `CANCEL`, `PAUSE`) apply to every child state and cancel any active child `invoke` or `after` timer automatically:
 
 ```python
@@ -23,9 +29,10 @@ S.working: compound_state(
 ```
 
 ### `parallel_state(...)` — Concurrent Regions
+
 Runs independent regions simultaneously and fires `on_done` automatically once every region finishes.
 
-- **Single-invoke shorthand (`branches = { ... }`)**: Synthesizes `<branch> { <branch>_run -> <branch>_done }` automatically so you only declare your domain states:
+- **Single-invoke shorthand (`branches = { ... }`)**: Synthesizes `<branch> { <branch>_run -> <branch>_done }` automatically so you only declare your domain states. (In the example below, `reviewer(...)` is a local helper returning an `invoke_agent(...)` call from [`@starness/acp`](/modules/acp/), and `has_quorum` is a named guard function.)
   ```python
   S.reviewing: parallel_state(
       branches = {
@@ -41,7 +48,11 @@ Runs independent regions simultaneously and fires `on_done` automatically once e
 - **Multi-step regions (`states = { ... }`)**: Pass full `compound_state` regions ending in `final_state()` whenever a branch needs multiple internal steps.
 
 ### `shallow_history()` & `deep_history()` — Pause & Resume
+
 Place a history pseudo-state inside a `compound_state` and transition back to it on `RESUME` to re-enter the exact substate you paused in:
+
+- **`shallow_history(target = ...)`** remembers the immediate child state of the enclosing `compound_state`.
+- **`deep_history(target = ...)`** remembers the full nested active substate tree across multiple levels of `compound_state`.
 
 ```python
 S.deploying: compound_state(
@@ -57,17 +68,64 @@ S.paused: state(on = [transition(event = "RESUME", target = S.hist)]),
 ```
 
 ### `final_state(output = ...)`
-Marks a terminal state (either completing a parallel/compound region or completing the entire machine).
+
+Marks a terminal state (either completing a parallel/compound region or completing the entire statechart). When invoked as a child workflow via [`@starness/statechart`](/modules/statechart/), pass `output = lambda ctx: OutputRecord(...)` to return a statically typed payload to the parent.
 
 ---
 
-## Transitions, Outcomes, Timers & Guards
+## Transitions, Outcomes & Eventless Routing
 
-- **`transition(event, target, guard = None, assign = None, actions = [], reenter = False)`** — External transition; exits current state, cancels active invokes/timers, runs `assign` reducer, and enters `target`.
-- **`internal_transition(event, guard = None, assign = None, actions = [])`** — Updates context without exiting/re-entering the state.
-- **`forbid(event)`** — Swallows an event in a child state so a parent `compound_state` cannot handle it.
-- **`outcome(target = None, guard = None, assign = None, actions = [])`** — Ordered branch for `on_done`, `on_error`, `always`, and `after`. Evaluated top-to-bottom; first matching guard wins.
-- **`after(delay = ms_or_fn, target = ..., assign = ...)`** — Fixed millisecond or dynamic `lambda ctx: int` timer (e.g. `500 * (2 ** ctx.attempt)` for exponential backoff), cancelled automatically on state exit.
-- **Guard combinators**: `state_in(S.other_state)`, `all_of(g1, g2)`, `any_of(g1, g2)`, `not_(g)`, `named_guard("HOST_GUARD")`.
-- **Dynamic parallel fan-out (`invoke_all` / `batch_item`)**: Bounded-concurrency fan-out over mixed `exec`, `http`, `mcp`, and `statechart_spec` items with per-item `{id, ok, output, error}` isolation and one-shot cancellation on state exit.
-- **Typed vertical multi-statechart composition (`invoke_statechart`)**: Invoke child `.star` statecharts in-process with statically checked `Record` inputs, typed `final_state(output = lambda ctx: OutputRecord(...))` outputs (`statechart_output` / `statechart_final_state`), automatic `kill_on_drop` cancellation, parent-child USD budget roll-up, and correlated nested traces. See [`@starness/statechart`](/modules/statechart/).
+| Primitive | When to Use |
+| :--- | :--- |
+| `transition(event, target, ...)` | External event moves to a new state, cancelling active invokes and timers. |
+| `internal_transition(event, ...)` | Update `context` or run actions without exiting or cancelling active invokes. |
+| `forbid(event)` | Swallow an event inside a child state so a parent `compound_state` cannot handle it. |
+| `outcome(target, guard, assign, actions)` | Ordered branch inside `on_done`, `on_error`, `always`, or `after`. First matching guard wins. |
+
+### `transition(...)` & `internal_transition(...)`
+
+```python
+# External transition: cancels active work and enters S.aborted
+transition(event = "ABORT", target = S.aborted, assign = record_abort)
+
+# Internal transition: updates context while staying in the current state
+internal_transition(event = "NOTE", assign = lambda ctx, ev: update(ctx, notes = ctx.notes + [ev["text"]]))
+```
+
+### `always` — Eventless Conditional Routing
+
+Use `always = [outcome(...)]` on a routing state to branch immediately on `context` without waiting for an external event:
+
+```python
+S.check_retry: state(
+    always = [
+        outcome(target = S.retrying, guard = lambda ctx: ctx.attempts < 3),
+        outcome(target = S.failed),
+    ],
+)
+```
+
+### `after(...)` — Lifecycle-Bound Timers & Backoff
+
+`after(delay = ms_or_fn, target = ..., assign = ...)` accepts a fixed millisecond integer or a dynamic `lambda ctx: int` (for example `500 * (2 ** ctx.attempt)` for exponential backoff). Leaving the state cancels the timer automatically.
+
+### Guard Combinators
+
+Compose guards declaratively with `state_in(S.other_state)`, `all_of(g1, g2)`, `any_of(g1, g2)`, `not_(g)`, and `named_guard("HOST_GUARD")`.
+
+---
+
+## Choosing Between Parallel & Composition Patterns
+
+| Pattern | Use When |
+| :--- | :--- |
+| `parallel_state(branches = {...})` | Fixed set of concurrent single-step invokes (e.g., 3 specialist reviewers) known at check time. |
+| `parallel_state(states = {...})` | Fixed set of concurrent multi-step regions, each with its own internal states. |
+| `invoke_all(...)` + `batch_item(...)` | Dynamic runtime list of `exec`, `http`, `mcp`, or `statechart_spec` calls with bounded concurrency and per-item `{id, ok, output, error}` isolation. |
+| [`invoke_statechart(...)`](/modules/statechart/) | Reusable child `.star` workflow with typed `Record` inputs, typed terminal outputs, automatic `kill_on_drop` cancellation, and parent-child USD budget roll-up. |
+
+## See Also
+
+- [Types, Context & Modules](/core/types-and-modules/) for `record`, `enum`, and `state_space`.
+- [Secrets & Hygiene](/core/secrets/) for static taint checks on credentials.
+- [Modules Overview](/modules/) for choosing between `@starness/llm`, `@starness/decide`, `@starness/acp`, and `@starness/mcp`.

@@ -1,56 +1,107 @@
 ---
-title: Quickstart
-description: Run your first Starness AI workflow in the terminal TUI, built-in Web UI, or headless CLI.
+title: Starness Quickstart — Verify & Run Your First AI Workflow
+description: Pull a verified Starness workflow, run offline tests in milliseconds with zero API keys, and run your first live coding-agent or LLM workflow.
+sidebar:
+  label: Quickstart
 ---
 
-## 1. Run an Interactive Chat Harness in the TUI
+import { Tabs, TabItem } from "@astrojs/starlight/components";
 
-Clone the examples or grab [`01_chat_harness.star`](https://github.com/starness-dev/starness/blob/main/examples/01_chat_harness.star) and its optional UI view-sheet [`01_chat_harness.ui.json`](https://github.com/starness-dev/starness/blob/main/examples/01_chat_harness.ui.json):
+In Starness, every **workflow** is defined as a typed **statechart** in a single `.star` file. You can check its graph, test every branch offline at \$0, and run it live from the same CLI.
+
+## 1. Pull and Verify a Workflow (Zero API Keys)
+
+Pull a ready-to-run workflow from the [Workflow Catalog](/catalog/) and run static verification and offline tests with zero tokens spent:
 
 ```bash
-# Store your key once (see Secrets & Hygiene for details)
+starness pull acp/builder-verifier-loop
+starness check builder-verifier-loop/builder-verifier-loop.star
+starness test builder-verifier-loop/builder-verifier-loop_test.star
+starness diagram builder-verifier-loop/builder-verifier-loop.star
+```
+
+- `starness check` proves closed state-spaces, reachability, typed schemas, and secret isolation before anything runs.
+- `starness test` runs every branch, retry, and human checkpoint against deterministic stubs in milliseconds.
+
+## 2. Run Your First Live Workflow
+
+Choose the fastest path for your setup.
+
+### Option A: Use a Coding Agent You Already Have (Zero API Keys)
+
+Do you already have **Claude Code**, **Codex**, **Antigravity**, or **OpenCode** installed and signed in? Save this 25-line `hello_agent.star` file and swap the single `AGENT = ...` line to match your tool:
+
+```python
+load("@starness/acp", "invoke_agent", "claude_agent", "codex_agent", "agy_agent", "acp_agent")
+
+# Pick the coding agent you already have installed:
+AGENT = claude_agent(id = "helper")
+# AGENT = codex_agent(id = "helper")
+# AGENT = agy_agent(id = "helper")
+# AGENT = acp_agent(id = "helper", command = "opencode", args = ["acp"])
+
+S = state_space("ask", "done", "failed")
+Ctx = record(answer = field(str, ""), error = field(str, ""))
+
+chart = statechart(
+    id = "hello_agent",
+    initial = S.ask,
+    context = Ctx(),
+    states = {
+        S.ask: state(
+            invoke = invoke_agent(
+                agent = AGENT,
+                prompt = "Summarize what is in the current directory in two sentences.",
+                on_done = outcome(target = S.done, assign = lambda ctx, ev: update(ctx, answer = ev.get("text", ""))),
+                on_error = outcome(target = S.failed, assign = lambda ctx, ev: update(ctx, error = str(ev))),
+            ),
+        ),
+        S.done: final_state(),
+        S.failed: final_state(),
+    },
+)
+```
+
+Verify and run it:
+
+```bash
+starness check hello_agent.star
+starness run hello_agent.star
+```
+
+### Option B: Use an LLM API Key Directly
+
+If you prefer a direct LLM API key (OpenAI, Anthropic, or Gemini), store it once in your OS Keychain (see [Secrets & Hygiene](/core/secrets/)) and pull an interactive chat workflow:
+
+```bash
+# Store your provider key (OPENAI_API_KEY, ANTHROPIC_API_KEY, or GEMINI_API_KEY)
 starness secrets set OPENAI_API_KEY
 
-# Launch the interactive TUI (streaming Markdown + drag-and-drop files)
-starness run -i examples/01_chat_harness.star --ui examples/01_chat_harness.ui.json
+# Pull and launch the interactive TUI with its UI view-sheet (.ui.json)
+starness pull research/web-research-chat
+starness run -i web-research-chat/web-research-chat.star \
+  --ui web-research-chat/web-research-chat.ui.json
 ```
 
-Inside the TUI:
-- Type a prompt and press `Enter` (or drag a file straight into your terminal window to attach it).
-- Press `Esc` while the assistant is streaming to send `INTERRUPT` and cancel the in-flight stream cleanly.
-- Toggle drawers anytime with `t` (live trace), `g` (live statechart diagram), or `x` (context JSON).
-- Type `/exit` to finish the session.
+Inside the interactive TUI:
+- Type a prompt and press `Enter` (or drag a file into the terminal window to attach it).
+- Press `Esc` while streaming to send `INTERRUPT` and cancel the in-flight stream cleanly.
+- Press `t` (live trace), `g` (live statechart diagram), or `x` (current context JSON) to toggle drawers.
 
-## 2. Launch the Built-in Web UI (`starness serve`)
+## 3. Pick How You Run Workflows
 
-```bash
-starness serve examples/01_chat_harness.star \
-  --ui examples/01_chat_harness.ui.json \
-  --bind 127.0.0.1:8080 \
-  --db starness.db
-```
+Every `.star` file is headless and runs across three interfaces without changing your workflow code:
 
-Open **`http://127.0.0.1:8080/ui`** in your browser to interact with the exact same `.star` + `.ui.json` workflow — complete with drag-and-drop file uploads, live streaming, Mermaid diagram, and SQLite persistence across restarts.
+| Interface | Command | Best For |
+| :--- | :--- | :--- |
+| **Terminal TUI** | `starness run -i flow.star --ui flow.ui.json` | Interactive local sessions, approvals, and live trace inspection. |
+| **Built-in Web UI + HTTP/SSE** | `starness serve flow.star --ui flow.ui.json --db starness.db` | Durable multi-instance hosting at `http://127.0.0.1:8080/ui` with SQLite persistence. |
+| **Headless CLI** | `starness run flow.star --events-stdin --trace -` | CI pipelines, scripts, and JSONL event streaming over stdin/stdout. |
 
-## 3. Optional: Verify & Visualize Without Running
+See [External UI View-Sheets](/operations/ui-view-sheets/) and [Durable Hosting (`starness serve`)](/operations/serve/) for full options.
 
-Every `run` and `serve` automatically typechecks and verifies your statechart before execution. You can also check and diagram workflows ahead of time with zero I/O:
+## Next Steps
 
-```bash
-starness check examples/*.star
-starness diagram examples/02_coding_harness.star
-```
-
-## 4. Drive Headless Over Stdin or HTTP + SSE
-
-```bash
-# Headless with JSONL trace to stdout
-starness run examples/01_chat_harness.star --events-stdin --trace -
-```
-
-Send events line-by-line:
-
-```json
-{"type":"PROMPT","text":"Explain Harel statecharts in two sentences."}
-{"type":"PROMPT","text":"/exit"}
-```
+- Understand why statecharts prevent agent drift in [Why Statecharts?](/getting-started/why-statecharts/).
+- Learn the Starlark DSL and complete `.star` + `_test.star` anatomy in [Starlark Language](/core/starlark/) and [Types, Context & Modules](/core/types-and-modules/).
+- Explore 18 ready-to-pull templates in the [Workflow Catalog](/catalog/) or follow the progressive [Curated Examples Walkthrough](/examples/).

@@ -1,9 +1,11 @@
 ---
-title: WhatsApp Cloud Setup
+title: WhatsApp Cloud Bot Setup (Starness Channels)
 description: Connect Meta's WhatsApp Business Cloud API to starness serve via starness-channels.
+sidebar:
+  label: WhatsApp Cloud
 ---
 
-WhatsApp uses Meta's official **WhatsApp Business Cloud API** with E.164 phone-number allowlists.
+WhatsApp uses Meta's official **WhatsApp Business Cloud API** with E.164 phone-number allowlists. See [Channels Overview](/channels/overview/) for `[server]`, `[routing]`, and installing `starness-channels`.
 
 ## 1. Create a Meta WhatsApp App
 
@@ -11,9 +13,11 @@ WhatsApp uses Meta's official **WhatsApp Business Cloud API** with E.164 phone-n
 2. In **WhatsApp → API Setup**, copy:
    - **Phone Number ID** (`phone_number_id`)
    - A permanent **System User Access Token** (`access_token`) from Business Settings (temporary test tokens expire after 24h).
-3. Choose a random **Verify Token** (`verify_token`) and register your HTTPS webhook URL in **WhatsApp → Configuration** subscribed to the `messages` field.
+3. Choose a random **Verify Token** (`verify_token`) and point Meta's **WhatsApp → Configuration** webhook URL (subscribed to `messages`) at your public HTTPS reverse proxy or tunnel (for example Cloudflare Tunnel or ngrok) forwarding to `listen_port` + `listen_path`.
 
 ## 2. Store Tokens in the OS Keychain
+
+Replace `starness_claw` with your workflow's `server.machine` ID:
 
 ```bash
 starness secrets set --machine starness_claw WHATSAPP_ACCESS_TOKEN
@@ -29,13 +33,14 @@ alias = "default"
 access_token = "keychain:WHATSAPP_ACCESS_TOKEN"
 phone_number_id = "123456789012345"
 verify_token = "keychain:WHATSAPP_VERIFY_TOKEN"
+listen_port = 8788
+listen_path = "/webhooks/whatsapp"
 allowed_numbers = ["+15551234567"] # E.164 format; avoid ["*"] in production
 ```
 
 ## 4. Verify & Run
 
 ```bash
-cd integrations/channels
-cargo run -- check --config channels.toml
-cargo run -- run --config channels.toml
+starness-channels check --config channels.toml
+starness-channels run --config channels.toml
 ```

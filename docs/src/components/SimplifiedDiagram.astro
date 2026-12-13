@@ -323,6 +323,38 @@ const renderedEdges = graph.edges
   })
   .filter((x): x is NonNullable<typeof x> => x !== null);
 
+// Prevent edge-label pills from overlapping each other or node title/role text
+if (!isMini) {
+  const placedBoxes: Array<{ x1: number; y1: number; x2: number; y2: number }> = [];
+  for (const n of graph.nodes) {
+    const p = nodePos.get(n.id);
+    if (!p) continue;
+    placedBoxes.push({ x1: p.x - 68, y1: p.y + 18, x2: p.x + 68, y2: p.y + 56 });
+  }
+  const overlaps = (a: { x1: number; y1: number; x2: number; y2: number }, b: { x1: number; y1: number; x2: number; y2: number }) =>
+    a.x1 < b.x2 && a.x2 > b.x1 && a.y1 < b.y2 && a.y2 > b.y1;
+
+  for (const e of renderedEdges) {
+    if (!e.label) continue;
+    const halfLabelW = Math.max(26, e.label.length * 3.6 + 12);
+    const halfLabelH = 11;
+    let ly = e.ly;
+    const baseLy = ly;
+    const offsets = [0, -24, 24, -48, 48, -72, 72];
+    for (const dy of offsets) {
+      const cand = { x1: e.lx - halfLabelW, y1: baseLy + dy - halfLabelH, x2: e.lx + halfLabelW, y2: baseLy + dy + halfLabelH };
+      if (!placedBoxes.some((b) => overlaps(cand, b))) {
+        ly = baseLy + dy;
+        placedBoxes.push(cand);
+        break;
+      }
+    }
+    e.ly = ly;
+    minVisualY = Math.min(minVisualY, ly - 16);
+    maxVisualY = Math.max(maxVisualY, ly + 16);
+  }
+}
+
 const vbPadY = isMini ? 12 : 24;
 const vbTop = Math.floor(minVisualY - vbPadY);
 const vbHeight = Math.ceil(maxVisualY - minVisualY + vbPadY * 2);
@@ -505,7 +537,7 @@ if (animate && graph.nodes.length > 0) {
     preserveAspectRatio="xMidYMid meet"
     width="100%"
     class="sd-svg"
-    role="img"
+    role="group"
     aria-label={`Simplified ${variant} diagram for ${graph.title}`}
   >
     <defs>
@@ -1174,52 +1206,66 @@ if (animate && graph.nodes.length > 0) {
     });
 
     if (instances.length > 0) {
-      const tick = (now: number) => {
-        for (const inst of instances) {
-          if (inst.root.offsetParent === null) continue;
-          const t = ((now - inst.startMs) / 1000) % inst.cycleSec;
-
-          for (const c of inst.comets) {
-            if (c.len <= 0) {
-              const measured = c.el.getTotalLength();
-              if (measured <= 0) continue;
-              c.len = measured;
-              c.el.style.strokeDasharray = `${(c.len * 0.26).toFixed(1)} ${(c.len * 2.4).toFixed(1)}`;
-            }
-            let activeP = -1;
-            for (const step of c.steps) {
-              const p = (t - (LEAD_IN_SEC + step * HOP_SEC + 0.12)) / COMET_DUR;
-              if (p > 0 && p < 1) {
-                activeP = p;
-                break;
-              }
-            }
-            if (activeP < 0) {
-              c.el.setAttribute("opacity", "0");
-            } else {
-              const dash = c.len * 0.26;
-              const offset = dash - activeP * (c.len + dash);
-              c.el.style.strokeDashoffset = offset.toFixed(1);
-              const fade = activeP < 0.1 ? activeP / 0.1 : activeP > 0.85 ? (1 - activeP) / 0.15 : 1;
-              c.el.setAttribute("opacity", (0.95 * fade).toFixed(2));
-            }
+      const visible = new Set<HTMLElement>();
+      const io = new IntersectionObserver(
+        (entries) => {
+          for (const e of entries) {
+            if (e.isIntersecting) visible.add(e.target as HTMLElement);
+            else visible.delete(e.target as HTMLElement);
           }
+        },
+        { rootMargin: "120px" },
+      );
+      for (const inst of instances) io.observe(inst.root);
 
-          for (const r of inst.rings) {
-            let activeP = -1;
-            for (const step of r.steps) {
-              const p = (t - (LEAD_IN_SEC + step * HOP_SEC)) / RING_DUR;
-              if (p > 0 && p < 1) {
-                activeP = p;
-                break;
+      const tick = (now: number) => {
+        if (!document.hidden && visible.size > 0) {
+          for (const inst of instances) {
+            if (!visible.has(inst.root) || inst.root.offsetParent === null) continue;
+            const t = ((now - inst.startMs) / 1000) % inst.cycleSec;
+
+            for (const c of inst.comets) {
+              if (c.len <= 0) {
+                const measured = c.el.getTotalLength();
+                if (measured <= 0) continue;
+                c.len = measured;
+                c.el.style.strokeDasharray = `${(c.len * 0.26).toFixed(1)} ${(c.len * 2.4).toFixed(1)}`;
+              }
+              let activeP = -1;
+              for (const step of c.steps) {
+                const p = (t - (LEAD_IN_SEC + step * HOP_SEC + 0.12)) / COMET_DUR;
+                if (p > 0 && p < 1) {
+                  activeP = p;
+                  break;
+                }
+              }
+              if (activeP < 0) {
+                c.el.setAttribute("opacity", "0");
+              } else {
+                const dash = c.len * 0.26;
+                const offset = dash - activeP * (c.len + dash);
+                c.el.style.strokeDashoffset = offset.toFixed(1);
+                const fade = activeP < 0.1 ? activeP / 0.1 : activeP > 0.85 ? (1 - activeP) / 0.15 : 1;
+                c.el.setAttribute("opacity", (0.95 * fade).toFixed(2));
               }
             }
-            if (activeP < 0) {
-              r.el.setAttribute("opacity", "0");
-            } else {
-              const eased = 1 - Math.pow(1 - activeP, 2);
-              r.el.setAttribute("r", (r.baseR * (1 + eased * 0.72)).toFixed(1));
-              r.el.setAttribute("opacity", ((1 - eased) * 0.92).toFixed(2));
+
+            for (const r of inst.rings) {
+              let activeP = -1;
+              for (const step of r.steps) {
+                const p = (t - (LEAD_IN_SEC + step * HOP_SEC)) / RING_DUR;
+                if (p > 0 && p < 1) {
+                  activeP = p;
+                  break;
+                }
+              }
+              if (activeP < 0) {
+                r.el.setAttribute("opacity", "0");
+              } else {
+                const eased = 1 - Math.pow(1 - activeP, 2);
+                r.el.setAttribute("r", (r.baseR * (1 + eased * 0.72)).toFixed(1));
+                r.el.setAttribute("opacity", ((1 - eased) * 0.92).toFixed(2));
+              }
             }
           }
         }

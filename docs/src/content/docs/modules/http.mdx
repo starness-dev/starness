@@ -1,6 +1,8 @@
 ---
-title: "@starness/http"
+title: "HTTP & REST API Requests (@starness/http)"
 description: Complete reference for @starness/http — deterministic REST and JSON HTTP requests, secrets in headers, timeouts, and parallel fan-out.
+sidebar:
+  label: "@starness/http"
 ---
 
 `@starness/http` makes deterministic async HTTP/JSON requests (powered by `reqwest` + `rustls`) for webhooks, REST APIs, health checks, and internal services. In-flight requests are cancelled automatically if the state exits or is interrupted.
@@ -125,3 +127,9 @@ invoke_all(
   Always wrap credentials in `secret("TOKEN_NAME", prefix = "Bearer ")` inside `headers`. Never interpolate a raw token string into `ctx`.
 - **How do I implement retry with exponential backoff?**
   Route `on_error` to a `retrying` state with a dynamic timer: `after(delay = lambda ctx: 500 * (2 ** ctx.attempts), target = S.fetching)`.
+
+## See Also
+
+- [Secrets & Hygiene](/core/secrets/) for passing `secret(...)` headers safely.
+- [Statechart DSL](/core/statecharts/) for `after` backoff timers and `invoke_all` fan-out.
+- [`@starness/test`](/modules/test/) for stubbing HTTP responses and timeouts offline.

@@ -1,0 +1,34 @@
+---
+title: Built-in Modules Overview
+description: Choose the right Starness module for LLMs, calibrated decisions, coding agents, MCP tools, HTTP APIs, shell commands, sub-workflows, offline tests, and live evals.
+sidebar:
+  label: Modules Overview
+---
+
+Every side effect in a Starness workflow enters through a typed `@starness/*` virtual module. Keeping effects behind these modules lets `starness check` validate schemas and secret isolation statically and lets `@starness/test` stub every external call offline.
+
+## Choosing the Right Module
+
+| Module & Entry Point | Use When | Avoid When |
+| :--- | :--- | :--- |
+| [`@starness/llm`](/modules/llm/)<br/>`invoke_llm(...)` | Call an LLM for generation, streaming, tool loops, or JSON output. | You only need fast, calibrated classification or routing (use [`@starness/decide`](/modules/decide/)). |
+| [`@starness/decide`](/modules/decide/)<br/>`invoke_decision(...)` | Route a workflow with calibrated confidence scores or structured choices. | You need open-ended prose generation or multi-turn tool calling (use [`@starness/llm`](/modules/llm/)). |
+| [`@starness/acp`](/modules/acp/)<br/>`invoke_agent(...)` | Delegate multi-step coding, editing, or repo analysis to Claude Code, Codex, Antigravity, or OpenCode. | A single stateless LLM call or shell command is enough (use [`@starness/llm`](/modules/llm/) or [`@starness/exec`](/modules/exec/)). |
+| [`@starness/mcp`](/modules/mcp/)<br/>`invoke_mcp(...)` | Call a tool on a local stdio or remote Streamable HTTP MCP server. | You want a coding agent to decide when to call turn-scoped tools (pass `read_tool` / `artifact_tool` to [`@starness/acp`](/modules/acp/)). |
+| [`@starness/http`](/modules/http/)<br/>`invoke_http(...)` | Call a REST or GraphQL API directly. | An MCP server already wraps the API with typed tools. |
+| [`@starness/exec`](/modules/exec/)<br/>`invoke_cmd(...)` | Run a local CLI binary, git command, or test runner. | You need HTTP requests (use [`@starness/http`](/modules/http/)) or an AI agent (use [`@starness/acp`](/modules/acp/)). |
+| [`@starness/statechart`](/modules/statechart/)<br/>`invoke_statechart(...)` | Nest and reuse another `.star` workflow with typed inputs and outputs. | Simple reusable logic fits in a local helper function or `load(...)`. |
+| [`@starness/test`](/modules/test/)<br/>`suite(...)`, `scenario(...)` | Verify transitions, guards, reducers, retries, and error paths offline at \$0. | You want to score live model quality on real datasets (use [`@starness/eval`](/modules/eval/)). |
+| [`@starness/eval`](/modules/eval/)<br/>`eval_suite(...)` | Benchmark live workflows across datasets, `pass@k`, and Harbor trajectories. | You are testing deterministic control flow in CI (use [`@starness/test`](/modules/test/)). |
+
+## Common Combinations
+
+- **Router + Generator**: Use [`@starness/decide`](/modules/decide/) to classify intent or risk with a confidence threshold, then branch to [`@starness/llm`](/modules/llm/) for synthesis or pause for human approval.
+- **Builder + Verifier**: Run a coding agent via [`@starness/acp`](/modules/acp/), run your test suite via [`@starness/exec`](/modules/exec/), and loop until tests pass or a hard budget cap triggers.
+- **Orchestrator + Sub-Workflows**: Factor reusable multi-step phases into standalone `.star` files and compose them vertically with [`@starness/statechart`](/modules/statechart/).
+
+## See Also
+
+- [Types, Context & Modules](/core/types-and-modules/) for `record`, `enum`, `state_space`, and `load(...)`.
+- [Secrets & Hygiene](/core/secrets/) for passing credentials safely into any module.
+- [Costs, Usage & Budgeting](/operations/costs-and-budgeting/) for enforcing token and USD limits across modules.

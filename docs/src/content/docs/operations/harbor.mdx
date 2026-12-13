@@ -1,9 +1,15 @@
 ---
-title: Harbor Sandboxed Evals
-description: Evaluate any Starness (.star) workflow or coding harness inside Harbor sandboxes (Docker, Modal, Daytona) with ATIF trajectories and per-task USD caps.
+title: Harbor Sandboxed Evals for Starness Workflows
+description: Evaluate any Starness (.star) workflow or coding agent inside Harbor container sandboxes (Docker, Modal, Daytona) with ATIF trajectories and per-task USD caps.
+sidebar:
+  label: Harbor Sandboxed Evals
 ---
 
-Starness interoperates natively with [**Harbor**](https://harborframework.com) so you can evaluate any `.star` workflow or coding harness inside isolated container sandboxes (Docker, Modal, Daytona, E2B, GKE) — whether against **your own Harbor task directories** or any public Harbor dataset registry (such as SWE-bench, GAIA, or Terminal-Bench).
+> **When to use Harbor vs. `starness eval`:** Use [`@starness/eval`](/modules/eval/) (`starness eval`) for fast local dataset evaluation without containers. Use **Harbor** when your workflow edits code or runs shell commands and needs isolated container sandboxes (Docker, Modal, Daytona, E2B, GKE) with reproducible verifier scripts (`tests/test.sh`).
+
+Starness interoperates natively with [**Harbor**](https://harborframework.com) so you can evaluate any `.star` workflow or coding agent against your own Harbor task directories or public registries (SWE-bench, GAIA, Terminal-Bench).
+
+*(Requires a local clone of the Starness repository for `integrations/harbor`.)*
 
 ---
 

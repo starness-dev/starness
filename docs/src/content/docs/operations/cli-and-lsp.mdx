@@ -77,3 +77,17 @@ starness models list --provider anthropic,openai --refresh --json
 ## Export Selection (`--export`)
 
 All execution and inspection commands (`check`, `inspect`, `test`, `eval`, `diagram`, `run`, `serve`, `acp`, `mcp`) automatically discover the exported `StateChart`, `TestSuite`, or `EvalSuite` when a `.star` file defines a single one. If a file exports multiple, pass `--export <var_name>` to choose which one to run.
+
+## Editor & Coding Agent LSP Setup (`starness lsp`)
+
+`starness lsp` speaks standard Language Server Protocol over stdio for `.star` files, surfacing live static type errors, reachability diagnostics, secret-taint squiggles, hover types, and go-to-definition.
+
+- **Neovim (`nvim-lspconfig` / built-in `vim.lsp.config`)**: Register `cmd = { "starness", "lsp" }` for `filetypes = { "starlark", "bzl" }` and `root_markers = { "starness.catalog.json", ".git" }`.
+- **Zed / VS Code / Helix**: Configure `starness lsp` as the language server for `.star` files in your editor's LSP settings.
+- **Coding agents**: Pair `starness lsp` with the [Starness Agent Skill](/getting-started/install/#install-the-starness-agent-skill) so agents get immediate diagnostics without shelling out to `starness check` on every edit.
+
+## See Also
+
+- [Install & Agent Skill](/getting-started/install/)
+- [Modules Overview](/modules/)
+- [Costs, Usage & Budgeting](/operations/costs-and-budgeting/)

@@ -1,11 +1,17 @@
 ---
-title: Matrix Setup
-description: Connect Matrix rooms and bridges to starness serve via starness-channels.
+title: Matrix Bot Setup (Starness Channels)
+description: Connect Matrix rooms and Mautrix bridges to starness serve via starness-channels.
+sidebar:
+  label: Matrix
 ---
 
-Connect to any Matrix homeserver (`matrix.org`, Synapse, Conduit, or self-hosted Mautrix bridges for Signal, WhatsApp, or Discord).
+Connect to any Matrix homeserver (`matrix.org`, Synapse, Conduit, or self-hosted Mautrix bridges for Signal, WhatsApp, or Discord). See [Channels Overview](/channels/overview/) for `[server]`, `[routing]`, and installing `starness-channels`.
 
-## 1. Store Your Access Token in the OS Keychain
+## 1. Obtain and Store Your Matrix Access Token
+
+Create a dedicated bot account on your homeserver, then copy its access token from Element (**Settings → Help & About → Access Token**) or via `POST /_matrix/client/v3/login`.
+
+Store it in the OS Keychain (replace `starness_claw` with your workflow's `server.machine` ID):
 
 ```bash
 starness secrets set --machine starness_claw MATRIX_ACCESS_TOKEN
@@ -29,7 +35,6 @@ Sync state is persisted under `routing.state_dir` (defaults to `.starness-channe
 ## 3. Verify & Run
 
 ```bash
-cd integrations/channels
-cargo run -- check --config channels.toml
-cargo run -- run --config channels.toml
+starness-channels check --config channels.toml
+starness-channels run --config channels.toml
 ```

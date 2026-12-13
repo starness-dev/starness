@@ -60,7 +60,7 @@ Starness statically validates every view name, state target, and dispatched even
 
 ## Key Dual-Target Capabilities
 
-- **20 built-in widgets**: `Stack`, `Card`, `Markdown`, `Alert`, `KeyValue`, `Table`, `Badge`, `TextInput`, `Textarea`, `Select`, `MultiSelect`, `Button`, `Confirm`, `MarkdownReview`, `DiffReview`, plus AI widgets (`Conversation`, `PromptInput`, `ToolCall`, `Reasoning`, `TaskList`, `Terminal`).
+- **20 built-in widgets**: `Stack`, `Card`, `Markdown`, `Alert`, `KeyValue`, `Table`, `Badge`, `TextInput`, `Textarea`, `Select`, `MultiSelect`, `Button`, `MarkdownReview`, `DiffReview`, plus AI widgets (`Conversation`, `PromptInput`, `ToolCall`, `Reasoning`, `TaskList`, `Terminal`).
 - **Drag-and-drop file attachments**: Set `"allow_attachments": true` on `PromptInput` — works via native drag-and-drop/file picker in the Web UI and bracketed-paste drag-and-drop in macOS/Linux terminals.
 - **Declarative shortcuts**: Set `"shortcut": "Esc"` on any `Button` to bind a keyboard shortcut in both the Web UI and Terminal TUI.
 - **Custom frontends & TUIs**: When you outgrow the built-in views, ignore `*.ui.json` and build custom web apps, custom TUIs, CLI tools, or desktop clients over `starness serve`'s HTTP + SSE API.
@@ -76,3 +76,8 @@ starness run -i examples/ui_showcase.star --ui examples/ui_showcase.ui.json
 # Or open them in the built-in Web UI at http://127.0.0.1:8080/ui
 starness serve examples/ui_showcase.star --ui examples/ui_showcase.ui.json --bind 127.0.0.1:8080
 ```
+
+## See Also
+
+- [Durable Hosting (`starness serve`)](/operations/serve/) for hosting the Web UI over HTTP + SSE.
+- [Quickstart](/getting-started/quickstart/) for running workflows interactively in the TUI.

@@ -1,21 +1,23 @@
 ---
-title: Why Statecharts?
-description: Deterministic control flow around non-deterministic AI using Harel statecharts in Starlark.
+title: Why Statecharts for AI Agents? (Starness vs LangGraph, Temporal & CrewAI)
+description: How Harel statecharts in Starlark give AI agents deterministic control flow, static verification, secret isolation, and millisecond offline testing.
+sidebar:
+  label: Why Statecharts?
 ---
 
-AI models are non-deterministic. Your **control flow** shouldn't be.
+AI models are non-deterministic. Your **control flow** should not be.
 
-Most agent frameworks bury retry loops, cancellation, human approval pauses, and tool permission gates inside ad-hoc `while` loops and mutable dictionaries. As soon as you add parallel reviews, interrupts, or pause/resume, the control flow becomes impossible to inspect or verify without running the whole pipeline.
+In Starness, every **workflow** is defined as a **statechart** in a single typed `.star` file. Instead of burying retry loops, cancellation, human approval pauses, and tool permission gates inside ad-hoc `while` loops and mutable dictionaries, you declare every allowed state, transition, schema, and secret boundary upfront.
 
 ## Statecharts: State Machines with Superpowers
 
 Starness models every workflow as a **Harel statechart** (the same formalism behind XState and SCXML):
 
-- **Explicit states & transitions**: Every possible path (happy path, retry, human escalation, interrupt, error) is declared upfront and verified for reachability before the statechart runs.
+- **Explicit states and transitions**: Every possible path (happy path, retry, human escalation, interrupt, error) is declared upfront and verified for reachability before the statechart runs.
 - **Nested states (`compound_state`)**: Group a multi-step agent loop (`thinking <-> acting`) under a parent `working` state. One `INTERRUPT` transition on `working` cleanly cancels whichever child LLM stream, decision call, or subprocess is active.
 - **Concurrent branches (`parallel_state`)**: Fan out independent agents or checks simultaneously and converge automatically in `on_done` once every branch finishes.
-- **Pause & resume (`shallow_history` / `deep_history`)**: Leave a multi-step flow to wait for a human or external event, then resume in the exact substate you left off.
-- **Lifecycle-bound timers & invokes (`after`, `invoke`)**: Every subprocess, HTTP call, streaming LLM, and ACP agent is bound to the lifetime of its state — exiting the state tears it down automatically.
+- **Pause and resume (`shallow_history` / `deep_history`)**: Leave a multi-step flow to wait for a human or external event, then resume in the exact substate you left off.
+- **Lifecycle-bound timers and invokes (`after`, `invoke`)**: Every subprocess, HTTP call, streaming LLM, and ACP agent is bound to the lifetime of its state. Exiting the state tears it down automatically.
 
 ## What `starness check` proves
 
@@ -30,8 +32,34 @@ Because Starlark evaluation is deterministic, terminating, and side-effect-free 
 3. **Hierarchical and orthogonal well-formedness (Harel Semantics)**
    Every `compound_state` has a valid child `initial` state, `parallel_state` branches cannot make cross-region jumps, and `shallow_history` / `deep_history` pseudo-states resolve to real targets.
 4. **Schema and context type safety (Static Typechecking)**
-   `record(...)` and `enum(...)` definitions enforce exact field types across `update(ctx, ...)` reducers, initial defaults, and `required = True` MCP `artifact_tool` boundaries. An agent cannot advance along `on_done` without satisfying the typed schema contract.
+   `record(...)` and `enum(...)` definitions enforce exact field types across `update(ctx, ...)` reducers, initial defaults, and `required = True` MCP [`artifact_tool`](/modules/acp/) boundaries. An agent cannot advance along `on_done` without satisfying the typed schema contract.
 5. **Secret non-interference and taint isolation (Static Taint Analysis)**
-   Values wrapped in `secret(...)` carry a distinct secret type that cannot flow into persisted `Ctx` fields or unredacted outputs, so credentials cannot be serialized to SQLite or leaked into checkpoints.
+   Values wrapped in `secret(...)` carry a distinct secret type that cannot flow into persisted `Ctx` fields or unredacted outputs, so credentials cannot be serialized to SQLite or leaked into checkpoints. See [Secrets & Hygiene](/core/secrets/).
+
+## How Starness Compares
+
+| Capability | Starness | LangGraph / CrewAI | Temporal | XState | n8n |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Workflow definition** | Single typed `.star` file (Starlark) | Python / TS runtime code | Python / Go / TS / Java SDK | TypeScript / JS | Visual JSON canvas |
+| **Static graph & type verification before run** | Built-in (`starness check`, milliseconds) | Runtime only | Runtime replay checks | TypeScript types only | Runtime only |
+| **Native Harel statecharts (nested, parallel, history)** | Full Harel statecharts | Flat graph + subgraphs | Durable imperative code | Full Harel statecharts | DAG / node graph |
+| **Static secret taint isolation** | Compile-time taint check + scrubbing | Manual | Manual | Manual | Credential store |
+| **Coding agent orchestration (Claude Code, Codex, Antigravity)** | Native [`@starness/acp`](/modules/acp/) | Custom wrappers | Custom activities | Custom actors | Custom HTTP/SSH |
+| **Deterministic offline tests at \$0** | Built-in [`@starness/test`](/modules/test/) | Manual mocks | Test server / replay | Unit tests | Manual / live runs |
+| **Deployment footprint** | Single Rust binary + SQLite WAL | Python/Node service + DB | Server cluster + workers | Embedded in JS runtime | Node server + Postgres |
+
+## When to Use Starness (and When Not To)
+
+**Use Starness when you need:**
+- Repeatable multi-step AI workflows, coding-agent loops, or human-in-the-loop approvals that must not skip steps or leak secrets.
+- One diffable file that both humans and coding agents can read, statically check, diagram, and test offline in CI.
+- A single self-contained binary with built-in TUI, Web UI, SQLite durability, and messaging channel bridges.
+
+**Use another tool when you need:**
+- Arbitrary stateful Python data-science pipelines (PyTorch, pandas, in-memory DataFrames) inside every node; call Python scripts via `@starness/exec` or use a Python-native orchestrator instead.
+- Multi-region distributed workflow clusters handling millions of concurrent activities per second (use Temporal).
+- A pure no-code SaaS trigger builder for non-technical teams (use n8n or Zapier).
+
+## Next Steps
 
 To see why Starness pairs statecharts with Starlark, read [Starlark Language](/core/starlark/).

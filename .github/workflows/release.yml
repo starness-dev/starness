@@ -70,8 +70,10 @@ jobs:
         with:
           key: ${{ matrix.os }}-${{ matrix.target }}
 
-      - name: Build release binary
-        run: cargo build --release --target ${{ matrix.target }} -p starness-cli
+      - name: Build release binaries
+        run: |
+          cargo build --release --target ${{ matrix.target }} -p starness-cli
+          cargo build --release --manifest-path integrations/channels/Cargo.toml --target ${{ matrix.target }}
 
       - name: Sign & notarize macOS binary (when Apple Developer secrets are configured)
         if: runner.os == 'macOS' && env.APPLE_CERTIFICATE_BASE64 != ''
@@ -85,6 +87,7 @@ jobs:
         run: |
           set -euo pipefail
           BIN="target/${{ matrix.target }}/release/starness"
+          CH_BIN="integrations/channels/target/${{ matrix.target }}/release/starness-channels"
           KEYCHAIN_PATH="$RUNNER_TEMP/starness-signing.keychain-db"
           KEYCHAIN_PW="$(openssl rand -hex 16)"
 
@@ -96,28 +99,33 @@ jobs:
           security list-keychains -d user -s "$KEYCHAIN_PATH"
           security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PW" "$KEYCHAIN_PATH"
 
-          codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$BIN"
-          codesign --verify --verbose=2 "$BIN"
+          for B in "$BIN" "$CH_BIN"; do
+            codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$B"
+            codesign --verify --verbose=2 "$B"
+          done
 
           if [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ] && [ -n "${APPLE_APP_PASSWORD:-}" ]; then
-            ZIP_PATH="$RUNNER_TEMP/starness-notarize.zip"
-            ditto -c -k --keepParent "$BIN" "$ZIP_PATH"
-            xcrun notarytool submit "$ZIP_PATH" \
-              --apple-id "$APPLE_ID" \
-              --team-id "$APPLE_TEAM_ID" \
-              --password "$APPLE_APP_PASSWORD" \
-              --wait
+            for B in "$BIN" "$CH_BIN"; do
+              ZIP_PATH="$RUNNER_TEMP/$(basename "$B")-notarize.zip"
+              ditto -c -k --keepParent "$B" "$ZIP_PATH"
+              xcrun notarytool submit "$ZIP_PATH" \
+                --apple-id "$APPLE_ID" \
+                --team-id "$APPLE_TEAM_ID" \
+                --password "$APPLE_APP_PASSWORD" \
+                --wait
+            done
           fi
 
-      - name: Package tarball
+      - name: Package tarballs
         run: |
           mkdir -p dist
           tar -czf "dist/starness-${{ matrix.target }}.tar.gz" -C "target/${{ matrix.target }}/release" starness
+          tar -czf "dist/starness-channels-${{ matrix.target }}.tar.gz" -C "integrations/channels/target/${{ matrix.target }}/release" starness-channels
 
       - uses: actions/upload-artifact@v4
         with:
           name: starness-${{ matrix.target }}
-          path: dist/starness-${{ matrix.target }}.tar.gz
+          path: dist/starness*-${{ matrix.target }}.tar.gz
 
   publish:
     needs: [release-please, build]
