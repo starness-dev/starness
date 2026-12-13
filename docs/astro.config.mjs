@@ -45,6 +45,11 @@ export default defineConfig({
       },
       social: [
         {
+          icon: "discord",
+          label: "Join Discord",
+          href: "https://discord.gg/2u5eqBRjKA",
+        },
+        {
           icon: "github",
           label: "GitHub",
           href: "https://github.com/starness-dev/starness",
