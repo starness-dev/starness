@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { collectSidebarDocSections } from "../src/sidebar.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const docsRoot = path.resolve(__dirname, "..");
@@ -8,49 +9,7 @@ const contentDir = path.join(docsRoot, "src", "content", "docs");
 const publicDir = path.join(docsRoot, "public");
 const SITE = "https://starness.dev";
 
-const SECTIONS = [
-  {
-    title: "Getting Started",
-    slugs: [
-      "getting-started/install",
-      "getting-started/quickstart",
-      "getting-started/catalogs-and-sharing",
-      "getting-started/why-statecharts",
-    ],
-  },
-  {
-    title: "Core Language",
-    slugs: [
-      "core/starlark",
-      "core/statecharts",
-      "core/types-and-modules",
-      "core/secrets",
-    ],
-  },
-  {
-    title: "Built-in Modules",
-    slugs: [
-      "modules/llm",
-      "modules/decide",
-      "modules/acp",
-      "modules/mcp",
-      "modules/http",
-      "modules/exec",
-    ],
-  },
-  {
-    title: "UI & Operations",
-    slugs: [
-      "operations/ui-view-sheets",
-      "operations/serve",
-      "operations/cli-and-lsp",
-    ],
-  },
-  {
-    title: "Examples & Community",
-    slugs: ["examples", "gratitude"],
-  },
-];
+const SECTIONS = collectSidebarDocSections();
 
 function resolveDocFile(slug) {
   const candidates = [
@@ -169,6 +128,15 @@ function loadPage(slug) {
 }
 
 fs.mkdirSync(publicDir, { recursive: true });
+const llmsPagesDir = path.join(publicDir, "llms");
+fs.rmSync(llmsPagesDir, { recursive: true, force: true });
+fs.mkdirSync(llmsPagesDir, { recursive: true });
+
+function writeMarkdownPage(relPath, content) {
+  const dest = path.join(llmsPagesDir, relPath);
+  fs.mkdirSync(path.dirname(dest), { recursive: true });
+  fs.writeFileSync(dest, content.trimEnd() + "\n");
+}
 
 // 1. Build llms.txt (concise index following llmstxt.org)
 const indexLines = [
@@ -212,6 +180,16 @@ for (const section of SECTIONS) {
     const desc = page.description ? `: ${page.description}` : "";
     indexLines.push(`- [${page.title}](${page.url})${desc}`);
 
+    const pageMd = [
+      `# ${page.title}`,
+      "",
+      `Source: ${page.url}`,
+      "",
+      page.markdown,
+      "",
+    ].join("\n");
+    writeMarkdownPage(`${slug}.md`, pageMd);
+
     fullChunks.push(
       "---",
       "",
@@ -252,9 +230,7 @@ if (fs.existsSync(catalogManifestPath)) {
         .slice(0, 10)
         .map(([k, v]) => `\`${k}=${JSON.stringify(v)}\``)
         .join(", ");
-      fullChunks.push(
-        "---",
-        "",
+      const wfMd = [
         `# Catalog Workflow: ${w.title}`,
         "",
         `URL: ${url}`,
@@ -270,7 +246,10 @@ if (fs.existsSync(catalogManifestPath)) {
         w.inspection?.diagram
           ? ["```mermaid", w.inspection.diagram, "```", ""].join("\n")
           : "",
-      );
+      ].join("\n");
+      writeMarkdownPage(`catalog/${w.category}/${w.slug}.md`, wfMd);
+
+      fullChunks.push("---", "", wfMd);
     }
     indexLines.push("");
   }

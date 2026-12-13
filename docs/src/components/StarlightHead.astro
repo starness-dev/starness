@@ -1,7 +1,56 @@
 ---
 import Default from "@astrojs/starlight/components/Head.astro";
 import PostHog from "./PostHog.astro";
+
+const route = Astro.locals.starlightRoute;
+const normalizedSlug = route?.id
+  ? route.id.replace(/\.(md|mdx)$/, "").replace(/\/index$/, "")
+  : "";
+const pageUrl = normalizedSlug
+  ? `https://starness.dev/${normalizedSlug}/`
+  : Astro.url.href;
+const title = route?.entry?.data?.title ?? "Starness Documentation";
+const description = route?.entry?.data?.description ?? "";
+const mdHref =
+  normalizedSlug && !normalizedSlug.startsWith("releases")
+    ? `/llms/${normalizedSlug}.md`
+    : null;
+
+const segments = normalizedSlug ? normalizedSlug.split("/") : [];
+const breadcrumbItems = [
+  { "@type": "ListItem", position: 1, name: "Home", item: "https://starness.dev/" },
+  ...segments.map((seg, i) => ({
+    "@type": "ListItem",
+    position: i + 2,
+    name: i === segments.length - 1 ? title : seg.replace(/-/g, " "),
+    item: `https://starness.dev/${segments.slice(0, i + 1).join("/")}/`,
+  })),
+];
+
+const jsonLd = {
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "TechArticle",
+      headline: title,
+      description,
+      url: pageUrl,
+      publisher: {
+        "@type": "Organization",
+        name: "Starness",
+        url: "https://starness.dev",
+      },
+    },
+    {
+      "@type": "BreadcrumbList",
+      itemListElement: breadcrumbItems,
+    },
+  ],
+};
 ---
 
 <Default {...Astro.props}><slot /></Default>
+<link rel="alternate" type="text/plain" href="/llms.txt" title="LLMs.txt" />
+{mdHref && <link rel="alternate" type="text/markdown" href={mdHref} title="Markdown" />}
+<script type="application/ld+json" set:html={JSON.stringify(jsonLd)} />
 <PostHog />

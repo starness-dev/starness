@@ -11,6 +11,7 @@ interface Props {
   ogDescription?: string;
   ogImage?: string;
   ogImageAlt?: string;
+  markdownUrl?: string;
   jsonLd?: Record<string, unknown>;
   bodyId?: string;
 }
@@ -24,6 +25,7 @@ const {
   ogDescription = description,
   ogImage = "https://starness.dev/og-image.png",
   ogImageAlt = title,
+  markdownUrl,
   jsonLd,
   bodyId,
 } = Astro.props;
@@ -38,6 +40,8 @@ const {
     <meta name="description" content={description} />
     <link rel="canonical" href={canonical} />
     <link rel="sitemap" href="/sitemap-index.xml" />
+    <link rel="alternate" type="text/plain" href="/llms.txt" title="LLMs.txt" />
+    {markdownUrl && <link rel="alternate" type="text/markdown" href={markdownUrl} title="Markdown" />}
     <meta property="og:type" content={ogType} />
     <meta property="og:site_name" content="Starness" />
     <meta property="og:url" content={canonical} />

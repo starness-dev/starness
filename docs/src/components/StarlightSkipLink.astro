@@ -7,3 +7,35 @@ import CookieBanner from "./CookieBanner.astro";
 <Default {...Astro.props} />
 <SpaceBackdrop subtle />
 <CookieBanner />
+
+<script>
+  if (document.querySelector(".mermaid")) {
+    import("mermaid").then(({ default: mermaid }) => {
+      mermaid.initialize({
+        startOnLoad: false,
+        theme: "base",
+        securityLevel: "strict",
+        fontFamily: '"Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif',
+        state: { padding: 12 },
+        themeVariables: {
+          background: "transparent",
+          primaryColor: "#132238",
+          primaryTextColor: "#f8fafc",
+          primaryBorderColor: "#38bdf8",
+          lineColor: "#7dd3fc",
+          secondaryColor: "#1e293b",
+          tertiaryColor: "#0d1424",
+          edgeLabelBackground: "#0d1424",
+          clusterBkg: "#0f1b2e",
+          clusterBorder: "#38bdf8",
+          transitionColor: "#7dd3fc",
+          transitionLabelColor: "#f1f5f9",
+          stateLabelColor: "#f8fafc",
+          specialStateColor: "#fbbf24",
+          fontSize: "15px",
+        },
+      });
+      mermaid.run();
+    });
+  }
+</script>

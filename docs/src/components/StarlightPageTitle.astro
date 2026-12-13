@@ -1,0 +1,83 @@
+---
+import Default from "@astrojs/starlight/components/PageTitle.astro";
+
+const route = Astro.locals.starlightRoute;
+const normalizedSlug = route?.id
+  ? route.id.replace(/\.(md|mdx)$/, "").replace(/\/index$/, "")
+  : "";
+const mdHref =
+  normalizedSlug && !normalizedSlug.startsWith("releases")
+    ? `/llms/${normalizedSlug}.md`
+    : null;
+---
+
+<Default {...Astro.props} />
+{mdHref && (
+  <div class="sn-ai-bar">
+    <button type="button" class="sn-ai-btn" data-copy-ai={mdHref}>
+      Copy page for AI
+    </button>
+    <a class="sn-ai-link" href={mdHref}>View Markdown</a>
+  </div>
+)}
+
+<style is:global>
+  .sn-ai-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.6rem;
+    margin-top: 0.75rem;
+  }
+  .sn-ai-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    padding: 0.28rem 0.68rem;
+    border-radius: 999px;
+    border: 1px solid rgba(125, 211, 252, 0.3);
+    background: rgba(56, 189, 248, 0.1);
+    color: #bae6fd;
+    font-family: var(--sl-font-mono);
+    font-size: 0.76rem;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background 140ms ease, border-color 140ms ease;
+  }
+  .sn-ai-btn:hover {
+    background: rgba(56, 189, 248, 0.22);
+    border-color: #38bdf8;
+    color: #ffffff;
+  }
+  .sn-ai-link {
+    font-family: var(--sl-font-mono);
+    font-size: 0.76rem;
+    color: var(--sl-color-gray-3);
+    text-decoration: none;
+  }
+  .sn-ai-link:hover {
+    color: #bae6fd;
+    text-decoration: underline;
+  }
+</style>
+
+<script>
+  document.querySelectorAll<HTMLButtonElement>("[data-copy-ai]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const href = btn.getAttribute("data-copy-ai");
+      if (!href) return;
+      const orig = btn.textContent;
+      try {
+        const res = await fetch(href);
+        if (!res.ok) throw new Error("fetch failed");
+        const md = await res.text();
+        await navigator.clipboard.writeText(md);
+        btn.textContent = "Copied Markdown!";
+        setTimeout(() => { btn.textContent = orig; }, 1600);
+      } catch {
+        btn.textContent = "Copy failed";
+        setTimeout(() => { btn.textContent = orig; }, 1600);
+      }
+    });
+  });
+</script>

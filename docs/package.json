@@ -6,15 +6,17 @@
   "scripts": {
     "sync-install": "mkdir -p public && cp ../scripts/install.sh public/install.sh && cp ../starness.catalog.json public/starness.catalog.json",
     "generate-llms": "node scripts/generate-llms.mjs",
+    "lint-docs": "node scripts/lint-docs.mjs",
     "prepare-assets": "npm run sync-install && npm run generate-llms",
     "dev": "npm run prepare-assets && astro dev",
-    "build": "npm run prepare-assets && astro build",
+    "build": "npm run prepare-assets && astro build && npm run lint-docs",
     "preview": "astro preview"
   },
   "dependencies": {
     "@astrojs/starlight": "^0.34.3",
     "@paper-design/shaders": "^0.0.82",
     "astro": "^5.7.10",
+    "mermaid": "^12.4.1",
     "sharp": "^0.34.1"
   }
 }
