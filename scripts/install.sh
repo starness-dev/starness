@@ -4,6 +4,13 @@ set -eu
 REPO="${STARNESS_REPO:-starness-dev/starness}"
 INSTALL_DIR="${STARNESS_INSTALL_DIR:-$HOME/.local/bin}"
 VERSION="${STARNESS_VERSION:-latest}"
+WITH_CHANNELS="${STARNESS_WITH_CHANNELS:-0}"
+
+for arg in "$@"; do
+  case "$arg" in
+    --with-channels) WITH_CHANNELS="1" ;;
+  esac
+done
 
 OS="$(uname -s)"
 ARCH="$(uname -m)"
@@ -72,6 +79,29 @@ install -m 755 "${TMP_DIR}/starness" "${INSTALL_DIR}/starness"
 
 echo "Installed starness to ${INSTALL_DIR}/starness"
 "${INSTALL_DIR}/starness" --version
+
+if [ "${WITH_CHANNELS}" = "1" ]; then
+  CH_ARCHIVE="starness-channels-${TARGET}.tar.gz"
+  echo "Downloading ${CH_ARCHIVE} from ${REPO} (${VERSION})..."
+  curl -fsSL "${BASE_URL}/${CH_ARCHIVE}" -o "${TMP_DIR}/${CH_ARCHIVE}"
+  CH_EXPECTED="$(grep "  ${CH_ARCHIVE}\$" "${TMP_DIR}/checksums.sha256" | awk '{print $1}')"
+  if [ -z "$CH_EXPECTED" ]; then
+    echo "Checksum entry for ${CH_ARCHIVE} not found in checksums.sha256" >&2
+    exit 1
+  fi
+  if command -v shasum >/dev/null 2>&1; then
+    CH_ACTUAL="$(shasum -a 256 "${TMP_DIR}/${CH_ARCHIVE}" | awk '{print $1}')"
+  else
+    CH_ACTUAL="$(sha256sum "${TMP_DIR}/${CH_ARCHIVE}" | awk '{print $1}')"
+  fi
+  if [ "$CH_EXPECTED" != "$CH_ACTUAL" ]; then
+    echo "SHA256 mismatch for ${CH_ARCHIVE}!" >&2
+    exit 1
+  fi
+  tar -xzf "${TMP_DIR}/${CH_ARCHIVE}" -C "${TMP_DIR}"
+  install -m 755 "${TMP_DIR}/starness-channels" "${INSTALL_DIR}/starness-channels"
+  echo "Installed starness-channels to ${INSTALL_DIR}/starness-channels"
+fi
 
 case ":${PATH}:" in
   *":${INSTALL_DIR}:"*) ;;
