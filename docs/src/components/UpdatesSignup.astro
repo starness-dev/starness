@@ -379,6 +379,12 @@ const honeypotId = `${uid}-company`;
         return;
       }
 
+      if (!window.__STARNESS_POSTHOG__?.enabled) {
+        status.dataset.tone = "error";
+        status.textContent = "Updates signup is only active on starness.dev.";
+        return;
+      }
+
       const email = input.value.trim().toLowerCase();
       const source = form.getAttribute("data-source") || "website";
       const originalLabel = btn.textContent;
