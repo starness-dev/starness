@@ -2183,12 +2183,16 @@ fn evaluate_expectation(
                 }
             }
         }
-        Expectation::Output(expected) => {
-            let actual = runner.output();
-            if actual != expected {
-                failures.push(format!("assert_output: expected {expected}, got {actual}"));
+        Expectation::Output(expected) => match runner.resolved_output() {
+            Ok(actual) => {
+                if &actual != expected {
+                    failures.push(format!("assert_output: expected {expected}, got {actual}"));
+                }
             }
-        }
+            Err(e) => {
+                failures.push(format!("assert_output evaluation error: {e:#}"));
+            }
+        },
         Expectation::Invoked {
             key,
             times,

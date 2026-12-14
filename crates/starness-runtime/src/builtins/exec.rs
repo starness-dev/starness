@@ -59,6 +59,12 @@ async fn execute_command_inner(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
+    // Place the child in its own process group so timeouts and state-exit cancellations
+    // terminate grandchildren (for example `uv -> python -> DataLoader` workers), not just
+    // the direct wrapper process.
+    #[cfg(unix)]
+    command.process_group(0);
+
     if stdin_str.is_some() {
         command.stdin(Stdio::piped());
     } else {
@@ -77,6 +83,9 @@ async fn execute_command_inner(
         .spawn()
         .with_context(|| format!("failed to spawn command `{program}`"))?;
 
+    #[cfg(unix)]
+    let mut pg_guard = ProcessGroupGuard::new(child.id());
+
     if let Some(stdin_payload) = stdin_str
         && let Some(mut child_stdin) = child.stdin.take()
     {
@@ -92,7 +101,7 @@ async fn execute_command_inner(
 
     // Read both pipes line by line (forwarding each line as trace progress) while waiting
     // for exit. Everything runs in this future, so cancelling the invoke drops the child
-    // (`kill_on_drop`) and the readers together.
+    // (`kill_on_drop`), the process-group guard, and the readers together.
     let run = async {
         let (stdout_bytes, stderr_bytes, status) = tokio::try_join!(
             read_streamed(stdout_pipe, ProgressKind::Stdout),
@@ -107,6 +116,9 @@ async fn execute_command_inner(
             .await
             .map_err(|_| anyhow::anyhow!("command `{program}` timed out after {timeout_ms}ms"))?
             .with_context(|| format!("failed waiting on command `{program}`"))?;
+
+    #[cfg(unix)]
+    pg_guard.disarm();
 
     let code = status.code().unwrap_or(-1);
     let stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
@@ -160,4 +172,79 @@ async fn read_streamed<R: AsyncRead + Unpin>(
         }
     }
     Ok(all)
+}
+
+#[cfg(unix)]
+struct ProcessGroupGuard {
+    pgid: Option<i32>,
+}
+
+#[cfg(unix)]
+impl ProcessGroupGuard {
+    fn new(pid: Option<u32>) -> Self {
+        let pgid = pid.and_then(|p| i32::try_from(p).ok()).filter(|&p| p > 0);
+        Self { pgid }
+    }
+
+    fn disarm(&mut self) {
+        self.pgid = None;
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        if let Some(pgid) = self.pgid {
+            const SIGKILL: i32 = 9;
+            unsafe extern "C" {
+                fn kill(pid: i32, sig: i32) -> i32;
+            }
+            // SAFETY: `kill(-pgid, SIGKILL)` signals the child's dedicated process group
+            // created via `Command::process_group(0)` (`pgid > 0`).
+            unsafe {
+                let _ = kill(-pgid, SIGKILL);
+            }
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn timeout_kills_grandchild_process_group() {
+        let pid_file = std::env::temp_dir().join(format!(
+            "starness_pg_test_{}_{}.pid",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let script = format!("sleep 30 & echo $! > \"{}\"; wait", pid_file.display());
+        let input = json!({
+            "cmd": ["sh", "-c", script],
+            "timeout_ms": 200,
+            "check": false
+        });
+
+        let err = execute_command(Value::Null, input)
+            .await
+            .expect_err("command should time out");
+        assert!(err.to_string().contains("timed out"), "unexpected error: {err}");
+
+        // Give the kernel a brief moment to reap SIGKILLed grandchildren.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let pid_str = std::fs::read_to_string(&pid_file).expect("grandchild pid should be written");
+        let _ = std::fs::remove_file(&pid_file);
+        let grandchild_pid: i32 = pid_str.trim().parse().expect("valid pid");
+
+        unsafe extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        // SAFETY: signal 0 checks whether `grandchild_pid` still exists.
+        let alive = unsafe { kill(grandchild_pid, 0) } == 0;
+        assert!(!alive, "grandchild pid {grandchild_pid} survived timeout");
+    }
 }
