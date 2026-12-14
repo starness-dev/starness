@@ -1,0 +1,82 @@
+---
+title: "Starness v0.2.1: Spanned Diagnostics, Live LSP Squiggles & Serenity Discord Adapter"
+description: "Starness v0.2.1 adds source-spanned static diagnostics with multi-error reporting and live LSP squiggles, replaces the starness-channels Discord adapter with serenity, renames catalog manifests to starness.catalog.json, and overhauls starness.dev."
+sidebar:
+  label: "v0.2.1 — 2026-12-13"
+  order: 999799
+---
+
+import { Tabs, TabItem } from "@astrojs/starlight/components";
+
+**Released:** 2026-12-13 · **Version:** `v0.2.1` · [GitHub Release](https://github.com/starness-dev/starness/releases/tag/v0.2.1) · [Full Diff (v0.2.0...v0.2.1)](https://github.com/starness-dev/starness/compare/v0.2.0...v0.2.1)
+
+### Install or upgrade Starness v0.2.1
+
+<Tabs>
+  <TabItem label="Homebrew">
+    ```bash
+    brew upgrade starness-dev/tap/starness
+    ```
+  </TabItem>
+  <TabItem label="Shell">
+    ```bash
+    curl -fsSL https://starness.dev/install.sh | sh
+    ```
+  </TabItem>
+  <TabItem label="Cargo">
+    ```bash
+    cargo install --git https://github.com/starness-dev/starness starness-cli
+    ```
+  </TabItem>
+</Tabs>
+
+See [Install & Agent Skill](/getting-started/install/) for checksum verification and coding-agent skill setup.
+
+Starness v0.2.1 upgrades the static verification loop with source-spanned diagnostics, multi-error reporting, colored CLI summaries, and live LSP squiggles. It also rewrites the `starness-channels` Discord adapter on top of `serenity`, standardizes catalog manifests on `starness.catalog.json`, and ships a major overhaul of `starness.dev`.
+
+## Spanned Diagnostics, Colored Summaries & Live LSP Squiggles
+
+Static checks now pinpoint exact source locations across `.star` workflows instead of returning unspanned, first-failure errors:
+
+- **Source-spanned IR diagnostics**: The Starlark DSL loader captures source spans for states, transitions, and type declarations, feeding them into `starness-ir` to render annotated source snippets with error codes and fuzzy suggestions for misspelled identifiers.
+- **Multi-error reporting**: `starness check` collects and reports all IR diagnostics in a single pass so you can fix multiple graph or type errors at once.
+- **Colored CLI summaries**: Both `starness check` and `starness test` render structured, color-coded terminal summaries.
+- **Live LSP squiggles**: The built-in language server publishes spanned diagnostics directly to editors and coding agents as you edit statecharts.
+
+```bash
+# Run static verification with spanned snippets, error codes, and fuzzy hints
+starness check workflow.star
+
+# Run offline tests with colored pass/fail summaries
+starness test workflow_test.star
+```
+
+See [CLI Reference & Agent LSP](/operations/cli-and-lsp/) and [@starness/test](/modules/test/) for full command and testing details.
+
+## Serenity Discord Adapter & Channel Bridge Fixes
+
+`starness-channels` receives a significant reliability upgrade for Discord and TLS connections:
+
+- **Rewritten Discord adapter**: Replaced the previous Discord integration with a `serenity`-based adapter for cleaner Gateway connectivity and event handling.
+- **Fixed `REACT` reactions**: Repaired reaction event bridging across the channel bridge and registry, backed by expanded integration test coverage.
+- **Explicit TLS crypto provider**: Installed the `rustls` `aws-lc-rs` crypto provider at startup so TLS connections initialize reliably across environments.
+- **Release packaging**: `starness-channels` is now packaged alongside the core CLI in release artifacts.
+
+Read [Discord Setup](/channels/discord/), [Multi-Channel Bridge (starness-channels)](/channels/overview/), and [Semantic Events & Channel Capabilities](/channels/semantic-events/) to configure channel integrations.
+
+## Catalog Manifest Renamed to `starness.catalog.json`
+
+Workflow catalog manifests have been renamed from `starness.json` to `starness.catalog.json` across `starness pull` and catalog build tooling to avoid collisions with generic project configuration files. If you maintain a custom team catalog, rename your repository manifest from `starness.json` to `starness.catalog.json`.
+
+See [Catalogs & Sharing Workflows](/getting-started/catalogs-and-sharing/) for the updated catalog specification.
+
+## Docs Overhaul & Automatic Agent Skill Setup
+
+- **Redesigned `starness.dev` & Pure Constellation diagrams**: Launched an outcome-first homepage and catalog redesign featuring Pure Constellation simplified statechart diagrams, a rewritten [Starness Quickstart](/getting-started/quickstart/), side-by-side comparison guides in [Why Statecharts for AI Agents?](/getting-started/why-statecharts/), and a new [Built-in Modules Overview](/modules/) matrix.
+- **LLM-ready documentation**: Unified sidebar generation with `llms.txt`, per-page Markdown exports, and automated docs auditing.
+- **Automatic Agent Skill setup**: The shell installer now automatically installs the Starness Agent Skill for coding agents—see [Install Starness CLI & Agent Skill](/getting-started/install/).
+
+## Bug Fixes
+
+- **channels**: Installed the `rustls` `aws-lc-rs` provider, replaced the Discord adapter with `serenity`, and fixed `REACT` reactions (`#55`).
+- **docs**: Disabled PostHog analytics off `starness.dev` domains so local development and preview builds stay telemetry-free (`#54`).
