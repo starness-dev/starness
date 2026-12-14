@@ -7,9 +7,13 @@ use axum::{Json, Router};
 use futures_util::stream::Stream;
 use serde_json::{Value, json};
 use starness_channels::bridge::{
-    ChannelBridge, extract_reply, inbound_to_event, session_instance_id,
+    ChannelBridge, extract_reply, inbound_to_event, normalize_reaction_emoji, session_instance_id,
 };
 use starness_channels::config::ChannelsFile;
+use starness_channels::discord::{
+    is_discord_user_allowed, parse_discord_reaction, parse_discord_snowflake,
+    split_discord_message, strip_bot_mention,
+};
 use starness_channels::registry::build_channels;
 use starness_channels::secrets::{MemorySecretResolver, resolve_secret_string};
 use starness_channels::starness_client::TraceMessage;
@@ -560,4 +564,212 @@ async fn end_to_end_bridge_routes_messages_typing_and_replies() {
     assert_eq!(events[1].1["type"], "APPROVE");
     // Both messages in the same thread share the same Starness instance ID.
     assert_eq!(events[0].0, events[1].0);
+}
+
+#[test]
+fn react_emoji_normalization_handles_shortcodes_unicode_and_custom_discord() {
+    assert_eq!(normalize_reaction_emoji(":eyes:"), "👀");
+    assert_eq!(normalize_reaction_emoji(" :white_check_mark: "), "✅");
+    assert_eq!(normalize_reaction_emoji("👀"), "👀");
+    assert_eq!(
+        normalize_reaction_emoji("my_emoji:123456789012345678"),
+        "my_emoji:123456789012345678"
+    );
+    assert_eq!(
+        normalize_reaction_emoji("<:my_emoji:123456789012345678>"),
+        "<:my_emoji:123456789012345678>"
+    );
+}
+
+#[test]
+fn discord_adapter_helpers_parse_snowflakes_reactions_mentions_and_chunks() {
+    assert_eq!(
+        parse_discord_snowflake("123456789012345678").unwrap(),
+        123_456_789_012_345_678
+    );
+    assert_eq!(
+        parse_discord_snowflake("discord_123456789012345678").unwrap(),
+        123_456_789_012_345_678
+    );
+    assert!(parse_discord_snowflake("not-a-snowflake").is_err());
+
+    assert!(matches!(
+        parse_discord_reaction("👀").unwrap(),
+        serenity::all::ReactionType::Unicode(ref u) if u == "👀"
+    ));
+    assert!(matches!(
+        parse_discord_reaction("party:9876543210").unwrap(),
+        serenity::all::ReactionType::Custom { animated: false, .. }
+    ));
+    assert!(matches!(
+        parse_discord_reaction("<a:spin:9876543210>").unwrap(),
+        serenity::all::ReactionType::Custom { animated: true, .. }
+    ));
+    assert!(parse_discord_reaction("   ").is_err());
+
+    assert!(!is_discord_user_allowed(&[], "42", "alice"));
+    assert!(is_discord_user_allowed(&["*".to_string()], "42", "alice"));
+    assert!(is_discord_user_allowed(&["42".to_string()], "42", "alice"));
+    assert!(is_discord_user_allowed(&["Alice".to_string()], "42", "alice"));
+    assert!(!is_discord_user_allowed(&["99".to_string()], "42", "alice"));
+
+    let bot_id = serenity::all::UserId::new(111222333);
+    assert_eq!(
+        strip_bot_mention("<@111222333> hello there", bot_id),
+        ("hello there".to_string(), true)
+    );
+    assert_eq!(
+        strip_bot_mention("<@!111222333> status", bot_id),
+        ("status".to_string(), true)
+    );
+    assert_eq!(
+        strip_bot_mention("plain message", bot_id),
+        ("plain message".to_string(), false)
+    );
+
+    let long = "word ".repeat(500);
+    let chunks = split_discord_message(&long, 2000);
+    assert_eq!(chunks.len(), 2);
+    assert!(chunks.iter().all(|c| c.chars().count() <= 2000));
+}
+
+#[test]
+fn rustls_aws_lc_rs_crypto_provider_installs_cleanly() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    assert!(rustls::crypto::CryptoProvider::get_default().is_some());
+}
+
+struct FailingReactionChannel {
+    inner: Arc<StubChannel>,
+}
+
+impl Attributable for FailingReactionChannel {
+    fn role(&self) -> Role {
+        Role::Channel(ChannelKind::Discord)
+    }
+
+    fn alias(&self) -> &str {
+        "discord-test"
+    }
+}
+
+#[async_trait]
+impl Channel for FailingReactionChannel {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    async fn send(&self, message: &SendMessage) -> Result<()> {
+        self.inner.send(message).await
+    }
+
+    async fn listen(&self, tx: mpsc::Sender<ChannelMessage>) -> Result<()> {
+        self.inner.listen(tx).await
+    }
+
+    async fn add_reaction(&self, channel_id: &str, message_id: &str, emoji: &str) -> Result<()> {
+        self.inner.add_reaction(channel_id, message_id, emoji).await?;
+        anyhow::bail!("simulated Discord 403 Missing Permissions")
+    }
+}
+
+#[tokio::test]
+async fn bridge_normalizes_discord_react_shortcode_and_survives_reaction_errors() {
+    let serve_state = MockServeState::default();
+
+    async fn mock_send_event_shortcode(
+        Path((_machine, id)): Path<(String, String)>,
+        State(state): State<MockServeState>,
+        Json(body): Json<Value>,
+    ) -> Json<Value> {
+        let tx = state.sender_for(&id).await;
+        let text = body["text"].as_str().unwrap_or("").to_string();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let _ = tx.send(
+                json!({
+                    "seq": 1,
+                    "kind": "event_emitted",
+                    "event": "REACT",
+                    "payload": {"emoji": ":eyes:"},
+                })
+                .to_string(),
+            );
+            let _ = tx.send(
+                json!({
+                    "seq": 2,
+                    "kind": "event_emitted",
+                    "event": "REPLY",
+                    "payload": {"text": format!("Done: {text}")},
+                })
+                .to_string(),
+            );
+        });
+        Json(json!({"id": id, "status": "running"}))
+    }
+
+    let app = Router::new()
+        .route("/health", get(mock_health))
+        .route("/machines/{machine}/instances", post(mock_create_instance))
+        .route(
+            "/machines/{machine}/instances/{id}/events",
+            post(mock_send_event_shortcode),
+        )
+        .route(
+            "/machines/{machine}/instances/{id}/trace",
+            get(mock_trace_sse),
+        )
+        .with_state(serve_state);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let mut cfg = ChannelsFile::default();
+    cfg.server.url = format!("http://{addr}");
+    cfg.server.machine = "starness_claw".to_string();
+
+    let (stub, inbound_tx) = StubChannel::new("discord");
+    let discord_ch: Arc<dyn Channel> = Arc::new(FailingReactionChannel {
+        inner: Arc::clone(&stub),
+    });
+
+    let cancel = CancellationToken::new();
+    let bridge = ChannelBridge::new(cfg, vec![discord_ch]);
+    let bridge_task = tokio::spawn({
+        let c = cancel.clone();
+        async move { bridge.run(c).await }
+    });
+
+    let mut msg = sample_message("discord", "check reactions", None);
+    msg.id = "123456789012345678".to_string();
+    msg.reply_target = "999888777666555444".to_string();
+    inbound_tx.send(msg).await.unwrap();
+
+    for _ in 0..40 {
+        if !stub.sent.lock().await.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    cancel.cancel();
+    let _ = bridge_task.await;
+    server_task.abort();
+
+    let reactions = stub.reactions.lock().await;
+    assert_eq!(
+        *reactions,
+        vec![(
+            "999888777666555444".to_string(),
+            "123456789012345678".to_string(),
+            "👀".to_string(),
+        )]
+    );
+
+    let sent = stub.sent.lock().await;
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].content, "Done: check reactions");
 }

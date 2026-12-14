@@ -1,12 +1,12 @@
 //! Instantiates enabled `zeroclaw-channels` adapters from [`ChannelsFile`].
 
 use crate::config::ChannelsFile;
+use crate::discord::DiscordChannel;
 use crate::secrets::{SecretResolver, resolve_opt_secret, resolve_secret_string};
 use anyhow::{Context, Result};
 use std::path::PathBuf;
 use std::sync::Arc;
 use zeroclaw_api::channel::Channel;
-use zeroclaw_channels::discord::DiscordChannel;
 use zeroclaw_channels::email_channel::{EmailChannel, EmailConfig};
 use zeroclaw_channels::imessage::IMessageChannel;
 use zeroclaw_channels::matrix::MatrixChannel;
@@ -35,7 +35,8 @@ pub fn build_channels(
             tg.alias.clone(),
             static_peers(tg.allowed_users.clone()),
             tg.mention_only,
-        );
+        )
+        .with_ack_reactions(tg.ack_reactions);
         out.push(Arc::new(ch));
     }
 
@@ -61,7 +62,7 @@ pub fn build_channels(
             bot_token,
             dc.guild_ids.clone(),
             dc.alias.clone(),
-            static_peers(dc.allowed_users.clone()),
+            dc.allowed_users.clone(),
             dc.listen_to_bots,
             dc.mention_only,
         );
@@ -116,7 +117,8 @@ pub fn build_channels(
             static_peers(mx.allowed_users.clone()),
             state_dir,
         )
-        .context("failed initializing MatrixChannel")?;
+        .context("failed initializing MatrixChannel")?
+        .with_ack_reactions(mx.ack_reactions);
         out.push(Arc::new(ch));
     }
 

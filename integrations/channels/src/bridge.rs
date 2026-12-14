@@ -145,6 +145,43 @@ pub fn extract_choice_payload(payload: &Value) -> Option<(String, Vec<(String, S
     Some((prompt, options))
 }
 
+/// Normalize a reaction emoji string from a `REACT` event payload.
+///
+/// Converts common Slack-style `:shortcode:` names (such as `":eyes:"`) to
+/// Unicode characters (`"👀"`) so platforms like Discord that require raw
+/// Unicode or `name:id` custom emoji accept them, while Slack maps Unicode back
+/// to its own shortcodes. Unicode emojis and custom `name:id` emojis pass through.
+pub fn normalize_reaction_emoji(emoji: &str) -> String {
+    let trimmed = emoji.trim();
+    if trimmed.starts_with(':') && trimmed.ends_with(':') && trimmed.len() > 2 {
+        let mapped = match trimmed {
+            ":eyes:" => Some("👀"),
+            ":white_check_mark:" | ":check:" => Some("✅"),
+            ":warning:" => Some("⚠️"),
+            ":x:" | ":cross_mark:" => Some("❌"),
+            ":+1:" | ":thumbsup:" => Some("👍"),
+            ":-1:" | ":thumbsdown:" => Some("👎"),
+            ":hourglass:" | ":hourglass_flowing_sand:" => Some("⏳"),
+            ":star:" => Some("⭐"),
+            ":tada:" => Some("🎉"),
+            ":thinking:" | ":thinking_face:" => Some("🤔"),
+            ":fire:" => Some("🔥"),
+            ":wave:" => Some("👋"),
+            ":rocket:" => Some("🚀"),
+            ":crab:" => Some("🦀"),
+            ":heart:" => Some("❤️"),
+            ":clap:" => Some("👏"),
+            ":ok_hand:" => Some("👌"),
+            ":zap:" => Some("⚡️"),
+            _ => None,
+        };
+        if let Some(unicode) = mapped {
+            return unicode.to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
 /// Extract reply text from an `event_emitted` trace payload (`{"text": "..."}` or `"..."`).
 pub fn extract_emitted_reply(payload: &Value) -> Option<String> {
     if let Some(s) = payload.as_str() {
@@ -431,7 +468,20 @@ impl ChannelBridge {
                                     } else if ev_name == "REACT"
                                         && let Some(emoji) = rec.payload.get("emoji").and_then(Value::as_str)
                                     {
-                                        let _ = ch.add_reaction(&latest.reply_target, &latest.id, emoji).await;
+                                        let normalized = normalize_reaction_emoji(emoji);
+                                        if let Err(err) = ch
+                                            .add_reaction(&latest.reply_target, &latest.id, &normalized)
+                                            .await
+                                        {
+                                            warn!(
+                                                channel = ch.name(),
+                                                instance = %inst_id,
+                                                channel_id = %latest.reply_target,
+                                                message_id = %latest.id,
+                                                emoji = %normalized,
+                                                "failed adding reaction: {err:#}"
+                                            );
+                                        }
                                     } else if ev_name == "CHOICE" || ev_name == "APPROVAL_PROMPT" {
                                         if let Some((prompt, options)) = extract_choice_payload(&rec.payload)
                                             && let Err(err) = ch.send_choice(&latest.reply_target, &prompt, &options).await

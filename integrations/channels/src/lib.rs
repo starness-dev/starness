@@ -6,6 +6,7 @@
 
 pub mod bridge;
 pub mod config;
+pub mod discord;
 pub mod registry;
 pub mod secrets;
 pub mod starness_client;
