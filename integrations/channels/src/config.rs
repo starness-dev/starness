@@ -150,6 +150,10 @@ pub struct TelegramChannelConfig {
     /// In group chats, only respond when explicitly mentioned.
     #[serde(default)]
     pub mention_only: bool,
+    /// When `true`, let `zeroclaw-channels` add automatic ACK reactions on inbound messages.
+    /// Defaults to `false` so workflows control reactions explicitly via `emit_event(event = "REACT", ...)`.
+    #[serde(default)]
+    pub ack_reactions: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -242,6 +246,10 @@ pub struct MatrixChannelConfig {
     /// Allowed Matrix user IDs (`@alice:matrix.org` or `["*"]`).
     #[serde(default)]
     pub allowed_users: Vec<String>,
+    /// When `true`, let `zeroclaw-channels` add automatic ACK reactions on inbound messages.
+    /// Defaults to `false` so workflows control reactions explicitly via `emit_event(event = "REACT", ...)`.
+    #[serde(default)]
+    pub ack_reactions: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

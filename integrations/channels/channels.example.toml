@@ -25,6 +25,7 @@ alias = "default"
 bot_token = "keychain:TELEGRAM_BOT_TOKEN"
 allowed_users = [] # Empty enables one-time 6-digit pairing code; or list numeric user IDs
 mention_only = false
+ack_reactions = false
 
 [channels.slack]
 enabled = false
@@ -65,6 +66,7 @@ access_token = "keychain:MATRIX_ACCESS_TOKEN"
 user_id = "@mybot:matrix.org"
 allowed_rooms = []
 allowed_users = ["@you:matrix.org"]
+ack_reactions = false
 
 [channels.email]
 enabled = false
