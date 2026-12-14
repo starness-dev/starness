@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.2.1](https://github.com/starness-dev/starness/compare/v0.2.0...v0.2.1) (2026-12-14)
+
+
+### Features
+
+* **docs:** outcome-first homepage redesign, Pure Constellation diagrams, and static guarantees ([#52](https://github.com/starness-dev/starness/issues/52)) ([fcaaff8](https://github.com/starness-dev/starness/commit/fcaaff81084f06e8c70e88311faac9979a12ba59))
+* **docs:** UX, onboarding, SEO, GEO, and visual polish across starness.dev ([#53](https://github.com/starness-dev/starness/issues/53)) ([c498f96](https://github.com/starness-dev/starness/commit/c498f968da2084e3a255dede5dc9272422915a4f))
+* rich spanned check diagnostics, colored summaries, and live LSP squiggles ([#49](https://github.com/starness-dev/starness/issues/49)) ([63080f2](https://github.com/starness-dev/starness/commit/63080f202cae342011a20beec2855fead2d4b34f))
+
+
+### Bug Fixes
+
+* **channels:** install rustls aws-lc-rs provider, replace Discord adapter with serenity, and fix REACT reactions ([#55](https://github.com/starness-dev/starness/issues/55)) ([356f062](https://github.com/starness-dev/starness/commit/356f0622908bff9ea4272d5e2e4cf951b75cc930))
+* **docs:** disable PostHog off starness.dev domains ([#54](https://github.com/starness-dev/starness/issues/54)) ([53d0ad6](https://github.com/starness-dev/starness/commit/53d0ad62e28ed5fc858e175eca35e2943d527601))
+
 ## [0.2.0](https://github.com/starness-dev/starness/compare/v0.1.8...v0.2.0) (2026-12-09)
 
 
