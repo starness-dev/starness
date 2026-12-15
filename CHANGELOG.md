@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.2.2](https://github.com/starness-dev/starness/compare/v0.2.1...v0.2.2) (2026-12-15)
+
+
+### Bug Fixes
+
+* **pricing:** refresh vendored models.dev snapshot ([#61](https://github.com/starness-dev/starness/issues/61)) ([665f4a5](https://github.com/starness-dev/starness/commit/665f4a53467a68b0cfa8d97077b9e5418c929a53))
+* **runtime:** kill exec process groups on timeout/drop and resolve dynamic final outputs in tests ([#57](https://github.com/starness-dev/starness/issues/57)) ([e2703cf](https://github.com/starness-dev/starness/commit/e2703cf100fa2e93bd002a9181f89fe49c84e40a))
+
 ## [0.2.1](https://github.com/starness-dev/starness/compare/v0.2.0...v0.2.1) (2026-12-14)
 
 
