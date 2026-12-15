@@ -8,6 +8,11 @@ on:
       - "scripts/install.sh"
       - ".github/workflows/docs.yml"
   workflow_dispatch:
+    inputs:
+      announce_release:
+        description: "Post newly added release notes to Discord after deploy"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -33,7 +38,7 @@ jobs:
         run: |
           set -euo pipefail
           RELEASES_JSON="[]"
-          if [ "${{ github.event_name }}" = "push" ] && git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+          if ( [ "${{ github.event_name }}" = "push" ] || [ "${{ inputs.announce_release }}" = "true" ] ) && git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
             NEW_FILES=$(git diff --diff-filter=A --name-only HEAD~1 HEAD -- 'docs/src/content/docs/releases/v*.mdx')
             for f in $NEW_FILES; do
               [ -f "$f" ] || continue
@@ -82,7 +87,7 @@ jobs:
         uses: actions/deploy-pages@v4
 
       - name: Announce new releases in Discord
-        if: github.event_name == 'push' && needs.build.outputs.new_releases_json != '[]'
+        if: (github.event_name == 'push' || inputs.announce_release == true) && needs.build.outputs.new_releases_json != '[]'
         env:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           NEW_RELEASES_JSON: ${{ needs.build.outputs.new_releases_json }}
