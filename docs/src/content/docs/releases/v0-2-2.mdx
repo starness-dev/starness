@@ -1,0 +1,53 @@
+---
+title: "Starness v0.2.2"
+description: "Fixes exec process-group cleanup on timeout and cancellation, dynamic final_state output resolution in offline tests, and refreshes the vendored models.dev pricing snapshot."
+sidebar:
+  label: "v0.2.2 — 2026-12-15"
+  order: 999798
+---
+
+import { Tabs, TabItem } from "@astrojs/starlight/components";
+
+**Released:** 2026-12-15 · **Version:** `v0.2.2` · [GitHub Release](https://github.com/starness-dev/starness/releases/tag/v0.2.2) · [Full Diff (v0.2.1...v0.2.2)](https://github.com/starness-dev/starness/compare/v0.2.1...v0.2.2)
+
+### Install or upgrade Starness v0.2.2
+
+<Tabs>
+  <TabItem label="Homebrew">
+    ```bash
+    brew upgrade starness-dev/tap/starness
+    ```
+  </TabItem>
+  <TabItem label="Shell">
+    ```bash
+    curl -fsSL https://starness.dev/install.sh | sh
+    ```
+  </TabItem>
+  <TabItem label="Cargo">
+    ```bash
+    cargo install --git https://github.com/starness-dev/starness starness-cli
+    ```
+  </TabItem>
+</Tabs>
+
+See [Install & Agent Skill](/getting-started/install/) for checksum verification and coding-agent skill setup.
+
+Starness v0.2.2 is a focused patch release that prevents orphaned subprocesses in [@starness/exec](/modules/exec/), fixes dynamic final output resolution in [@starness/test](/modules/test/), and refreshes the vendored `models.dev` pricing catalog.
+
+## Bug Fixes
+
+### Process-Group Cleanup on Timeout and Cancellation
+
+Commands executed via [@starness/exec](/modules/exec/) now terminate their entire process group whenever a command times out or its invocation handle is dropped (such as when a state transitions away or a sibling task cancels an `invoke_all` batch) ([#57](https://github.com/starness-dev/starness/issues/57)).
+
+Previously, killing only the direct child process could leave grandchild processes running in the background when invoking shells, build tools, or wrapper scripts. Terminating the full process group ensures clean cancellation and prevents leaked background processes across repeated workflow runs.
+
+### Dynamic Final Outputs in Offline Tests
+
+The offline test runner in [@starness/test](/modules/test/) now resolves dynamically computed `final_state` outputs instead of leaving them unresolved during test runs ([#57](https://github.com/starness-dev/starness/issues/57)).
+
+This aligns offline test assertions with live runtime behavior for statecharts and composed sub-workflows built with [@starness/statechart](/modules/statechart/).
+
+### Refreshed Vendored Pricing Catalog
+
+The vendored `models.dev` snapshot bundled in `starness-runtime` has been refreshed with the latest model pricing data ([#61](https://github.com/starness-dev/starness/issues/61)), ensuring accurate out-of-the-box cost reporting even in offline or air-gapped environments. See [Costs, Usage & Budgeting](/operations/costs-and-budgeting/) for details on how Starness tracks token usage and USD budgets.
