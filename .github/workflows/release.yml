@@ -69,6 +69,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.os }}-${{ matrix.target }}
+          workspaces: |
+            . -> target
+            integrations/channels -> integrations/channels/target
 
       - name: Build release binaries
         run: |
