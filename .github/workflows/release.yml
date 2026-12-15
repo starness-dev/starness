@@ -308,4 +308,4 @@ jobs:
           git commit -m "docs(releases): add release post for ${TAG}"
           git pull --rebase origin main
           git push origin HEAD:main
-          gh workflow run docs.yml --ref main
+          gh workflow run docs.yml --ref main -f announce_release=true
