@@ -32,7 +32,7 @@ jobs:
           git checkout -B "$BRANCH"
           git add crates/starness-runtime/data/models.dev.json
           git commit -m "chore(pricing): refresh vendored models.dev snapshot"
-          git push --force-with-lease origin "$BRANCH"
+          git push --force origin "$BRANCH"
 
           if ! gh pr list --head "$BRANCH" --state open --json number --jq 'length' | grep -qx '[1-9][0-9]*'; then
             gh pr create \
