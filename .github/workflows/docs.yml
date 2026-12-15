@@ -21,8 +21,35 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-24.04
+    outputs:
+      new_releases_json: ${{ steps.detect_releases.outputs.new_releases_json }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Detect newly added release posts
+        id: detect_releases
+        run: |
+          set -euo pipefail
+          RELEASES_JSON="[]"
+          if [ "${{ github.event_name }}" = "push" ] && git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+            NEW_FILES=$(git diff --diff-filter=A --name-only HEAD~1 HEAD -- 'docs/src/content/docs/releases/v*.mdx')
+            for f in $NEW_FILES; do
+              [ -f "$f" ] || continue
+              SLUG=$(basename "$f" .mdx)
+              TITLE=$(sed -n '/^---$/,/^---$/s/^title:[[:space:]]*//p' "$f" | head -n 1 | sed 's/^"//;s/"$//')
+              DESC=$(sed -n '/^---$/,/^---$/s/^description:[[:space:]]*//p' "$f" | head -n 1 | sed 's/^"//;s/"$//')
+              URL="https://starness.dev/releases/${SLUG}/"
+              RELEASES_JSON=$(jq -nc \
+                --argjson arr "$RELEASES_JSON" \
+                --arg title "$TITLE" \
+                --arg desc "$DESC" \
+                --arg url "$URL" \
+                '$arr + [{title: $title, description: $desc, url: $url}]')
+            done
+          fi
+          echo "new_releases_json=${RELEASES_JSON}" >> "$GITHUB_OUTPUT"
 
       - uses: actions/setup-node@v4
         with:
@@ -53,3 +80,26 @@ jobs:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
+
+      - name: Announce new releases in Discord
+        if: github.event_name == 'push' && needs.build.outputs.new_releases_json != '[]'
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          NEW_RELEASES_JSON: ${{ needs.build.outputs.new_releases_json }}
+        run: |
+          set -euo pipefail
+          if [ -z "${DISCORD_WEBHOOK_URL:-}" ]; then
+            echo "DISCORD_WEBHOOK_URL is not set; skipping Discord announcement."
+            exit 0
+          fi
+          echo "$NEW_RELEASES_JSON" | jq -c '.[]' | while IFS= read -r rel; do
+            TITLE=$(echo "$rel" | jq -r '.title')
+            DESC=$(echo "$rel" | jq -r '.description')
+            URL=$(echo "$rel" | jq -r '.url')
+            CONTENT=$(printf "**%s**\n%s\n\nRead the release notes: %s" "$TITLE" "$DESC" "$URL")
+            PAYLOAD=$(jq -nc --arg content "$CONTENT" '{content: $content}')
+            curl -fsS -X POST \
+              -H "Content-Type: application/json" \
+              --data-raw "$PAYLOAD" \
+              "$DISCORD_WEBHOOK_URL"
+          done
