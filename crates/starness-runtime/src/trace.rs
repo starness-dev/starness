@@ -39,10 +39,6 @@ pub type BudgetEventSink = Arc<dyn Fn(String, Value) + Send + Sync>;
 /// Number of records a [`TraceHub`] keeps for replay to late subscribers.
 pub const DEFAULT_HISTORY_CAPACITY: usize = 10_000;
 
-/// Key of the metadata envelope wrapped around every `invoke` input at compile time.
-#[allow(dead_code)] // Removed in Wave 2b (ONT-03).
-pub(crate) const INVOKE_ENVELOPE_KEY: &str = "__starness_invoke__";
-
 /// Category of a streaming [`TraceEvent::ServiceProgress`] chunk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -215,7 +211,7 @@ pub struct TraceHub {
     started: Instant,
     action_labels: HashMap<String, String>,
     usage_tracker: Arc<UsageTracker>,
-    budget_event_sink: Mutex<Option<BudgetEventSink>>,
+    budget_event_sink: Option<BudgetEventSink>,
     inner: Arc<Mutex<HubInner>>,
 }
 
@@ -252,6 +248,24 @@ impl TraceHub {
         action_labels: HashMap<String, String>,
         history_cap: usize,
     ) -> Arc<Self> {
+        Self::with_instance_context_and_sink(
+            machine_id,
+            instance_id,
+            base_seq,
+            action_labels,
+            history_cap,
+            None,
+        )
+    }
+
+    pub(crate) fn with_instance_context_and_sink(
+        machine_id: impl Into<String>,
+        instance_id: Option<String>,
+        base_seq: u64,
+        action_labels: HashMap<String, String>,
+        history_cap: usize,
+        budget_event_sink: Option<BudgetEventSink>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             machine_id: machine_id.into(),
             instance_id,
@@ -261,7 +275,7 @@ impl TraceHub {
             started: Instant::now(),
             action_labels,
             usage_tracker: Arc::new(UsageTracker::with_parent(None, current_usage_tracker())),
-            budget_event_sink: Mutex::new(None),
+            budget_event_sink,
             inner: Arc::new(Mutex::new(HubInner {
                 seq: base_seq,
                 history: VecDeque::new(),
@@ -281,6 +295,16 @@ impl TraceHub {
         parent_invoke_id: impl Into<String>,
         action_labels: HashMap<String, String>,
     ) -> Arc<Self> {
+        Self::child_scope_with_sink(parent, child_machine_id, parent_invoke_id, action_labels, None)
+    }
+
+    pub(crate) fn child_scope_with_sink(
+        parent: &Arc<TraceHub>,
+        child_machine_id: impl Into<String>,
+        parent_invoke_id: impl Into<String>,
+        action_labels: HashMap<String, String>,
+        budget_event_sink: Option<BudgetEventSink>,
+    ) -> Arc<Self> {
         let child_id = child_machine_id.into();
         let mut path = parent
             .machine_path
@@ -299,7 +323,7 @@ impl TraceHub {
                 None,
                 Some(Arc::clone(&parent.usage_tracker)),
             )),
-            budget_event_sink: Mutex::new(None),
+            budget_event_sink,
             inner: Arc::clone(&parent.inner),
         })
     }
@@ -331,22 +355,8 @@ impl TraceHub {
         self.usage_tracker.apply_budget_override(budget);
     }
 
-    /// Registers a sink used to raise `starness.budget.warning` / `starness.budget.exceeded` events.
-    pub fn set_budget_event_sink(&self, sink: BudgetEventSink) {
-        let mut guard = self
-            .budget_event_sink
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard = Some(sink);
-    }
-
-    fn raise_budget_event(&self, event_type: &str, payload: Value) {
-        let sink = self
-            .budget_event_sink
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        if let Some(cb) = sink {
+    pub(crate) fn raise_budget_event(&self, event_type: &str, payload: Value) {
+        if let Some(cb) = &self.budget_event_sink {
             cb(event_type.to_owned(), payload);
         }
     }
@@ -479,48 +489,13 @@ impl TraceReceiver {
     }
 }
 
-/// Identity of one `invoke`, recovered from the compile-time input envelope.
+/// Identity of one `invoke`, attached to every trace event emitted while it executes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct InvokeMeta {
     pub invoke_id: String,
     pub state: String,
     pub src: String,
     pub ordinal: usize,
-}
-
-/// Splits a raw service input into its invoke metadata (if present) and the user's input.
-#[allow(dead_code)] // Removed in Wave 2b (ONT-03).
-pub(crate) fn split_invoke_envelope(raw: &Value, src: &str) -> (Option<InvokeMeta>, Value) {
-    if let Value::Object(map) = raw
-        && let Some(Value::Object(meta)) = map.get(INVOKE_ENVELOPE_KEY)
-    {
-        let invoke_id = meta
-            .get("id")
-            .and_then(Value::as_str)
-            .unwrap_or(src)
-            .to_owned();
-        let state = meta
-            .get("state")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        let ordinal = meta
-            .get("ordinal")
-            .and_then(Value::as_u64)
-            .and_then(|n| usize::try_from(n).ok())
-            .unwrap_or(0);
-        let inner = map.get("input").cloned().unwrap_or(Value::Null);
-        return (
-            Some(InvokeMeta {
-                invoke_id,
-                state,
-                src: src.to_owned(),
-                ordinal,
-            }),
-            inner,
-        );
-    }
-    (None, raw.clone())
 }
 
 /// Active service scope: where [`report_progress`] chunks are delivered.

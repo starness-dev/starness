@@ -29,7 +29,7 @@ use starness_starlark::{
 };
 
 use crate::builtins::mcp::{ToolRuntimeScope, eval_and_validate_artifact};
-use crate::trace::{TraceEvent, TraceHub, current_scope};
+use crate::trace::{TraceEvent, current_scope};
 use crate::{HostCallbacks, StarnessSyncRunner, eval_final_state_output, merge_context_patch};
 
 /// Recorded invocation stored in [`StubInvoker`]'s append-only execution log.
@@ -1154,21 +1154,16 @@ impl StubInvoker {
                 child_callbacks = child_callbacks.with_budget(call_budget);
             }
 
-            let child_hub = match current_scope() {
-                Some(svc_scope) => TraceHub::child_scope(
-                    &svc_scope.hub,
-                    run_chart.ir.id.clone(),
-                    svc_scope.meta.invoke_id.clone(),
-                    crate::trace_action_labels(&run_chart),
-                ),
-                None => crate::new_trace_hub(&run_chart),
-            };
+            let parent_scope = current_scope();
+            let parent_ref = parent_scope
+                .as_ref()
+                .map(|svc_scope| (&svc_scope.hub, svc_scope.meta.invoke_id.as_str()));
             let started = std::time::Instant::now();
             let clock = crate::engine::SimulatedClock::new();
-            let runner = StarnessSyncRunner::start_with_hub_and_clock(
+            let runner = StarnessSyncRunner::start_with_parent_and_clock(
                 &run_chart,
                 child_callbacks,
-                Arc::clone(&child_hub),
+                parent_ref,
                 Arc::new(clock.clone()),
                 Some(clock),
             )
@@ -1185,7 +1180,7 @@ impl StubInvoker {
             let final_ctx = runner.context().clone();
             let evaluated_output = eval_final_state_output(&run_chart, &final_state, &final_ctx)
                 .map_err(|e| anyhow::anyhow!("child statechart `{chart_id}` output failed: {e}"))?;
-            let usage_report = child_hub.usage_tracker().report();
+            let usage_report = runner.trace_hub().usage_tracker().report();
             let duration_ms = started.elapsed().as_millis() as u64;
             return Ok(json!({
                 "statechart": run_chart.ir.id,

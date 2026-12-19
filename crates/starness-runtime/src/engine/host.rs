@@ -221,11 +221,10 @@ impl ChartEngineHost {
                     if !resolved_input.is_null() {
                         crate::merge_context_patch(&mut child_run.ir.context, resolved_input)?;
                     }
-                    let child_hub = crate::new_trace_hub(&child_run);
-                    let actor = crate::StarnessActor::spawn_with_hub_depth_and_parent(
+                    let actor = crate::StarnessActor::spawn_with_parent_and_depth(
                         &child_run,
                         child_callbacks,
-                        child_hub,
+                        None,
                         child_nesting_depth,
                         parent_mailbox_for_child,
                     )

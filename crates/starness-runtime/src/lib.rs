@@ -1127,26 +1127,48 @@ pub(crate) fn trace_action_labels(chart: &CompiledChart) -> HashMap<String, Stri
         .collect()
 }
 
-fn new_trace_hub(chart: &CompiledChart) -> Arc<TraceHub> {
-    TraceHub::with_history_capacity(
+type BudgetEventQueue = Arc<std::sync::Mutex<std::collections::VecDeque<(String, Value)>>>;
+
+fn new_budget_event_queue() -> (BudgetEventQueue, trace::BudgetEventSink) {
+    let queue: BudgetEventQueue = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+    let queue_ref = Arc::clone(&queue);
+    let sink: trace::BudgetEventSink = Arc::new(move |ev_type, payload| {
+        queue_ref
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push_back((ev_type, payload));
+    });
+    (queue, sink)
+}
+
+fn new_trace_hub_with_sink(
+    chart: &CompiledChart,
+    sink: Option<trace::BudgetEventSink>,
+) -> Arc<TraceHub> {
+    TraceHub::with_instance_context_and_sink(
         chart.ir.id.clone(),
+        None,
+        0,
         trace_action_labels(chart),
         trace::DEFAULT_HISTORY_CAPACITY,
+        sink,
     )
 }
 
-fn new_instance_trace_hub(
+fn new_instance_trace_hub_with_sink(
     chart: &CompiledChart,
     instance_id: String,
     base_seq: u64,
     history_cap: usize,
+    sink: Option<trace::BudgetEventSink>,
 ) -> Arc<TraceHub> {
-    TraceHub::with_instance_context(
+    TraceHub::with_instance_context_and_sink(
         chart.ir.id.clone(),
         Some(instance_id),
         base_seq,
         trace_action_labels(chart),
         history_cap,
+        sink,
     )
 }
 
@@ -1370,14 +1392,51 @@ impl StarnessSyncRunner {
         clock: Arc<dyn EngineClock>,
         sim_clock: Option<SimulatedClock>,
     ) -> Result<Self, ChartRuntimeError> {
-        let hub = new_trace_hub(chart);
-        Self::start_with_hub_and_clock(chart, callbacks, hub, clock, sim_clock)
+        let (pending_budget_events, sink) = new_budget_event_queue();
+        let hub = new_trace_hub_with_sink(chart, Some(sink));
+        Self::start_with_hub_queue_and_clock(
+            chart,
+            callbacks,
+            hub,
+            pending_budget_events,
+            clock,
+            sim_clock,
+        )
     }
 
-    pub(crate) fn start_with_hub_and_clock(
+    pub(crate) fn start_with_parent_and_clock(
+        chart: &CompiledChart,
+        callbacks: HostCallbacks,
+        parent: Option<(&Arc<TraceHub>, &str)>,
+        clock: Arc<dyn EngineClock>,
+        sim_clock: Option<SimulatedClock>,
+    ) -> Result<Self, ChartRuntimeError> {
+        let (pending_budget_events, sink) = new_budget_event_queue();
+        let hub = match parent {
+            Some((parent_hub, invoke_id)) => TraceHub::child_scope_with_sink(
+                parent_hub,
+                chart.ir.id.clone(),
+                invoke_id.to_owned(),
+                trace_action_labels(chart),
+                Some(sink),
+            ),
+            None => new_trace_hub_with_sink(chart, Some(sink)),
+        };
+        Self::start_with_hub_queue_and_clock(
+            chart,
+            callbacks,
+            hub,
+            pending_budget_events,
+            clock,
+            sim_clock,
+        )
+    }
+
+    fn start_with_hub_queue_and_clock(
         chart: &CompiledChart,
         callbacks: HostCallbacks,
         hub: Arc<TraceHub>,
+        pending_budget_events: BudgetEventQueue,
         clock: Arc<dyn EngineClock>,
         sim_clock: Option<SimulatedClock>,
     ) -> Result<Self, ChartRuntimeError> {
@@ -1388,16 +1447,6 @@ impl StarnessSyncRunner {
         if let Some(override_b) = &callbacks.budget_override {
             hub.apply_budget(override_b);
         }
-        let pending_budget_events: Arc<
-            std::sync::Mutex<std::collections::VecDeque<(String, Value)>>,
-        > = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
-        let queue_ref = Arc::clone(&pending_budget_events);
-        hub.set_budget_event_sink(Arc::new(move |ev_type, payload| {
-            queue_ref
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push_back((ev_type, payload));
-        }));
 
         let chart_arc = Arc::new(chart.clone());
         let graph = Arc::new(engine::IrGraph::from_ir(&chart_arc.ir));
@@ -1702,8 +1751,9 @@ impl StarnessActor {
         chart: &CompiledChart,
         callbacks: HostCallbacks,
     ) -> Result<Self, ChartRuntimeError> {
-        let hub = new_trace_hub(chart);
-        Self::spawn_with_hub(chart, callbacks, hub, None)
+        let (sender, receiver) = engine::actor_channel();
+        let hub = new_trace_hub_with_sink(chart, Some(sender.budget_event_sink()));
+        Self::spawn_with_channel(chart, callbacks, hub, 0, None, None, sender, receiver)
     }
 
     /// Spawns the compiled statechart resuming directly from a persisted [`EngineSnapshot`].
@@ -1712,8 +1762,9 @@ impl StarnessActor {
         callbacks: HostCallbacks,
         snapshot: EngineSnapshot,
     ) -> Result<Self, ChartRuntimeError> {
-        let hub = new_trace_hub(chart);
-        Self::spawn_with_hub(chart, callbacks, hub, Some(snapshot))
+        let (sender, receiver) = engine::actor_channel();
+        let hub = new_trace_hub_with_sink(chart, Some(sender.budget_event_sink()));
+        Self::spawn_with_channel(chart, callbacks, hub, 0, Some(snapshot), None, sender, receiver)
     }
 
     /// Spawns a multi-instance actor carrying `instance_id` on every [`TraceRecord`] and starting
@@ -1724,8 +1775,15 @@ impl StarnessActor {
         instance_id: impl Into<String>,
         base_seq: u64,
     ) -> Result<Self, ChartRuntimeError> {
-        let hub = new_instance_trace_hub(chart, instance_id.into(), base_seq, 256);
-        Self::spawn_with_hub(chart, callbacks, hub, None)
+        let (sender, receiver) = engine::actor_channel();
+        let hub = new_instance_trace_hub_with_sink(
+            chart,
+            instance_id.into(),
+            base_seq,
+            256,
+            Some(sender.budget_event_sink()),
+        );
+        Self::spawn_with_channel(chart, callbacks, hub, 0, None, None, sender, receiver)
     }
 
     /// Spawns a multi-instance actor resuming directly from a persisted [`EngineSnapshot`].
@@ -1736,43 +1794,58 @@ impl StarnessActor {
         base_seq: u64,
         snapshot: EngineSnapshot,
     ) -> Result<Self, ChartRuntimeError> {
-        let hub = new_instance_trace_hub(chart, instance_id.into(), base_seq, 256);
-        Self::spawn_with_hub(chart, callbacks, hub, Some(snapshot))
+        let (sender, receiver) = engine::actor_channel();
+        let hub = new_instance_trace_hub_with_sink(
+            chart,
+            instance_id.into(),
+            base_seq,
+            256,
+            Some(sender.budget_event_sink()),
+        );
+        Self::spawn_with_channel(chart, callbacks, hub, 0, Some(snapshot), None, sender, receiver)
     }
 
-    fn spawn_with_hub(
+    pub(crate) fn spawn_with_parent_and_depth(
         chart: &CompiledChart,
         callbacks: HostCallbacks,
-        hub: Arc<TraceHub>,
-        snapshot: Option<EngineSnapshot>,
-    ) -> Result<Self, ChartRuntimeError> {
-        Self::spawn_with_hub_depth_snapshot_and_parent(chart, callbacks, hub, 0, snapshot, None)
-    }
-
-    pub(crate) fn spawn_with_hub_depth_and_parent(
-        chart: &CompiledChart,
-        callbacks: HostCallbacks,
-        hub: Arc<TraceHub>,
+        parent: Option<(&Arc<TraceHub>, &str)>,
         nesting_depth: u32,
         parent_mailbox: Option<engine::ActorMailbox>,
     ) -> Result<Self, ChartRuntimeError> {
-        Self::spawn_with_hub_depth_snapshot_and_parent(
+        let (sender, receiver) = engine::actor_channel();
+        let sink = Some(sender.budget_event_sink());
+        let hub = match parent {
+            Some((parent_hub, invoke_id)) => TraceHub::child_scope_with_sink(
+                parent_hub,
+                chart.ir.id.clone(),
+                invoke_id.to_owned(),
+                trace_action_labels(chart),
+                sink,
+            ),
+            None => new_trace_hub_with_sink(chart, sink),
+        };
+        Self::spawn_with_channel(
             chart,
             callbacks,
             hub,
             nesting_depth,
             None,
             parent_mailbox,
+            sender,
+            receiver,
         )
     }
 
-    fn spawn_with_hub_depth_snapshot_and_parent(
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_with_channel(
         chart: &CompiledChart,
         callbacks: HostCallbacks,
         hub: Arc<TraceHub>,
         nesting_depth: u32,
         snapshot: Option<EngineSnapshot>,
         parent_mailbox: Option<engine::ActorMailbox>,
+        sender: engine::ActorSender,
+        receiver: engine::ActorReceiver,
     ) -> Result<Self, ChartRuntimeError> {
         validate_ir_for_runtime(&chart.ir)?;
         if let Some(budget) = &chart.ir.budget {
@@ -1790,18 +1863,14 @@ impl StarnessActor {
             nesting_depth,
         )
         .with_parent_mailbox(parent_mailbox);
-        let inner = engine::ActorHandle::spawn(graph, host, Arc::clone(&hub), snapshot)?;
-        let sink_actor = inner.clone();
-        hub.set_budget_event_sink(Arc::new(move |event_type, payload| {
-            let actor = sink_actor.clone();
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                handle.spawn(async move {
-                    let _ = actor
-                        .send_and_wait(engine::EngineEvent::external(event_type, payload))
-                        .await;
-                });
-            }
-        }));
+        let inner = engine::ActorHandle::spawn_with_channel(
+            graph,
+            host,
+            Arc::clone(&hub),
+            snapshot,
+            sender,
+            receiver,
+        )?;
         Ok(Self {
             machine_id: chart.ir.id.clone(),
             chart: chart_arc,

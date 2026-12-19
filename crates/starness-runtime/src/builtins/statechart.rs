@@ -17,7 +17,7 @@ use starness_ir::{BudgetDef, find_secret_marker_path};
 use starness_starlark::{CompiledChart, INVOKE_STATECHART_REF_KEY};
 
 use crate::engine::{ActorMailbox, ChildMailboxEntry, ChildMailboxMap};
-use crate::trace::{self, ProgressKind, TraceHub};
+use crate::trace::{self, ProgressKind};
 use crate::{HostCallbacks, StarnessActor, eval_final_state_output, merge_context_patch};
 
 /// Hard safety ceiling on nested `invoke_statechart` recursion depth.
@@ -173,32 +173,21 @@ pub async fn execute_statechart(_ctx: Value, input: Value) -> anyhow::Result<Val
         child_callbacks = child_callbacks.with_budget(call_budget);
     }
 
-    // Build child TraceHub linked to the parent's TraceHub (shared seq/history/subscribers +
-    // parent UsageTracker roll-up).
     let parent_service_scope = trace::current_scope();
-    let child_hub = match &parent_service_scope {
-        Some(svc_scope) => {
+    let parent_ref = parent_service_scope
+        .as_ref()
+        .map(|svc_scope| {
             trace::report_progress(
                 ProgressKind::Log,
                 format!("starting child statechart `{}`", run_chart.ir.id),
             );
-            TraceHub::child_scope(
-                &svc_scope.hub,
-                run_chart.ir.id.clone(),
-                svc_scope.meta.invoke_id.clone(),
-                crate::trace_action_labels(&run_chart),
-            )
-        }
-        None => crate::new_trace_hub(&run_chart),
-    };
-
+            (&svc_scope.hub, svc_scope.meta.invoke_id.as_str())
+        });
     let started = Instant::now();
-
-    // Spawn child actor inside nested depth scope, guarded by RAII drop cancellation.
-    let actor = StarnessActor::spawn_with_hub_depth_and_parent(
+    let actor = StarnessActor::spawn_with_parent_and_depth(
         &run_chart,
         child_callbacks,
-        Arc::clone(&child_hub),
+        parent_ref,
         next_depth,
         scope.parent_mailbox.clone(),
     )
@@ -257,7 +246,7 @@ pub async fn execute_statechart(_ctx: Value, input: Value) -> anyhow::Result<Val
         );
     }
 
-    let usage_report = child_hub.usage_tracker().report();
+    let usage_report = finished_actor.trace_hub().usage_tracker().report();
     let duration_ms = started.elapsed().as_millis() as u64;
 
     Ok(json!({

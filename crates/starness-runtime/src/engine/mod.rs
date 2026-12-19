@@ -5,6 +5,7 @@ pub mod step;
 pub mod types;
 
 pub use actor::{ActorHandle, ActorMailbox, ChildMailboxEntry, ChildMailboxMap};
+pub(crate) use actor::{ActorReceiver, ActorSender, actor_channel};
 pub use clock::{EngineClock, RealClock, SimulatedClock};
 pub use host::{ChartEngineHost, origin_to_value};
 pub use step::{Engine, EngineHost, event_matches, extract_fatal_abort};

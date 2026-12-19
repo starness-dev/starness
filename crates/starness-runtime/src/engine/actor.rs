@@ -15,7 +15,7 @@ use super::types::{
     MachineStatus, NodeId, SpawnSpec, StepEffects, StepReport,
 };
 use crate::ChartRuntimeError;
-use crate::trace::{TraceEvent, TraceEventInfo, TraceHub};
+use crate::trace::{BudgetEventSink, TraceEvent, TraceEventInfo, TraceHub};
 
 enum ActorCommand {
     Send {
@@ -23,6 +23,9 @@ enum ActorCommand {
         reply: oneshot::Sender<Result<(), ChartRuntimeError>>,
     },
     Dispatch {
+        event: EngineEvent,
+    },
+    BudgetEvent {
         event: EngineEvent,
     },
     Snapshot {
@@ -54,6 +57,30 @@ pub struct ChildMailboxEntry {
 
 /// Shared registry of active invoked and dynamically spawned child actor mailboxes.
 pub type ChildMailboxMap = Arc<Mutex<HashMap<String, ChildMailboxEntry>>>;
+
+pub(crate) struct ActorSender {
+    tx: mpsc::UnboundedSender<ActorCommand>,
+}
+
+impl ActorSender {
+    pub(crate) fn budget_event_sink(&self) -> BudgetEventSink {
+        let tx = self.tx.clone();
+        Arc::new(move |event_type, payload| {
+            let _ = tx.send(ActorCommand::BudgetEvent {
+                event: EngineEvent::external(event_type, payload),
+            });
+        })
+    }
+}
+
+pub(crate) struct ActorReceiver {
+    rx: mpsc::UnboundedReceiver<ActorCommand>,
+}
+
+pub(crate) fn actor_channel() -> (ActorSender, ActorReceiver) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    (ActorSender { tx }, ActorReceiver { rx })
+}
 
 enum TaskCompletion {
     Invoke {
@@ -96,11 +123,23 @@ impl ActorHandle {
         trace: Arc<TraceHub>,
         initial_snapshot: Option<EngineSnapshot>,
     ) -> Result<Self, ChartRuntimeError> {
-        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (sender, receiver) = actor_channel();
+        Self::spawn_with_channel(graph, host, trace, initial_snapshot, sender, receiver)
+    }
+
+    pub(crate) fn spawn_with_channel(
+        graph: Arc<IrGraph>,
+        mut host: ChartEngineHost,
+        trace: Arc<TraceHub>,
+        initial_snapshot: Option<EngineSnapshot>,
+        sender: ActorSender,
+        receiver: ActorReceiver,
+    ) -> Result<Self, ChartRuntimeError> {
+        let cmd_tx = sender.tx;
+        let cmd_rx = receiver.rx;
         host.set_self_mailbox(ActorMailbox {
             cmd_tx: cmd_tx.clone(),
         });
-
         let clock: Arc<dyn EngineClock> = Arc::new(RealClock::new());
         let mut engine = Engine::new(graph, clock);
 
@@ -270,7 +309,8 @@ impl ActorTask {
                             let res = self.process_event(&event);
                             let _ = reply.send(res);
                         }
-                        Some(ActorCommand::Dispatch { event }) => {
+                        Some(ActorCommand::Dispatch { event })
+                        | Some(ActorCommand::BudgetEvent { event }) => {
                             let _ = self.process_event(&event);
                         }
                         Some(ActorCommand::Snapshot { reply }) => {
