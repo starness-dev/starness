@@ -578,6 +578,32 @@ impl StateNodeDef {
     }
 }
 
+/// Detached source spans captured during Starlark compilation for [`MachineDef`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MachineSpans {
+    pub budget: Option<SourceSpan>,
+    pub secrets: HashMap<String, SourceSpan>,
+    pub state_in: HashMap<(StateId, StateId), Vec<SourceSpan>>,
+}
+
+impl MachineSpans {
+    pub fn record_state_in(&mut self, from: StateId, target: StateId, span: SourceSpan) {
+        self.state_in.entry((from, target)).or_default().push(span);
+    }
+
+    pub fn first_state_in(&self, from: &StateId, target: &StateId) -> Option<&SourceSpan> {
+        self.state_in
+            .get(&(from.clone(), target.clone()))
+            .and_then(|spans| spans.first())
+    }
+
+    pub fn state_in_all(&self, from: &StateId, target: &StateId) -> &[SourceSpan] {
+        self.state_in
+            .get(&(from.clone(), target.clone()))
+            .map_or(&[], Vec::as_slice)
+    }
+}
+
 /// Complete, pure-Rust intermediate representation of a Harel statechart.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MachineDef {
@@ -596,15 +622,9 @@ pub struct MachineDef {
     /// Source call-site span of `statechart(...)` / `machine(...)`.
     #[serde(skip)]
     pub span: Option<SourceSpan>,
-    /// Source call-site span of `budget(...)` when declared on this chart.
+    /// Detached source spans for budget, context secrets, and `state_in` guards.
     #[serde(skip)]
-    pub budget_span: Option<SourceSpan>,
-    /// Source call-site spans of `secret(...)` descriptors indexed by JSON path inside `context`.
-    #[serde(skip)]
-    pub secret_spans: HashMap<String, SourceSpan>,
-    /// Source call-site spans of `state_in(target)` guards keyed by `(from_state, target_state)`.
-    #[serde(skip)]
-    pub state_in_spans: HashMap<(StateId, StateId), SourceSpan>,
+    pub spans: MachineSpans,
 }
 
 /// Structural metrics collected from a [`MachineDef`] for diagnostics and CLI summaries.
@@ -852,7 +872,8 @@ impl MachineDef {
 
         for path in find_all_secret_marker_paths(&self.context) {
             let span = self
-                .secret_spans
+                .spans
+                .secrets
                 .get(&path)
                 .cloned()
                 .or_else(|| self.span.clone());
@@ -863,7 +884,7 @@ impl MachineDef {
         {
             raw_errors.push((
                 IrValidationError::InvalidBudget { reason },
-                self.budget_span.clone().or_else(|| self.span.clone()),
+                self.spans.budget.clone().or_else(|| self.span.clone()),
                 None,
             ));
         }
@@ -1169,8 +1190,8 @@ impl MachineDef {
             GuardRef::StateIn(target) => {
                 if !registry.contains_key(target) {
                     let span = self
-                        .state_in_spans
-                        .get(&(from.clone(), target.clone()))
+                        .spans
+                        .first_state_in(from, target)
                         .cloned()
                         .or_else(|| fallback_span.cloned())
                         .or_else(|| {
@@ -1819,9 +1840,7 @@ mod tests {
             budget: None,
             schema: MachineSchema::default(),
             span: None,
-            budget_span: None,
-            secret_spans: HashMap::new(),
-            state_in_spans: HashMap::new(),
+            spans: MachineSpans::default(),
         }
     }
 
@@ -1969,9 +1988,7 @@ mod tests {
             budget: None,
             schema: MachineSchema::default(),
             span: None,
-            budget_span: None,
-            secret_spans: HashMap::new(),
-            state_in_spans: HashMap::new(),
+            spans: MachineSpans::default(),
         };
 
         assert_eq!(machine.validate(), Ok(()));
@@ -2023,9 +2040,7 @@ mod tests {
             budget: None,
             schema: MachineSchema::default(),
             span: None,
-            budget_span: None,
-            secret_spans: HashMap::new(),
-            state_in_spans: HashMap::new(),
+            spans: MachineSpans::default(),
         };
         assert_eq!(machine.validate(), Ok(()));
 
@@ -2122,9 +2137,7 @@ mod tests {
             budget: None,
             schema: MachineSchema::default(),
             span: None,
-            budget_span: None,
-            secret_spans: HashMap::new(),
-            state_in_spans: HashMap::new(),
+            spans: MachineSpans::default(),
         };
         assert_eq!(machine.validate(), Ok(()));
 
@@ -2177,9 +2190,7 @@ mod tests {
             budget: None,
             schema: MachineSchema::default(),
             span: None,
-            budget_span: None,
-            secret_spans: HashMap::new(),
-            state_in_spans: HashMap::new(),
+            spans: MachineSpans::default(),
         };
 
         // Valid view-sheet (direct state view + tag_view + dynamic $state pointer)
@@ -2384,9 +2395,7 @@ mod tests {
             budget: None,
             schema: MachineSchema::default(),
             span: None,
-            budget_span: None,
-            secret_spans: HashMap::new(),
-            state_in_spans: HashMap::new(),
+            spans: MachineSpans::default(),
         };
         assert_eq!(def.validate(), Ok(()));
         assert_eq!(
@@ -2420,9 +2429,10 @@ mod tests {
             "nested": [{ "$starness_secret": { "source": "env", "name": "K2" } }]
         });
         machine
-            .secret_spans
+            .spans
+            .secrets
             .insert("context.api_key".to_owned(), SourceSpan::new("order.star", 6, 17, 6, 29));
-        machine.secret_spans.insert(
+        machine.spans.secrets.insert(
             "context.nested[0]".to_owned(),
             SourceSpan::new("order.star", 7, 16, 7, 28),
         );
@@ -2508,5 +2518,20 @@ mod tests {
             assert!(seen.insert(code), "duplicate error code `{code}`");
         }
         assert_eq!(seen.len(), 14);
+    }
+
+    #[test]
+    fn machine_spans_preserves_duplicate_state_in_spans() {
+        let mut spans = MachineSpans::default();
+        let from = StateId::from("waiting");
+        let target = StateId::from("ready");
+        let first = SourceSpan::new("flow.star", 10, 5, 10, 22);
+        let second = SourceSpan::new("flow.star", 14, 9, 14, 26);
+
+        spans.record_state_in(from.clone(), target.clone(), first.clone());
+        spans.record_state_in(from.clone(), target.clone(), second.clone());
+
+        assert_eq!(spans.first_state_in(&from, &target), Some(&first));
+        assert_eq!(spans.state_in_all(&from, &target), &[first, second]);
     }
 }

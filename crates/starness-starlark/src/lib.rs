@@ -1712,4 +1712,47 @@ tests = suite(
         }
         assert_eq!(resolve_builtin_module("@starness/does_not_exist"), None);
     }
+
+    #[test]
+    fn duplicate_state_in_guards_preserve_both_spans() {
+        let src = r#"
+S = state_space("p", "a", "a_done", "b", "b_wait", "b_done")
+chart = statechart(
+    id = "dup_state_in",
+    initial = S.p,
+    states = {
+        S.p: parallel_state(
+            states = {
+                S.a: compound_state(
+                    initial = S.a_done,
+                    states = {
+                        S.a_done: final_state(),
+                    },
+                ),
+                S.b: compound_state(
+                    initial = S.b_wait,
+                    states = {
+                        S.b_wait: state(
+                            on = [
+                                transition(event = "E1", target = S.b_done, guard = state_in(S.a_done)),
+                                transition(event = "E2", target = S.b_done, guard = state_in(S.a_done)),
+                            ],
+                        ),
+                        S.b_done: final_state(),
+                    },
+                ),
+            },
+        ),
+    },
+)
+"#;
+        let compiled = compile_starlark_str("dup_state_in.star", src, None)
+            .expect("parallel chart with duplicate state_in guards should compile");
+        let spans = compiled
+            .ir
+            .spans
+            .state_in_all(&starness_ir::StateId::from("b_wait"), &starness_ir::StateId::from("a_done"));
+        assert_eq!(spans.len(), 2, "expected both state_in spans to be preserved: {spans:?}");
+        assert_ne!(spans[0].line, spans[1].line);
+    }
 }
