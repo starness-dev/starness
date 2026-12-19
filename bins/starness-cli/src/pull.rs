@@ -2,8 +2,74 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use anyhow::{Context, Result, bail};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use starness_starlark::{compile_starlark_file, inspect_compiled_chart};
+
+#[derive(Debug, Deserialize)]
+struct CatalogManifest {
+    #[serde(default)]
+    workflows: Vec<Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CatalogWorkflow {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    category: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    pull: String,
+    #[serde(default)]
+    lines: u64,
+    #[serde(default)]
+    test_scenarios: u64,
+    #[serde(default)]
+    tags: Vec<String>,
+}
+
+impl CatalogWorkflow {
+    fn matches_search(&self, needle_lower: &str) -> bool {
+        self.id.to_lowercase().contains(needle_lower)
+            || self.title.to_lowercase().contains(needle_lower)
+            || self.description.to_lowercase().contains(needle_lower)
+            || self
+                .tags
+                .iter()
+                .any(|tag| tag.to_lowercase().contains(needle_lower))
+    }
+}
+
+fn filter_catalog_workflows(
+    manifest: CatalogManifest,
+    category_filter: Option<&str>,
+    search_filter: Option<&str>,
+) -> Result<Vec<(CatalogWorkflow, Value)>> {
+    let cat_q = category_filter.map(str::to_lowercase);
+    let search_q = search_filter.map(str::to_lowercase);
+
+    let mut filtered = Vec::new();
+    for raw in manifest.workflows {
+        let meta: CatalogWorkflow = serde_json::from_value(raw.clone())
+            .context("invalid workflow entry in `starness.catalog.json`")?;
+        if let Some(ref c) = cat_q
+            && meta.category.to_lowercase() != *c
+        {
+            continue;
+        }
+        if let Some(ref q) = search_q
+            && !meta.matches_search(q)
+        {
+            continue;
+        }
+        filtered.push((meta, raw));
+    }
+    Ok(filtered)
+}
 
 pub const DEFAULT_CATALOG_REPO: &str = "github.com/starness-dev/starness";
 
@@ -397,46 +463,14 @@ fn run_pull_list(
     }
 
     let raw = std::fs::read_to_string(&manifest_path)?;
-    let manifest: Value = serde_json::from_str(&raw)
+    let manifest: CatalogManifest = serde_json::from_str(&raw)
         .with_context(|| format!("failed to parse `starness.catalog.json` from `{}`", parsed.display_repo))?;
 
-    let workflows = manifest
-        .get("workflows")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-
-    let cat_q = category_filter.map(|s| s.to_lowercase());
-    let search_q = search_filter.map(|s| s.to_lowercase());
-
-    let filtered: Vec<Value> = workflows
-        .into_iter()
-        .filter(|w| {
-            if let Some(ref c) = cat_q {
-                let wcat = w.get("category").and_then(Value::as_str).unwrap_or("").to_lowercase();
-                if &wcat != c {
-                    return false;
-                }
-            }
-            if let Some(ref q) = search_q {
-                let hay = format!(
-                    "{} {} {} {}",
-                    w.get("id").and_then(Value::as_str).unwrap_or(""),
-                    w.get("title").and_then(Value::as_str).unwrap_or(""),
-                    w.get("description").and_then(Value::as_str).unwrap_or(""),
-                    w.get("tags").map(|t| t.to_string()).unwrap_or_default(),
-                )
-                .to_lowercase();
-                if !hay.contains(q) {
-                    return false;
-                }
-            }
-            true
-        })
-        .collect();
+    let filtered = filter_catalog_workflows(manifest, category_filter, search_filter)?;
 
     if as_json {
-        println!("{}", serde_json::to_string_pretty(&filtered)?);
+        let raw_entries: Vec<&Value> = filtered.iter().map(|(_, raw)| raw).collect();
+        println!("{}", serde_json::to_string_pretty(&raw_entries)?);
         return Ok(());
     }
 
@@ -446,15 +480,13 @@ fn run_pull_list(
     }
 
     println!("Catalog `{}` ({} workflows):\n", parsed.display_repo, filtered.len());
-    for w in &filtered {
-        let id = w.get("id").and_then(Value::as_str).unwrap_or("");
-        let title = w.get("title").and_then(Value::as_str).unwrap_or("");
-        let lines = w.get("lines").and_then(Value::as_u64).unwrap_or(0);
-        let tests = w.get("test_scenarios").and_then(Value::as_u64).unwrap_or(0);
-        let pull = w.get("pull").and_then(Value::as_str).unwrap_or("");
-        println!("  {id:<42} {title} ({lines} lines, {tests} tests)");
-        if !pull.is_empty() {
-            println!("    starness pull {pull}");
+    for (w, _) in &filtered {
+        println!(
+            "  {:<42} {} ({} lines, {} tests)",
+            w.id, w.title, w.lines, w.test_scenarios
+        );
+        if !w.pull.is_empty() {
+            println!("    starness pull {}", w.pull);
         }
     }
 
@@ -486,5 +518,53 @@ mod tests {
         assert_eq!(local.clone_url, "file:///tmp/repo");
         assert_eq!(local.subpath.as_deref(), Some("catalog/demo"));
         assert_eq!(local.git_ref.as_deref(), Some("main"));
+    }
+
+    #[test]
+    fn parses_real_catalog_manifest_and_filters_tags_without_json_punctuation() {
+        let manifest_json = include_str!("../../../starness.catalog.json");
+        let manifest: CatalogManifest =
+            serde_json::from_str(manifest_json).expect("real starness.catalog.json should parse");
+        let total = manifest.workflows.len();
+        assert!(total > 0);
+
+        let all = filter_catalog_workflows(
+            serde_json::from_str(manifest_json).unwrap(),
+            None,
+            None,
+        )
+        .expect("all workflows should deserialize into CatalogWorkflow");
+        assert_eq!(all.len(), total);
+        assert!(all[0].1.get("inspection").is_some(), "raw JSON fields must be preserved");
+
+        let by_cat = filter_catalog_workflows(
+            serde_json::from_str(manifest_json).unwrap(),
+            Some("ACP"),
+            None,
+        )
+        .unwrap();
+        assert!(!by_cat.is_empty());
+        assert!(by_cat.iter().all(|(w, _)| w.category.eq_ignore_ascii_case("acp")));
+
+        let by_tag = filter_catalog_workflows(
+            serde_json::from_str(manifest_json).unwrap(),
+            Some("acp"),
+            Some("parallel"),
+        )
+        .unwrap();
+        assert!(!by_tag.is_empty());
+
+        for noise in ["[\"", "\",\"", "\"]"] {
+            let hits = filter_catalog_workflows(
+                serde_json::from_str(manifest_json).unwrap(),
+                None,
+                Some(noise),
+            )
+            .unwrap();
+            assert!(
+                hits.is_empty(),
+                "search `{noise}` must not match JSON array punctuation"
+            );
+        }
     }
 }

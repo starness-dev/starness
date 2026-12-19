@@ -23,6 +23,7 @@ futures.workspace = true
 indexmap.workspace = true
 ratatui.workspace = true
 secrecy.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 starlark.workspace = true
 starlark_lsp.workspace = true
