@@ -18,7 +18,7 @@ use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Map, Value, json};
 
 use crate::builtins::secrets::{
-    SecretScrubber, parse_secret_descriptor, resolve_secret_descriptor, resolve_secrets_in_value,
+    SecretScrubber, resolve_optional_secret_value, resolve_secrets_in_value,
 };
 use crate::pricing::{
     DecisionModelCheck, DriverFamily, PricingService, parse_billing_mode_value,
@@ -390,27 +390,6 @@ async fn execute_decision_inner(
             "billing": resolved.effective_billing,
         },
     }))
-}
-
-fn resolve_optional_secret_value(
-    field_val: Option<&Value>,
-    field_label: &str,
-    scrubber: &mut SecretScrubber,
-) -> anyhow::Result<Option<SecretString>> {
-    let Some(val) = field_val.filter(|v| !v.is_null()) else {
-        return Ok(None);
-    };
-    if let Some(s) = val.as_str() {
-        let trimmed = s.trim();
-        if trimmed.is_empty() {
-            return Ok(None);
-        }
-        return Ok(Some(SecretString::from(trimmed.to_owned())));
-    }
-    if let Some(desc) = parse_secret_descriptor(val)? {
-        return resolve_secret_descriptor(&desc, scrubber);
-    }
-    bail!("DecisionProvider `{field_label}` must be a string, `secret(...)`, or None")
 }
 
 fn build_decision_client(

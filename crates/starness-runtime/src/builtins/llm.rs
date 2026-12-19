@@ -21,8 +21,9 @@ use genai::resolver::{AuthData, Endpoint};
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
 
+use crate::builtins::render_state_context_block;
 use crate::builtins::secrets::{
-    SecretScrubber, parse_secret_descriptor, resolve_secret_descriptor, resolve_secrets_in_value,
+    SecretScrubber, resolve_optional_secret_value, resolve_secrets_in_value,
 };
 use crate::pricing::{
     DriverFamily, LlmModelCheck, PricingService, parse_billing_mode_value,
@@ -921,29 +922,6 @@ fn parse_model_spec(
     })
 }
 
-fn resolve_optional_secret_value(
-    val: Option<&Value>,
-    field_label: &str,
-    scrubber: &mut SecretScrubber,
-) -> anyhow::Result<Option<SecretString>> {
-    let Some(v) = val else {
-        return Ok(None);
-    };
-    if v.is_null() {
-        return Ok(None);
-    }
-    if let Some(s) = v.as_str() {
-        if s.is_empty() {
-            return Ok(None);
-        }
-        return Ok(Some(SecretString::from(s.to_owned())));
-    }
-    if let Some(desc) = parse_secret_descriptor(v)? {
-        return resolve_secret_descriptor(&desc, scrubber);
-    }
-    bail!("expected string, `secret(...)`, or `None` for `{field_label}`, got `{v}`")
-}
-
 fn parse_schema_spec(raw: Option<&Value>) -> anyhow::Result<Option<(String, Value)>> {
     let Some(val) = raw else {
         return Ok(None);
@@ -961,19 +939,6 @@ fn parse_schema_spec(raw: Option<&Value>) -> anyhow::Result<Option<(String, Valu
         return Ok(Some((name.to_owned(), schema.clone())));
     }
     Ok(Some(("structured_output".to_owned(), val.clone())))
-}
-
-fn render_state_context_block(machine_ctx: &Value, explicit_ctx: Option<&Value>) -> Option<String> {
-    let target = match explicit_ctx {
-        None | Some(Value::Null) | Some(Value::Bool(false)) => return None,
-        Some(Value::Bool(true)) => machine_ctx,
-        Some(other) => other,
-    };
-    let body = match target {
-        Value::String(s) => s.clone(),
-        other => serde_json::to_string_pretty(other).unwrap_or_else(|_| other.to_string()),
-    };
-    Some(format!("<context>\n{body}\n</context>"))
 }
 
 /// Ensures an explicit `endpoint` base URL ends its path with `/` so `reqwest::Url::join`

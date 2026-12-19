@@ -1,4 +1,5 @@
 pub mod diagnostics;
+pub mod model;
 pub mod usage;
 pub use diagnostics::{
     DiagnosticRenderOptions, DiagnosticSeverity, IrDiagnostic, SourceSpan, SpannedDiagnostic,

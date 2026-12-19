@@ -21,6 +21,7 @@ use tokio::process::{ChildStdin, ChildStdout, Command};
 use xstate_statemachine::core::Status;
 
 use crate::builtins::mcp::{BridgeLaunchSpec, TurnMcpServer};
+use crate::builtins::render_state_context_block;
 use crate::pricing::{
     DriverFamily, PricingService, parse_billing_mode_value, parse_model_pricing_value,
 };
@@ -31,20 +32,6 @@ use crate::trace::{
 use crate::usage::UsageSample;
 use crate::{HostCallbacks, StarnessActor};
 use starness_ir::{BillingMode, ModelPricing, TokenUsage};
-
-/// Formats an optional `invoke_agent(..., context = ...)` value into `<context>...</context>`.
-fn render_state_context_block(machine_ctx: &Value, explicit_ctx: Option<&Value>) -> Option<String> {
-    let target = match explicit_ctx {
-        None | Some(Value::Null) | Some(Value::Bool(false)) => return None,
-        Some(Value::Bool(true)) => machine_ctx,
-        Some(other) => other,
-    };
-    let body = match target {
-        Value::String(s) => s.clone(),
-        other => serde_json::to_string_pretty(other).unwrap_or_else(|_| other.to_string()),
-    };
-    Some(format!("<context>\n{body}\n</context>"))
-}
 
 /// Executes a single ACP prompt turn against a configured `AcpAgent` subprocess over `stdio`.
 pub async fn execute_acp_turn(ctx: Value, input: Value) -> anyhow::Result<Value> {

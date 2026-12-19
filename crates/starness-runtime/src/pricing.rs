@@ -10,6 +10,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use starness_ir::model::{
+    BUILTIN_MODEL_OVERRIDES, BuiltinModelOverride, ModelId, ProviderId,
+    builtin_decision_model_ids, is_builtin_decision_model, is_pure_builtin_decision_model,
+};
 use starness_ir::{BillingMode, CostSource, ModelPricing, TokenUsage, UsageCost};
 
 /// Upstream catalog URL fetched by `starness pricing update` / `starness models list --refresh`
@@ -189,18 +193,6 @@ pub struct ModelCatalogRow {
     pub supports_decisions: bool,
 }
 
-/// Primary providers natively routable by `@starness/llm` (`genai`) and `@starness/decide` (`decision-rs`).
-pub const PRIMARY_STARNESS_PROVIDERS: &[&str] = &[
-    "anthropic",
-    "openai",
-    "google",
-    "deepseek",
-    "xai",
-    "openrouter",
-    "cloudflare-workers-ai",
-    "typesafe",
-];
-
 #[derive(Debug, Clone)]
 struct CatalogEntry {
     id: String,
@@ -273,143 +265,65 @@ impl CatalogEntry {
     }
 }
 
-/// Built-in hosted decision models supported natively by `decision-rs` per normalized provider.
-/// Supplements `models.dev` for dual-mode models (`openai/gpt-6-luna`) and direct-endpoint
-/// providers not indexed under their own key in `models.dev` (`typesafe`, `google/gemini-decision-1`).
-pub fn builtin_decision_models(provider: &str) -> &'static [&'static str] {
-    match normalize_provider(provider) {
-        "openai" => &["gpt-6-luna"],
-        "google" => &["gemini-decision-1"],
-        "typesafe" | "jev" => &["jev-1.14.0", "jev-1.13.0", "jev-latest", "jev-1.14", "jev-1.13"],
-        "openrouter" => &["typesafe/jev-1.14", "typesafe/jev-1.13", "~typesafe/jev-latest"],
-        "cloudflare-workers-ai" => &[
-            "clef",
-            "clef-flash",
-            "clef-omni",
-            "@cf/cloudflare/clef",
-            "@cf/cloudflare/clef-flash",
-            "@cf/cloudflare/clef-omni",
-        ],
-        _ => &[],
-    }
-}
-
-fn is_builtin_decision_model(provider: &str, model_lower: &str) -> bool {
-    builtin_decision_models(provider).contains(&model_lower)
-}
-
-/// Pure decision-only built-in models that cannot be invoked as `@starness/llm` chat models.
-fn is_pure_builtin_decision_model(model_lower: &str) -> bool {
-    matches!(
-        model_lower,
-        "gemini-decision-1"
-            | "google/gemini-decision-1"
-            | "jev-1.13"
-            | "jev-1.13.0"
-            | "jev-1.14"
-            | "jev-1.14.0"
-            | "jev-latest"
-            | "typesafe/jev-1.13"
-            | "typesafe/jev-1.14"
-            | "~typesafe/jev-latest"
-            | "clef"
-            | "clef-flash"
-            | "clef-omni"
-            | "@cf/cloudflare/clef"
-            | "@cf/cloudflare/clef-flash"
-            | "@cf/cloudflare/clef-omni"
-            | "openai/gpt-6-luna-decisions"
-    )
-}
-
-/// Synthetic built-in hosted decision entries surfaced in `starness models list --type decision`
-/// when `models.dev` doesn't index them directly under that provider with `type == "decision"`.
 fn synthetic_builtin_decision_rows(catalog: &LoadedCatalog) -> Vec<ModelCatalogRow> {
-    let mut rows = Vec::new();
+    BUILTIN_MODEL_OVERRIDES
+        .iter()
+        .filter(|entry| entry.surface_synthetic_decision_row)
+        .map(|entry| synthetic_row_from_override(catalog, entry))
+        .collect()
+}
 
-    // OpenAI dual-mode `gpt-6-luna`: pull pricing/metadata from `openai/gpt-6-luna` if present.
-    let luna_entry = catalog
-        .providers
-        .get("openai")
-        .and_then(|m| m.get("gpt-6-luna"));
-    rows.push(ModelCatalogRow {
-        provider: "openai".to_owned(),
-        model: "gpt-6-luna".to_owned(),
-        model_type: "decision".to_owned(),
-        release_date: luna_entry.and_then(|e| e.release_date.clone()),
-        status: luna_entry.and_then(|e| e.status.clone()),
-        pricing: luna_entry.map(|e| e.pricing).unwrap_or(ModelPricing {
-            input_per_million: 0.1,
-            output_per_million: 0.5,
-            cache_read_per_million: Some(0.01),
-            cache_write_per_million: Some(0.125),
-        }),
-        tool_call: false,
-        structured_output: true,
-        reasoning: false,
-        input_modalities: luna_entry
-            .map(|e| e.input_modalities.clone())
-            .unwrap_or_else(|| vec!["text".to_owned(), "image".to_owned()]),
-        context_limit: luna_entry.and_then(|e| e.context_limit),
-        output_limit: luna_entry.and_then(|e| e.output_limit),
-        supports_decisions: true,
+fn synthetic_row_from_override(
+    catalog: &LoadedCatalog,
+    entry: &BuiltinModelOverride,
+) -> ModelCatalogRow {
+    let source = entry.pricing_source.as_ref().and_then(|(prov, model_id)| {
+        catalog
+            .providers
+            .get(prov.as_str())
+            .and_then(|m| m.get(&model_id.to_ascii_lowercase()))
     });
-
-    // Google direct `gemini-decision-1`: borrow pricing/metadata from `openrouter/google/gemini-decision-1` if present.
-    let gemini_entry = catalog
-        .providers
-        .get("openrouter")
-        .and_then(|m| m.get("google/gemini-decision-1"));
-    rows.push(ModelCatalogRow {
-        provider: "google".to_owned(),
-        model: "gemini-decision-1".to_owned(),
-        model_type: "decision".to_owned(),
-        release_date: gemini_entry.and_then(|e| e.release_date.clone()),
-        status: gemini_entry.and_then(|e| e.status.clone()),
-        pricing: gemini_entry.map(|e| e.pricing).unwrap_or(ModelPricing {
-            input_per_million: 0.1,
+    let pricing = source
+        .map(|e| e.pricing)
+        .or_else(|| entry.fallback_pricing.map(ModelPricing::from))
+        .unwrap_or(ModelPricing {
+            input_per_million: 0.0,
             output_per_million: 0.0,
             cache_read_per_million: None,
             cache_write_per_million: None,
-        }),
+        });
+    let input_modalities = if entry.borrow_modalities_from_source {
+        source
+            .map(|e| e.input_modalities.clone())
+            .unwrap_or_else(|| {
+                entry
+                    .fallback_input_modalities
+                    .iter()
+                    .map(|m| (*m).to_owned())
+                    .collect()
+            })
+    } else {
+        entry
+            .fallback_input_modalities
+            .iter()
+            .map(|m| (*m).to_owned())
+            .collect()
+    };
+    ModelCatalogRow {
+        provider: entry.provider.as_str().to_owned(),
+        model: entry.canonical_id.to_owned(),
+        model_type: "decision".to_owned(),
+        release_date: source.and_then(|e| e.release_date.clone()),
+        status: source.and_then(|e| e.status.clone()),
+        pricing,
         tool_call: false,
         structured_output: true,
         reasoning: false,
-        input_modalities: vec!["text".to_owned(), "image".to_owned()],
-        context_limit: gemini_entry.and_then(|e| e.context_limit),
-        output_limit: gemini_entry.and_then(|e| e.output_limit),
-        supports_decisions: true,
-    });
-
-    // TypeSafe direct `jev-1.14.0` and `jev-latest`: borrow pricing/metadata from `openrouter/typesafe/jev-1.14`.
-    let jev_entry = catalog
-        .providers
-        .get("openrouter")
-        .and_then(|m| m.get("typesafe/jev-1.14"));
-    for model_id in ["jev-1.14.0", "jev-latest"] {
-        rows.push(ModelCatalogRow {
-            provider: "typesafe".to_owned(),
-            model: model_id.to_owned(),
-            model_type: "decision".to_owned(),
-            release_date: jev_entry.and_then(|e| e.release_date.clone()),
-            status: jev_entry.and_then(|e| e.status.clone()),
-            pricing: jev_entry.map(|e| e.pricing).unwrap_or(ModelPricing {
-                input_per_million: 0.042,
-                output_per_million: 0.0,
-                cache_read_per_million: None,
-                cache_write_per_million: None,
-            }),
-            tool_call: false,
-            structured_output: true,
-            reasoning: false,
-            input_modalities: vec!["text".to_owned()],
-            context_limit: jev_entry.and_then(|e| e.context_limit),
-            output_limit: jev_entry.and_then(|e| e.output_limit),
-            supports_decisions: true,
-        });
+        input_modalities,
+        context_limit: source.and_then(|e| e.context_limit),
+        output_limit: source.and_then(|e| e.output_limit),
+        supports_decisions: entry.supports_decisions,
     }
-
-    rows
 }
 
 #[derive(Debug, Clone)]
@@ -443,41 +357,29 @@ impl LoadedCatalog {
     }
 
     fn lookup_entry(&self, provider: &str, model: &str) -> Option<&CatalogEntry> {
-        let raw_model = model.trim().to_ascii_lowercase();
-        if raw_model.is_empty() {
+        let parsed = ModelId::parse(model);
+        if parsed.is_empty() {
             return None;
         }
-        let norm_prov = normalize_provider(provider);
+        let raw_model = model.trim().to_ascii_lowercase();
+        let norm_prov = ProviderId::parse(provider);
 
-        // 1. Direct provider match (exact, then slash-stripped, then date-stripped).
         if !norm_prov.is_empty()
-            && let Some(models) = self.providers.get(norm_prov)
+            && let Some(models) = self.providers.get(norm_prov.as_str())
             && let Some(e) = lookup_in_provider(models, &raw_model)
         {
             return Some(e);
         }
 
-        // 2. If model itself has a `provider/model` prefix (e.g. OpenRouter or genai namespace).
-        if let Some((prefix, rest)) = raw_model.split_once('/') {
-            let prefix_prov = normalize_provider(prefix);
-            if let Some(models) = self.providers.get(prefix_prov)
-                && let Some(e) = lookup_in_provider(models, rest)
-            {
-                return Some(e);
-            }
+        if let Some(prefix_prov) = &parsed.provider
+            && let Some(models) = self.providers.get(prefix_prov.as_str())
+            && let Some(e) = lookup_in_provider(models, &parsed.name.to_ascii_lowercase())
+        {
+            return Some(e);
         }
 
-        // 3. Fallback across primary lab providers when provider is unknown/generic (e.g. ACP CLI).
-        for fallback_prov in [
-            "anthropic",
-            "openai",
-            "google",
-            "deepseek",
-            "xai",
-            "openrouter",
-            "cloudflare-workers-ai",
-        ] {
-            if let Some(models) = self.providers.get(fallback_prov)
+        for fallback_prov in ProviderId::PRIMARY {
+            if let Some(models) = self.providers.get(fallback_prov.as_str())
                 && let Some(e) = lookup_in_provider(models, &raw_model)
             {
                 return Some(e);
@@ -490,15 +392,14 @@ impl LoadedCatalog {
         self.lookup_entry(provider, model).map(|e| e.pricing)
     }
 
-    fn supported_decision_examples(&self, provider: &str) -> Vec<String> {
-        let norm_prov = normalize_provider(provider);
+    fn supported_decision_examples(&self, provider: &ProviderId) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
-        for &m in builtin_decision_models(norm_prov) {
+        for m in builtin_decision_model_ids(provider) {
             if !out.iter().any(|x| x == m) {
                 out.push(m.to_owned());
             }
         }
-        if let Some(models) = self.providers.get(norm_prov) {
+        if let Some(models) = self.providers.get(provider.as_str()) {
             let mut extra: Vec<&str> = models
                 .values()
                 .filter(|e| e.is_decision() && !e.is_deprecated())
@@ -518,21 +419,19 @@ impl LoadedCatalog {
     }
 
     fn check_decision_model(&self, provider: &str, model: &str) -> DecisionModelCheck {
+        let norm_prov = ProviderId::parse(provider);
         let raw_model = model.trim().to_ascii_lowercase();
         if raw_model.is_empty() {
             return DecisionModelCheck::Unknown {
-                supported_examples: self.supported_decision_examples(provider),
+                supported_examples: self.supported_decision_examples(&norm_prov),
             };
         }
-        let norm_prov = normalize_provider(provider);
 
-        // 1. Built-in hosted decision-rs alias for this provider.
-        if is_builtin_decision_model(norm_prov, &raw_model) {
+        if is_builtin_decision_model(&norm_prov, &raw_model) {
             return DecisionModelCheck::Supported;
         }
 
-        // 2. Direct provider lookup in models.dev.
-        if let Some(models) = self.providers.get(norm_prov)
+        if let Some(models) = self.providers.get(norm_prov.as_str())
             && let Some(entry) = lookup_in_provider(models, &raw_model)
         {
             if entry.is_decision() {
@@ -540,13 +439,10 @@ impl LoadedCatalog {
             }
             return DecisionModelCheck::KnownNonDecision {
                 detected_type: entry.effective_type().to_owned(),
-                supported_examples: self.supported_decision_examples(provider),
+                supported_examples: self.supported_decision_examples(&norm_prov),
             };
         }
 
-        // 3. Cross-provider check: if it's a known model in another primary provider (e.g.
-        // `claude-sonnet-4-5` or `gpt-5.4-mini` passed to `gemini_decision`, or `openai/gpt-5.4-mini`
-        // passed to `openrouter_decision`), reject as incompatible.
         if let Some(entry) = self.lookup_entry("", &raw_model) {
             let detected = if entry.is_decision() {
                 "decision model for another provider".to_owned()
@@ -555,93 +451,59 @@ impl LoadedCatalog {
             };
             return DecisionModelCheck::KnownNonDecision {
                 detected_type: detected,
-                supported_examples: self.supported_decision_examples(provider),
+                supported_examples: self.supported_decision_examples(&norm_prov),
             };
         }
 
-        // 4. Built-in decision model belonging exclusively to a different provider.
-        for other in ["openai", "google", "typesafe", "openrouter", "cloudflare-workers-ai"] {
-            if other != norm_prov && is_builtin_decision_model(other, &raw_model) {
+        for entry in BUILTIN_MODEL_OVERRIDES {
+            if entry.supports_decisions
+                && entry.provider != norm_prov
+                && entry.matches_model(&raw_model)
+            {
                 return DecisionModelCheck::KnownNonDecision {
-                    detected_type: format!("decision model for `{other}`"),
-                    supported_examples: self.supported_decision_examples(provider),
+                    detected_type: format!("decision model for `{}`", entry.provider.as_str()),
+                    supported_examples: self.supported_decision_examples(&norm_prov),
                 };
             }
         }
 
         DecisionModelCheck::Unknown {
-            supported_examples: self.supported_decision_examples(provider),
+            supported_examples: self.supported_decision_examples(&norm_prov),
         }
     }
 
     fn check_llm_model(&self, model: &str) -> LlmModelCheck {
-        let raw_model = model.trim().to_ascii_lowercase();
-        if raw_model.is_empty() {
+        let parsed = ModelId::parse(model);
+        if parsed.is_empty() {
             return LlmModelCheck::Unknown;
         }
+        let raw_model = model.trim().to_ascii_lowercase();
 
-        // Explicit `provider/model` (e.g. `openrouter` or `openai/gpt-5.4-mini`).
-        if let Some((prefix, rest)) = raw_model.split_once('/') {
-            let norm_prefix = normalize_provider(prefix);
-            if let Some(models) = self.providers.get(norm_prefix)
-                && let Some(entry) = lookup_in_provider(models, rest)
+        if let Some(prefix_prov) = &parsed.provider {
+            let rest_lower = parsed.name.to_ascii_lowercase();
+            if let Some(models) = self.providers.get(prefix_prov.as_str())
+                && let Some(entry) = lookup_in_provider(models, &rest_lower)
             {
-                return if entry.is_chat() {
-                    LlmModelCheck::Supported {
-                        deprecated: entry.is_deprecated(),
-                    }
-                } else {
-                    LlmModelCheck::KnownNonChat {
-                        detected_type: entry.effective_type().to_owned(),
-                    }
-                };
+                return llm_check_for_entry(entry);
             }
-            if let Some(models) = self.providers.get("openrouter")
+            if let Some(models) = self.providers.get(ProviderId::OpenRouter.as_str())
                 && let Some(entry) = lookup_in_provider(models, &raw_model)
             {
-                return if entry.is_chat() {
-                    LlmModelCheck::Supported {
-                        deprecated: entry.is_deprecated(),
-                    }
-                } else {
-                    LlmModelCheck::KnownNonChat {
-                        detected_type: entry.effective_type().to_owned(),
-                    }
-                };
+                return llm_check_for_entry(entry);
             }
         }
 
-        // Infer primary provider from model prefix first so e.g. `gpt-6-luna` checks `openai`.
-        let inferred = infer_llm_provider_prefix(&raw_model);
-        if let Some(prov) = inferred
-            && let Some(models) = self.providers.get(prov)
+        if let Some(prov) = ProviderId::infer_for_llm_model(&raw_model)
+            && let Some(models) = self.providers.get(prov.as_str())
             && let Some(entry) = lookup_in_provider(models, &raw_model)
         {
-            return if entry.is_chat() {
-                LlmModelCheck::Supported {
-                    deprecated: entry.is_deprecated(),
-                }
-            } else {
-                LlmModelCheck::KnownNonChat {
-                    detected_type: entry.effective_type().to_owned(),
-                }
-            };
+            return llm_check_for_entry(entry);
         }
 
-        // Fallback across primary providers.
         if let Some(entry) = self.lookup_entry("", &raw_model) {
-            return if entry.is_chat() {
-                LlmModelCheck::Supported {
-                    deprecated: entry.is_deprecated(),
-                }
-            } else {
-                LlmModelCheck::KnownNonChat {
-                    detected_type: entry.effective_type().to_owned(),
-                }
-            };
+            return llm_check_for_entry(entry);
         }
 
-        // Pure built-in decision-only aliases not indexed under a top-level provider key.
         if is_pure_builtin_decision_model(&raw_model) {
             return LlmModelCheck::KnownNonChat {
                 detected_type: "decision".to_owned(),
@@ -652,24 +514,15 @@ impl LoadedCatalog {
     }
 }
 
-fn infer_llm_provider_prefix(model_lower: &str) -> Option<&'static str> {
-    if model_lower.starts_with("claude") {
-        Some("anthropic")
-    } else if model_lower.starts_with("gpt-")
-        || model_lower.starts_with("o1")
-        || model_lower.starts_with("o3")
-        || model_lower.starts_with("o4")
-        || model_lower.starts_with("chatgpt-")
-    {
-        Some("openai")
-    } else if model_lower.starts_with("gemini") {
-        Some("google")
-    } else if model_lower.starts_with("deepseek") {
-        Some("deepseek")
-    } else if model_lower.starts_with("grok") {
-        Some("xai")
+fn llm_check_for_entry(entry: &CatalogEntry) -> LlmModelCheck {
+    if entry.is_chat() {
+        LlmModelCheck::Supported {
+            deprecated: entry.is_deprecated(),
+        }
     } else {
-        None
+        LlmModelCheck::KnownNonChat {
+            detected_type: entry.effective_type().to_owned(),
+        }
     }
 }
 
@@ -724,28 +577,6 @@ fn strip_date_suffix(model: &str) -> Option<&str> {
         }
     }
     None
-}
-
-/// Maps Starness / `genai` / `decision-rs` provider names to `models.dev` provider keys.
-pub fn normalize_provider(provider: &str) -> &str {
-    match provider.trim().to_ascii_lowercase().as_str() {
-        "anthropic" | "claude" => "anthropic",
-        "openai" => "openai",
-        "gemini" | "google" => "google",
-        "openrouter" => "openrouter",
-        "fireworks" | "fireworks-ai" | "fireworks_ai" => "fireworks-ai",
-        "together" | "togetherai" | "together-ai" => "togetherai",
-        "groq" => "groq",
-        "xai" | "x-ai" => "xai",
-        "deepseek" => "deepseek",
-        "cohere" => "cohere",
-        "bedrock" | "amazon-bedrock" => "amazon-bedrock",
-        "vertex" | "google-vertex" => "google-vertex",
-        "cloudflare" | "cloudflare-workers-ai" => "cloudflare-workers-ai",
-        "mistral" => "mistral",
-        "ollama" => "ollama",
-        _ => provider.trim(),
-    }
 }
 
 /// Parses raw `https://models.dev/api.json?type=all` into our compact catalog representation.
@@ -966,19 +797,12 @@ impl PricingService {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-        let allowed_providers: Vec<String> = if filter.all_providers {
+        let allowed_providers: Vec<ProviderId> = if filter.all_providers {
             Vec::new()
         } else if !filter.providers.is_empty() {
-            filter
-                .providers
-                .iter()
-                .map(|p| normalize_provider(p).to_owned())
-                .collect()
+            filter.providers.iter().map(|p| ProviderId::parse(p)).collect()
         } else {
-            PRIMARY_STARNESS_PROVIDERS
-                .iter()
-                .map(|p| (*p).to_owned())
-                .collect()
+            ProviderId::PRIMARY.to_vec()
         };
 
         let wants_decision_cap = filter
@@ -1004,12 +828,13 @@ impl PricingService {
             std::collections::HashSet::new();
 
         for (prov, models) in &guard.providers {
-            if !allowed_providers.is_empty() && !allowed_providers.iter().any(|p| p == prov) {
+            let prov_id = ProviderId::parse(prov);
+            if !allowed_providers.is_empty() && !allowed_providers.contains(&prov_id) {
                 continue;
             }
             for entry in models.values() {
                 let supports_decisions =
-                    entry.is_decision() || is_builtin_decision_model(prov, &entry.id.to_ascii_lowercase());
+                    entry.is_decision() || is_builtin_decision_model(&prov_id, &entry.id);
                 let row = entry.to_row(prov, supports_decisions);
                 if row_matches_filter(
                     &row,
@@ -1025,13 +850,10 @@ impl PricingService {
             }
         }
 
-        // Inject built-in hosted decision models (e.g. `openai/gpt-6-luna`, `google/gemini-decision-1`,
-        // `typesafe/jev-1.14.0`) when listing decision or all models so agents always discover them.
         if effective_type == "decision" || effective_type == "all" {
             for row in synthetic_builtin_decision_rows(&guard) {
-                if !allowed_providers.is_empty()
-                    && !allowed_providers.iter().any(|p| p == &row.provider)
-                {
+                let row_prov = ProviderId::parse(&row.provider);
+                if !allowed_providers.is_empty() && !allowed_providers.contains(&row_prov) {
                     continue;
                 }
                 let key = (row.provider.clone(), row.model.to_ascii_lowercase());
@@ -1053,18 +875,10 @@ impl PricingService {
         }
 
         rows.sort_by(|a, b| {
-            // When listing decision models across providers, surface direct native providers
-            // (`openai`, `google`, `typesafe`, `cloudflare-workers-ai`) ahead of aggregators (`openrouter`)
-            // so built-in hosted decision models are never buried past the default `--limit`.
             let tier_cmp = if effective_type == "decision" {
-                let tier = |p: &str| match p {
-                    "openai" => 0,
-                    "google" => 1,
-                    "typesafe" => 2,
-                    "cloudflare-workers-ai" => 3,
-                    _ => 4,
-                };
-                tier(&a.provider).cmp(&tier(&b.provider))
+                ProviderId::parse(&a.provider)
+                    .decision_list_tier()
+                    .cmp(&ProviderId::parse(&b.provider).decision_list_tier())
             } else {
                 std::cmp::Ordering::Equal
             };
@@ -1094,29 +908,30 @@ impl PricingService {
         if raw.is_empty() {
             return Vec::new();
         }
-        let norm_prov = provider.map(normalize_provider);
+        let norm_prov = provider.map(ProviderId::parse);
         let mut rows = Vec::new();
         let mut seen: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
 
         for (prov, models) in &guard.providers {
-            if let Some(p) = norm_prov
-                && prov != p
+            let prov_id = ProviderId::parse(prov);
+            if let Some(p) = &norm_prov
+                && &prov_id != p
             {
                 continue;
             }
             if let Some(entry) = lookup_in_provider(models, &raw) {
                 let key = (prov.clone(), entry.id.to_ascii_lowercase());
                 if seen.insert(key) {
-                    let supports_decisions = entry.is_decision()
-                        || is_builtin_decision_model(prov, &entry.id.to_ascii_lowercase());
+                    let supports_decisions =
+                        entry.is_decision() || is_builtin_decision_model(&prov_id, &entry.id);
                     rows.push(entry.to_row(prov, supports_decisions));
                 }
             }
         }
 
         for synth in synthetic_builtin_decision_rows(&guard) {
-            if let Some(p) = norm_prov
-                && synth.provider != p
+            if let Some(p) = &norm_prov
+                && ProviderId::parse(&synth.provider) != *p
             {
                 continue;
             }
@@ -1130,15 +945,14 @@ impl PricingService {
             }
         }
 
-        // Prioritize primary providers first, then alphabetical.
         rows.sort_by(|a, b| {
-            let pa = PRIMARY_STARNESS_PROVIDERS
+            let pa = ProviderId::PRIMARY
                 .iter()
-                .position(|p| *p == a.provider)
+                .position(|p| p.as_str() == a.provider)
                 .unwrap_or(usize::MAX);
-            let pb = PRIMARY_STARNESS_PROVIDERS
+            let pb = ProviderId::PRIMARY
                 .iter()
-                .position(|p| *p == b.provider)
+                .position(|p| p.as_str() == b.provider)
                 .unwrap_or(usize::MAX);
             pa.cmp(&pb)
                 .then_with(|| a.provider.cmp(&b.provider))
@@ -1151,12 +965,12 @@ impl PricingService {
         if self.overrides.is_empty() {
             return None;
         }
-        let norm_prov = normalize_provider(provider);
+        let norm_prov = ProviderId::parse(provider);
         let m_low = model.trim().to_ascii_lowercase();
-        let scoped_key = format!("{norm_prov}:{m_low}");
+        let scoped_key = format!("{}:{m_low}", norm_prov.as_str());
         self.overrides
             .get(&scoped_key)
-            .or_else(|| self.overrides.get(&format!("{norm_prov}/{m_low}")))
+            .or_else(|| self.overrides.get(&format!("{}/{m_low}", norm_prov.as_str())))
             .or_else(|| self.overrides.get(&m_low))
             .copied()
     }
@@ -1772,6 +1586,29 @@ mod tests {
                 .any(|r| r.provider == "openrouter" && r.model == "typesafe/jev-1.14"),
             "expected openrouter/typesafe/jev-1.14 in decision models list"
         );
+        assert!(
+            decision_rows
+                .iter()
+                .any(|r| r.provider == "google" && r.model == "gemini-decision-1"),
+            "expected google/gemini-decision-1 synthetic row"
+        );
+        assert!(
+            decision_rows
+                .iter()
+                .any(|r| r.provider == "typesafe" && r.model == "jev-1.14.0"),
+            "expected typesafe/jev-1.14.0 synthetic row"
+        );
+        assert!(
+            decision_rows
+                .iter()
+                .any(|r| r.provider == "typesafe" && r.model == "jev-latest"),
+            "expected typesafe/jev-latest synthetic row"
+        );
+
+        let luna_lookup = svc.lookup_model(Some("openai"), "gpt-6-luna");
+        assert!(!luna_lookup.is_empty());
+        assert!(luna_lookup[0].supports_decisions);
+        assert_eq!(luna_lookup[0].model_type, "chat");
 
         let openai_chat = svc.list_models(&ModelListFilter {
             providers: vec!["openai".to_owned()],
