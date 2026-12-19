@@ -44,6 +44,7 @@ impl CatalogWorkflow {
     }
 }
 
+// Pairs typed metadata with raw JSON instead of #[serde(flatten)] because starlark 0.14 enables serde_json/arbitrary_precision (serde-rs/json#505).
 fn filter_catalog_workflows(
     manifest: CatalogManifest,
     category_filter: Option<&str>,
