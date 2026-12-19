@@ -8,7 +8,8 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use starness_ir::{
-    BillingMode, BudgetDef, BudgetExceededAction, CostSource, TokenUsage, UsageTotals,
+    BillingMode, BudgetDef, BudgetExceededAction, BuiltinService, CostSource, TokenUsage,
+    UsageTotals,
 };
 
 /// One normalized usage sample reported by a driver (`@starness/llm`, `@starness/decide`, `@starness/acp`, or custom).
@@ -660,14 +661,13 @@ pub fn format_usage_summary(report: &UsageReport) -> String {
 }
 
 fn driver_display_label(src: &str) -> String {
-    match src {
-        "__starness_builtin_llm__" => "llm".to_owned(),
-        "__starness_builtin_decide__" => "decide".to_owned(),
-        "__starness_builtin_acp__" => "acp".to_owned(),
-        "__starness_builtin_mcp__" => "mcp".to_owned(),
-        "" => "service".to_owned(),
-        other => other.to_owned(),
+    if src.is_empty() {
+        return "service".to_owned();
     }
+    BuiltinService::from_service_name(src)
+        .map(BuiltinService::display_kind)
+        .unwrap_or(src)
+        .to_owned()
 }
 
 /// Formats a USD amount cleanly, showing 6 decimals for nonzero micro-costs (`< $0.0001`).

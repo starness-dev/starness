@@ -6,9 +6,10 @@ use allocative::Allocative;
 use indexmap::{IndexMap, IndexSet};
 use serde::ser::SerializeMap;
 use starness_ir::{
-    ActionDef, ActiveStateBody, AfterDef, AssignRef, DelayRef, FinalOutput, GuardRef, InvokeDef,
-    IrDiagnostic, MachineDef, MachineSchema, OutcomeDef, SECRET_MARKER_KEY, SendTarget,
-    SourceSpan, StateId, StateKind, StateNodeDef, TransitionDef, TransitionKind, TypeShape,
+    ActionDef, ActiveStateBody, AfterDef, AssignRef, DelayRef, EmitPayload, FinalOutput, GuardRef,
+    InvokeDef, IrDiagnostic, MachineDef, MachineSchema, OutcomeDef, SECRET_MARKER_KEY, SendTarget,
+    ServiceRef, SourceSpan, StateId, StateKind, StateNodeDef, TransitionDef, TransitionKind,
+    TypeShape,
 };
 use starlark::any::ProvidesStaticType;
 use starlark::coerce::Coerce;
@@ -1179,10 +1180,6 @@ pub fn starlark_statechart_slot_name(slot: usize) -> String {
     format!("__starlark_statechart_{slot}")
 }
 
-pub fn starlark_output_slot_name(slot: usize) -> String {
-    format!("__starlark_output_{slot}")
-}
-
 /// Cardinality/overwrite behavior for an [`AgentToolDataGen::Artifact`] MCP tool within a single turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Allocative, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1873,16 +1870,15 @@ fn lower_action<'v>(
             payload,
             payload_fn,
         } => {
-            let payload_fn = payload_fn.map(|val| {
-                let slot = emit_slots.len();
-                emit_slots.push(val);
-                ActionDef::emit_slot_name(slot)
-            });
-            ActionDef::Emit {
-                event,
-                payload: payload.0,
-                payload_fn,
-            }
+            let payload = match payload_fn {
+                Some(val) => {
+                    let slot = emit_slots.len();
+                    emit_slots.push(val);
+                    EmitPayload::DynamicSlot(slot)
+                }
+                None => EmitPayload::Static(payload.0),
+            };
+            ActionDef::Emit { event, payload }
         }
         ActionDataGen::SendTo {
             target,
@@ -2040,7 +2036,7 @@ fn lower_invoke<'v>(
 ) -> InvokeDef {
     InvokeDef {
         id: inv.id,
-        src: inv.src,
+        src: ServiceRef::from(inv.src),
         input: lower_invoke_input(inv.input, input_slots, tool_slots, child_chart_slots),
         on_done: inv
             .on_done
@@ -2267,7 +2263,7 @@ fn lower_node<'v>(
             let output = if let Some(callable) = output_callable {
                 let slot = output_slots.len();
                 output_slots.push(callable);
-                Some(FinalOutput::DynamicSlot(starlark_output_slot_name(slot)))
+                Some(FinalOutput::DynamicSlot(slot))
             } else {
                 node.output.map(|j| FinalOutput::Static(j.0))
             };

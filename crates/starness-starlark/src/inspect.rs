@@ -14,13 +14,11 @@ use starlark_syntax::syntax::ast::{
     ArgumentP, AstExpr, AstLiteral, AstStmt, BinOp, ExprP, LoadP, StmtP,
 };
 use starness_ir::model::ProviderId;
-use starness_ir::{SECRET_MARKER_KEY, StateId, StateKind, StateNodeDef};
+use starness_ir::{
+    BuiltinService, SECRET_MARKER_KEY, ServiceRef, StateId, StateKind, StateNodeDef,
+};
 
 use crate::loader::CompiledChart;
-use crate::stdlib::{
-    BUILTIN_ACP_SERVICE, BUILTIN_BATCH_SERVICE, BUILTIN_DECIDE_SERVICE, BUILTIN_EXEC_SERVICE,
-    BUILTIN_HTTP_SERVICE, BUILTIN_LLM_SERVICE, BUILTIN_MCP_SERVICE, BUILTIN_STATECHART_SERVICE,
-};
 use crate::types::{INVOKE_STATECHART_REF_KEY, INVOKE_STATECHART_SLOT_KEY};
 
 /// Default OS keychain service namespace (matches `@starness/secrets` default).
@@ -1168,7 +1166,7 @@ fn collect_child_statecharts_info(
 ) {
     for (state_id, node) in states {
         for inv in node.invoke() {
-            if inv.src == BUILTIN_STATECHART_SERVICE {
+            if inv.src.builtin() == Some(BuiltinService::Statechart) {
                 let slot_key = inv
                     .input
                     .get("chart")
@@ -1223,20 +1221,6 @@ fn collect_child_statecharts_info(
     }
 }
 
-fn service_kind(src: &str) -> &'static str {
-    match src {
-        BUILTIN_LLM_SERVICE => "llm",
-        BUILTIN_ACP_SERVICE => "acp",
-        BUILTIN_MCP_SERVICE => "mcp",
-        BUILTIN_HTTP_SERVICE => "http",
-        BUILTIN_EXEC_SERVICE => "exec",
-        BUILTIN_DECIDE_SERVICE => "decide",
-        BUILTIN_BATCH_SERVICE => "batch",
-        BUILTIN_STATECHART_SERVICE => "statechart",
-        _ => "custom",
-    }
-}
-
 fn walk_ir_states(
     states: &IndexMap<StateId, StateNodeDef>,
     stats: &mut StateStats,
@@ -1283,14 +1267,17 @@ fn walk_ir_states(
         }
 
         for inv in node.invoke() {
-            let kind = service_kind(&inv.src).to_owned();
+            let kind = match &inv.src {
+                ServiceRef::Builtin(b) => b.display_kind(),
+                ServiceRef::Custom(_) => "custom",
+            };
             let entry = cap_map
-                .entry((kind.clone(), inv.src.clone()))
+                .entry((kind.to_owned(), inv.src.as_service_name().to_owned()))
                 .or_default();
             entry.0.insert(id.as_str().to_owned());
 
             collect_ir_secrets(&inv.input, ir_secrets);
-            collect_static_invoke_details(&kind, &inv.input, &mut entry.1);
+            collect_static_invoke_details(inv.src.builtin(), &inv.input, &mut entry.1);
         }
 
         if let Some(children) = child_states {
@@ -1348,15 +1335,15 @@ fn collect_ir_secrets(val: &JsonValue, out: &mut Vec<SecretRequirement>) {
 }
 
 fn collect_static_invoke_details(
-    kind: &str,
+    service: Option<BuiltinService>,
     input: &JsonValue,
     details: &mut BTreeSet<String>,
 ) {
     let Some(obj) = input.as_object() else {
         return;
     };
-    match kind {
-        "exec" => {
+    match service {
+        Some(BuiltinService::Exec) => {
             if let Some(cmd) = obj
                 .get("cmd")
                 .and_then(JsonValue::as_array)
@@ -1368,7 +1355,7 @@ fn collect_static_invoke_details(
                 details.insert(cmd.to_owned());
             }
         }
-        "llm" | "decide" => {
+        Some(BuiltinService::Llm | BuiltinService::Decide) => {
             if let Some(model) = obj
                 .get("model")
                 .and_then(JsonValue::as_str)
@@ -1378,7 +1365,7 @@ fn collect_static_invoke_details(
                 details.insert(model.to_owned());
             }
         }
-        "acp" => {
+        Some(BuiltinService::Acp) => {
             for key in ["agent", "command", "preset"] {
                 if let Some(val) = obj
                     .get(key)
@@ -1400,7 +1387,7 @@ fn collect_static_invoke_details(
                 details.insert(cmd.to_owned());
             }
         }
-        "mcp" => {
+        Some(BuiltinService::Mcp) => {
             if let Some(server) = obj.get("server").and_then(JsonValue::as_object) {
                 if let Some(cmd) = server
                     .get("command")
@@ -1420,7 +1407,7 @@ fn collect_static_invoke_details(
                 }
             }
         }
-        "http" => {
+        Some(BuiltinService::Http) => {
             if let Some(url) = obj
                 .get("url")
                 .and_then(JsonValue::as_str)
@@ -1430,7 +1417,7 @@ fn collect_static_invoke_details(
                 details.insert(summarize_url(url));
             }
         }
-        _ => {}
+        Some(BuiltinService::Batch | BuiltinService::Statechart) | None => {}
     }
 }
 

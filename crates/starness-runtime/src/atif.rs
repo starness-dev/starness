@@ -8,9 +8,7 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use starness_starlark::{
-    BUILTIN_BATCH_SERVICE, BUILTIN_EXEC_SERVICE, BUILTIN_HTTP_SERVICE, BUILTIN_MCP_SERVICE,
-};
+use starness_ir::BuiltinService;
 
 use crate::trace::{ProgressKind, TraceEvent, TraceRecord};
 use crate::usage::UsageReport;
@@ -481,15 +479,16 @@ fn build_service_step(
     }
 
     let is_tool_like = matches!(
+        BuiltinService::from_service_name(&svc.src),
+        Some(
+            BuiltinService::Exec
+                | BuiltinService::Mcp
+                | BuiltinService::Http
+                | BuiltinService::Batch
+        )
+    ) || matches!(
         svc.src.as_str(),
-        BUILTIN_EXEC_SERVICE
-            | BUILTIN_MCP_SERVICE
-            | BUILTIN_HTTP_SERVICE
-            | BUILTIN_BATCH_SERVICE
-            | "__starness_exec__"
-            | "__starness_mcp__"
-            | "__starness_http__"
-            | "__starness_batch__"
+        "__starness_exec__" | "__starness_mcp__" | "__starness_http__" | "__starness_batch__"
     );
 
     if is_tool_like {
@@ -642,24 +641,31 @@ fn extract_event_message(event_type: &str, payload: &Value) -> String {
 }
 
 fn extract_tool_name(src: &str, input: &Value) -> String {
-    match src {
-        BUILTIN_EXEC_SERVICE | "__starness_exec__" => input
+    let builtin = BuiltinService::from_service_name(src).or(match src {
+        "__starness_exec__" => Some(BuiltinService::Exec),
+        "__starness_mcp__" => Some(BuiltinService::Mcp),
+        "__starness_http__" => Some(BuiltinService::Http),
+        "__starness_batch__" => Some(BuiltinService::Batch),
+        _ => None,
+    });
+    match builtin {
+        Some(BuiltinService::Exec) => input
             .get("cmd")
             .and_then(Value::as_array)
             .and_then(|a| a.first())
             .and_then(Value::as_str)
             .map(|bin| format!("exec:{bin}"))
             .unwrap_or_else(|| "exec".to_owned()),
-        BUILTIN_MCP_SERVICE | "__starness_mcp__" => {
+        Some(BuiltinService::Mcp) => {
             let tool = input.get("tool").and_then(Value::as_str).unwrap_or("call");
             format!("mcp:{tool}")
         }
-        BUILTIN_HTTP_SERVICE | "__starness_http__" => {
+        Some(BuiltinService::Http) => {
             let method = input.get("method").and_then(Value::as_str).unwrap_or("GET");
             format!("http:{method}")
         }
-        BUILTIN_BATCH_SERVICE | "__starness_batch__" => "invoke_all".to_owned(),
-        other => other.to_owned(),
+        Some(BuiltinService::Batch) => "invoke_all".to_owned(),
+        _ => src.to_owned(),
     }
 }
 
@@ -764,7 +770,7 @@ mod tests {
                 TraceEvent::ServiceStarted {
                     invoke_id: "inv_exec_1".to_owned(),
                     state: "acting".to_owned(),
-                    src: BUILTIN_EXEC_SERVICE.to_owned(),
+                    src: BuiltinService::Exec.service_name().to_owned(),
                     input: json!({"cmd": ["cargo", "test"]}),
                 },
             ),
@@ -774,7 +780,7 @@ mod tests {
                 TraceEvent::ServiceProgress {
                     invoke_id: "inv_exec_1".to_owned(),
                     state: "acting".to_owned(),
-                    src: BUILTIN_EXEC_SERVICE.to_owned(),
+                    src: BuiltinService::Exec.service_name().to_owned(),
                     stream: ProgressKind::Stdout,
                     chunk: "test result: ok. 5 passed".to_owned(),
                 },
@@ -785,7 +791,7 @@ mod tests {
                 TraceEvent::ServiceFinished {
                     invoke_id: "inv_exec_1".to_owned(),
                     state: "acting".to_owned(),
-                    src: BUILTIN_EXEC_SERVICE.to_owned(),
+                    src: BuiltinService::Exec.service_name().to_owned(),
                     ok: true,
                     output: Some(json!({"exit_code": 0})),
                     error: None,

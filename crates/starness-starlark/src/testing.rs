@@ -19,14 +19,11 @@ use starlark::values::{
     Value, ValueLike, starlark_value,
 };
 use starness_ir::{
-    InvokeDef, MachineDef, RecordFieldShape, StateId, StateKind, StateNodeDef, TypeShape,
+    BuiltinService, InvokeDef, MachineDef, RecordFieldShape, ServiceRef, StateId, StateKind,
+    StateNodeDef, TypeShape,
 };
 
 use crate::loader::CompiledChart;
-use crate::stdlib::{
-    BUILTIN_ACP_SERVICE, BUILTIN_BATCH_SERVICE, BUILTIN_DECIDE_SERVICE, BUILTIN_EXEC_SERVICE,
-    BUILTIN_HTTP_SERVICE, BUILTIN_LLM_SERVICE, BUILTIN_MCP_SERVICE, BUILTIN_STATECHART_SERVICE,
-};
 use crate::types::{
     AgentToolDataGen, ArtifactMode, FrozenStarlarkMachine, INVOKE_STATECHART_REF_KEY,
     INVOKE_STATECHART_SLOT_KEY, INVOKE_TOOL_SLOT_KEY, StarlarkMachine, StarlarkStateId,
@@ -81,16 +78,19 @@ impl InvokeKind {
         }
     }
 
-    pub fn from_service_src(src: &str) -> Option<Self> {
+    pub fn from_service_ref(src: &ServiceRef) -> Option<Self> {
         match src {
-            BUILTIN_DECIDE_SERVICE => Some(Self::Decide),
-            BUILTIN_LLM_SERVICE => Some(Self::Llm),
-            BUILTIN_ACP_SERVICE => Some(Self::Acp),
-            BUILTIN_EXEC_SERVICE => Some(Self::Exec),
-            BUILTIN_MCP_SERVICE => Some(Self::Mcp),
-            BUILTIN_HTTP_SERVICE => Some(Self::Http),
-            BUILTIN_STATECHART_SERVICE => Some(Self::StateChart),
-            _ => None,
+            ServiceRef::Builtin(builtin) => match builtin {
+                BuiltinService::Decide => Some(Self::Decide),
+                BuiltinService::Llm => Some(Self::Llm),
+                BuiltinService::Acp => Some(Self::Acp),
+                BuiltinService::Exec => Some(Self::Exec),
+                BuiltinService::Mcp => Some(Self::Mcp),
+                BuiltinService::Http => Some(Self::Http),
+                BuiltinService::Statechart => Some(Self::StateChart),
+                BuiltinService::Batch => None,
+            },
+            ServiceRef::Custom(_) => None,
         }
     }
 }
@@ -734,8 +734,8 @@ fn collect_machine_index<'a>(
         }
 
         for inv in node.invoke() {
-            let kind = InvokeKind::from_service_src(&inv.src);
-            let is_batch = inv.src == BUILTIN_BATCH_SERVICE;
+            let kind = InvokeKind::from_service_ref(&inv.src);
+            let is_batch = inv.src.builtin() == Some(BuiltinService::Batch);
             let agent_id = inv
                 .input
                 .get("agent")

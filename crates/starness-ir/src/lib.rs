@@ -1,4 +1,5 @@
 pub mod diagnostics;
+pub mod effect;
 pub mod model;
 pub mod schema;
 pub mod state_path;
@@ -7,6 +8,7 @@ pub use diagnostics::{
     DiagnosticRenderOptions, DiagnosticSeverity, IrDiagnostic, SourceSpan, SpannedDiagnostic,
     did_you_mean, format_ir_diagnostics, format_spanned_diagnostic, format_spanned_diagnostics,
 };
+pub use effect::{BuiltinService, EmitPayload, ServiceRef};
 pub use schema::{EventDef, MachineSchema, NamedTypeSchema, RecordFieldShape, TypeShape};
 pub use state_path::StatePath;
 pub use usage::{
@@ -191,11 +193,7 @@ pub enum ActionDef {
     /// Emits an external event to observers / `take_emitted()` / `TraceEvent::EventEmitted`.
     Emit {
         event: String,
-        payload: serde_json::Value,
-        /// Optional Starlark callback slot name (`__starlark_emit_N`) evaluated dynamically
-        /// at runtime with `(ctx, event)` (or `(ctx)`) to compute the emitted JSON payload.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        payload_fn: Option<String>,
+        payload: EmitPayload,
     },
     /// Sends an event to another actor (`parent`, `self`, child id, or system id).
     SendTo {
@@ -375,8 +373,8 @@ pub struct AfterDef {
 pub struct InvokeDef {
     /// Optional invocation identifier (defaults to `src` / owning state id).
     pub id: Option<String>,
-    /// Registered host service name.
-    pub src: String,
+    /// Registered host or built-in service identifier.
+    pub src: ServiceRef,
     /// Static JSON input passed to the service (`Null` when omitted).
     pub input: serde_json::Value,
     /// Candidate transitions evaluated when the service resolves (`event["output"]`).
@@ -392,7 +390,14 @@ pub struct InvokeDef {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum FinalOutput {
     Static(serde_json::Value),
-    DynamicSlot(String),
+    DynamicSlot(usize),
+}
+
+impl FinalOutput {
+    /// Deterministic generated name for a Starlark `final_state(output = fn)` callable slot.
+    pub fn slot_name(slot: usize) -> String {
+        format!("__starlark_output_{slot}")
+    }
 }
 
 /// Lifecycle, transition, timer, and invocation behavior shared by `Atomic`, `Compound`, and `Parallel` states.
@@ -1053,13 +1058,13 @@ impl MachineDef {
                 for (origin, outcomes) in [
                     (
                         TransitionOrigin::InvokeDone {
-                            src: inv.src.clone(),
+                            src: inv.src.as_service_name().to_owned(),
                         },
                         inv.on_done.as_slice(),
                     ),
                     (
                         TransitionOrigin::InvokeError {
-                            src: inv.src.clone(),
+                            src: inv.src.as_service_name().to_owned(),
                         },
                         inv.on_error.as_slice(),
                     ),

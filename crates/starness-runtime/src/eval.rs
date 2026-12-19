@@ -893,47 +893,9 @@ async fn evaluate_grader(
                     "output": run_view.get("output").cloned().unwrap_or(Value::Null),
                 }),
             };
-            let provider_val = if provider.is_null() {
-                json!({"kind": "typesafe", "model": "jev-1.14.0"})
-            } else {
-                provider.clone()
-            };
-            let input = json!({
-                "provider": provider_val,
-                "evidence": evidence,
-                "questions": {
-                    "grade": {
-                        "kind": "noul",
-                        "question": question,
-                        "threshold": threshold,
-                    }
-                }
-            });
+            let input = build_decide_grader_input(provider, evidence, question, *threshold);
             match crate::builtins::decide::execute_decision(Value::Null, input).await {
-                Ok(out) => {
-                    let ans = out.get("answers").and_then(|a| a.get("grade"));
-                    let prob = ans
-                        .and_then(|g| g.get("prob"))
-                        .and_then(Value::as_f64)
-                        .unwrap_or(0.0);
-                    let is_yes = ans
-                        .and_then(|g| g.get("answer"))
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
-                    let score = if is_yes { prob } else { 1.0 - prob }.clamp(0.0, 1.0);
-                    let rationale = ans
-                        .and_then(|g| g.get("rationale"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned();
-                    GraderOutcome {
-                        name: name.clone(),
-                        score,
-                        weight: *weight,
-                        feedback: rationale,
-                        error: None,
-                    }
-                }
+                Ok(out) => score_decide_grader_output(name, *weight, &out),
                 Err(e) => GraderOutcome {
                     name: name.clone(),
                     score: 0.0,
@@ -1021,6 +983,70 @@ async fn evaluate_grader(
                 },
             }
         }
+    }
+}
+
+fn build_decide_grader_input(
+    provider: &Value,
+    evidence: Value,
+    question: &str,
+    threshold: f64,
+) -> Value {
+    let provider_val = if provider.is_null() {
+        json!({"provider": "typesafe", "model": "jev-1.14.0"})
+    } else {
+        provider.clone()
+    };
+    json!({
+        "provider": provider_val,
+        "evidence": evidence,
+        "questions": {
+            "grade": {
+                "kind": "noul",
+                "instructions": question,
+                "threshold": threshold,
+            }
+        }
+    })
+}
+
+fn score_decide_grader_output(name: &str, weight: f64, out: &Value) -> GraderOutcome {
+    let Some(ans) = out.get("answers").and_then(|a| a.get("grade")) else {
+        return GraderOutcome {
+            name: name.to_owned(),
+            score: 0.0,
+            weight,
+            feedback: String::new(),
+            error: Some("grade_decide response missing `answers.grade`".to_owned()),
+        };
+    };
+    if ans.get("refused").and_then(Value::as_bool) == Some(true) {
+        return GraderOutcome {
+            name: name.to_owned(),
+            score: 0.0,
+            weight,
+            feedback: String::new(),
+            error: Some("grade_decide question was refused".to_owned()),
+        };
+    }
+    let score = match ans.get("probability").and_then(Value::as_f64) {
+        Some(p) => p.clamp(0.0, 1.0),
+        None => match ans.get("value").and_then(Value::as_bool) {
+            Some(true) => 1.0,
+            _ => 0.0,
+        },
+    };
+    let feedback = ans
+        .get("rationale")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    GraderOutcome {
+        name: name.to_owned(),
+        score,
+        weight,
+        feedback,
+        error: None,
     }
 }
 
@@ -1453,5 +1479,91 @@ suite = eval_suite(
         assert_eq!(summary_val["service_error_counts"]["flaky_decide"], json!(2));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn decide_grader_input_matches_decide_driver_schema() {
+        let default_input =
+            build_decide_grader_input(&Value::Null, json!({"output": "ok"}), "Is it valid?", 0.6);
+        assert_eq!(default_input["provider"]["provider"], "typesafe");
+        assert_eq!(default_input["provider"]["model"], "jev-1.14.0");
+        assert!(default_input["provider"].get("kind").is_none());
+
+        let questions = default_input["questions"]
+            .as_object()
+            .expect("questions must be an object");
+        let (built, metas) = crate::builtins::decide::build_questions_schema(questions)
+            .expect("decide grader question schema must parse cleanly");
+        assert_eq!(built.len(), 1);
+        assert_eq!(metas["grade"].kind, "noul");
+        assert!((metas["grade"].threshold - 0.6).abs() < f64::EPSILON);
+
+        let custom_provider = json!({"provider": "openai", "model": "gpt-6-luna"});
+        let custom_input =
+            build_decide_grader_input(&custom_provider, json!({"ctx": 1}), "Good?", 0.5);
+        assert_eq!(custom_input["provider"], custom_provider);
+    }
+
+    #[test]
+    fn decide_grader_scores_calibrated_yes_probability_and_handles_refusal() {
+        let yes_out = json!({
+            "answers": {
+                "grade": {
+                    "kind": "noul",
+                    "refused": false,
+                    "value": true,
+                    "threshold": 0.5,
+                    "probability": 0.87
+                }
+            }
+        });
+        let yes = score_decide_grader_output("quality", 2.0, &yes_out);
+        assert!(yes.error.is_none());
+        assert!((yes.score - 0.87).abs() < f64::EPSILON);
+        assert!((yes.weight - 2.0).abs() < f64::EPSILON);
+
+        let no_out = json!({
+            "answers": {
+                "grade": {
+                    "kind": "noul",
+                    "refused": false,
+                    "value": false,
+                    "threshold": 0.5,
+                    "probability": 0.12
+                }
+            }
+        });
+        let no = score_decide_grader_output("quality", 1.0, &no_out);
+        assert!(no.error.is_none());
+        assert!((no.score - 0.12).abs() < f64::EPSILON);
+
+        let fallback_bool = json!({
+            "answers": {
+                "grade": {
+                    "kind": "noul",
+                    "refused": false,
+                    "value": true
+                }
+            }
+        });
+        assert!((score_decide_grader_output("q", 1.0, &fallback_bool).score - 1.0).abs() < f64::EPSILON);
+
+        let refused = json!({
+            "answers": {
+                "grade": {
+                    "kind": "noul",
+                    "refused": true,
+                    "value": Value::Null,
+                    "probability": Value::Null
+                }
+            }
+        });
+        let ref_out = score_decide_grader_output("quality", 1.0, &refused);
+        assert_eq!(ref_out.score, 0.0);
+        assert!(ref_out.error.is_some());
+
+        let missing = score_decide_grader_output("quality", 1.0, &json!({"answers": {}}));
+        assert_eq!(missing.score, 0.0);
+        assert!(missing.error.is_some());
     }
 }

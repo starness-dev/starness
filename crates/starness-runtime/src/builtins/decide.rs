@@ -36,11 +36,11 @@ fn shared_decision_http() -> anyhow::Result<&'static HttpClient> {
     }
 }
 
-struct QuestionMeta {
-    kind: String,
-    threshold: f64,
-    optional: bool,
-    levels: Vec<String>,
+pub(crate) struct QuestionMeta {
+    pub(crate) kind: String,
+    pub(crate) threshold: f64,
+    pub(crate) optional: bool,
+    pub(crate) levels: Vec<String>,
 }
 
 /// Executes an `invoke_decision(...)` specification from `@starness/decide`.
@@ -540,7 +540,7 @@ fn parse_decision_images(items: &[Value]) -> anyhow::Result<Vec<Image>> {
     Ok(out)
 }
 
-fn build_questions_schema(
+pub(crate) fn build_questions_schema(
     questions_obj: &Map<String, Value>,
 ) -> anyhow::Result<(Questions, IndexMap<String, QuestionMeta>)> {
     let mut builder = Questions::builder();

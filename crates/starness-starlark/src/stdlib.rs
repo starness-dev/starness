@@ -1,28 +1,30 @@
 //! Built-in `@starness/*` virtual Starlark modules shipped with the engine.
 
+use starness_ir::BuiltinService;
+
 /// Built-in runtime service identifier for `@starness/http`.
-pub const BUILTIN_HTTP_SERVICE: &str = "__starness_builtin_http__";
+pub const BUILTIN_HTTP_SERVICE: &str = BuiltinService::Http.service_name();
 
 /// Built-in runtime service identifier for `@starness/exec`.
-pub const BUILTIN_EXEC_SERVICE: &str = "__starness_builtin_exec__";
+pub const BUILTIN_EXEC_SERVICE: &str = BuiltinService::Exec.service_name();
 
 /// Built-in runtime service identifier for `@starness/acp`.
-pub const BUILTIN_ACP_SERVICE: &str = "__starness_builtin_acp__";
+pub const BUILTIN_ACP_SERVICE: &str = BuiltinService::Acp.service_name();
 
 /// Built-in runtime service identifier for `@starness/mcp` (client).
-pub const BUILTIN_MCP_SERVICE: &str = "__starness_builtin_mcp__";
+pub const BUILTIN_MCP_SERVICE: &str = BuiltinService::Mcp.service_name();
 
 /// Built-in runtime service identifier for `@starness/decide` (`decision-rs`).
-pub const BUILTIN_DECIDE_SERVICE: &str = "__starness_builtin_decide__";
+pub const BUILTIN_DECIDE_SERVICE: &str = BuiltinService::Decide.service_name();
 
 /// Built-in runtime service identifier for `@starness/llm` (`genai`).
-pub const BUILTIN_LLM_SERVICE: &str = "__starness_builtin_llm__";
+pub const BUILTIN_LLM_SERVICE: &str = BuiltinService::Llm.service_name();
 
 /// Built-in runtime service identifier for the prelude `invoke_all` fan-out driver.
-pub const BUILTIN_BATCH_SERVICE: &str = "__starness_builtin_batch__";
+pub const BUILTIN_BATCH_SERVICE: &str = BuiltinService::Batch.service_name();
 
 /// Built-in runtime service identifier for child `StateChart` invocation (`invoke_statechart` / `@starness/statechart`).
-pub const BUILTIN_STATECHART_SERVICE: &str = "__starness_builtin_statechart__";
+pub const BUILTIN_STATECHART_SERVICE: &str = BuiltinService::Statechart.service_name();
 
 /// Virtual Starlark module source for `@starness/statechart`.
 pub const STATECHART_MODULE_ID: &str = "@starness/statechart.star";
@@ -1921,15 +1923,5 @@ def grade_llm(
 
 /// Returns `true` if `service_name` is one of the built-in `@starness/*` runtime services.
 pub fn is_builtin_service(service_name: &str) -> bool {
-    matches!(
-        service_name,
-        BUILTIN_HTTP_SERVICE
-            | BUILTIN_EXEC_SERVICE
-            | BUILTIN_ACP_SERVICE
-            | BUILTIN_MCP_SERVICE
-            | BUILTIN_DECIDE_SERVICE
-            | BUILTIN_LLM_SERVICE
-            | BUILTIN_BATCH_SERVICE
-            | BUILTIN_STATECHART_SERVICE
-    )
+    BuiltinService::from_service_name(service_name).is_some()
 }
