@@ -408,6 +408,28 @@ pub fn resolve_secret_descriptor(
     }
 }
 
+/// Resolves an optional field holding a literal string, a `secret(...)` descriptor, or `None`.
+pub fn resolve_optional_secret_value(
+    val: Option<&Value>,
+    field_label: &str,
+    scrubber: &mut SecretScrubber,
+) -> anyhow::Result<Option<SecretString>> {
+    let Some(v) = val.filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    if let Some(s) = v.as_str() {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        return Ok(Some(SecretString::from(trimmed.to_owned())));
+    }
+    if let Some(desc) = parse_secret_descriptor(v)? {
+        return resolve_secret_descriptor(&desc, scrubber);
+    }
+    bail!("expected string, `secret(...)`, or `None` for `{field_label}`, got `{v}`")
+}
+
 /// Resolves a `dict[str, str | Secret]` JSON map (`headers` or `env`) into `SecretString` values,
 /// omitting entries whose `optional = True` secret is unset.
 pub fn resolve_secret_string_map(

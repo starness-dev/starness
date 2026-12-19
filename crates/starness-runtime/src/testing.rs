@@ -16,7 +16,7 @@ use starlark::environment::Module;
 use starlark::eval::Evaluator;
 use starlark::values::structs::AllocStruct;
 use starlark::values::{Heap, OwnedFrozenValue, Value as StarlarkValue};
-use starness_ir::{BudgetDef, SECRET_MARKER_KEY, StateId, StateKind, StateNodeDef};
+use starness_ir::{BudgetDef, SECRET_MARKER_KEY, StateId, StateNodeDef, StatePath};
 use starness_starlark::{
     AcpStubOutput, ArtifactMode, BUILTIN_ACP_SERVICE, BUILTIN_BATCH_SERVICE,
     BUILTIN_DECIDE_SERVICE, BUILTIN_EXEC_SERVICE, BUILTIN_HTTP_SERVICE, BUILTIN_LLM_SERVICE,
@@ -1324,11 +1324,8 @@ fn collect_parent_map(
         if let Some(p) = parent {
             out.insert(s.clone(), p.to_owned());
         }
-        match &node.kind {
-            StateKind::Compound { states: ch, .. } | StateKind::Parallel { states: ch } => {
-                collect_parent_map(Some(&s), ch, out);
-            }
-            StateKind::Atomic | StateKind::Final | StateKind::History { .. } => {}
+        if let Some(ch) = node.children() {
+            collect_parent_map(Some(&s), ch, out);
         }
     }
 }
@@ -2020,10 +2017,12 @@ fn count_transitions(runner: &StarnessSyncRunner) -> usize {
         .count()
 }
 
-fn strip_machine_prefix(machine_id: &str, raw: &str) -> String {
-    let prefix = format!("{machine_id}.");
-    let rel = raw.strip_prefix(&prefix).unwrap_or(raw);
-    rel.rsplit('.').next().unwrap_or(rel).to_owned()
+fn path_leaf(machine_id: &str, raw: &str) -> String {
+    StatePath::parse(raw)
+        .strip_machine_prefix(machine_id)
+        .leaf()
+        .map(|s| s.as_str().to_owned())
+        .unwrap_or_else(|| raw.to_owned())
 }
 
 fn collect_visited_states(runner: &StarnessSyncRunner, ir: &starness_ir::MachineDef) -> Vec<String> {
@@ -2036,7 +2035,7 @@ fn collect_visited_states(runner: &StarnessSyncRunner, ir: &starness_ir::Machine
         match rec.event {
             TraceEvent::Started { states, .. } => {
                 for s in states {
-                    let leaf = strip_machine_prefix(machine_id, &s);
+                    let leaf = path_leaf(machine_id, &s);
                     if visited.last().map(String::as_str) != Some(leaf.as_str()) {
                         visited.push(leaf);
                     }
@@ -2044,7 +2043,7 @@ fn collect_visited_states(runner: &StarnessSyncRunner, ir: &starness_ir::Machine
             }
             TraceEvent::Transition { to, .. } => {
                 for s in to {
-                    let leaf = strip_machine_prefix(machine_id, &s);
+                    let leaf = path_leaf(machine_id, &s);
                     if visited.last().map(String::as_str) != Some(leaf.as_str()) {
                         visited.push(leaf);
                     }

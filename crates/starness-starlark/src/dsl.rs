@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use anyhow::bail;
 use indexmap::IndexSet;
-use starness_ir::{SourceSpan, StateId};
+use starness_ir::{SendTarget, SourceSpan, StateId};
 use starlark::codemap::FileSpan;
 use starlark::environment::{Globals, GlobalsBuilder, LibraryExtension};
 use starlark::eval::Evaluator;
@@ -27,11 +27,12 @@ use crate::types::{
     ActionDataGen, ActionInput, AfterDataGen, AgentToolDataGen, ArtifactMode, AssignCallable,
     BatchItemsInput, DelayInput, FrozenStarlarkMachine, GuardExprGen, GuardInput,
     INVOKE_STATECHART_REF_KEY, InvokeDataGen, InvokeInputGen, InvokeOutcomesInput,
-    JsonHolder, NodeKindDataGen, OneOrManyAfter, OneOrManyInvoke, OutcomeDataGen, SpanHolder,
+    JsonHolder, NodeKindDataGen, OneOrManyAfter, OneOrManyInvoke, OutcomeDataGen, SendTargetHolder,
+    SpanHolder,
     StarlarkAction, StarlarkAfter, StarlarkAgentTool, StarlarkBudget, StarlarkGuard,
     StarlarkInvoke, StarlarkMachine, StarlarkOutcome, StarlarkSecret, StarlarkStateId,
     StarlarkStateNode, StarlarkStateSpace, StarlarkTransition, StateNodeDataGen, SymbolOrEnum,
-    TransitionDataGen, TypeShapeHolder, build_and_validate_machine, clone_invoke_to_value,
+    TransitionDataGen, TransitionKindDataGen, TypeShapeHolder, build_and_validate_machine, clone_invoke_to_value,
     clone_node_to_value, clone_transition_to_value, unpack_invoke_input_value,
 };
 
@@ -373,7 +374,7 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
         };
         Ok(StarlarkAction {
             data: ActionDataGen::SendTo {
-                to: to.to_owned(),
+                target: SendTargetHolder(SendTarget::parse(to)),
                 event: event.0,
                 payload: JsonHolder(payload_json),
                 delay: delay.map(|d| d.0),
@@ -392,9 +393,12 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
             _ => serde_json::Value::Null,
         };
         Ok(StarlarkAction {
-            data: ActionDataGen::SendParent {
+            data: ActionDataGen::SendTo {
+                target: SendTargetHolder(SendTarget::Parent),
                 event: event.0,
                 payload: JsonHolder(payload_json),
+                delay: None,
+                id: None,
             },
         })
     }
@@ -424,12 +428,13 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
         Ok(StarlarkTransition {
             data: TransitionDataGen {
                 event: event.0,
-                target: target.map(|t| t.0.0.clone()),
-                guard: guard.map(|g| g.0),
-                actions: actions.items.into_iter().map(|a| a.0).collect(),
-                assign: assign.map(|c| c.0),
-                reenter,
-                forbidden: false,
+                kind: TransitionKindDataGen::Transition {
+                    target: target.map(|t| t.0.0.clone()),
+                    guard: guard.map(|g| g.0),
+                    actions: actions.items.into_iter().map(|a| a.0).collect(),
+                    assign: assign.map(|c| c.0),
+                    reenter,
+                },
                 description: description.map(str::to_owned),
                 span: capture_user_span(eval),
             },
@@ -450,12 +455,13 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
         Ok(StarlarkTransition {
             data: TransitionDataGen {
                 event: event.0,
-                target: None,
-                guard: guard.map(|g| g.0),
-                actions: actions.items.into_iter().map(|a| a.0).collect(),
-                assign: assign.map(|c| c.0),
-                reenter: false,
-                forbidden: false,
+                kind: TransitionKindDataGen::Transition {
+                    target: None,
+                    guard: guard.map(|g| g.0),
+                    actions: actions.items.into_iter().map(|a| a.0).collect(),
+                    assign: assign.map(|c| c.0),
+                    reenter: false,
+                },
                 description: description.map(str::to_owned),
                 span: capture_user_span(eval),
             },
@@ -471,12 +477,7 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
         Ok(StarlarkTransition {
             data: TransitionDataGen {
                 event: event.0,
-                target: None,
-                guard: None,
-                actions: Vec::new(),
-                assign: None,
-                reenter: false,
-                forbidden: true,
+                kind: TransitionKindDataGen::Forbid,
                 description: description.map(str::to_owned),
                 span: capture_user_span(eval),
             },

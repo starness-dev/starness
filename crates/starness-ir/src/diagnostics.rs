@@ -167,11 +167,7 @@ impl IrValidationError {
             Self::EmptyCompoundState { .. } => "empty-compound-state",
             Self::EmptyParallelState { .. } => "empty-parallel-state",
             Self::MissingInitialState { .. } => "missing-initial-state",
-            Self::FinalStateHasTransitions { .. } => "final-state-transitions",
-            Self::FinalStateHasInvocations { .. } => "final-state-invocations",
             Self::InvalidHistoryPlacement { .. } => "invalid-history-placement",
-            Self::HistoryStateHasBehavior { .. } => "history-state-behavior",
-            Self::InvalidOnDoneState { .. } => "invalid-on-done",
             Self::UnknownTargetState { .. } => "unknown-target",
             Self::UnknownStateInGuard { .. } => "unknown-state-in-guard",
             Self::UnreachableState { .. } => "unreachable-state",
@@ -179,7 +175,6 @@ impl IrValidationError {
             Self::UnknownUiState { .. } => "unknown-ui-state",
             Self::UnknownUiEvent { .. } => "unknown-ui-event",
             Self::InvalidBudget { .. } => "invalid-budget",
-            Self::InvalidOutputFn { .. } => "invalid-output-fn",
             Self::StateChartInvokeCycle { .. } => "statechart-invoke-cycle",
             Self::InvalidStateChartInvoke { .. } => "invalid-statechart-invoke",
         }
@@ -207,20 +202,8 @@ impl IrValidationError {
                     Some("set `initial` to a key declared in its immediate `states` dictionary".to_owned())
                 }
             }
-            Self::FinalStateHasTransitions { state } => Some(format!(
-                "remove `on`, `always`, `after`, and `on_done` from `final_state` `{state}`, or use `state(...)`"
-            )),
-            Self::FinalStateHasInvocations { state } => Some(format!(
-                "remove `invoke` services from `final_state` `{state}`, or use a regular `state(...)` transitioning to a `final_state`"
-            )),
             Self::InvalidHistoryPlacement { state } => Some(format!(
                 "nest history pseudo-state `{state}` directly inside a `compound_state`'s `states = {{...}}`"
-            )),
-            Self::HistoryStateHasBehavior { state } => Some(format!(
-                "remove `entry`, `exit`, transitions, and `invoke` from history pseudo-state `{state}`"
-            )),
-            Self::InvalidOnDoneState { state } => Some(format!(
-                "remove `on_done` from `{state}`, or convert it into a `compound_state` or `parallel_state` with a `final_state` child"
             )),
             Self::UnknownTargetState { target, .. } => {
                 if let Some(suggestion) = did_you_mean(
@@ -285,10 +268,6 @@ impl IrValidationError {
             }
             Self::InvalidBudget { .. } => Some(
                 "ensure token/cost limits are positive and `warn_at_ratio` is strictly between 0.0 and 1.0"
-                    .to_owned(),
-            ),
-            Self::InvalidOutputFn { .. } => Some(
-                "attach dynamic `output = lambda ...` only to `final_state(...)` and omit static `output`"
                     .to_owned(),
             ),
             Self::StateChartInvokeCycle { .. } => Some(

@@ -35,8 +35,8 @@ pub use stdlib::{
     ACP_MODULE_ID, BUILTIN_ACP_SERVICE, BUILTIN_BATCH_SERVICE, BUILTIN_DECIDE_SERVICE,
     BUILTIN_EXEC_SERVICE, BUILTIN_HTTP_SERVICE, BUILTIN_LLM_SERVICE, BUILTIN_MCP_SERVICE,
     BUILTIN_STATECHART_SERVICE, DECIDE_MODULE_ID, EVAL_MODULE_ID, EXEC_MODULE_ID, HTTP_MODULE_ID,
-    LLM_MODULE_ID, MCP_MODULE_ID, SECRETS_MODULE_ID, STATECHART_MODULE_ID, TEST_MODULE_ID,
-    is_builtin_service, resolve_builtin_module,
+    LLM_MODULE_ID, MCP_MODULE_ID, PRICING_MODULE_ID, SECRETS_MODULE_ID, STATECHART_MODULE_ID,
+    TEST_MODULE_ID, is_builtin_service, resolve_builtin_module,
 };
 pub use testing::{
     AcpStubOutput, CompiledTestSuite, DecideStubOutput, DecisionAnswerVal, ExecStubOutput,
@@ -232,9 +232,8 @@ chart = machine(
 "#;
         let compiled = compile_starlark_str("smart_lock.star", src, None)
             .expect("guard combinators should compile");
-        let guard = compiled.ir.states[&starness_ir::StateId::from("locked")].on[0]
-            .guard
-            .as_ref()
+        let guard = compiled.ir.states[&starness_ir::StateId::from("locked")].on()[0]
+            .guard()
             .expect("expected guard");
         assert_eq!(
             guard,
@@ -289,15 +288,15 @@ chart = machine(
             .expect("built-in @starness/* modules should typecheck and compile");
         assert_eq!(compiled.inputs.len(), 2);
         assert_eq!(
-            compiled.ir.states[&starness_ir::StateId::from("fetching")].invoke[0].src,
+            compiled.ir.states[&starness_ir::StateId::from("fetching")].invoke()[0].src,
             BUILTIN_HTTP_SERVICE
         );
         assert_eq!(
-            compiled.ir.states[&starness_ir::StateId::from("coding")].invoke[0].src,
+            compiled.ir.states[&starness_ir::StateId::from("coding")].invoke()[0].src,
             BUILTIN_ACP_SERVICE
         );
         assert_eq!(
-            compiled.ir.states[&starness_ir::StateId::from("testing")].invoke[0].src,
+            compiled.ir.states[&starness_ir::StateId::from("testing")].invoke()[0].src,
             BUILTIN_EXEC_SERVICE
         );
     }
@@ -480,11 +479,11 @@ chart = machine(
             .expect("@starness/mcp should typecheck and compile");
         assert_eq!(compiled.inputs.len(), 2);
         assert_eq!(
-            compiled.ir.states[&starness_ir::StateId::from("opening_pr")].invoke[0].src,
+            compiled.ir.states[&starness_ir::StateId::from("opening_pr")].invoke()[0].src,
             BUILTIN_MCP_SERVICE
         );
         assert_eq!(
-            compiled.ir.states[&starness_ir::StateId::from("opening_pr")].invoke[0].id.as_deref(),
+            compiled.ir.states[&starness_ir::StateId::from("opening_pr")].invoke()[0].id.as_deref(),
             Some("github_create_pull_request")
         );
     }
@@ -544,7 +543,7 @@ chart = machine(
 "#;
         let compiled = compile_starlark_str("secrets_compile_ok.star", valid_src, None)
             .expect("@starness/secrets should compile without resolving env/keychain");
-        let http_input = &compiled.ir.states[&starness_ir::StateId::from("calling_http")].invoke[0].input;
+        let http_input = &compiled.ir.states[&starness_ir::StateId::from("calling_http")].invoke()[0].input;
         assert_eq!(
             http_input["headers"]["Authorization"]["$starness_secret"]["source"],
             "keychain"
@@ -680,7 +679,7 @@ chart = machine(
 
         let compiled = compile_starlark_str("decide_check.star", src, None)
             .expect("@starness/decide should statically typecheck and compile");
-        let inv = &compiled.ir.states[&starness_ir::StateId::from("triaging")].invoke[0];
+        let inv = &compiled.ir.states[&starness_ir::StateId::from("triaging")].invoke()[0];
         assert_eq!(inv.src, BUILTIN_DECIDE_SERVICE);
         assert_eq!(inv.id.as_deref(), Some("typesafe_decision"));
         assert_eq!(
@@ -789,7 +788,7 @@ chart = machine(
 
         let compiled = compile_starlark_str("llm_compile_check.star", src, None)
             .expect("@starness/llm should statically typecheck and compile");
-        let inv = &compiled.ir.states[&starness_ir::StateId::from("drafting")].invoke[0];
+        let inv = &compiled.ir.states[&starness_ir::StateId::from("drafting")].invoke()[0];
         assert_eq!(inv.src, BUILTIN_LLM_SERVICE);
         assert_eq!(inv.input["model"]["model"], "openai::gpt-4o-mini");
         assert_eq!(inv.input["model"]["reasoning_effort"], "low");
@@ -807,7 +806,7 @@ chart = machine(
             serde_json::json!(false)
         );
 
-        let inv2 = &compiled.ir.states[&starness_ir::StateId::from("summarizing")].invoke[0];
+        let inv2 = &compiled.ir.states[&starness_ir::StateId::from("summarizing")].invoke()[0];
         assert_eq!(inv2.input["model"]["model"], "gemini-2.5-flash");
         assert_eq!(inv2.input["schema"]["name"], "TweetBox");
         assert_eq!(inv2.input["stream"], false);
@@ -910,7 +909,7 @@ chart = machine(
 
         let compiled = compile_starlark_str("llm_multiturn_check.star", src, None)
             .expect("@starness/llm multi-turn messages, tools, attachments, and cache should compile");
-        let inv = &compiled.ir.states[&starness_ir::StateId::from("thinking")].invoke[0];
+        let inv = &compiled.ir.states[&starness_ir::StateId::from("thinking")].invoke()[0];
         assert_eq!(inv.src, BUILTIN_LLM_SERVICE);
         assert_eq!(inv.input["system_cache"], "ephemeral");
         assert_eq!(inv.input["tool_choice"], "auto");
@@ -1074,7 +1073,10 @@ chart: StateMachine = machine(
             .states
             .get(&starness_ir::StateId::from("reviewing"))
             .expect("reviewing parallel state");
-        let starness_ir::StateKind::Parallel { states: regions } = &reviewing.kind else {
+        let starness_ir::StateKind::Parallel {
+            states: regions, ..
+        } = &reviewing.kind
+        else {
             panic!("expected Parallel state, got {:?}", reviewing.kind);
         };
         let claude = regions
@@ -1083,6 +1085,7 @@ chart: StateMachine = machine(
         let starness_ir::StateKind::Compound {
             initial,
             states: claude_states,
+            ..
         } = &claude.kind
         else {
             panic!("expected Compound region, got {:?}", claude.kind);
@@ -1488,5 +1491,41 @@ chart = statechart(
             "expected all 4 errors in one pass, got {}",
             diags.len()
         );
+    }
+
+    #[test]
+    fn shared_pricing_module_unifies_billing_and_model_pricing_types_across_ai_modules() {
+        let src = r#"
+load("@starness/pricing", P_Billing = "BillingMode", P_Pricing = "ModelPricing", p_model_pricing = "model_pricing")
+load("@starness/llm", L_Billing = "BillingMode", L_Pricing = "ModelPricing", l_model_pricing = "model_pricing", "llm_model")
+load("@starness/decide", D_Billing = "BillingMode", D_Pricing = "ModelPricing", d_model_pricing = "model_pricing", "openai_decision")
+load("@starness/acp", A_Billing = "BillingMode", A_Pricing = "ModelPricing", a_model_pricing = "model_pricing", "acp_agent")
+
+if P_Billing != L_Billing or P_Billing != D_Billing or P_Billing != A_Billing:
+    fail("BillingMode enum identity must be shared across @starness/pricing, llm, decide, acp")
+
+if P_Pricing != L_Pricing or P_Pricing != D_Pricing or P_Pricing != A_Pricing:
+    fail("ModelPricing record identity must be shared across @starness/pricing, llm, decide, acp")
+
+shared_rates = l_model_pricing(input_per_million = 1.0, output_per_million = 2.0)
+_direct_rates = p_model_pricing(input_per_million = 1.0, output_per_million = 2.0)
+_d_rates = d_model_pricing(input_per_million = 1.0, output_per_million = 2.0)
+_a_rates = a_model_pricing(input_per_million = 1.0, output_per_million = 2.0)
+
+_llm = llm_model("gpt-6-luna", billing = P_Billing("api"), pricing = shared_rates)
+_dec = openai_decision("gpt-6-luna", billing = L_Billing("api"), pricing = shared_rates)
+_acp = acp_agent(id = "worker", command = "claude", billing = D_Billing("subscription"), pricing = shared_rates)
+
+CustomModelCfg = record(
+    pricing = field(P_Pricing | dict | None, None),
+)
+_custom_cfg = CustomModelCfg(pricing = shared_rates)
+
+S = state_space("done")
+chart = statechart(id = "pricing_shared", initial = S.done, states = {S.done: final_state()})
+"#;
+        let compiled = compile_starlark_str("pricing_shared.star", src, None)
+            .expect("shared pricing module types should unify across llm/decide/acp");
+        assert_eq!(compiled.ir.id, "pricing_shared");
     }
 }

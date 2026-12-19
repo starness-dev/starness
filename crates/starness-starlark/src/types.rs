@@ -6,8 +6,9 @@ use allocative::Allocative;
 use indexmap::{IndexMap, IndexSet};
 use serde::ser::SerializeMap;
 use starness_ir::{
-    ActionDef, AfterDef, AssignRef, DelayRef, GuardRef, InvokeDef, IrDiagnostic, MachineDef,
-    OutcomeDef, SECRET_MARKER_KEY, SourceSpan, StateId, StateKind, StateNodeDef, TransitionDef,
+    ActionDef, ActiveStateBody, AfterDef, AssignRef, DelayRef, FinalOutput, GuardRef, InvokeDef,
+    IrDiagnostic, MachineDef, OutcomeDef, SECRET_MARKER_KEY, SendTarget, SourceSpan, StateId,
+    StateKind, StateNodeDef, TransitionDef, TransitionKind,
 };
 use starlark::any::ProvidesStaticType;
 use starlark::coerce::Coerce;
@@ -152,6 +153,18 @@ pub type DelayCallable<'v> = StarlarkCallable<'v, (FrozenValue, FrozenValue), In
 pub struct JsonHolder(#[allocative(skip)] pub serde_json::Value);
 
 impl Freeze for JsonHolder {
+    type Frozen = Self;
+
+    fn freeze(self, _freezer: &Freezer) -> FreezeResult<Self::Frozen> {
+        Ok(self)
+    }
+}
+
+/// Wrapper around [`SendTarget`] for Starlark `Freeze` / `Allocative` compatibility.
+#[derive(Debug, Clone, PartialEq, Eq, Allocative)]
+pub struct SendTargetHolder(#[allocative(skip)] pub SendTarget);
+
+impl Freeze for SendTargetHolder {
     type Frozen = Self;
 
     fn freeze(self, _freezer: &Freezer) -> FreezeResult<Self::Frozen> {
@@ -594,17 +607,13 @@ pub enum ActionDataGen<V: ValueLifetimeless> {
         payload_fn: Option<V>,
     },
     SendTo {
-        to: String,
+        #[trace(unsafe_ignore)]
+        target: SendTargetHolder,
         event: String,
         #[trace(unsafe_ignore)]
         payload: JsonHolder,
         delay: Option<DelayExprGen<V>>,
         id: Option<String>,
-    },
-    SendParent {
-        event: String,
-        #[trace(unsafe_ignore)]
-        payload: JsonHolder,
     },
     Log {
         #[trace(unsafe_ignore)]
@@ -643,21 +652,17 @@ pub fn clone_action_to_value<'v, V: ValueLike<'v>>(
             payload_fn: payload_fn.as_ref().map(|v| v.to_value()),
         },
         ActionDataGen::SendTo {
-            to,
+            target,
             event,
             payload,
             delay,
             id,
         } => ActionDataGen::SendTo {
-            to: to.clone(),
+            target: target.clone(),
             event: event.clone(),
             payload: payload.clone(),
             delay: delay.as_ref().map(clone_delay_to_value),
             id: id.clone(),
-        },
-        ActionDataGen::SendParent { event, payload } => ActionDataGen::SendParent {
-            event: event.clone(),
-            payload: payload.clone(),
         },
         ActionDataGen::Log { expr } => ActionDataGen::Log { expr: expr.clone() },
     }
@@ -713,14 +718,23 @@ impl<'v> UnpackValue<'v> for ActionInput<'v> {
 }
 
 #[derive(Debug, Clone, Trace, Freeze, Allocative)]
+pub enum TransitionKindDataGen<V: ValueLifetimeless> {
+    Transition {
+        target: Option<String>,
+        guard: Option<GuardExprGen<V>>,
+        actions: Vec<ActionDataGen<V>>,
+        assign: Option<V>,
+        reenter: bool,
+    },
+    Forbid,
+}
+
+unsafe impl<'v> Coerce<TransitionKindDataGen<Value<'v>>> for TransitionKindDataGen<FrozenValue> {}
+
+#[derive(Debug, Clone, Trace, Freeze, Allocative)]
 pub struct TransitionDataGen<V: ValueLifetimeless> {
     pub event: String,
-    pub target: Option<String>,
-    pub guard: Option<GuardExprGen<V>>,
-    pub actions: Vec<ActionDataGen<V>>,
-    pub assign: Option<V>,
-    pub reenter: bool,
-    pub forbidden: bool,
+    pub kind: TransitionKindDataGen<V>,
     pub description: Option<String>,
     #[trace(unsafe_ignore)]
     pub span: SpanHolder,
@@ -739,16 +753,19 @@ starlark_complex_value!(pub StarlarkTransition);
 
 impl<V: ValueLifetimeless> Display for StarlarkTransitionGen<V> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.data.forbidden {
-            return write!(f, "forbid(event={:?})", self.data.event);
-        }
-        match &self.data.target {
-            Some(target) => write!(
+        match &self.data.kind {
+            TransitionKindDataGen::Forbid => write!(f, "forbid(event={:?})", self.data.event),
+            TransitionKindDataGen::Transition {
+                target: Some(target),
+                ..
+            } => write!(
                 f,
                 "transition(event={:?}, target={:?})",
                 self.data.event, target
             ),
-            None => write!(f, "internal_transition(event={:?})", self.data.event),
+            TransitionKindDataGen::Transition { target: None, .. } => {
+                write!(f, "internal_transition(event={:?})", self.data.event)
+            }
         }
     }
 }
@@ -762,14 +779,25 @@ impl<'v, V: ValueLike<'v>> StarlarkValue<'v> for StarlarkTransitionGen<V> where
 pub fn clone_transition_to_value<'v, V: ValueLike<'v>>(
     tr: &TransitionDataGen<V>,
 ) -> TransitionDataGen<Value<'v>> {
+    let kind = match &tr.kind {
+        TransitionKindDataGen::Transition {
+            target,
+            guard,
+            actions,
+            assign,
+            reenter,
+        } => TransitionKindDataGen::Transition {
+            target: target.clone(),
+            guard: guard.as_ref().map(clone_guard_expr_to_value),
+            actions: actions.iter().map(clone_action_to_value).collect(),
+            assign: assign.map(|v| v.to_value()),
+            reenter: *reenter,
+        },
+        TransitionKindDataGen::Forbid => TransitionKindDataGen::Forbid,
+    };
     TransitionDataGen {
         event: tr.event.clone(),
-        target: tr.target.clone(),
-        guard: tr.guard.as_ref().map(clone_guard_expr_to_value),
-        actions: tr.actions.iter().map(clone_action_to_value).collect(),
-        assign: tr.assign.map(|v| v.to_value()),
-        reenter: tr.reenter,
-        forbidden: tr.forbidden,
+        kind,
         description: tr.description.clone(),
         span: tr.span.clone(),
     }
@@ -1700,21 +1728,17 @@ fn lower_action<'v>(
             }
         }
         ActionDataGen::SendTo {
-            to,
+            target,
             event,
             payload,
             delay,
             id,
         } => ActionDef::SendTo {
-            to,
+            target: target.0,
             event,
             payload: payload.0,
             delay: delay.map(|d| lower_delay(d, delay_slots)),
             id,
-        },
-        ActionDataGen::SendParent { event, payload } => ActionDef::SendParent {
-            event,
-            payload: payload.0,
         },
         ActionDataGen::Log { expr } => ActionDef::Log { expr: expr.0 },
     }
@@ -1729,26 +1753,36 @@ fn lower_transition<'v>(
     emit_slots: &mut Vec<Value<'v>>,
     state_in_spans: &mut HashMap<(StateId, StateId), SourceSpan>,
 ) -> TransitionDef {
-    let guard = tr
-        .guard
-        .map(|g| lower_guard(from_state, g, guard_slots, state_in_spans));
-    let assign = tr.assign.map(|val| {
-        let slot = reducer_slots.len();
-        reducer_slots.push(val);
-        AssignRef::StarlarkSlot(slot)
-    });
+    let kind = match tr.kind {
+        TransitionKindDataGen::Transition {
+            target,
+            guard,
+            actions,
+            assign,
+            reenter,
+        } => {
+            let guard = guard.map(|g| lower_guard(from_state, g, guard_slots, state_in_spans));
+            let assign = assign.map(|val| {
+                let slot = reducer_slots.len();
+                reducer_slots.push(val);
+                AssignRef::StarlarkSlot(slot)
+            });
+            TransitionKind::Transition {
+                target: target.map(StateId),
+                guard,
+                actions: actions
+                    .into_iter()
+                    .map(|a| lower_action(a, delay_slots, emit_slots))
+                    .collect(),
+                assign,
+                reenter,
+            }
+        }
+        TransitionKindDataGen::Forbid => TransitionKind::Forbid,
+    };
     TransitionDef {
         event: tr.event,
-        target: tr.target.map(StateId),
-        guard,
-        actions: tr
-            .actions
-            .into_iter()
-            .map(|a| lower_action(a, delay_slots, emit_slots))
-            .collect(),
-        assign,
-        reenter: tr.reenter,
-        forbidden: tr.forbidden,
+        kind,
         description: tr.description,
         span: tr.span.0,
     }
@@ -1902,9 +1936,107 @@ fn lower_node<'v>(
     final_output_meta: &mut Vec<FinalOutputMetaGen<Value<'v>>>,
     state_in_spans: &mut HashMap<(StateId, StateId), SourceSpan>,
 ) -> StateNodeDef {
+    let entry: Vec<ActionDef> = node
+        .entry
+        .into_iter()
+        .map(|a| lower_action(a, delay_slots, emit_slots))
+        .collect();
+    let exit: Vec<ActionDef> = node
+        .exit
+        .into_iter()
+        .map(|a| lower_action(a, delay_slots, emit_slots))
+        .collect();
+
+    let mut lower_body = |entry, exit, on: Vec<TransitionDataGen<Value<'v>>>, always: Vec<OutcomeDataGen<Value<'v>>>, after: Vec<AfterDataGen<Value<'v>>>, invoke: Vec<InvokeDataGen<Value<'v>>>| ActiveStateBody {
+        entry,
+        exit,
+        on: on
+            .into_iter()
+            .map(|tr| {
+                lower_transition(
+                    state_id,
+                    tr,
+                    guard_slots,
+                    reducer_slots,
+                    delay_slots,
+                    emit_slots,
+                    state_in_spans,
+                )
+            })
+            .collect(),
+        always: always
+            .into_iter()
+            .map(|o| {
+                lower_outcome(
+                    state_id,
+                    o,
+                    guard_slots,
+                    reducer_slots,
+                    delay_slots,
+                    emit_slots,
+                    state_in_spans,
+                )
+            })
+            .collect(),
+        after: after
+            .into_iter()
+            .map(|a| {
+                lower_after(
+                    state_id,
+                    a,
+                    guard_slots,
+                    reducer_slots,
+                    delay_slots,
+                    emit_slots,
+                    state_in_spans,
+                )
+            })
+            .collect(),
+        invoke: invoke
+            .into_iter()
+            .map(|inv| {
+                lower_invoke(
+                    state_id,
+                    inv,
+                    guard_slots,
+                    reducer_slots,
+                    delay_slots,
+                    input_slots,
+                    emit_slots,
+                    tool_slots,
+                    child_chart_slots,
+                    state_in_spans,
+                )
+            })
+            .collect(),
+    };
+
     let kind = match node.kind {
-        NodeKindDataGen::Atomic => StateKind::Atomic,
+        NodeKindDataGen::Atomic => StateKind::Atomic(lower_body(
+            entry,
+            exit,
+            node.on,
+            node.always,
+            node.after,
+            node.invoke,
+        )),
         NodeKindDataGen::Compound { initial, children } => {
+            let body = lower_body(entry, exit, node.on, node.always, node.after, node.invoke);
+            let on_done = node
+                .on_done
+                .into_iter()
+                .map(|o| {
+                    lower_outcome(
+                        state_id,
+                        o,
+                        guard_slots,
+                        reducer_slots,
+                        delay_slots,
+                        emit_slots,
+                        state_in_spans,
+                    )
+                })
+                .collect();
             let mut map = IndexMap::new();
             for (child_id, child_node) in children {
                 let child_state_id = StateId(child_id);
@@ -1927,9 +2059,27 @@ fn lower_node<'v>(
             StateKind::Compound {
                 initial: StateId(initial),
                 states: map,
+                body,
+                on_done,
             }
         }
         NodeKindDataGen::Parallel { children } => {
+            let body = lower_body(entry, exit, node.on, node.always, node.after, node.invoke);
+            let on_done = node
+                .on_done
+                .into_iter()
+                .map(|o| {
+                    lower_outcome(
+                        state_id,
+                        o,
+                        guard_slots,
+                        reducer_slots,
+                        delay_slots,
+                        emit_slots,
+                        state_in_spans,
+                    )
+                })
+                .collect();
             let mut map = IndexMap::new();
             for (child_id, child_node) in children {
                 let child_state_id = StateId(child_id);
@@ -1949,9 +2099,38 @@ fn lower_node<'v>(
                 );
                 map.insert(child_state_id, lowered);
             }
-            StateKind::Parallel { states: map }
+            StateKind::Parallel {
+                states: map,
+                body,
+                on_done,
+            }
         }
-        NodeKindDataGen::Final => StateKind::Final,
+        NodeKindDataGen::Final => {
+            let output_callable = node.output_fn;
+            let output = if let Some(callable) = output_callable {
+                let slot = output_slots.len();
+                output_slots.push(callable);
+                Some(FinalOutput::DynamicSlot(starlark_output_slot_name(slot)))
+            } else {
+                node.output.map(|j| FinalOutput::Static(j.0))
+            };
+            if node.output_type.is_some()
+                || node.output_record_value.is_some()
+                || output_callable.is_some()
+            {
+                final_output_meta.push(FinalOutputMetaGen {
+                    state_id: state_id.as_str().to_owned(),
+                    explicit_type: node.output_type,
+                    static_record: node.output_record_value,
+                    output_callable,
+                });
+            }
+            StateKind::Final {
+                entry,
+                exit,
+                output,
+            }
+        }
         NodeKindDataGen::History {
             deep,
             default_target,
@@ -1961,126 +2140,8 @@ fn lower_node<'v>(
         },
     };
 
-    let entry = node
-        .entry
-        .into_iter()
-        .map(|a| lower_action(a, delay_slots, emit_slots))
-        .collect();
-    let exit = node
-        .exit
-        .into_iter()
-        .map(|a| lower_action(a, delay_slots, emit_slots))
-        .collect();
-    let on = node
-        .on
-        .into_iter()
-        .map(|tr| {
-            lower_transition(
-                state_id,
-                tr,
-                guard_slots,
-                reducer_slots,
-                delay_slots,
-                emit_slots,
-                state_in_spans,
-            )
-        })
-        .collect();
-    let always = node
-        .always
-        .into_iter()
-        .map(|o| {
-            lower_outcome(
-                state_id,
-                o,
-                guard_slots,
-                reducer_slots,
-                delay_slots,
-                emit_slots,
-                state_in_spans,
-            )
-        })
-        .collect();
-    let after = node
-        .after
-        .into_iter()
-        .map(|a| {
-            lower_after(
-                state_id,
-                a,
-                guard_slots,
-                reducer_slots,
-                delay_slots,
-                emit_slots,
-                state_in_spans,
-            )
-        })
-        .collect();
-    let invoke = node
-        .invoke
-        .into_iter()
-        .map(|inv| {
-            lower_invoke(
-                state_id,
-                inv,
-                guard_slots,
-                reducer_slots,
-                delay_slots,
-                input_slots,
-                emit_slots,
-                tool_slots,
-                child_chart_slots,
-                state_in_spans,
-            )
-        })
-        .collect();
-    let on_done = node
-        .on_done
-        .into_iter()
-        .map(|o| {
-            lower_outcome(
-                state_id,
-                o,
-                guard_slots,
-                reducer_slots,
-                delay_slots,
-                emit_slots,
-                state_in_spans,
-            )
-        })
-        .collect();
-
-    let output_fn = node.output_fn.map(|callable| {
-        let slot = output_slots.len();
-        output_slots.push(callable);
-        starlark_output_slot_name(slot)
-    });
-
-    if matches!(kind, StateKind::Final)
-        && (node.output_type.is_some()
-            || node.output_record_value.is_some()
-            || output_fn.is_some())
-    {
-        let output_callable = output_fn.as_ref().and_then(|_| output_slots.last().copied());
-        final_output_meta.push(FinalOutputMetaGen {
-            state_id: state_id.as_str().to_owned(),
-            explicit_type: node.output_type,
-            static_record: node.output_record_value,
-            output_callable,
-        });
-    }
-
     StateNodeDef {
         kind,
-        entry,
-        exit,
-        on,
-        always,
-        after,
-        invoke,
-        on_done,
-        output: node.output.map(|j| j.0),
-        output_fn,
         tags: node.tags,
         meta: node.meta.map(|j| j.0),
         description: node.description,

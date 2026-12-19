@@ -31,7 +31,7 @@ use rmcp::transport::streamable_http_server::StreamableHttpService;
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use starness_ir::{MachineDef, StateId, StateKind, StateNodeDef, UiViewSheet};
+use starness_ir::{MachineDef, StateId, StateKind, StateNodeDef, StatePath, UiViewSheet};
 use starness_starlark::CompiledChart;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -94,40 +94,39 @@ fn apply_snapshot_fields_to_ir(
 
     // Restore `initial` pointers along the saved active state path(s).
     for path in active_states {
-        let trimmed = path
-            .strip_prefix(&format!("{}.", ir.id))
-            .unwrap_or(path.as_str());
-        let segments: Vec<&str> = trimmed.split('.').filter(|s| !s.is_empty()).collect();
-        if let Some((&root_seg, rest)) = segments.split_first()
-            && ir.states.contains_key(&StateId::from(root_seg))
+        let parsed = StatePath::parse(path).strip_machine_prefix(&ir.id);
+        if let Some((root_seg, rest)) = parsed.segments().split_first()
+            && ir.states.contains_key(root_seg)
         {
-            ir.initial = StateId::new(root_seg);
-            if let Some(root_node) = ir.states.get_mut(&StateId::from(root_seg)) {
+            ir.initial = root_seg.clone();
+            if let Some(root_node) = ir.states.get_mut(root_seg) {
                 set_compound_initials_along_path(root_node, rest);
             }
         }
     }
 }
 
-fn set_compound_initials_along_path(node: &mut StateNodeDef, remaining: &[&str]) {
-    let Some((&next_seg, rest)) = remaining.split_first() else {
+fn set_compound_initials_along_path(node: &mut StateNodeDef, remaining: &[StateId]) {
+    let Some((next_seg, rest)) = remaining.split_first() else {
         return;
     };
     match &mut node.kind {
-        StateKind::Compound { initial, states } => {
-            if states.contains_key(&StateId::from(next_seg)) {
-                *initial = StateId::new(next_seg);
-                if let Some(child) = states.get_mut(&StateId::from(next_seg)) {
+        StateKind::Compound {
+            initial, states, ..
+        } => {
+            if states.contains_key(next_seg) {
+                *initial = next_seg.clone();
+                if let Some(child) = states.get_mut(next_seg) {
                     set_compound_initials_along_path(child, rest);
                 }
             }
         }
-        StateKind::Parallel { states } => {
-            if let Some(region) = states.get_mut(&StateId::from(next_seg)) {
+        StateKind::Parallel { states, .. } => {
+            if let Some(region) = states.get_mut(next_seg) {
                 set_compound_initials_along_path(region, rest);
             }
         }
-        StateKind::Atomic | StateKind::Final | StateKind::History { .. } => {}
+        StateKind::Atomic(_) | StateKind::Final { .. } | StateKind::History { .. } => {}
     }
 }
 
@@ -150,10 +149,12 @@ fn set_history_default_recursive(
                 }
                 set_history_default_recursive(children, target_compound, last_child);
             }
-            StateKind::Parallel { states: children } => {
+            StateKind::Parallel {
+                states: children, ..
+            } => {
                 set_history_default_recursive(children, target_compound, last_child);
             }
-            StateKind::Atomic | StateKind::Final | StateKind::History { .. } => {}
+            StateKind::Atomic(_) | StateKind::Final { .. } | StateKind::History { .. } => {}
         }
     }
 }
@@ -1593,11 +1594,8 @@ fn collect_states_with_ui(
         if has_direct || has_tag {
             out.push(sid.as_str().to_owned());
         }
-        match &node.kind {
-            StateKind::Compound { states: kids, .. } | StateKind::Parallel { states: kids } => {
-                collect_states_with_ui(kids, ui_sheet, out);
-            }
-            StateKind::Atomic | StateKind::Final | StateKind::History { .. } => {}
+        if let Some(kids) = node.children() {
+            collect_states_with_ui(kids, ui_sheet, out);
         }
     }
 }

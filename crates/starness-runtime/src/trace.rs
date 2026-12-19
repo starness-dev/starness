@@ -458,9 +458,12 @@ impl TraceHub {
     }
 
     pub(crate) fn strip_machine_prefix(&self, ids: Vec<String>) -> Vec<String> {
-        let prefix = format!("{}.", self.machine_id);
         ids.into_iter()
-            .map(|s| s.strip_prefix(&prefix).map(str::to_owned).unwrap_or(s))
+            .map(|s| {
+                starness_ir::StatePath::parse(&s)
+                    .strip_machine_prefix(&self.machine_id)
+                    .as_dotted()
+            })
             .collect()
     }
 }
