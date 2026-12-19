@@ -19,15 +19,16 @@ Given `fixtures/invoices.csv` (30 customer invoices including boundary traps):
 
 ---
 
-## Measured Results (`gpt-6-luna` + `codex`)
+## Measured Results (`gpt-6-luna` + `claude` / `codex`)
 
-Recorded on `2026-12-19` via `run_benchmark.star` (saved in `results.json`); all three variants passed 5/5 ground-truth checks:
+Recorded on `2026-12-19` via `run_benchmark.star` (`claude` run saved in `results.json`); every variant passed 5/5 ground-truth checks:
 
-| Variant | Pass | Calls | Total Tokens | vs Deterministic | Metered Cost | Duration |
+| Variant | Pass | Calls | Total Tokens | vs Deterministic | Cost | Duration |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
-| `deterministic` (`gpt-6-luna`) | PASS | 1 | **1,130** (491 in / 639 out) | **1.0x** | **\$0.0004** | **4.6s** |
-| `agent_llm` (`gpt-6-luna` loop) | PASS | 3 | **5,396** (4,122 in / 1,274 out) | **4.8x** | **\$0.0010** | **9.2s** (2.0x) |
-| `agent_acp` (`codex` harness) | PASS | 1 | **230,868** (228,973 in / 1,895 out; 199.1k cached) | **204.3x** | subscription | **79.2s** (17.2x) |
+| `deterministic` (`gpt-6-luna`) | PASS | 1 | **983** (491 in / 492 out) | **1.0x** | **\$0.0003** | **3.9s** |
+| `agent_llm` (`gpt-6-luna` loop) | PASS | 3 | **5,449** (4,160 in / 1,289 out) | **5.5x** | **\$0.0011** (3.6x) | **9.1s** (2.4x) |
+| `agent_acp` (`claude` / `claude-opus-5-5[1m]`) | PASS | 1 | **136,635** (133,519 in / 3,116 out; 114.6k cached) | **139.0x** | **\$0.2364** (sub equiv, 801x) | **27.5s** (7.1x) |
+| `agent_acp` (`codex` reference run) | PASS | 1 | **230,868** (228,973 in / 1,895 out; 199.1k cached) | **204.3x** | subscription | **79.2s** (17.2x) |
 
 ---
 

@@ -40,18 +40,19 @@ Given a 30-row CSV (`fixtures/invoices.csv`) and a local mock CRM/escalation HTT
 
 ---
 
-## Measured Results (`gpt-6-luna` + `codex`)
+## Measured Results (`gpt-6-luna` + `claude` / `codex`)
 
-Recorded on `2026-12-19` by running `run_benchmark.star` against the local mock service (full JSON saved in `benchmarks/spreadsheet_enrichment/results.json`). All three variants passed **100% (5/5 deterministic checks)**:
+Recorded on `2026-12-19` by running `run_benchmark.star` against the local mock service (full `claude` run JSON saved in `benchmarks/spreadsheet_enrichment/results.json`). Every variant passed **100% (5/5 deterministic checks)**:
 
-| Variant | Pass | Calls | Total Tokens | vs Deterministic | Metered Cost | Duration |
+| Variant | Pass | Calls | Total Tokens | vs Deterministic | Cost | Duration |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
-| `deterministic` (`gpt-6-luna`) | PASS | 1 | **1,130** (`491` in / `639` out) | **1.0x** | **\$0.0004** | **4.6s** |
-| `agent_llm` (`gpt-6-luna` tool loop) | PASS | 3 | **5,396** (`4,122` in / `1,274` out) | **4.8x** | **\$0.0010** | **9.2s** (`2.0x`) |
-| `agent_acp` (`codex` coding harness) | PASS | 1 | **230,868** (`228,973` in / `1,895` out; `199.1k` cached) | **204.3x** | subscription | **79.2s** (`17.2x`) |
+| `deterministic` (`gpt-6-luna`) | PASS | 1 | **983** (`491` in / `492` out) | **1.0x** | **\$0.0003** | **3.9s** |
+| `agent_llm` (`gpt-6-luna` tool loop) | PASS | 3 | **5,449** (`4,160` in / `1,289` out) | **5.5x** | **\$0.0011** (`3.6x`) | **9.1s** (`2.4x`) |
+| `agent_acp` (`claude` / `claude-opus-5-5[1m]`) | PASS | 1 | **136,635** (`133,519` in / `3,116` out; `114.6k` cached) | **139.0x** | **\$0.2364** (sub equiv, `801x`) | **27.5s** (`7.1x`) |
+| `agent_acp` (`codex` reference run) | PASS | 1 | **230,868** (`228,973` in / `1,895` out; `199.1k` cached) | **204.3x** | subscription | **79.2s** (`17.2x`) |
 
-- Even a lean, parallel-tool-calling `invoke_llm` loop used **4.8x more tokens**, **2.8x higher API spend**, and **2.0x longer wall-clock time** than `deterministic.star`.
-- Delegating the same repeatable workflow to a full coding harness (`codex`) burned **204.3x more tokens** and took **17.2x longer** (`79.2s` vs `4.6s`).
+- Even a lean, parallel-tool-calling `invoke_llm` loop on the exact same model (`gpt-6-luna`) used **5.5x more tokens**, **3.6x higher API spend**, and **2.4x longer wall-clock time** than `deterministic.star`.
+- Delegating the same repeatable workflow to a full coding harness burned **139x more tokens / 801x API-equivalent spend / 7.1x latency** with `claude` (`204x tokens / 17.2x latency` with `codex`).
 
 ---
 

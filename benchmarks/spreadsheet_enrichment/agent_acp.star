@@ -1,7 +1,7 @@
 """Tier 1 (ACP Coding Harness): Full autonomous coding agent (Claude Code, Codex, OpenCode, etc.)
 handed the CSV path, service URL, and a required typed submit_report artifact tool."""
 
-load("@starness/acp", "agent_spec", "artifact", "artifact_tool", "invoke_agent")
+load("@starness/acp", "agent_spec", "artifact", "artifact_tool", "claude_agent", "invoke_agent")
 load("shared.star", "EnrichmentReport", "TASK_INSTRUCTIONS")
 
 AcpAgentCtx = record(
@@ -32,11 +32,7 @@ def build_chart() -> StateChart:
             S.running_agent: state(
                 invoke = invoke_agent(
                     id = "acp_enrichment_agent",
-                    agent = lambda ctx: agent_spec(
-                        ctx.agent,
-                        read_only = False,
-                        cwd = ctx.cwd if ctx.cwd else None,
-                    ),
+                    agent = build_agent_binding,
                     prompt = build_agent_prompt,
                     tools = [REPORT_TOOL],
                     on_done = outcome(target = S.done, assign = save_report),
@@ -47,6 +43,17 @@ def build_chart() -> StateChart:
             S.failed: final_state(output = build_empty_report, output_type = EnrichmentReport),
         },
     )
+
+def build_agent_binding(ctx: AcpAgentCtx):
+    cwd = ctx.cwd if ctx.cwd else None
+    norm = ctx.agent.strip().lower()
+    if norm in ["claude", "claude-code"]:
+        return claude_agent(
+            id = "claude",
+            permission_mode = "bypassPermissions",
+            cwd = cwd,
+        )
+    return agent_spec(ctx.agent, read_only = False, cwd = cwd)
 
 def build_agent_prompt(ctx: AcpAgentCtx) -> str:
     return (
