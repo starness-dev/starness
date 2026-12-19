@@ -188,9 +188,13 @@ impl LiveInstance {
             }
             dh.clone()
         };
-        let context = match eng_snap {
-            Some(es) => es.context,
-            None => self.actor.context().await.unwrap_or(Value::Null),
+        let (context, pending_timers, pending_raises) = match eng_snap {
+            Some(es) => (es.context, es.pending_timers, es.pending_raises),
+            None => (
+                self.actor.context().await.unwrap_or(Value::Null),
+                Vec::new(),
+                Vec::new(),
+            ),
         };
         let computed_status = if let Some(forced) = forced_status {
             forced
@@ -214,6 +218,8 @@ impl LiveInstance {
             active_states,
             history,
             deep_history,
+            pending_timers,
+            pending_raises,
             context,
             output: self.actor.output(),
             error: view.error,
@@ -465,6 +471,8 @@ async fn spawn_or_rehydrate_instance(
                 status: Status::Running,
                 output: saved.output.clone(),
                 error: saved.error.clone(),
+                pending_timers: saved.pending_timers.clone(),
+                pending_raises: saved.pending_raises.clone(),
             };
             (saved.created_at_ms, Some(snap))
         }

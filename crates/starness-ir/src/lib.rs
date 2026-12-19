@@ -210,6 +210,17 @@ pub enum ActionDef {
     Log { expr: serde_json::Value },
     /// Executes a pure `(ctx, event) -> ctx` Starlark context reducer.
     Assign(AssignRef),
+    /// Dynamically spawns a child actor that outlives the current state until `StopChild` or parent stop.
+    SpawnChild {
+        id: String,
+        src: ServiceRef,
+        #[serde(default)]
+        input: ValueExpr,
+        #[serde(default)]
+        auto_forward: bool,
+    },
+    /// Stops a dynamically spawned child actor by `id`.
+    StopChild { id: String },
 }
 
 impl ActionDef {
@@ -235,6 +246,8 @@ impl ActionDef {
             Self::SendTo { target, event, .. } => format!("sendTo {target} {event}"),
             Self::Log { .. } => "log".to_owned(),
             Self::Assign(assign) => assign.runtime_name(),
+            Self::SpawnChild { id, .. } => format!("spawn {id}"),
+            Self::StopChild { id } => format!("stop {id}"),
         }
     }
 }
@@ -408,6 +421,9 @@ pub struct InvokeDef {
     pub on_done: Vec<OutcomeDef>,
     /// Candidate transitions evaluated when the service fails (`event["error"]`).
     pub on_error: Vec<OutcomeDef>,
+    /// When `true`, forwards external events received by the parent actor into this invoked child actor.
+    #[serde(default)]
+    pub auto_forward: bool,
     /// Source call-site span captured when compiling from Starlark.
     #[serde(skip)]
     pub span: Option<SourceSpan>,
@@ -2428,6 +2444,7 @@ mod tests {
                         description: None,
                         span: None,
                     }],
+                    auto_forward: false,
                     span: None,
                 }],
                 ..ActiveStateBody::default()

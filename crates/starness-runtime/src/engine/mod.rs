@@ -4,13 +4,14 @@ pub mod host;
 pub mod step;
 pub mod types;
 
-pub use actor::ActorHandle;
+pub use actor::{ActorHandle, ActorMailbox, ChildMailboxEntry, ChildMailboxMap};
 pub use clock::{EngineClock, RealClock, SimulatedClock};
 pub use host::{ChartEngineHost, origin_to_value};
-pub use step::{Engine, EngineHost, extract_fatal_abort};
+pub use step::{Engine, EngineHost, event_matches, extract_fatal_abort};
 pub use types::{
     ActorView, EngineEvent, EngineSnapshot, EventOrigin, FatalAbort, InvokeSpec, InvokeToken,
-    IrGraph, IrNode, MachineStatus, NodeId, StepEffects, StepReport, StopReason,
+    IrGraph, IrNode, MachineStatus, NodeId, PersistedRaise, PersistedTimer, SpawnSpec, StepEffects,
+    StepReport, StopReason,
 };
 
 #[cfg(test)]

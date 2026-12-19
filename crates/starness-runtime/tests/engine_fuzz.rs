@@ -235,6 +235,7 @@ fn build_fuzz_ir() -> MachineDef {
                 },
                 on_done: vec![outcome("r1_done")],
                 on_error: vec![outcome("r1_b")],
+                auto_forward: false,
                 span: None,
             }],
         ),
@@ -443,6 +444,8 @@ proptest! {
             status,
             output: Value::Null,
             error: None,
+            pending_timers: Vec::new(),
+            pending_raises: Vec::new(),
         };
         engine.rehydrate(&snapshot, &host).expect("rehydrate must never error on fuzz machine");
         assert_valid_configuration(&engine);
@@ -872,6 +875,7 @@ fn build_machine_from_spec(spec: &TopoSpec, acyclic_invokes: bool) -> MachineDef
                         },
                         on_done: vec![],
                         on_error: vec![],
+                        auto_forward: false,
                         span: None,
                     }]
                 } else {

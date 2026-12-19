@@ -1,7 +1,8 @@
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use starness_ir::EffectSpec;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
@@ -9,8 +10,8 @@ use super::clock::{EngineClock, RealClock};
 use super::host::{ChartEngineHost, origin_to_value};
 use super::step::{Engine, extract_fatal_abort};
 use super::types::{
-    ActorView, EngineEvent, EngineSnapshot, InvokeSpec, InvokeToken, IrGraph, MachineStatus,
-    NodeId, StepEffects, StepReport,
+    ActorView, EngineEvent, EngineSnapshot, EventOrigin, InvokeSpec, InvokeToken, IrGraph,
+    MachineStatus, NodeId, SpawnSpec, StepEffects, StepReport,
 };
 use crate::ChartRuntimeError;
 use crate::trace::{TraceEvent, TraceEventInfo, TraceHub};
@@ -20,6 +21,9 @@ enum ActorCommand {
         event: EngineEvent,
         reply: oneshot::Sender<Result<(), ChartRuntimeError>>,
     },
+    Dispatch {
+        event: EngineEvent,
+    },
     Snapshot {
         reply: oneshot::Sender<EngineSnapshot>,
     },
@@ -28,11 +32,39 @@ enum ActorCommand {
     },
 }
 
+/// Lightweight fire-and-forget mailbox handle for live parent↔child actor messaging.
+#[derive(Clone)]
+pub struct ActorMailbox {
+    cmd_tx: mpsc::UnboundedSender<ActorCommand>,
+}
+
+impl ActorMailbox {
+    pub fn send(&self, event: EngineEvent) -> bool {
+        self.cmd_tx.send(ActorCommand::Dispatch { event }).is_ok()
+    }
+}
+
+/// Entry stored in a parent actor's live child mailbox registry.
+#[derive(Clone)]
+pub struct ChildMailboxEntry {
+    pub mailbox: ActorMailbox,
+    pub auto_forward: bool,
+}
+
+/// Shared registry of active invoked and dynamically spawned child actor mailboxes.
+pub type ChildMailboxMap = Arc<Mutex<HashMap<String, ChildMailboxEntry>>>;
+
 struct InvokeCompletion {
     token: InvokeToken,
     owner_node: NodeId,
     ordinal: usize,
     invoke_id: String,
+    result: Result<serde_json::Value, anyhow::Error>,
+}
+
+struct SpawnCompletion {
+    token: InvokeToken,
+    id: String,
     result: Result<serde_json::Value, anyhow::Error>,
 }
 
@@ -46,10 +78,15 @@ pub struct ActorHandle {
 impl ActorHandle {
     pub fn spawn(
         graph: Arc<IrGraph>,
-        host: ChartEngineHost,
+        mut host: ChartEngineHost,
         trace: Arc<TraceHub>,
         initial_snapshot: Option<EngineSnapshot>,
     ) -> Result<Self, ChartRuntimeError> {
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        host.set_self_mailbox(ActorMailbox {
+            cmd_tx: cmd_tx.clone(),
+        });
+
         let clock: Arc<dyn EngineClock> = Arc::new(RealClock::new());
         let mut engine = Engine::new(graph, clock);
 
@@ -79,9 +116,10 @@ impl ActorHandle {
             });
         }
 
-        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (done_tx, done_rx) = mpsc::unbounded_channel();
-        let initial_in_flight = startup_effects.start_invokes.len();
+        let (spawn_done_tx, spawn_done_rx) = mpsc::unbounded_channel();
+        let initial_in_flight =
+            startup_effects.start_invokes.len() + startup_effects.spawn_children.len();
         let (view_tx, view_rx) = watch::channel(engine.view(initial_in_flight));
 
         let mut actor_task = ActorTask {
@@ -91,12 +129,15 @@ impl ActorHandle {
             cmd_rx,
             done_tx,
             done_rx,
+            spawn_done_tx,
+            spawn_done_rx,
             view_tx,
             in_flight: HashMap::new(),
+            spawned_children: HashMap::new(),
             last_leaves,
         };
         actor_task.apply_effects(startup_effects);
-        if actor_task.in_flight.len() != initial_in_flight {
+        if actor_task.total_in_flight() != initial_in_flight {
             actor_task.publish_view();
         }
 
@@ -105,6 +146,12 @@ impl ActorHandle {
         });
 
         Ok(Self { cmd_tx, view_rx })
+    }
+
+    pub fn mailbox(&self) -> ActorMailbox {
+        ActorMailbox {
+            cmd_tx: self.cmd_tx.clone(),
+        }
     }
 
     pub fn view(&self) -> ActorView {
@@ -184,12 +231,19 @@ struct ActorTask {
     cmd_rx: mpsc::UnboundedReceiver<ActorCommand>,
     done_tx: mpsc::UnboundedSender<InvokeCompletion>,
     done_rx: mpsc::UnboundedReceiver<InvokeCompletion>,
+    spawn_done_tx: mpsc::UnboundedSender<SpawnCompletion>,
+    spawn_done_rx: mpsc::UnboundedReceiver<SpawnCompletion>,
     view_tx: watch::Sender<ActorView>,
-    in_flight: HashMap<InvokeToken, JoinHandle<()>>,
+    in_flight: HashMap<InvokeToken, (String, JoinHandle<()>)>,
+    spawned_children: HashMap<String, (InvokeToken, JoinHandle<()>)>,
     last_leaves: Vec<String>,
 }
 
 impl ActorTask {
+    fn total_in_flight(&self) -> usize {
+        self.in_flight.len() + self.spawned_children.len()
+    }
+
     async fn run(mut self) {
         loop {
             let next_sleep = self.engine.next_timer_due_ms().map(|due_ms| {
@@ -204,6 +258,9 @@ impl ActorTask {
                         Some(ActorCommand::Send { event, reply }) => {
                             let res = self.process_event(&event);
                             let _ = reply.send(res);
+                        }
+                        Some(ActorCommand::Dispatch { event }) => {
+                            let _ = self.process_event(&event);
                         }
                         Some(ActorCommand::Snapshot { reply }) => {
                             let _ = reply.send(self.engine.snapshot());
@@ -228,8 +285,11 @@ impl ActorTask {
                     }
                 }
                 Some(comp) = self.done_rx.recv() => {
-                    if self.in_flight.remove(&comp.token).is_none() {
+                    let Some((inv_id, _)) = self.in_flight.remove(&comp.token) else {
                         continue;
+                    };
+                    if let Ok(mut map) = self.host.child_mailboxes().lock() {
+                        map.remove(&inv_id);
                     }
                     if !self.engine.complete_invoke_token(comp.owner_node, comp.token) {
                         self.publish_view();
@@ -257,6 +317,50 @@ impl ActorTask {
                                     comp.ordinal,
                                     &comp.invoke_id,
                                     format!("{err:#}"),
+                                );
+                                let _ = self.process_event(&ev);
+                            }
+                        }
+                    }
+                }
+                Some(comp) = self.spawn_done_rx.recv() => {
+                    let is_current = self
+                        .spawned_children
+                        .get(&comp.id)
+                        .is_some_and(|(tok, _)| *tok == comp.token);
+                    if !is_current {
+                        continue;
+                    }
+                    self.spawned_children.remove(&comp.id);
+                    if let Ok(mut map) = self.host.child_mailboxes().lock() {
+                        map.remove(&comp.id);
+                    }
+                    if !self.engine.complete_spawned_child(&comp.id, comp.token) {
+                        self.publish_view();
+                        continue;
+                    }
+                    match comp.result {
+                        Ok(output) => {
+                            let mut payload = serde_json::Map::new();
+                            payload.insert("output".to_owned(), output);
+                            let ev = EngineEvent::internal(
+                                format!("xstate.done.actor.{}", comp.id),
+                                serde_json::Value::Object(payload),
+                            );
+                            let _ = self.process_event(&ev);
+                        }
+                        Err(err) => {
+                            if let Some(abort_msg) = extract_fatal_abort(&err) {
+                                let cancel = self.engine.abort(abort_msg.clone());
+                                self.apply_effects(cancel);
+                                self.trace.emit(TraceEvent::Error { message: abort_msg });
+                                self.publish_view();
+                            } else {
+                                let mut payload = serde_json::Map::new();
+                                payload.insert("error".to_owned(), serde_json::Value::String(format!("{err:#}")));
+                                let ev = EngineEvent::internal(
+                                    format!("xstate.error.actor.{}", comp.id),
+                                    serde_json::Value::Object(payload),
                                 );
                                 let _ = self.process_event(&ev);
                             }
@@ -292,6 +396,27 @@ impl ActorTask {
         match self.engine.step(event, &self.host) {
             Ok((report, effects)) => {
                 self.apply_effects(effects);
+                if event.origin == EventOrigin::External
+                    && self.engine.status() == MachineStatus::Running
+                {
+                    let targets: Vec<ActorMailbox> = self
+                        .host
+                        .child_mailboxes()
+                        .lock()
+                        .map(|map| {
+                            map.values()
+                                .filter(|entry| entry.auto_forward)
+                                .map(|entry| entry.mailbox.clone())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    for child in targets {
+                        child.send(EngineEvent::external(
+                            event.event_type.clone(),
+                            event.payload.clone(),
+                        ));
+                    }
+                }
                 self.emit_transition(event, &report);
                 self.publish_view();
                 Ok(())
@@ -334,12 +459,26 @@ impl ActorTask {
 
     fn apply_effects(&mut self, effects: StepEffects) {
         for tok in effects.cancel_invokes {
-            if let Some(handle) = self.in_flight.remove(&tok) {
+            if let Some((inv_id, handle)) = self.in_flight.remove(&tok) {
+                if let Ok(mut map) = self.host.child_mailboxes().lock() {
+                    map.remove(&inv_id);
+                }
                 handle.abort();
+            }
+        }
+        for child_id in effects.stop_children {
+            if let Some((_, handle)) = self.spawned_children.remove(&child_id) {
+                handle.abort();
+            }
+            if let Ok(mut map) = self.host.child_mailboxes().lock() {
+                map.remove(&child_id);
             }
         }
         for spec in effects.start_invokes {
             self.spawn_invoke(spec);
+        }
+        for spec in effects.spawn_children {
+            self.spawn_dynamic_child(spec);
         }
     }
 
@@ -350,6 +489,7 @@ impl ActorTask {
         let owner_node = spec.owner_node;
         let ordinal = spec.ordinal;
         let invoke_id = spec.invoke_id.clone();
+        let inv_id_for_map = invoke_id.clone();
         let handle = tokio::spawn(async move {
             let result = host.run_async_invoke(spec).await;
             let _ = done_tx.send(InvokeCompletion {
@@ -360,10 +500,36 @@ impl ActorTask {
                 result,
             });
         });
-        self.in_flight.insert(token, handle);
+        self.in_flight.insert(token, (inv_id_for_map, handle));
+    }
+
+    fn spawn_dynamic_child(&mut self, spec: SpawnSpec) {
+        let host = self.host.clone();
+        let done_tx = self.spawn_done_tx.clone();
+        let token = spec.token;
+        let id = spec.id.clone();
+        let id_for_map = id.clone();
+        let service_name = spec.src.as_service_name().to_owned();
+        let effect = EffectSpec::from_service_and_expr(spec.src, spec.input);
+        let invoke_spec = InvokeSpec {
+            token,
+            owner_node: NodeId(0),
+            ordinal: 0,
+            invoke_id: id.clone(),
+            state_key: format!("__spawn:{id}"),
+            service_name,
+            effect,
+            auto_forward: spec.auto_forward,
+            context_snapshot: spec.context_snapshot,
+        };
+        let handle = tokio::spawn(async move {
+            let result = host.run_async_invoke(invoke_spec).await;
+            let _ = done_tx.send(SpawnCompletion { token, id, result });
+        });
+        self.spawned_children.insert(id_for_map, (token, handle));
     }
 
     fn publish_view(&self) {
-        let _ = self.view_tx.send(self.engine.view(self.in_flight.len()));
+        let _ = self.view_tx.send(self.engine.view(self.total_in_flight()));
     }
 }

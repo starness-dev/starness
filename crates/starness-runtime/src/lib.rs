@@ -1751,24 +1751,33 @@ impl StarnessActor {
         hub: Arc<TraceHub>,
         snapshot: Option<EngineSnapshot>,
     ) -> Result<Self, ChartRuntimeError> {
-        Self::spawn_with_hub_depth_and_snapshot(chart, callbacks, hub, 0, snapshot)
+        Self::spawn_with_hub_depth_snapshot_and_parent(chart, callbacks, hub, 0, snapshot, None)
     }
 
-    pub(crate) fn spawn_with_hub_and_depth(
+    pub(crate) fn spawn_with_hub_depth_and_parent(
         chart: &CompiledChart,
         callbacks: HostCallbacks,
         hub: Arc<TraceHub>,
         nesting_depth: u32,
+        parent_mailbox: Option<engine::ActorMailbox>,
     ) -> Result<Self, ChartRuntimeError> {
-        Self::spawn_with_hub_depth_and_snapshot(chart, callbacks, hub, nesting_depth, None)
+        Self::spawn_with_hub_depth_snapshot_and_parent(
+            chart,
+            callbacks,
+            hub,
+            nesting_depth,
+            None,
+            parent_mailbox,
+        )
     }
 
-    fn spawn_with_hub_depth_and_snapshot(
+    fn spawn_with_hub_depth_snapshot_and_parent(
         chart: &CompiledChart,
         callbacks: HostCallbacks,
         hub: Arc<TraceHub>,
         nesting_depth: u32,
         snapshot: Option<EngineSnapshot>,
+        parent_mailbox: Option<engine::ActorMailbox>,
     ) -> Result<Self, ChartRuntimeError> {
         validate_ir_for_runtime(&chart.ir)?;
         if let Some(budget) = &chart.ir.budget {
@@ -1784,7 +1793,8 @@ impl StarnessActor {
             callbacks,
             Some(Arc::clone(&hub)),
             nesting_depth,
-        );
+        )
+        .with_parent_mailbox(parent_mailbox);
         let inner = engine::ActorHandle::spawn(graph, host, Arc::clone(&hub), snapshot)?;
         let sink_actor = inner.clone();
         hub.set_budget_event_sink(Arc::new(move |event_type, payload| {
@@ -1803,6 +1813,10 @@ impl StarnessActor {
             trace: hub,
             inner,
         })
+    }
+
+    pub(crate) fn mailbox(&self) -> engine::ActorMailbox {
+        self.inner.mailbox()
     }
 
     /// Returns the cumulative token and cost usage report for this run.

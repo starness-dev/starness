@@ -10,7 +10,8 @@ use starness_ir::{
 use super::clock::EngineClock;
 use super::types::{
     ActorView, EngineEvent, EngineSnapshot, EventOrigin, FatalAbort, InvokeSpec, InvokeToken,
-    IrGraph, MachineStatus, NodeId, StepEffects, StepReport, StopReason,
+    IrGraph, MachineStatus, NodeId, PersistedRaise, PersistedTimer, SpawnSpec, StepEffects,
+    StepReport, StopReason,
 };
 use crate::ChartRuntimeError;
 
@@ -157,8 +158,35 @@ pub struct Engine {
     next_timer_id: u64,
     internal_queue: VecDeque<EngineEvent>,
     active_invokes: HashMap<NodeId, Vec<InvokeToken>>,
+    spawned_children: HashMap<String, InvokeToken>,
     next_invoke_token: u64,
     started: bool,
+}
+
+fn current_epoch_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn effective_remaining_ms(remaining_ms: f64, due_at_epoch_ms: Option<i64>, wall_now_ms: i64) -> f64 {
+    let clamped = if remaining_ms.is_finite() {
+        remaining_ms.max(0.0)
+    } else {
+        0.0
+    };
+    match due_at_epoch_ms {
+        Some(due_epoch) => {
+            let wall_rem = (due_epoch - wall_now_ms) as f64;
+            if wall_rem <= 0.0 {
+                0.0
+            } else {
+                wall_rem.min(clamped)
+            }
+        }
+        None => clamped,
+    }
 }
 
 impl Engine {
@@ -182,6 +210,7 @@ impl Engine {
             next_timer_id: 1,
             internal_queue: VecDeque::new(),
             active_invokes: HashMap::new(),
+            spawned_children: HashMap::new(),
             next_invoke_token: 1,
             started: false,
         }
@@ -320,6 +349,35 @@ impl Engine {
                 );
             }
         }
+        let now_ms = self.clock.now_ms();
+        let wall_now_ms = current_epoch_ms();
+        let mut pending_timers = Vec::new();
+        let mut pending_raises = Vec::new();
+        for timer in &self.pending_timers {
+            let remaining_ms = (timer.due_ms - now_ms).max(0.0);
+            let due_at_epoch_ms = Some(wall_now_ms.saturating_add(remaining_ms.round() as i64));
+            match &timer.kind {
+                TimerKind::After {
+                    owner, after_index, ..
+                } => {
+                    pending_timers.push(PersistedTimer {
+                        owner_state: self.graph.node(*owner).dotted_rel.clone(),
+                        after_index: *after_index,
+                        remaining_ms,
+                        due_at_epoch_ms,
+                    });
+                }
+                TimerKind::Raise { event, payload } => {
+                    pending_raises.push(PersistedRaise {
+                        send_id: timer.send_id.clone(),
+                        event: event.clone(),
+                        payload: payload.clone(),
+                        remaining_ms,
+                        due_at_epoch_ms,
+                    });
+                }
+            }
+        }
         EngineSnapshot {
             active_states: self.active_leaf_rel_ids(),
             history,
@@ -328,6 +386,8 @@ impl Engine {
             status: self.status,
             output: self.output.clone(),
             error: self.error.clone(),
+            pending_timers,
+            pending_raises,
         }
     }
 
@@ -353,9 +413,12 @@ impl Engine {
         for (_, tokens) in self.active_invokes.drain() {
             cancel_invokes.extend(tokens);
         }
+        let stop_children: Vec<String> = self.spawned_children.drain().map(|(id, _)| id).collect();
         StepEffects {
             start_invokes: Vec::new(),
             cancel_invokes,
+            spawn_children: Vec::new(),
+            stop_children,
         }
     }
 
@@ -370,9 +433,12 @@ impl Engine {
         for (_, tokens) in self.active_invokes.drain() {
             cancel_invokes.extend(tokens);
         }
+        let stop_children: Vec<String> = self.spawned_children.drain().map(|(id, _)| id).collect();
         StepEffects {
             start_invokes: Vec::new(),
             cancel_invokes,
+            spawn_children: Vec::new(),
+            stop_children,
         }
     }
 
@@ -388,9 +454,12 @@ impl Engine {
         for (_, tokens) in self.active_invokes.drain() {
             cancel_invokes.extend(tokens);
         }
+        let stop_children: Vec<String> = self.spawned_children.drain().map(|(id, _)| id).collect();
         StepEffects {
             start_invokes: Vec::new(),
             cancel_invokes,
+            spawn_children: Vec::new(),
+            stop_children,
         }
     }
 
@@ -475,6 +544,7 @@ impl Engine {
         self.active_timers.clear();
         self.internal_queue.clear();
         self.active_invokes.clear();
+        self.spawned_children.clear();
 
         // Restore shallow history strictly within the parent node's subtree.
         for (compound_id, saved_child) in &snapshot.history {
@@ -691,6 +761,43 @@ impl Engine {
 
         if self.status == MachineStatus::Running {
             let prev_leaves = self.active_leaf_nodes();
+            let wall_now_ms = current_epoch_ms();
+            let now_ms = self.clock.now_ms();
+
+            // Restore persisted delayed raises BEFORE settling microsteps so `Cancel { send_id }`
+            // during `always` / `on_done` chains can cancel them!
+            for pr in &snapshot.pending_raises {
+                let rem = effective_remaining_ms(pr.remaining_ms, pr.due_at_epoch_ms, wall_now_ms);
+                let timer_id = self.alloc_timer_id(None);
+                self.pending_timers.push(PendingTimer {
+                    id: timer_id,
+                    due_ms: now_ms + rem,
+                    owner_node: None,
+                    send_id: pr.send_id.clone(),
+                    kind: TimerKind::Raise {
+                        event: pr.event.clone(),
+                        payload: pr.payload.clone(),
+                    },
+                });
+            }
+
+            // Build lookup of persisted `after` timer deadlines for restored active states.
+            let mut persisted_after: HashMap<(NodeId, usize), f64> = HashMap::new();
+            for pt in &snapshot.pending_timers {
+                let rel = starness_ir::StatePath::parse(&pt.owner_state)
+                    .strip_machine_prefix(&self.graph.machine_id)
+                    .as_dotted();
+                if let Some(nid) = self
+                    .graph
+                    .resolve_rel_path(&rel)
+                    .or_else(|| self.graph.resolve_state_id(&StateId::new(&rel)))
+                {
+                    let rem =
+                        effective_remaining_ms(pt.remaining_ms, pt.due_at_epoch_ms, wall_now_ms);
+                    persisted_after.insert((nid, pt.after_index), rem);
+                }
+            }
+
             let mut queued_done = HashSet::new();
             for &node_id in &ordered {
                 let node = self.graph.node(node_id);
@@ -709,7 +816,12 @@ impl Engine {
                         .iter()
                         .any(|t| t.owner_node == Some(node_id))
                     {
-                        self.schedule_node_after_timers(node_id, &init_event, host)?;
+                        self.schedule_node_after_timers_with_overrides(
+                            node_id,
+                            &init_event,
+                            host,
+                            &persisted_after,
+                        )?;
                     }
                     if !self.active_invokes.contains_key(&node_id) {
                         self.queue_node_invokes(node_id, &mut effects);
@@ -847,6 +959,16 @@ impl Engine {
         true
     }
 
+    /// Releases tracking for a finished/errored dynamically spawned child and returns whether it was still active.
+    pub fn complete_spawned_child(&mut self, id: &str, token: InvokeToken) -> bool {
+        if self.spawned_children.get(id) == Some(&token) {
+            self.spawned_children.remove(id);
+            true
+        } else {
+            false
+        }
+    }
+
     fn settle_microsteps(
         &mut self,
         host: &dyn EngineHost,
@@ -864,6 +986,7 @@ impl Engine {
                 );
                 let cancel = self.fail(msg.clone());
                 effects.cancel_invokes.extend(cancel.cancel_invokes);
+                effects.stop_children.extend(cancel.stop_children);
                 return Err(ChartRuntimeError::Execution(msg));
             }
             steps += 1;
@@ -959,6 +1082,7 @@ impl Engine {
                             .to_owned();
                         let cancel = self.fail(msg);
                         effects.cancel_invokes.extend(cancel.cancel_invokes);
+                        effects.stop_children.extend(cancel.stop_children);
                         return Ok(true);
                     }
                 }
@@ -1459,7 +1583,7 @@ impl Engine {
                 self.exec_assign(assign, event, host, actions)?;
             }
             let tr_actions = tr.actions.clone();
-            self.exec_actions(&tr_actions, event, host, actions)?;
+            self.exec_actions(&tr_actions, event, host, actions, effects)?;
         }
 
         // 3. Enter states (shallowest-first, declaration order).
@@ -1510,7 +1634,7 @@ impl Engine {
         effects: &mut StepEffects,
     ) -> Result<(), ChartRuntimeError> {
         let exit_actions = self.graph.node(node_id).exit.clone();
-        self.exec_actions(&exit_actions, event, host, actions)?;
+        self.exec_actions(&exit_actions, event, host, actions, effects)?;
         self.active.remove(&node_id);
 
         // Cancel `after` timers owned by this state (including any already popped but undelivered).
@@ -1543,7 +1667,7 @@ impl Engine {
         for &node_id in order {
             self.active.insert(node_id);
             let entry_actions = self.graph.node(node_id).entry.clone();
-            self.exec_actions(&entry_actions, event, host, actions)?;
+            self.exec_actions(&entry_actions, event, host, actions, effects)?;
 
             let node = self.graph.node(node_id);
             if node.is_final {
@@ -1785,6 +1909,7 @@ impl Engine {
         event: &EngineEvent,
         host: &dyn EngineHost,
         actions: &mut Vec<String>,
+        effects: &mut StepEffects,
     ) -> Result<(), ChartRuntimeError> {
         for act in action_list {
             match act {
@@ -1885,6 +2010,30 @@ impl Engine {
                 ActionDef::Assign(assign) => {
                     self.exec_assign(assign, event, host, actions)?;
                 }
+                ActionDef::SpawnChild {
+                    id,
+                    src,
+                    input,
+                    auto_forward,
+                } => {
+                    let token = InvokeToken(self.next_invoke_token);
+                    self.next_invoke_token += 1;
+                    if self.spawned_children.insert(id.clone(), token).is_some() {
+                        effects.stop_children.push(id.clone());
+                    }
+                    effects.spawn_children.push(SpawnSpec {
+                        token,
+                        id: id.clone(),
+                        src: src.clone(),
+                        input: input.clone(),
+                        auto_forward: *auto_forward,
+                        context_snapshot: self.context.clone(),
+                    });
+                }
+                ActionDef::StopChild { id } => {
+                    self.spawned_children.remove(id);
+                    effects.stop_children.push(id.clone());
+                }
             }
         }
         Ok(())
@@ -1937,10 +2086,25 @@ impl Engine {
         event: &EngineEvent,
         host: &dyn EngineHost,
     ) -> Result<(), ChartRuntimeError> {
+        let empty = HashMap::new();
+        self.schedule_node_after_timers_with_overrides(node_id, event, host, &empty)
+    }
+
+    fn schedule_node_after_timers_with_overrides(
+        &mut self,
+        node_id: NodeId,
+        event: &EngineEvent,
+        host: &dyn EngineHost,
+        overrides: &HashMap<(NodeId, usize), f64>,
+    ) -> Result<(), ChartRuntimeError> {
         let after_defs = self.graph.node(node_id).after.clone();
         let state_id = self.graph.node(node_id).key.as_str().to_owned();
         for (after_index, after_def) in after_defs.into_iter().enumerate() {
-            let ms = self.eval_delay(&after_def.delay, event, host)?;
+            let ms = if let Some(&persisted_rem) = overrides.get(&(node_id, after_index)) {
+                persisted_rem
+            } else {
+                self.eval_delay(&after_def.delay, event, host)?
+            };
             let timer_id = self.alloc_timer_id(Some(node_id));
             self.pending_timers.push(PendingTimer {
                 id: timer_id,
@@ -1981,6 +2145,7 @@ impl Engine {
                 state_key: state_key.clone(),
                 service_name: inv.service_ref().as_service_name().to_owned(),
                 effect: inv.effect.clone(),
+                auto_forward: inv.auto_forward,
                 context_snapshot: ctx_snap.clone(),
             });
         }

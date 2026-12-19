@@ -1,10 +1,11 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use serde_json::{Map, Value};
 use starness_ir::{CallableId, EffectSpec, SendTarget};
 use starness_starlark::{CompiledCallable, CompiledChart};
 
+use super::actor::{ActorMailbox, ChildMailboxEntry, ChildMailboxMap};
 use super::step::EngineHost;
 use super::types::{EngineEvent, EventOrigin};
 use crate::trace::{self, InvokeMeta, TraceHub};
@@ -28,6 +29,9 @@ pub struct ChartEngineHost {
     child_charts_by_id: Arc<HashMap<String, Arc<CompiledChart>>>,
     callbacks_for_children: Arc<HostCallbacks>,
     declared_actions: Arc<HashSet<String>>,
+    parent_mailbox: Option<ActorMailbox>,
+    self_mailbox: Option<ActorMailbox>,
+    child_mailboxes: ChildMailboxMap,
 }
 
 impl ChartEngineHost {
@@ -57,7 +61,23 @@ impl ChartEngineHost {
             child_charts_by_id,
             callbacks_for_children,
             declared_actions: Arc::new(declared_actions),
+            parent_mailbox: None,
+            self_mailbox: None,
+            child_mailboxes: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    pub fn with_parent_mailbox(mut self, parent: Option<ActorMailbox>) -> Self {
+        self.parent_mailbox = parent;
+        self
+    }
+
+    pub fn set_self_mailbox(&mut self, mailbox: ActorMailbox) {
+        self.self_mailbox = Some(mailbox);
+    }
+
+    pub fn child_mailboxes(&self) -> &ChildMailboxMap {
+        &self.child_mailboxes
     }
 
     pub fn resolve_invoke_input(
@@ -170,12 +190,21 @@ impl ChartEngineHost {
             child_charts_by_id: Arc::clone(&self.child_charts_by_id),
             callbacks: Arc::clone(&self.callbacks_for_children),
             nesting_depth: self.nesting_depth,
+            parent_mailbox: self.self_mailbox.clone(),
+            parent_children: Arc::clone(&self.child_mailboxes),
+            invoke_id: spec.invoke_id.clone(),
+            auto_forward: spec.auto_forward,
         });
 
         let async_svc = self.callbacks.async_services.get(&service_name).cloned();
         let sync_svc = self.callbacks.sync_services.get(&service_name).cloned();
         let child_chart = self.callbacks.child_machines.get(&service_name).cloned();
         let child_callbacks = self.callbacks.clone().without_budget_override();
+        let parent_mailbox_for_child = self.self_mailbox.clone();
+        let child_mailboxes_for_child = Arc::clone(&self.child_mailboxes);
+        let invoke_id_for_child = spec.invoke_id.clone();
+        let auto_forward_for_child = spec.auto_forward;
+        let child_nesting_depth = self.nesting_depth + 1;
 
         let fut = async move {
             let resolved_input = resolved_input?;
@@ -192,12 +221,32 @@ impl ChartEngineHost {
                     if !resolved_input.is_null() {
                         crate::merge_context_patch(&mut child_run.ir.context, resolved_input)?;
                     }
-                    let actor = crate::StarnessActor::spawn(&child_run, child_callbacks)
-                        .map_err(|e| anyhow::anyhow!("child machine `{service_name}`: {e}"))?;
-                    actor
+                    let child_hub = crate::new_trace_hub(&child_run);
+                    let actor = crate::StarnessActor::spawn_with_hub_depth_and_parent(
+                        &child_run,
+                        child_callbacks,
+                        child_hub,
+                        child_nesting_depth,
+                        parent_mailbox_for_child,
+                    )
+                    .map_err(|e| anyhow::anyhow!("child machine `{service_name}`: {e}"))?;
+                    if let Ok(mut map) = child_mailboxes_for_child.lock() {
+                        map.insert(
+                            invoke_id_for_child.clone(),
+                            ChildMailboxEntry {
+                                mailbox: actor.mailbox(),
+                                auto_forward: auto_forward_for_child,
+                            },
+                        );
+                    }
+                    let wait_res = actor
                         .wait_done()
                         .await
-                        .map_err(|e| anyhow::anyhow!("child machine `{service_name}`: {e}"))?;
+                        .map_err(|e| anyhow::anyhow!("child machine `{service_name}`: {e}"));
+                    if let Ok(mut map) = child_mailboxes_for_child.lock() {
+                        map.remove(&invoke_id_for_child);
+                    }
+                    wait_res?;
                     let out = actor
                         .resolved_output()
                         .await
@@ -418,7 +467,28 @@ impl EngineHost for ChartEngineHost {
         }
     }
 
-    fn on_send_to(&self, _target: &SendTarget, _event: &str, _payload: &Value) {}
+    fn on_send_to(&self, target: &SendTarget, event: &str, payload: &Value) {
+        match target {
+            SendTarget::Parent => {
+                if let Some(parent) = &self.parent_mailbox {
+                    parent.send(EngineEvent::external(event, payload.clone()));
+                }
+            }
+            SendTarget::Child(id) => {
+                let child = self
+                    .child_mailboxes
+                    .lock()
+                    .ok()
+                    .and_then(|map| map.get(id).cloned());
+                if let Some(entry) = child {
+                    entry
+                        .mailbox
+                        .send(EngineEvent::external(event, payload.clone()));
+                }
+            }
+            SendTarget::SelfActor => {}
+        }
+    }
 }
 
 pub fn origin_to_value(origin: EventOrigin) -> Value {

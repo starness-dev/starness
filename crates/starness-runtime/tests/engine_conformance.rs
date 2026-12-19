@@ -409,6 +409,7 @@ fn inv(id: &str, on_done: Vec<OutcomeDef>, on_error: Vec<OutcomeDef>) -> InvokeD
         },
         on_done,
         on_error,
+        auto_forward: false,
         span: None,
     }
 }
@@ -431,6 +432,8 @@ fn snap(active_states: &[&str], history: &[(&str, &str)], context: Value) -> Eng
         status: MachineStatus::Running,
         output: Value::Null,
         error: None,
+        pending_timers: Vec::new(),
+        pending_raises: Vec::new(),
     }
 }
 
@@ -730,6 +733,8 @@ fn rehydrate_into_final_preserves_output_and_rejects_events() {
             status: MachineStatus::Done,
             output: json!({"custom": "saved"}),
             error: None,
+            pending_timers: Vec::new(),
+            pending_raises: Vec::new(),
         },
         &host,
     )
@@ -1795,4 +1800,235 @@ chart = statechart(
         .expect("R2_DONE");
     assert!(engine.is_done());
     assert_eq!(engine.active_leaf_rel_ids(), vec!["finished"]);
+}
+
+#[tokio::test]
+async fn live_bidirectional_send_to_parent_child_and_auto_forward_end_to_end() {
+    let child_src = r#"
+ChildCtx = record(pings = field(int, 0), forwarded = field(int, 0))
+S = state_space("listening", "done")
+chart = statechart(
+    id = "ping_child",
+    initial = S.listening,
+    context = ChildCtx(),
+    states = {
+        S.listening: state(
+            on = [
+                transition(
+                    event = "PING",
+                    assign = lambda ctx, _ev: update(ctx, pings = ctx.pings + 1),
+                    actions = [send_parent(event = "PONG", payload = {"from": "child"})],
+                ),
+                transition(
+                    event = "BROADCAST",
+                    assign = lambda ctx, _ev: update(ctx, forwarded = ctx.forwarded + 1),
+                    actions = [send_parent(event = "GOT_BROADCAST")],
+                ),
+                transition(event = "FINISH", target = S.done),
+            ],
+        ),
+        S.done: final_state(output = lambda ctx: {"pings": ctx.pings, "forwarded": ctx.forwarded}),
+    },
+)
+"#;
+    let parent_src = r#"
+load("child.star", child_chart = "chart")
+ParentCtx = record(pongs = field(int, 0), broadcasts = field(int, 0), child_out = field(dict, {}))
+S = state_space("active", "done")
+chart = statechart(
+    id = "ping_parent",
+    initial = S.active,
+    context = ParentCtx(),
+    states = {
+        S.active: state(
+            invoke = invoke_statechart(
+                id = "worker",
+                chart = child_chart,
+                auto_forward = True,
+                on_done = outcome(
+                    target = S.done,
+                    assign = lambda ctx, ev: update(ctx, child_out = ev["output"]["output"]),
+                ),
+            ),
+            on = [
+                transition(
+                    event = "SEND_PING",
+                    actions = [send_to(to = "worker", event = "PING")],
+                ),
+                transition(
+                    event = "PONG",
+                    assign = lambda ctx, _ev: update(ctx, pongs = ctx.pongs + 1),
+                ),
+                transition(
+                    event = "GOT_BROADCAST",
+                    assign = lambda ctx, _ev: update(ctx, broadcasts = ctx.broadcasts + 1),
+                ),
+                transition(
+                    event = "STOP_CHILD",
+                    actions = [send_to(to = "worker", event = "FINISH")],
+                ),
+            ],
+        ),
+        S.done: final_state(),
+    },
+)
+"#;
+    let resolver = starness_starlark::InMemoryResolver::new(HashMap::from([(
+        "child.star".to_owned(),
+        child_src.to_owned(),
+    )]));
+    let compiled =
+        starness_starlark::compile_with_resolver("parent.star", parent_src, "chart", &resolver)
+            .expect("compile");
+
+    let actor = StarnessActor::spawn_with_builtins(&compiled).expect("spawn");
+    // Give the invoked child actor a moment to register its mailbox.
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    // Parent -> Child via SendTo::Child, Child -> Parent via SendTo::Parent.
+    actor.send("SEND_PING").await.expect("SEND_PING");
+    // External event on parent is auto-forwarded to child because auto_forward = True.
+    actor.send("BROADCAST").await.expect("BROADCAST");
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let ctx = actor.context().await.unwrap();
+            if ctx["pongs"].as_i64() == Some(1) && ctx["broadcasts"].as_i64() == Some(1) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("parent should receive PONG and GOT_BROADCAST from child");
+
+    actor.send("STOP_CHILD").await.expect("STOP_CHILD");
+    tokio::time::timeout(Duration::from_secs(2), actor.wait_done())
+        .await
+        .expect("parent should finish when child finishes")
+        .expect("wait_done");
+
+    assert!(actor.is_in("done"));
+    let ctx = actor.context().await.unwrap();
+    assert_eq!(ctx["child_out"], json!({"pings": 1, "forwarded": 1}));
+}
+
+#[tokio::test]
+async fn dynamic_spawn_child_survives_state_exit_supports_messaging_and_stop_child() {
+    let worker_src = r#"
+WorkerCtx = record(count = field(int, 0))
+S = state_space("running", "done")
+chart = statechart(
+    id = "dyn_worker",
+    initial = S.running,
+    context = WorkerCtx(),
+    states = {
+        S.running: state(
+            on = [
+                transition(
+                    event = "WORK",
+                    assign = lambda ctx, _ev: update(ctx, count = ctx.count + 1),
+                    actions = [send_parent(event = "WORKER_ACK")],
+                ),
+                transition(event = "COMPLETE", target = S.done),
+            ],
+        ),
+        S.done: final_state(output = lambda ctx: {"count": ctx.count}),
+    },
+)
+"#;
+    let parent_src = r#"
+load("worker.star", worker_chart = "chart")
+ParentCtx = record(acks = field(int, 0), done_seen = field(bool, False))
+S = state_space("boot", "working", "stopped", "done")
+chart = statechart(
+    id = "dyn_parent",
+    initial = S.boot,
+    context = ParentCtx(),
+    states = {
+        S.boot: state(
+            entry = [spawn_child(id = "bg", chart = worker_chart, auto_forward = False)],
+            on = [transition(event = "ENTER_WORKING", target = S.working)],
+        ),
+        S.working: state(
+            on = [
+                transition(
+                    event = "POKE",
+                    actions = [send_to(to = "bg", event = "WORK")],
+                ),
+                transition(
+                    event = "WORKER_ACK",
+                    assign = lambda ctx, _ev: update(ctx, acks = ctx.acks + 1),
+                ),
+                transition(
+                    event = "KILL_BG",
+                    target = S.stopped,
+                    actions = [stop_child(id = "bg")],
+                ),
+                transition(
+                    event = "FINISH_BG",
+                    actions = [send_to(to = "bg", event = "COMPLETE")],
+                ),
+                transition(
+                    event = "xstate.done.actor.bg",
+                    target = S.done,
+                    assign = lambda ctx, _ev: update(ctx, done_seen = True),
+                ),
+            ],
+        ),
+        S.stopped: final_state(),
+        S.done: final_state(),
+    },
+)
+"#;
+    let resolver = starness_starlark::InMemoryResolver::new(HashMap::from([(
+        "worker.star".to_owned(),
+        worker_src.to_owned(),
+    )]));
+    let compiled =
+        starness_starlark::compile_with_resolver("parent.star", parent_src, "chart", &resolver)
+            .expect("compile");
+
+    // Run 1: spawn in `boot`, transition to `working` (child survives state exit!), poke, finish -> xstate.done.actor.bg.
+    let actor = StarnessActor::spawn_with_builtins(&compiled).expect("spawn");
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    actor.send("ENTER_WORKING").await.expect("ENTER_WORKING");
+    actor.send("POKE").await.expect("POKE");
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if actor.context().await.unwrap()["acks"].as_i64() == Some(1) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("spawned child should survive state exit and reply to parent");
+
+    actor.send("FINISH_BG").await.expect("FINISH_BG");
+    tokio::time::timeout(Duration::from_secs(2), actor.wait_done())
+        .await
+        .expect("parent should receive xstate.done.actor.bg")
+        .expect("wait_done");
+    assert!(actor.is_in("done"));
+    assert_eq!(actor.context().await.unwrap()["done_seen"], json!(true));
+
+    // Run 2: explicit `stop_child` cleans up in-flight spawned child cleanly.
+    let actor2 = StarnessActor::spawn_with_builtins(&compiled).expect("spawn2");
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    actor2.send("ENTER_WORKING").await.expect("ENTER_WORKING");
+    actor2.send("KILL_BG").await.expect("KILL_BG");
+    tokio::time::timeout(Duration::from_secs(2), actor2.wait_done())
+        .await
+        .expect("actor2 should finish in stopped")
+        .expect("wait_done");
+    assert!(actor2.is_in("stopped"));
+    assert_eq!(actor2.subscribe().borrow().in_flight_invokes, 0);
+
+    // Run 3: parent `stop()` cleans up spawned child without leaking.
+    let actor3 = StarnessActor::spawn_with_builtins(&compiled).expect("spawn3");
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(actor3.subscribe().borrow().in_flight_invokes, 1);
+    actor3.stop().await;
+    assert_eq!(actor3.subscribe().borrow().in_flight_invokes, 0);
 }

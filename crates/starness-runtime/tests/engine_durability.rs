@@ -47,6 +47,8 @@ fn engine_to_instance_snapshot(
         active_states: es.active_states.clone(),
         history: es.history.clone(),
         deep_history: es.deep_history.clone(),
+        pending_timers: es.pending_timers.clone(),
+        pending_raises: es.pending_raises.clone(),
         context: es.context.clone(),
         output: es.output.clone(),
         error: es.error.clone(),
@@ -64,6 +66,8 @@ fn instance_to_engine_snapshot(snap: &InstanceSnapshot) -> EngineSnapshot {
         status: MachineStatus::Running,
         output: snap.output.clone(),
         error: snap.error.clone(),
+        pending_timers: snap.pending_timers.clone(),
+        pending_raises: snap.pending_raises.clone(),
     }
 }
 
@@ -368,6 +372,8 @@ chart = statechart(
         active_states: vec!["gate".into()],
         history: HashMap::new(),
         deep_history: HashMap::new(),
+        pending_timers: Vec::new(),
+        pending_raises: Vec::new(),
         context: json!({"ready": true}),
         output: Value::Null,
         error: None,
@@ -421,6 +427,8 @@ chart = statechart(
         active_states: vec!["waiting".into()],
         history: HashMap::new(),
         deep_history: HashMap::new(),
+        pending_timers: Vec::new(),
+        pending_raises: Vec::new(),
         context: json!({}),
         output: Value::Null,
         error: None,
@@ -447,6 +455,156 @@ chart = statechart(
         .unwrap();
     assert!(actor.is_done());
     assert_eq!(actor.output(), json!({"fired_after_restart": true}));
+
+    let _ = std::fs::remove_dir_all(db_path.parent().unwrap());
+}
+
+#[tokio::test]
+async fn sqlite_restart_preserves_remaining_after_deadline_and_overdue_fires_immediately() {
+    let src = r#"
+S = state_space("waiting", "timed_out")
+chart = statechart(
+    id = "after_deadline",
+    initial = S.waiting,
+    states = {
+        S.waiting: state(
+            after = [after(delay = 60000, outcomes = S.timed_out)],
+        ),
+        S.timed_out: final_state(output = {"expired": True}),
+    },
+)
+"#;
+    let chart = compile_starlark_str("after_deadline.star", src, None).unwrap();
+    let db_path = temp_db_path("after_deadline");
+
+    // Process 1: start actor (60s timer), snapshot, and simulate that only 35ms remain.
+    let actor1 = StarnessActor::spawn(&chart, HostCallbacks::new()).unwrap();
+    let mut es = actor1.snapshot().await.unwrap();
+    actor1.stop().await;
+    assert_eq!(es.pending_timers.len(), 1);
+    assert_eq!(es.pending_timers[0].owner_state, "waiting");
+    es.pending_timers[0].remaining_ms = 35.0;
+    es.pending_timers[0].due_at_epoch_ms = None;
+
+    let store = SqliteStore::open(db_path.to_str().unwrap()).unwrap();
+    store
+        .upsert_instance(&engine_to_instance_snapshot("after_deadline", "t-1", &es))
+        .unwrap();
+    drop(store);
+
+    // Process 2: reload from SQLite — must fire in ~35ms, NOT reset to 60_000ms!
+    let store = SqliteStore::open(db_path.to_str().unwrap()).unwrap();
+    let loaded = store.get_instance("after_deadline", "t-1").unwrap().unwrap();
+    assert_eq!(loaded.pending_timers.len(), 1);
+    let actor2 = StarnessActor::spawn_instance_from_snapshot(
+        &chart,
+        HostCallbacks::new(),
+        "t-1",
+        0,
+        instance_to_engine_snapshot(&loaded),
+    )
+    .unwrap();
+    tokio::time::timeout(Duration::from_millis(500), actor2.wait_done())
+        .await
+        .expect("persisted remaining_ms (35ms) should fire without resetting to 60s")
+        .unwrap();
+    assert_eq!(actor2.output(), json!({"expired": true}));
+
+    // Also verify overdue `due_at_epoch_ms` in the past fires immediately!
+    let mut overdue_es = es;
+    overdue_es.pending_timers[0].remaining_ms = 60_000.0;
+    overdue_es.pending_timers[0].due_at_epoch_ms = Some(1); // epoch 1ms (long past)
+    let actor3 = StarnessActor::spawn_instance_from_snapshot(
+        &chart,
+        HostCallbacks::new(),
+        "t-2",
+        0,
+        overdue_es,
+    )
+    .unwrap();
+    tokio::time::timeout(Duration::from_millis(300), actor3.wait_done())
+        .await
+        .expect("overdue timer must fire immediately on rehydrate")
+        .unwrap();
+    assert!(actor3.is_done());
+
+    let _ = std::fs::remove_dir_all(db_path.parent().unwrap());
+}
+
+#[tokio::test]
+async fn sqlite_restart_persists_pending_delayed_raise_and_allows_cancel() {
+    let src = r#"
+S = state_space("armed", "fired", "cancelled")
+chart = statechart(
+    id = "raise_durable",
+    initial = S.armed,
+    states = {
+        S.armed: state(
+            entry = [raise_event(event = "BOMB", delay = 60000, id = "bomb_1")],
+            on = [
+                transition(event = "BOMB", target = S.fired),
+                transition(
+                    event = "DEFUSE",
+                    target = S.cancelled,
+                    actions = [cancel_send(id = "bomb_1")],
+                ),
+            ],
+        ),
+        S.fired: final_state(output = {"bombed": True}),
+        S.cancelled: final_state(output = {"defused": True}),
+    },
+)
+"#;
+    let chart = compile_starlark_str("raise_durable.star", src, None).unwrap();
+    let db_path = temp_db_path("raise_durable");
+
+    let actor1 = StarnessActor::spawn(&chart, HostCallbacks::new()).unwrap();
+    let mut es = actor1.snapshot().await.unwrap();
+    actor1.stop().await;
+    assert_eq!(es.pending_raises.len(), 1);
+    assert_eq!(es.pending_raises[0].event, "BOMB");
+    assert_eq!(es.pending_raises[0].send_id.as_deref(), Some("bomb_1"));
+    es.pending_raises[0].remaining_ms = 40.0;
+    es.pending_raises[0].due_at_epoch_ms = None;
+
+    let store = SqliteStore::open(db_path.to_str().unwrap()).unwrap();
+    store
+        .upsert_instance(&engine_to_instance_snapshot("raise_durable", "r-1", &es))
+        .unwrap();
+    drop(store);
+
+    // Reload from SQLite -> delayed raise fires in ~40ms!
+    let store = SqliteStore::open(db_path.to_str().unwrap()).unwrap();
+    let loaded = store.get_instance("raise_durable", "r-1").unwrap().unwrap();
+    assert_eq!(loaded.pending_raises.len(), 1);
+    let actor2 = StarnessActor::spawn_instance_from_snapshot(
+        &chart,
+        HostCallbacks::new(),
+        "r-1",
+        0,
+        instance_to_engine_snapshot(&loaded),
+    )
+    .unwrap();
+    tokio::time::timeout(Duration::from_millis(500), actor2.wait_done())
+        .await
+        .expect("persisted delayed raise should fire after restart")
+        .unwrap();
+    assert_eq!(actor2.output(), json!({"bombed": true}));
+
+    // Reload another copy with longer remaining time -> DEFUSE cancels the restored raise!
+    let mut cancel_es = instance_to_engine_snapshot(&loaded);
+    cancel_es.pending_raises[0].remaining_ms = 5000.0;
+    let actor3 = StarnessActor::spawn_instance_from_snapshot(
+        &chart,
+        HostCallbacks::new(),
+        "r-2",
+        0,
+        cancel_es,
+    )
+    .unwrap();
+    actor3.send("DEFUSE").await.unwrap();
+    actor3.wait_done().await.unwrap();
+    assert_eq!(actor3.output(), json!({"defused": true}));
 
     let _ = std::fs::remove_dir_all(db_path.parent().unwrap());
 }

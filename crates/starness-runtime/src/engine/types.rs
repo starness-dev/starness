@@ -5,8 +5,8 @@ use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use starness_ir::{
-    ActionDef, AfterDef, EffectSpec, FinalOutput, InvokeDef, MachineDef, OutcomeDef, StateId,
-    StateKind, StateNodeDef, TransitionDef,
+    ActionDef, AfterDef, EffectSpec, FinalOutput, InvokeDef, MachineDef, OutcomeDef, ServiceRef,
+    StateId, StateKind, StateNodeDef, TransitionDef, ValueExpr,
 };
 
 /// Lifecycle status of a running or terminated statechart instance.
@@ -222,6 +222,29 @@ pub struct ActorView {
     pub in_flight_invokes: usize,
 }
 
+/// Persisted `after` timer deadline captured in [`EngineSnapshot`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PersistedTimer {
+    pub owner_state: String,
+    pub after_index: usize,
+    pub remaining_ms: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub due_at_epoch_ms: Option<i64>,
+}
+
+/// Persisted delayed `raise` / `sendTo(self)` event captured in [`EngineSnapshot`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PersistedRaise {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub send_id: Option<String>,
+    pub event: String,
+    #[serde(default)]
+    pub payload: Value,
+    pub remaining_ms: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub due_at_epoch_ms: Option<i64>,
+}
+
 /// Full resumable snapshot produced and consumed by the owned engine.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EngineSnapshot {
@@ -236,6 +259,10 @@ pub struct EngineSnapshot {
     pub output: Value,
     #[serde(default)]
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_timers: Vec<PersistedTimer>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_raises: Vec<PersistedRaise>,
 }
 
 /// Summary of one processed event / macrostep.
@@ -260,6 +287,18 @@ pub struct InvokeSpec {
     pub state_key: String,
     pub service_name: String,
     pub effect: EffectSpec,
+    pub auto_forward: bool,
+    pub context_snapshot: Value,
+}
+
+/// Descriptor emitted when executing [`ActionDef::SpawnChild`].
+#[derive(Debug, Clone)]
+pub struct SpawnSpec {
+    pub token: InvokeToken,
+    pub id: String,
+    pub src: ServiceRef,
+    pub input: ValueExpr,
+    pub auto_forward: bool,
     pub context_snapshot: Value,
 }
 
@@ -268,6 +307,8 @@ pub struct InvokeSpec {
 pub struct StepEffects {
     pub start_invokes: Vec<InvokeSpec>,
     pub cancel_invokes: Vec<InvokeToken>,
+    pub spawn_children: Vec<SpawnSpec>,
+    pub stop_children: Vec<String>,
 }
 
 /// Dense index into [`IrGraph::nodes`].
