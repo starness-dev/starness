@@ -435,6 +435,7 @@ async fn spawn_or_rehydrate_instance(
             let snap = EngineSnapshot {
                 active_states: saved.active_states.clone(),
                 history: saved.history.clone(),
+                deep_history: HashMap::new(),
                 context: saved.context.clone(),
                 status: Status::Running,
                 output: saved.output.clone(),

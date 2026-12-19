@@ -74,8 +74,12 @@ pub struct EngineEvent {
     pub origin: EventOrigin,
     /// When produced by an `invoke` completion/error, identifies the exact `(owner_node, ordinal)`.
     pub invoke_source: Option<(NodeId, usize)>,
+    /// Optional invocation instance token checked by `Engine::step` to drop stale deliveries.
+    pub invoke_token: Option<InvokeToken>,
     /// When produced by an `after` timer, identifies the exact `(owner_node, after_index)`.
     pub after_source: Option<(NodeId, usize)>,
+    /// Optional timer instance identifier checked by `Engine::step` to drop stale timers.
+    pub timer_id: Option<u64>,
 }
 
 impl EngineEvent {
@@ -85,7 +89,9 @@ impl EngineEvent {
             payload,
             origin: EventOrigin::External,
             invoke_source: None,
+            invoke_token: None,
             after_source: None,
+            timer_id: None,
         }
     }
 
@@ -95,7 +101,9 @@ impl EngineEvent {
             payload,
             origin: EventOrigin::Internal,
             invoke_source: None,
+            invoke_token: None,
             after_source: None,
+            timer_id: None,
         }
     }
 
@@ -105,7 +113,9 @@ impl EngineEvent {
             payload: Value::Null,
             origin: EventOrigin::Always,
             invoke_source: None,
+            invoke_token: None,
             after_source: None,
+            timer_id: None,
         }
     }
 
@@ -120,7 +130,9 @@ impl EngineEvent {
             payload: Value::Null,
             origin: EventOrigin::After,
             invoke_source: None,
+            invoke_token: None,
             after_source: Some((owner, after_index)),
+            timer_id: None,
         }
     }
 
@@ -130,7 +142,9 @@ impl EngineEvent {
             payload: Value::Null,
             origin: EventOrigin::DoneState,
             invoke_source: None,
+            invoke_token: None,
             after_source: None,
+            timer_id: None,
         }
     }
 
@@ -142,7 +156,9 @@ impl EngineEvent {
             payload: Value::Object(map),
             origin: EventOrigin::DoneActor,
             invoke_source: Some((owner, ordinal)),
+            invoke_token: None,
             after_source: None,
+            timer_id: None,
         }
     }
 
@@ -154,8 +170,20 @@ impl EngineEvent {
             payload: Value::Object(map),
             origin: EventOrigin::ErrorActor,
             invoke_source: Some((owner, ordinal)),
+            invoke_token: None,
             after_source: None,
+            timer_id: None,
         }
+    }
+
+    pub fn with_invoke_token(mut self, token: InvokeToken) -> Self {
+        self.invoke_token = Some(token);
+        self
+    }
+
+    pub fn with_timer_id(mut self, timer_id: u64) -> Self {
+        self.timer_id = Some(timer_id);
+        self
     }
 }
 
@@ -176,6 +204,8 @@ pub struct EngineSnapshot {
     pub active_states: Vec<String>,
     #[serde(default)]
     pub history: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub deep_history: HashMap<String, Vec<String>>,
     pub context: Value,
     pub status: MachineStatus,
     #[serde(default)]

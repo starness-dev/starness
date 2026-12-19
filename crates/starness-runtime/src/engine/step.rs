@@ -94,6 +94,7 @@ enum TimerKind {
 
 #[derive(Debug, Clone)]
 struct PendingTimer {
+    id: u64,
     due_ms: f64,
     owner_node: Option<NodeId>,
     send_id: Option<String>,
@@ -124,6 +125,8 @@ pub struct Engine {
     emitted: Vec<Value>,
     logs: Vec<(Option<String>, Value)>,
     pending_timers: Vec<PendingTimer>,
+    active_timers: HashMap<u64, Option<NodeId>>,
+    next_timer_id: u64,
     internal_queue: VecDeque<EngineEvent>,
     active_invokes: HashMap<NodeId, Vec<InvokeToken>>,
     next_invoke_token: u64,
@@ -147,6 +150,8 @@ impl Engine {
             emitted: Vec::new(),
             logs: Vec::new(),
             pending_timers: Vec::new(),
+            active_timers: HashMap::new(),
+            next_timer_id: 1,
             internal_queue: VecDeque::new(),
             active_invokes: HashMap::new(),
             next_invoke_token: 1,
@@ -273,9 +278,24 @@ impl Engine {
                 );
             }
         }
+        let mut deep_history = HashMap::new();
+        for (&parent_id, saved) in &self.deep_history {
+            if !saved.is_empty() {
+                let mut rels: Vec<String> = saved
+                    .iter()
+                    .map(|id| self.graph.node(*id).dotted_rel.clone())
+                    .collect();
+                rels.sort();
+                deep_history.insert(
+                    self.graph.node(parent_id).dotted_rel.clone(),
+                    rels,
+                );
+            }
+        }
         EngineSnapshot {
             active_states: self.active_leaf_rel_ids(),
             history,
+            deep_history,
             context: self.context.clone(),
             status: self.status,
             output: self.output.clone(),
@@ -299,6 +319,7 @@ impl Engine {
         self.error = Some(reason.clone());
         self.stop_reason = Some(StopReason::Aborted(reason));
         self.pending_timers.clear();
+        self.active_timers.clear();
         self.internal_queue.clear();
         let mut cancel_invokes = Vec::new();
         for (_, tokens) in self.active_invokes.drain() {
@@ -315,6 +336,7 @@ impl Engine {
         self.error = Some(message.clone());
         self.stop_reason = Some(StopReason::Error(message));
         self.pending_timers.clear();
+        self.active_timers.clear();
         self.internal_queue.clear();
         let mut cancel_invokes = Vec::new();
         for (_, tokens) in self.active_invokes.drain() {
@@ -332,6 +354,7 @@ impl Engine {
             self.stop_reason = Some(StopReason::Cancelled);
         }
         self.pending_timers.clear();
+        self.active_timers.clear();
         self.internal_queue.clear();
         let mut cancel_invokes = Vec::new();
         for (_, tokens) in self.active_invokes.drain() {
@@ -367,7 +390,9 @@ impl Engine {
             payload: Value::Null,
             origin: EventOrigin::Init,
             invoke_source: None,
+            invoke_token: None,
             after_source: None,
+            timer_id: None,
         };
         let mut actions = Vec::new();
         let mut effects = StepEffects::default();
@@ -395,48 +420,130 @@ impl Engine {
 
     /// Rehydrates engine state from a persisted [`EngineSnapshot`] without mutating `IrGraph`
     /// or re-running `entry` actions of already-active states.
-    /// Schedules `after` timers and queues `invoke` specs for currently active states.
+    /// Normalizes partial/conflicting/unknown configurations, stabilizes `always`/`on_done`
+    /// microsteps, schedules `after` timers, and queues `invoke` specs for remaining active states.
     pub fn rehydrate(
         &mut self,
         snapshot: &EngineSnapshot,
         host: &dyn EngineHost,
     ) -> Result<(StepReport, StepEffects), ChartRuntimeError> {
         self.started = true;
-        if !snapshot.context.is_null() {
+        let ctx_compatible = !snapshot.context.is_null()
+            && (!self.graph.root_context.is_object() || snapshot.context.is_object());
+        if ctx_compatible {
             self.context = snapshot.context.clone();
+        } else {
+            self.context = self.graph.root_context.clone();
         }
         self.status = MachineStatus::Running;
         self.error = None;
         self.stop_reason = None;
         self.output = snapshot.output.clone();
+        self.active.clear();
+        self.shallow_history.clear();
+        self.deep_history.clear();
+        self.pending_timers.clear();
+        self.active_timers.clear();
+        self.internal_queue.clear();
+        self.active_invokes.clear();
 
+        // Restore shallow history strictly within the parent node's subtree.
         for (compound_id, saved_child) in &snapshot.history {
-            if let Some(parent_node) = self.graph.resolve_state_id(&StateId::new(compound_id)) {
-                let child_node = self
-                    .graph
-                    .node(parent_node)
-                    .children
-                    .iter()
-                    .copied()
-                    .find(|cid| self.graph.node(*cid).key.as_str() == saved_child)
-                    .or_else(|| {
-                        let nested = format!(
-                            "{}.{}",
-                            self.graph.node(parent_node).dotted_rel,
-                            saved_child
-                        );
-                        self.graph.resolve_rel_path(&nested)
-                    })
-                    .or_else(|| self.graph.resolve_state_id(&StateId::new(saved_child)));
-                if let Some(cid) = child_node {
-                    self.shallow_history.insert(parent_node, vec![cid]);
-                    self.deep_history.insert(parent_node, vec![cid]);
-                }
+            let Some(parent_node) = self
+                .graph
+                .resolve_rel_path(compound_id)
+                .or_else(|| self.graph.resolve_state_id(&StateId::new(compound_id)))
+            else {
+                continue;
+            };
+            let parent_ir = self.graph.node(parent_node);
+            if !parent_ir.is_compound && !parent_ir.is_parallel {
+                continue;
+            }
+            let child_node = parent_ir
+                .children
+                .iter()
+                .copied()
+                .find(|cid| self.graph.node(*cid).key.as_str() == saved_child)
+                .or_else(|| {
+                    let nested = format!("{}.{saved_child}", parent_ir.dotted_rel);
+                    self.graph
+                        .resolve_rel_path(&nested)
+                        .filter(|&cid| self.graph.is_descendant(cid, parent_node))
+                })
+                .or_else(|| {
+                    self.graph
+                        .resolve_state_id(&StateId::new(saved_child))
+                        .filter(|&cid| self.graph.is_descendant(cid, parent_node))
+                });
+            if let Some(cid) = child_node
+                && !self.graph.node(cid).is_history
+            {
+                let immediate = if self.graph.node(cid).parent == Some(parent_node) {
+                    cid
+                } else {
+                    let mut cur = cid;
+                    while let Some(p) = self.graph.node(cur).parent {
+                        if p == parent_node {
+                            break;
+                        }
+                        cur = p;
+                    }
+                    cur
+                };
+                self.shallow_history.insert(parent_node, vec![immediate]);
+                self.deep_history.entry(parent_node).or_insert_with(|| vec![cid]);
             }
         }
 
-        let mut restored_nodes = HashSet::new();
+        // Restore deep history strictly within each parent node's subtree.
+        for (parent_key, saved_nodes) in &snapshot.deep_history {
+            let Some(parent_node) = self
+                .graph
+                .resolve_rel_path(parent_key)
+                .or_else(|| self.graph.resolve_state_id(&StateId::new(parent_key)))
+            else {
+                continue;
+            };
+            let parent_ir = self.graph.node(parent_node);
+            if !parent_ir.is_compound && !parent_ir.is_parallel {
+                continue;
+            }
+            let mut valid = Vec::new();
+            for raw in saved_nodes {
+                let rel = starness_ir::StatePath::parse(raw)
+                    .strip_machine_prefix(&self.graph.machine_id)
+                    .as_dotted();
+                let resolved = self
+                    .graph
+                    .resolve_rel_path(&rel)
+                    .filter(|&cid| self.graph.is_descendant(cid, parent_node))
+                    .or_else(|| {
+                        let nested = format!("{}.{rel}", parent_ir.dotted_rel);
+                        self.graph
+                            .resolve_rel_path(&nested)
+                            .filter(|&cid| self.graph.is_descendant(cid, parent_node))
+                    });
+                if let Some(cid) = resolved
+                    && !self.graph.node(cid).is_history
+                    && !valid.contains(&cid)
+                {
+                    valid.push(cid);
+                }
+            }
+            if !valid.is_empty() {
+                valid.sort_unstable();
+                self.deep_history.insert(parent_node, valid);
+            }
+        }
+
+        // Pass 1: resolve raw paths, expand history pseudo-states, sort deepest-first,
+        // and reject sibling conflicts inside any Compound (or root).
+        let mut candidates = Vec::new();
         for raw_path in &snapshot.active_states {
+            if raw_path.trim().is_empty() {
+                continue;
+            }
             let rel = starness_ir::StatePath::parse(raw_path)
                 .strip_machine_prefix(&self.graph.machine_id)
                 .as_dotted();
@@ -445,17 +552,78 @@ impl Engine {
                 .resolve_rel_path(&rel)
                 .or_else(|| self.graph.resolve_state_id(&StateId::new(rel.as_str())));
             if let Some(nid) = resolved {
-                self.add_descendants_to_enter(nid, &mut restored_nodes);
-                let mut cur = self.graph.node(nid).parent;
-                while let Some(p) = cur {
-                    restored_nodes.insert(p);
-                    cur = self.graph.node(p).parent;
+                if self.graph.node(nid).is_history {
+                    let mut expanded = HashSet::new();
+                    self.add_target_and_ancestors_to_enter(
+                        nid,
+                        self.graph.node(nid).parent,
+                        &mut expanded,
+                    );
+                    for eid in expanded {
+                        if !self.graph.node(eid).is_history {
+                            candidates.push(eid);
+                        }
+                    }
+                } else {
+                    candidates.push(nid);
                 }
             }
         }
 
-        if restored_nodes.is_empty() {
+        if candidates.is_empty() {
+            self.started = false;
             return self.start(host);
+        }
+
+        candidates.sort_by_key(|id| (std::cmp::Reverse(self.graph.node(*id).depth), *id));
+        candidates.dedup();
+
+        let mut restored_nodes = HashSet::new();
+        for nid in candidates {
+            if self.conflicts_with_configuration(nid, &restored_nodes) {
+                continue;
+            }
+            restored_nodes.insert(nid);
+            let mut cur = self.graph.node(nid).parent;
+            while let Some(p) = cur {
+                restored_nodes.insert(p);
+                cur = self.graph.node(p).parent;
+            }
+        }
+
+        if restored_nodes.is_empty() {
+            self.started = false;
+            return self.start(host);
+        }
+
+        // Pass 2: complete every active Compound with its initial child and every active Parallel
+        // with all missing orthogonal regions.
+        loop {
+            let snapshot_nodes: Vec<NodeId> = {
+                let mut v: Vec<NodeId> = restored_nodes.iter().copied().collect();
+                v.sort_by_key(|id| (self.graph.node(*id).depth, *id));
+                v
+            };
+            let prev_len = restored_nodes.len();
+            for nid in snapshot_nodes {
+                let node = self.graph.node(nid);
+                if node.is_compound {
+                    if !node.children.iter().any(|c| restored_nodes.contains(c))
+                        && let Some(init) = node.initial_child
+                    {
+                        self.add_descendants_to_enter(init, &mut restored_nodes);
+                    }
+                } else if node.is_parallel {
+                    for &region in &node.children {
+                        if !self.subtree_intersects(region, &restored_nodes) {
+                            self.add_descendants_to_enter(region, &mut restored_nodes);
+                        }
+                    }
+                }
+            }
+            if restored_nodes.len() == prev_len {
+                break;
+            }
         }
 
         let mut ordered: Vec<NodeId> = restored_nodes.into_iter().collect();
@@ -466,10 +634,13 @@ impl Engine {
             payload: Value::Null,
             origin: EventOrigin::Init,
             invoke_source: None,
+            invoke_token: None,
             after_source: None,
+            timer_id: None,
         };
+        let mut actions = Vec::new();
         let mut effects = StepEffects::default();
-        for node_id in ordered {
+        for &node_id in &ordered {
             self.active.insert(node_id);
             let node = self.graph.node(node_id);
             if node.is_final && node.parent.is_none() {
@@ -478,22 +649,77 @@ impl Engine {
                 self.stop_reason = Some(StopReason::Completed);
                 self.output = if !out.is_null() {
                     out
+                } else if !snapshot.output.is_null() {
+                    snapshot.output.clone()
                 } else {
                     self.graph.root_output.clone().unwrap_or(Value::Null)
                 };
             }
-            self.schedule_node_after_timers(node_id, &init_event, host)?;
-            self.queue_node_invokes(node_id, &mut effects);
+        }
+
+        if self.status == MachineStatus::Running {
+            let prev_leaves = self.active_leaf_nodes();
+            self.settle_microsteps(host, &mut actions, &mut effects)?;
+            if self.status == MachineStatus::Running {
+                for node_id in ordered {
+                    if !self.active.contains(&node_id) {
+                        continue;
+                    }
+                    if !self
+                        .pending_timers
+                        .iter()
+                        .any(|t| t.owner_node == Some(node_id))
+                    {
+                        self.schedule_node_after_timers(node_id, &init_event, host)?;
+                    }
+                    if !self.active_invokes.contains_key(&node_id) {
+                        self.queue_node_invokes(node_id, &mut effects);
+                    }
+                }
+            }
+            let changed = self.active_leaf_nodes() != prev_leaves;
+            return Ok((
+                StepReport {
+                    actions,
+                    changed,
+                    unhandled: false,
+                },
+                effects,
+            ));
         }
 
         Ok((
             StepReport {
-                actions: Vec::new(),
+                actions,
                 changed: false,
                 unhandled: false,
             },
             effects,
         ))
+    }
+
+    fn conflicts_with_configuration(&self, candidate: NodeId, existing: &HashSet<NodeId>) -> bool {
+        let mut child_on_path = candidate;
+        let mut cur = self.graph.node(candidate).parent;
+        while let Some(parent_id) = cur {
+            let parent = self.graph.node(parent_id);
+            if parent.is_compound
+                && parent
+                    .children
+                    .iter()
+                    .any(|&c| c != child_on_path && existing.contains(&c))
+            {
+                return true;
+            }
+            child_on_path = parent_id;
+            cur = parent.parent;
+        }
+        cur.is_none()
+            && self
+                .graph
+                .root_children
+                .iter()
+                .any(|&c| c != child_on_path && existing.contains(&c))
     }
 
     /// Processes a single event through one complete macrostep (including `always`, `on_done`, and raised internal events).
@@ -558,8 +784,11 @@ impl Engine {
                 after_index,
                 state_id,
                 delay_ms,
-            } => EngineEvent::after(owner, after_index, &state_id, delay_ms),
-            TimerKind::Raise { event, payload } => EngineEvent::internal(event, payload),
+            } => EngineEvent::after(owner, after_index, &state_id, delay_ms)
+                .with_timer_id(timer.id),
+            TimerKind::Raise { event, payload } => {
+                EngineEvent::internal(event, payload).with_timer_id(timer.id)
+            }
         };
         Some(ev)
     }
@@ -591,9 +820,12 @@ impl Engine {
                 break;
             }
             if steps >= MAX_MICROSTEPS {
-                return Err(ChartRuntimeError::Execution(format!(
+                let msg = format!(
                     "exceeded max microsteps ({MAX_MICROSTEPS}) evaluating always/internal/on_done transitions"
-                )));
+                );
+                let cancel = self.fail(msg.clone());
+                effects.cancel_invokes.extend(cancel.cancel_invokes);
+                return Err(ChartRuntimeError::Execution(msg));
             }
             steps += 1;
 
@@ -609,25 +841,9 @@ impl Engine {
                 continue;
             }
 
-            if let Some((done_node, done_ev)) = self.find_pending_done_state() {
-                let mut selected = Vec::new();
-                let node = self.graph.node(done_node);
-                if let Some(outcome) = self.pick_outcome(&node.on_done, &done_ev, host)? {
-                    selected.push(SelectedTransition {
-                        source: done_node,
-                        target: outcome
-                            .target
-                            .as_ref()
-                            .and_then(|t| self.graph.resolve_target(done_node, t)),
-                        reenter: outcome.reenter,
-                        assign: outcome.assign.clone(),
-                        actions: outcome.actions.clone(),
-                    });
-                }
-                if !selected.is_empty() {
-                    self.execute_transitions(&selected, &done_ev, host, actions, effects)?;
-                    continue;
-                }
+            if let Some((done_ev, selected)) = self.find_pending_done_transition(host)? {
+                self.execute_transitions(&selected, &done_ev, host, actions, effects)?;
+                continue;
             }
 
             break;
@@ -647,6 +863,11 @@ impl Engine {
                 let Some((owner, ordinal)) = event.invoke_source else {
                     return Ok(false);
                 };
+                if let Some(tok) = event.invoke_token
+                    && !self.complete_invoke_token(owner, tok)
+                {
+                    return Ok(false);
+                }
                 if !self.active.contains(&owner) {
                     return Ok(false);
                 }
@@ -675,6 +896,11 @@ impl Engine {
                 let Some((owner, ordinal)) = event.invoke_source else {
                     return Ok(false);
                 };
+                if let Some(tok) = event.invoke_token
+                    && !self.complete_invoke_token(owner, tok)
+                {
+                    return Ok(false);
+                }
                 if !self.active.contains(&owner) {
                     return Ok(false);
                 }
@@ -713,6 +939,11 @@ impl Engine {
                 let Some((owner, after_index)) = event.after_source else {
                     return Ok(false);
                 };
+                if let Some(tid) = event.timer_id
+                    && self.active_timers.remove(&tid).is_none()
+                {
+                    return Ok(false);
+                }
                 if !self.active.contains(&owner) {
                     return Ok(false);
                 }
@@ -762,6 +993,11 @@ impl Engine {
             }
             EventOrigin::Always => self.select_always_transitions(event, host)?,
             EventOrigin::External | EventOrigin::Internal | EventOrigin::Init => {
+                if let Some(tid) = event.timer_id
+                    && self.active_timers.remove(&tid).is_none()
+                {
+                    return Ok(false);
+                }
                 let (selected, forbidden) = self.select_event_transitions(event, host)?;
                 if selected.is_empty() {
                     return Ok(forbidden);
@@ -784,12 +1020,16 @@ impl Engine {
         host: &dyn EngineHost,
     ) -> Result<(Vec<SelectedTransition>, bool), ChartRuntimeError> {
         let mut selected: Vec<SelectedTransition> = Vec::new();
+        let mut blocked_ancestors: HashSet<NodeId> = HashSet::new();
         let mut forbidden = false;
         let leaves = self.active_leaf_nodes();
 
         for leaf in leaves {
             let mut cursor = Some(leaf);
             while let Some(node_id) = cursor {
+                if blocked_ancestors.contains(&node_id) {
+                    break;
+                }
                 let node = self.graph.node(node_id);
                 let mut handled_here = false;
                 for tr in &node.on {
@@ -799,6 +1039,12 @@ impl Engine {
                     match &tr.kind {
                         TransitionKind::Forbid => {
                             forbidden = true;
+                            blocked_ancestors.insert(node_id);
+                            let mut anc = node.parent;
+                            while let Some(a) = anc {
+                                blocked_ancestors.insert(a);
+                                anc = self.graph.node(a).parent;
+                            }
                             handled_here = true;
                             break;
                         }
@@ -843,6 +1089,10 @@ impl Engine {
                 }
                 cursor = node.parent;
             }
+        }
+
+        if !blocked_ancestors.is_empty() {
+            selected.retain(|s| !blocked_ancestors.contains(&s.source));
         }
 
         Ok((self.resolve_conflicts(selected), forbidden))
@@ -891,26 +1141,43 @@ impl Engine {
         if candidates.len() <= 1 {
             return candidates;
         }
-        let mut accepted: Vec<SelectedTransition> = Vec::new();
-        let mut accepted_exits: Vec<HashSet<NodeId>> = Vec::new();
+        let mut filtered: Vec<(SelectedTransition, HashSet<NodeId>)> = Vec::new();
         for cand in candidates {
             let cand_exit = self.compute_exit_set(&cand);
-            let conflicts = accepted.iter().zip(accepted_exits.iter()).any(|(prev, prev_exit)| {
-                if cand_exit.is_empty() || prev_exit.is_empty() {
-                    return cand.source == prev.source && cand.target == prev.target;
+            let mut preempted_indices = Vec::new();
+            let mut rejected = false;
+            for (idx, (prev, prev_exit)) in filtered.iter().enumerate() {
+                let intersects = if cand_exit.is_empty() || prev_exit.is_empty() {
+                    cand.source == prev.source && cand.target == prev.target
+                } else {
+                    cand_exit.iter().any(|n| prev_exit.contains(n))
+                };
+                if !intersects {
+                    continue;
                 }
-                cand_exit.iter().any(|n| prev_exit.contains(n))
-            });
-            if !conflicts {
-                accepted_exits.push(cand_exit);
-                accepted.push(cand);
+                // W3C SCXML: descendant source preempts ancestor source; otherwise document order wins.
+                if self.graph.is_descendant(cand.source, prev.source) {
+                    preempted_indices.push(idx);
+                } else {
+                    rejected = true;
+                    break;
+                }
+            }
+            if !rejected {
+                for idx in preempted_indices.into_iter().rev() {
+                    filtered.remove(idx);
+                }
+                filtered.push((cand, cand_exit));
             }
         }
-        accepted
+        filtered.into_iter().map(|(tr, _)| tr).collect()
     }
 
-    fn find_pending_done_state(&self) -> Option<(NodeId, EngineEvent)> {
-        // Check deepest done compound/parallel states first.
+    fn find_pending_done_transition(
+        &self,
+        host: &dyn EngineHost,
+    ) -> Result<Option<(EngineEvent, Vec<SelectedTransition>)>, ChartRuntimeError> {
+        // Check deepest done compound/parallel states first; skip ones whose guards all fail.
         let mut nodes: Vec<NodeId> = self
             .active
             .iter()
@@ -921,10 +1188,24 @@ impl Engine {
             })
             .collect();
         nodes.sort_by_key(|id| (std::cmp::Reverse(self.graph.node(*id).depth), *id));
-        nodes.into_iter().next().map(|id| {
-            let key = self.graph.node(id).key.as_str();
-            (id, EngineEvent::done_state(key))
-        })
+        for done_node in nodes {
+            let node = self.graph.node(done_node);
+            let done_ev = EngineEvent::done_state(node.key.as_str());
+            if let Some(outcome) = self.pick_outcome(&node.on_done, &done_ev, host)? {
+                let selected = vec![SelectedTransition {
+                    source: done_node,
+                    target: outcome
+                        .target
+                        .as_ref()
+                        .and_then(|t| self.graph.resolve_target(done_node, t)),
+                    reenter: outcome.reenter,
+                    assign: outcome.assign.clone(),
+                    actions: outcome.actions.clone(),
+                }];
+                return Ok(Some((done_ev, selected)));
+            }
+        }
+        Ok(None)
     }
 
     fn is_node_done(&self, node_id: NodeId) -> bool {
@@ -1100,7 +1381,7 @@ impl Engine {
         if !immediate.is_empty() {
             self.shallow_history.insert(node_id, immediate);
         }
-        let deep: Vec<NodeId> = self
+        let mut deep: Vec<NodeId> = self
             .active
             .iter()
             .copied()
@@ -1111,6 +1392,7 @@ impl Engine {
                     && !self.graph.node(aid).is_history
             })
             .collect();
+        deep.sort_unstable();
         if !deep.is_empty() {
             self.deep_history.insert(node_id, deep);
         }
@@ -1128,9 +1410,11 @@ impl Engine {
         self.exec_actions(&exit_actions, event, host, actions)?;
         self.active.remove(&node_id);
 
-        // Cancel `after` timers owned by this state.
+        // Cancel `after` timers owned by this state (including any already popped but undelivered).
         self.pending_timers
             .retain(|t| t.owner_node != Some(node_id));
+        self.active_timers
+            .retain(|_, owner| *owner != Some(node_id));
 
         // Cancel any active invocations owned by this state.
         if let Some(tokens) = self.active_invokes.remove(&node_id) {
@@ -1312,7 +1596,9 @@ impl Engine {
                 } => {
                     if let Some(delay_ref) = delay {
                         let ms = self.eval_delay(delay_ref, event, host)?;
+                        let timer_id = self.alloc_timer_id(None);
                         self.pending_timers.push(PendingTimer {
+                            id: timer_id,
                             due_ms: self.clock.now_ms() + ms,
                             owner_node: None,
                             send_id: id.clone(),
@@ -1327,8 +1613,15 @@ impl Engine {
                     }
                 }
                 ActionDef::Cancel { send_id } => {
-                    self.pending_timers
-                        .retain(|t| t.send_id.as_deref() != Some(send_id.as_str()));
+                    let active_timers = &mut self.active_timers;
+                    self.pending_timers.retain(|t| {
+                        if t.send_id.as_deref() == Some(send_id.as_str()) {
+                            active_timers.remove(&t.id);
+                            false
+                        } else {
+                            true
+                        }
+                    });
                 }
                 ActionDef::Emit {
                     event: ev_name,
@@ -1363,7 +1656,9 @@ impl Engine {
                     if matches!(target, SendTarget::SelfActor) {
                         if let Some(delay_ref) = delay {
                             let ms = self.eval_delay(delay_ref, event, host)?;
+                            let timer_id = self.alloc_timer_id(None);
                             self.pending_timers.push(PendingTimer {
+                                id: timer_id,
                                 due_ms: self.clock.now_ms() + ms,
                                 owner_node: None,
                                 send_id: id.clone(),
@@ -1422,6 +1717,13 @@ impl Engine {
         }
     }
 
+    fn alloc_timer_id(&mut self, owner_node: Option<NodeId>) -> u64 {
+        let id = self.next_timer_id;
+        self.next_timer_id += 1;
+        self.active_timers.insert(id, owner_node);
+        id
+    }
+
     fn schedule_node_after_timers(
         &mut self,
         node_id: NodeId,
@@ -1432,7 +1734,9 @@ impl Engine {
         let state_id = self.graph.node(node_id).key.as_str().to_owned();
         for (after_index, after_def) in after_defs.into_iter().enumerate() {
             let ms = self.eval_delay(&after_def.delay, event, host)?;
+            let timer_id = self.alloc_timer_id(Some(node_id));
             self.pending_timers.push(PendingTimer {
+                id: timer_id,
                 due_ms: self.clock.now_ms() + ms,
                 owner_node: Some(node_id),
                 send_id: None,
