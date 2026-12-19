@@ -3,7 +3,7 @@ title: Costs, Usage & Budgeting
 description: Always-on token & USD cost reporting, models.dev pricing catalog with daily auto-cache, ACP subscription handling, and optional token/cost budgets.
 ---
 
-Starness tracks token and USD cost usage automatically on every run across `@starness/llm`, `@starness/decide`, `@starness/acp`, and nested subcharts.
+Starness tracks token and USD cost usage automatically on every run across `@starness/llm`, `@starness/decide`, `@starness/acp`, and nested subcharts (exposed per-child via [`statechart_usage(ev)`](/modules/statechart/#child-usage--timing-statechart_usage--statechart_duration_ms) — see the [Spreadsheet Enrichment Benchmark](/examples/spreadsheet-enrichment-benchmark/) for a live 3-way token & cost comparison).
 
 **Reporting is always on; budgets are strictly optional.** If you only want visibility into what your workflows cost, you never need to configure a budget or risk stopping a run. When you do want guardrails, you can enforce them from the CLI, in `starness serve`, or declaratively inside your `.star` statechart.
 

@@ -1,0 +1,110 @@
+{
+  "ACC-01": {
+    "account_id": "ACC-01",
+    "company": "Northstar Robotics",
+    "tier": "enterprise",
+    "csm_name": "Maya Chen",
+    "csm_email": "maya@example.com",
+    "annual_contract_usd": 180000,
+    "risk_notes": "Healthy expansion account; routine AP batching delays."
+  },
+  "ACC-02": {
+    "account_id": "ACC-02",
+    "company": "Helios Freight",
+    "tier": "growth",
+    "csm_name": "Devon Park",
+    "csm_email": "devon@example.com",
+    "annual_contract_usd": 72000,
+    "risk_notes": "CFO changed last month; needs updated W-9 and PO re-approval."
+  },
+  "ACC-03": {
+    "account_id": "ACC-03",
+    "company": "Bramble Labs",
+    "tier": "starter",
+    "csm_name": "Priya Nair",
+    "csm_email": "priya@example.com",
+    "annual_contract_usd": 18000,
+    "risk_notes": "Self-serve billing; card expired twice this year."
+  },
+  "ACC-04": {
+    "account_id": "ACC-04",
+    "company": "Kestrel Bio",
+    "tier": "growth",
+    "csm_name": "Devon Park",
+    "csm_email": "devon@example.com",
+    "annual_contract_usd": 54000,
+    "risk_notes": "Disputed seat overage from Q3; waiting on revised invoice line."
+  },
+  "ACC-05": {
+    "account_id": "ACC-05",
+    "company": "Vanguard Grid",
+    "tier": "enterprise",
+    "csm_name": "Maya Chen",
+    "csm_email": "maya@example.com",
+    "annual_contract_usd": 240000,
+    "risk_notes": "Renewal in 45 days; escalate delicately via executive sponsor."
+  },
+  "ACC-06": {
+    "account_id": "ACC-06",
+    "company": "Copperleaf Media",
+    "tier": "starter",
+    "csm_name": "Priya Nair",
+    "csm_email": "priya@example.com",
+    "annual_contract_usd": 24000,
+    "risk_notes": "Small finance team; responds quickly to Slack reminders."
+  },
+  "ACC-07": {
+    "account_id": "ACC-07",
+    "company": "Solstice Cloud",
+    "tier": "enterprise",
+    "csm_name": "Maya Chen",
+    "csm_email": "maya@example.com",
+    "annual_contract_usd": 195000,
+    "risk_notes": "Always pays via ACH on net-45."
+  },
+  "ACC-08": {
+    "account_id": "ACC-08",
+    "company": "Redwood Logistics",
+    "tier": "growth",
+    "csm_name": "Jordan Ellis",
+    "csm_email": "jordan@example.com",
+    "annual_contract_usd": 68000,
+    "risk_notes": "Migrated ERP to NetSuite in November; AP queue backed up."
+  },
+  "ACC-09": {
+    "account_id": "ACC-09",
+    "company": "Apex Foundry",
+    "tier": "enterprise",
+    "csm_name": "Maya Chen",
+    "csm_email": "maya@example.com",
+    "annual_contract_usd": 210000,
+    "risk_notes": "Two consecutive late payments; flag for VP Finance review."
+  },
+  "ACC-10": {
+    "account_id": "ACC-10",
+    "company": "Lumen Health",
+    "tier": "growth",
+    "csm_name": "Jordan Ellis",
+    "csm_email": "jordan@example.com",
+    "annual_contract_usd": 60000,
+    "risk_notes": "Requires quarterly HIPAA addendum before releasing payment."
+  },
+  "ACC-11": {
+    "account_id": "ACC-11",
+    "company": "Summit Retail",
+    "tier": "enterprise",
+    "csm_name": "Maya Chen",
+    "csm_email": "maya@example.com",
+    "annual_contract_usd": 160000,
+    "risk_notes": "Seasonal Q4 freeze; clears invoices first week of January."
+  },
+  "ACC-12": {
+    "account_id": "ACC-12",
+    "company": "Cinder Analytics",
+    "tier": "growth",
+    "csm_name": "Jordan Ellis",
+    "csm_email": "jordan@example.com",
+    "annual_contract_usd": 84000,
+    "risk_notes": "Procurement portal rejected PDF format; resend with PO-8841."
+  }
+}
