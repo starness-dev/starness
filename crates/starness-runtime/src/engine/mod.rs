@@ -9,9 +9,10 @@ pub use clock::{EngineClock, RealClock, SimulatedClock};
 pub use host::{ChartEngineHost, origin_to_value};
 pub use step::{Engine, EngineHost, event_matches, extract_fatal_abort};
 pub use types::{
-    ActorView, EngineEvent, EngineSnapshot, EventOrigin, FatalAbort, InvokeSpec, InvokeToken,
-    IrGraph, IrNode, MachineStatus, NodeId, PersistedRaise, PersistedTimer, SpawnSpec, StepEffects,
-    StepReport, StopReason,
+    ActorView, ChildId, DEFAULT_MAX_MICROSTEPS, EmittedEvent, EngineConfig, EngineEvent,
+    EngineLifecycle, EngineSnapshot, EventOrigin, FatalAbort, InvokeSpec, InvokeToken, IrGraph,
+    IrNode, LogEntry, MachineStatus, NodeId, PersistedRaise, PersistedTimer, SpawnSpec,
+    StepEffects, StepReport, StopReason, TimerId,
 };
 
 #[cfg(test)]
@@ -90,7 +91,7 @@ chart = statechart(
         assert_eq!(runner.status(), MachineStatus::Stopped);
         assert_eq!(
             runner.stop_reason(),
-            Some(&StopReason::Aborted("boom".to_owned()))
+            Some(StopReason::Aborted("boom".to_owned()))
         );
         assert!(runner.is_in("running"));
         assert!(!runner.is_in("fallback"));
@@ -249,6 +250,32 @@ chart = statechart(
             Err(e) => e,
         };
         assert!(err.to_string().contains("max microsteps"), "got: {err}");
+    }
+
+    #[test]
+    fn custom_max_microsteps_and_lifecycle_transitions() {
+        let src = r#"
+S = state_space("a", "b")
+chart = statechart(
+    id = "custom_cycle",
+    initial = S.a,
+    states = {
+        S.a: state(always = S.b),
+        S.b: state(always = S.a),
+    },
+)
+"#;
+        let chart = compile_starlark_str("custom_cycle.star", src, None).expect("compile");
+        let graph = Arc::new(IrGraph::from_ir(&chart.ir));
+        let clock: Arc<dyn EngineClock> = Arc::new(SimulatedClock::new());
+        let mut engine = Engine::with_config(graph, clock, EngineConfig { max_microsteps: 3 });
+        assert_eq!(engine.lifecycle(), &EngineLifecycle::Unstarted);
+        assert_eq!(engine.config().max_microsteps, 3);
+        let host = ChartEngineHost::new(Arc::new(chart), HostCallbacks::new(), None, 0);
+        let err = engine.start(&host).expect_err("should trip at 3 microsteps");
+        assert!(err.to_string().contains("(3)"), "got: {err}");
+        assert!(matches!(engine.lifecycle(), EngineLifecycle::Failed { .. }));
+        assert_eq!(engine.status(), MachineStatus::Error);
     }
 
     #[test]

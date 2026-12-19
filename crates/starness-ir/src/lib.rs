@@ -1258,7 +1258,7 @@ impl MachineDef {
                             vnode.idx,
                             &from_id,
                             &TransitionOrigin::Event(transition.event.clone()),
-                            &targets,
+                            targets,
                             tr_span.clone(),
                             &mut raw_errors,
                         );
@@ -1289,7 +1289,7 @@ impl MachineDef {
                             vnode.idx,
                             &from_id,
                             &origin,
-                            &targets,
+                            targets,
                             out_span.clone(),
                             &mut raw_errors,
                         );
@@ -1321,7 +1321,7 @@ impl MachineDef {
                             vnode.idx,
                             &from_id,
                             &TransitionOrigin::After,
-                            &targets,
+                            targets,
                             out_span.clone(),
                             &mut raw_errors,
                         );
@@ -1367,7 +1367,7 @@ impl MachineDef {
                                 vnode.idx,
                                 &from_id,
                                 &origin,
-                                &targets,
+                                targets,
                                 out_span.clone(),
                                 &mut raw_errors,
                             );

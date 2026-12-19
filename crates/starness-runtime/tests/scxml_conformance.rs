@@ -2161,8 +2161,20 @@ fn scxml_emit_static_and_dynamic_slot_and_log_actions() {
 
     let emitted = e.take_emitted();
     assert_eq!(emitted.len(), 2);
-    assert_eq!(emitted[0], json!({"type": "STATIC_EV", "k": "v"}));
-    assert_eq!(emitted[1], json!({"type": "DYN_EV", "count": 9}));
+    assert_eq!(
+        emitted[0],
+        starness_runtime::engine::EmittedEvent {
+            event: "STATIC_EV".to_owned(),
+            payload: json!({"k": "v"}),
+        }
+    );
+    assert_eq!(
+        emitted[1],
+        starness_runtime::engine::EmittedEvent {
+            event: "DYN_EV".to_owned(),
+            payload: json!({"count": 9}),
+        }
+    );
 
     let host_emitted = host.take_emitted();
     assert_eq!(host_emitted.len(), 2);
@@ -2170,7 +2182,13 @@ fn scxml_emit_static_and_dynamic_slot_and_log_actions() {
     assert_eq!(host_emitted[1], ("DYN_EV".into(), json!({"count": 9})));
 
     let logs = e.take_logs();
-    assert_eq!(logs, vec![(None, json!({"msg": "hello"}))]);
+    assert_eq!(
+        logs,
+        vec![starness_runtime::engine::LogEntry {
+            label: None,
+            value: json!({"msg": "hello"}),
+        }]
+    );
 }
 
 #[test]
@@ -2378,7 +2396,13 @@ chart = statechart(
     let chart = compile_starlark_str("dyn_star.star", src, None).unwrap();
     let mut runner = StarnessSyncRunner::start(&chart, HostCallbacks::new()).unwrap();
     let emitted = runner.take_emitted();
-    assert_eq!(emitted, vec![json!({"type": "READY", "d": 40})]);
+    assert_eq!(
+        emitted,
+        vec![starness_runtime::engine::EmittedEvent {
+            event: "READY".to_owned(),
+            payload: json!({"d": 40}),
+        }]
+    );
 
     runner.advance_ms(39.0).unwrap();
     assert!(!runner.is_done());

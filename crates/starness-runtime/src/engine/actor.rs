@@ -5,12 +5,13 @@ use std::time::Duration;
 use starness_ir::EffectSpec;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 
 use super::clock::{EngineClock, RealClock};
 use super::host::{ChartEngineHost, origin_to_value};
 use super::step::{Engine, extract_fatal_abort};
 use super::types::{
-    ActorView, EngineEvent, EngineSnapshot, EventOrigin, InvokeSpec, InvokeToken, IrGraph,
+    ActorView, ChildId, EngineEvent, EngineSnapshot, EventOrigin, InvokeSpec, InvokeToken, IrGraph,
     MachineStatus, NodeId, SpawnSpec, StepEffects, StepReport,
 };
 use crate::ChartRuntimeError;
@@ -54,18 +55,31 @@ pub struct ChildMailboxEntry {
 /// Shared registry of active invoked and dynamically spawned child actor mailboxes.
 pub type ChildMailboxMap = Arc<Mutex<HashMap<String, ChildMailboxEntry>>>;
 
-struct InvokeCompletion {
-    token: InvokeToken,
-    owner_node: NodeId,
-    ordinal: usize,
-    invoke_id: String,
-    result: Result<serde_json::Value, anyhow::Error>,
+enum TaskCompletion {
+    Invoke {
+        token: InvokeToken,
+        owner_node: NodeId,
+        ordinal: usize,
+        invoke_id: String,
+        result: Result<serde_json::Value, anyhow::Error>,
+    },
+    Spawn {
+        token: InvokeToken,
+        id: ChildId,
+        result: Result<serde_json::Value, anyhow::Error>,
+    },
 }
 
-struct SpawnCompletion {
-    token: InvokeToken,
-    id: String,
-    result: Result<serde_json::Value, anyhow::Error>,
+struct InFlightTask {
+    cancel: CancellationToken,
+    handle: JoinHandle<()>,
+}
+
+impl InFlightTask {
+    fn cancel_and_abort(self) {
+        self.cancel.cancel();
+        self.handle.abort();
+    }
 }
 
 /// Cloneable handle to a running Tokio statechart actor backed by [`Engine`].
@@ -116,8 +130,7 @@ impl ActorHandle {
             });
         }
 
-        let (done_tx, done_rx) = mpsc::unbounded_channel();
-        let (spawn_done_tx, spawn_done_rx) = mpsc::unbounded_channel();
+        let (completion_tx, completion_rx) = mpsc::unbounded_channel();
         let initial_in_flight =
             startup_effects.start_invokes.len() + startup_effects.spawn_children.len();
         let (view_tx, view_rx) = watch::channel(engine.view(initial_in_flight));
@@ -127,11 +140,10 @@ impl ActorHandle {
             host,
             trace,
             cmd_rx,
-            done_tx,
-            done_rx,
-            spawn_done_tx,
-            spawn_done_rx,
+            completion_tx,
+            completion_rx,
             view_tx,
+            shutdown: CancellationToken::new(),
             in_flight: HashMap::new(),
             spawned_children: HashMap::new(),
             last_leaves,
@@ -229,13 +241,12 @@ struct ActorTask {
     host: ChartEngineHost,
     trace: Arc<TraceHub>,
     cmd_rx: mpsc::UnboundedReceiver<ActorCommand>,
-    done_tx: mpsc::UnboundedSender<InvokeCompletion>,
-    done_rx: mpsc::UnboundedReceiver<InvokeCompletion>,
-    spawn_done_tx: mpsc::UnboundedSender<SpawnCompletion>,
-    spawn_done_rx: mpsc::UnboundedReceiver<SpawnCompletion>,
+    completion_tx: mpsc::UnboundedSender<TaskCompletion>,
+    completion_rx: mpsc::UnboundedReceiver<TaskCompletion>,
     view_tx: watch::Sender<ActorView>,
-    in_flight: HashMap<InvokeToken, (String, JoinHandle<()>)>,
-    spawned_children: HashMap<String, (InvokeToken, JoinHandle<()>)>,
+    shutdown: CancellationToken,
+    in_flight: HashMap<InvokeToken, (String, InFlightTask)>,
+    spawned_children: HashMap<ChildId, (InvokeToken, InFlightTask)>,
     last_leaves: Vec<String>,
 }
 
@@ -266,6 +277,7 @@ impl ActorTask {
                             let _ = reply.send(self.engine.snapshot());
                         }
                         Some(ActorCommand::Stop { reply }) => {
+                            self.shutdown.cancel();
                             let cancel = self.engine.stop();
                             self.apply_effects(cancel);
                             self.trace.emit(TraceEvent::Stopped {
@@ -277,6 +289,7 @@ impl ActorTask {
                             return;
                         }
                         None => {
+                            self.shutdown.cancel();
                             let cancel = self.engine.stop();
                             self.apply_effects(cancel);
                             self.publish_view();
@@ -284,88 +297,8 @@ impl ActorTask {
                         }
                     }
                 }
-                Some(comp) = self.done_rx.recv() => {
-                    let Some((inv_id, _)) = self.in_flight.remove(&comp.token) else {
-                        continue;
-                    };
-                    if let Ok(mut map) = self.host.child_mailboxes().lock() {
-                        map.remove(&inv_id);
-                    }
-                    if !self.engine.complete_invoke_token(comp.owner_node, comp.token) {
-                        self.publish_view();
-                        continue;
-                    }
-                    match comp.result {
-                        Ok(output) => {
-                            let ev = EngineEvent::done_actor(
-                                comp.owner_node,
-                                comp.ordinal,
-                                &comp.invoke_id,
-                                output,
-                            );
-                            let _ = self.process_event(&ev);
-                        }
-                        Err(err) => {
-                            if let Some(abort_msg) = extract_fatal_abort(&err) {
-                                let cancel = self.engine.abort(abort_msg.clone());
-                                self.apply_effects(cancel);
-                                self.trace.emit(TraceEvent::Error { message: abort_msg });
-                                self.publish_view();
-                            } else {
-                                let ev = EngineEvent::error_actor(
-                                    comp.owner_node,
-                                    comp.ordinal,
-                                    &comp.invoke_id,
-                                    format!("{err:#}"),
-                                );
-                                let _ = self.process_event(&ev);
-                            }
-                        }
-                    }
-                }
-                Some(comp) = self.spawn_done_rx.recv() => {
-                    let is_current = self
-                        .spawned_children
-                        .get(&comp.id)
-                        .is_some_and(|(tok, _)| *tok == comp.token);
-                    if !is_current {
-                        continue;
-                    }
-                    self.spawned_children.remove(&comp.id);
-                    if let Ok(mut map) = self.host.child_mailboxes().lock() {
-                        map.remove(&comp.id);
-                    }
-                    if !self.engine.complete_spawned_child(&comp.id, comp.token) {
-                        self.publish_view();
-                        continue;
-                    }
-                    match comp.result {
-                        Ok(output) => {
-                            let mut payload = serde_json::Map::new();
-                            payload.insert("output".to_owned(), output);
-                            let ev = EngineEvent::internal(
-                                format!("starness.done.actor.{}", comp.id),
-                                serde_json::Value::Object(payload),
-                            );
-                            let _ = self.process_event(&ev);
-                        }
-                        Err(err) => {
-                            if let Some(abort_msg) = extract_fatal_abort(&err) {
-                                let cancel = self.engine.abort(abort_msg.clone());
-                                self.apply_effects(cancel);
-                                self.trace.emit(TraceEvent::Error { message: abort_msg });
-                                self.publish_view();
-                            } else {
-                                let mut payload = serde_json::Map::new();
-                                payload.insert("error".to_owned(), serde_json::Value::String(format!("{err:#}")));
-                                let ev = EngineEvent::internal(
-                                    format!("starness.error.actor.{}", comp.id),
-                                    serde_json::Value::Object(payload),
-                                );
-                                let _ = self.process_event(&ev);
-                            }
-                        }
-                    }
+                Some(comp) = self.completion_rx.recv() => {
+                    self.handle_completion(comp);
                 }
                 _ = async {
                     match next_sleep {
@@ -378,6 +311,98 @@ impl ActorTask {
                         let _ = self.process_event(&ev);
                         if self.engine.status() != MachineStatus::Running {
                             break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_completion(&mut self, comp: TaskCompletion) {
+        match comp {
+            TaskCompletion::Invoke {
+                token,
+                owner_node,
+                ordinal,
+                invoke_id,
+                result,
+            } => {
+                let Some((inv_id, _)) = self.in_flight.remove(&token) else {
+                    return;
+                };
+                if let Ok(mut map) = self.host.child_mailboxes().lock() {
+                    map.remove(&inv_id);
+                }
+                if !self.engine.complete_invoke_token(owner_node, token) {
+                    self.publish_view();
+                    return;
+                }
+                match result {
+                    Ok(output) => {
+                        let ev = EngineEvent::done_actor(owner_node, ordinal, &invoke_id, output);
+                        let _ = self.process_event(&ev);
+                    }
+                    Err(err) => {
+                        if let Some(abort_msg) = extract_fatal_abort(&err) {
+                            let cancel = self.engine.abort(abort_msg.clone());
+                            self.apply_effects(cancel);
+                            self.trace.emit(TraceEvent::Error { message: abort_msg });
+                            self.publish_view();
+                        } else {
+                            let ev = EngineEvent::error_actor(
+                                owner_node,
+                                ordinal,
+                                &invoke_id,
+                                format!("{err:#}"),
+                            );
+                            let _ = self.process_event(&ev);
+                        }
+                    }
+                }
+            }
+            TaskCompletion::Spawn { token, id, result } => {
+                let is_current = self
+                    .spawned_children
+                    .get(&id)
+                    .is_some_and(|(tok, _)| *tok == token);
+                if !is_current {
+                    return;
+                }
+                self.spawned_children.remove(&id);
+                if let Ok(mut map) = self.host.child_mailboxes().lock() {
+                    map.remove(id.as_str());
+                }
+                if !self.engine.complete_spawned_child(&id, token) {
+                    self.publish_view();
+                    return;
+                }
+                match result {
+                    Ok(output) => {
+                        let mut payload = serde_json::Map::new();
+                        payload.insert("output".to_owned(), output);
+                        let ev = EngineEvent::internal(
+                            format!("starness.done.actor.{id}"),
+                            serde_json::Value::Object(payload),
+                        );
+                        let _ = self.process_event(&ev);
+                    }
+                    Err(err) => {
+                        if let Some(abort_msg) = extract_fatal_abort(&err) {
+                            let cancel = self.engine.abort(abort_msg.clone());
+                            self.apply_effects(cancel);
+                            self.trace.emit(TraceEvent::Error { message: abort_msg });
+                            self.publish_view();
+                        } else {
+                            let mut payload = serde_json::Map::new();
+                            payload.insert(
+                                "error".to_owned(),
+                                serde_json::Value::String(format!("{err:#}")),
+                            );
+                            let ev = EngineEvent::internal(
+                                format!("starness.error.actor.{id}"),
+                                serde_json::Value::Object(payload),
+                            );
+                            let _ = self.process_event(&ev);
                         }
                     }
                 }
@@ -459,19 +484,19 @@ impl ActorTask {
 
     fn apply_effects(&mut self, effects: StepEffects) {
         for tok in effects.cancel_invokes {
-            if let Some((inv_id, handle)) = self.in_flight.remove(&tok) {
+            if let Some((inv_id, task)) = self.in_flight.remove(&tok) {
                 if let Ok(mut map) = self.host.child_mailboxes().lock() {
                     map.remove(&inv_id);
                 }
-                handle.abort();
+                task.cancel_and_abort();
             }
         }
         for child_id in effects.stop_children {
-            if let Some((_, handle)) = self.spawned_children.remove(&child_id) {
-                handle.abort();
+            if let Some((_, task)) = self.spawned_children.remove(&child_id) {
+                task.cancel_and_abort();
             }
             if let Ok(mut map) = self.host.child_mailboxes().lock() {
-                map.remove(&child_id);
+                map.remove(child_id.as_str());
             }
         }
         for spec in effects.start_invokes {
@@ -484,15 +509,21 @@ impl ActorTask {
 
     fn spawn_invoke(&mut self, spec: InvokeSpec) {
         let host = self.host.clone();
-        let done_tx = self.done_tx.clone();
+        let completion_tx = self.completion_tx.clone();
         let token = spec.token;
         let owner_node = spec.owner_node;
         let ordinal = spec.ordinal;
         let invoke_id = spec.invoke_id.clone();
         let inv_id_for_map = invoke_id.clone();
+        let cancel = self.shutdown.child_token();
+        let cancel_task = cancel.clone();
         let handle = tokio::spawn(async move {
-            let result = host.run_async_invoke(spec).await;
-            let _ = done_tx.send(InvokeCompletion {
+            let result = tokio::select! {
+                biased;
+                () = cancel_task.cancelled() => return,
+                res = host.run_async_invoke(spec) => res,
+            };
+            let _ = completion_tx.send(TaskCompletion::Invoke {
                 token,
                 owner_node,
                 ordinal,
@@ -500,12 +531,13 @@ impl ActorTask {
                 result,
             });
         });
-        self.in_flight.insert(token, (inv_id_for_map, handle));
+        self.in_flight
+            .insert(token, (inv_id_for_map, InFlightTask { cancel, handle }));
     }
 
     fn spawn_dynamic_child(&mut self, spec: SpawnSpec) {
         let host = self.host.clone();
-        let done_tx = self.spawn_done_tx.clone();
+        let completion_tx = self.completion_tx.clone();
         let token = spec.token;
         let id = spec.id.clone();
         let id_for_map = id.clone();
@@ -515,18 +547,25 @@ impl ActorTask {
             token,
             owner_node: NodeId(0),
             ordinal: 0,
-            invoke_id: id.clone(),
+            invoke_id: id.as_str().to_owned(),
             state_key: format!("__spawn:{id}"),
             service_name,
             effect,
             auto_forward: spec.auto_forward,
             context_snapshot: spec.context_snapshot,
         };
+        let cancel = self.shutdown.child_token();
+        let cancel_task = cancel.clone();
         let handle = tokio::spawn(async move {
-            let result = host.run_async_invoke(invoke_spec).await;
-            let _ = done_tx.send(SpawnCompletion { token, id, result });
+            let result = tokio::select! {
+                biased;
+                () = cancel_task.cancelled() => return,
+                res = host.run_async_invoke(invoke_spec) => res,
+            };
+            let _ = completion_tx.send(TaskCompletion::Spawn { token, id, result });
         });
-        self.spawned_children.insert(id_for_map, (token, handle));
+        self.spawned_children
+            .insert(id_for_map, (token, InFlightTask { cancel, handle }));
     }
 
     fn publish_view(&self) {

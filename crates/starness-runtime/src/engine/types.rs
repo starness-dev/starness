@@ -1,3 +1,4 @@
+use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::fmt;
 
@@ -8,6 +9,145 @@ use starness_ir::{
     ActionDef, AfterDef, EffectSpec, FinalOutput, InvokeDef, MachineDef, OutcomeDef, ServiceRef,
     StateId, StateKind, StateNodeDef, TransitionDef, ValueExpr,
 };
+
+/// Default upper bound on consecutive microsteps (`always` / internal / `on_done`) per macrostep.
+pub const DEFAULT_MAX_MICROSTEPS: usize = 64;
+
+/// Configuration options for [`Engine`](super::Engine).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EngineConfig {
+    pub max_microsteps: usize,
+}
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        Self {
+            max_microsteps: DEFAULT_MAX_MICROSTEPS,
+        }
+    }
+}
+
+/// Algebraic lifecycle state of an [`Engine`](super::Engine), making illegal combinations
+/// (such as `Running` with an error, or `Unstarted` with a terminal output) unrepresentable.
+#[derive(Debug, Clone, PartialEq)]
+pub enum EngineLifecycle {
+    Unstarted,
+    Running,
+    Done { output: Value },
+    Stopped { reason: StopReason },
+    Failed { error: String },
+}
+
+impl EngineLifecycle {
+    pub fn status(&self) -> MachineStatus {
+        match self {
+            Self::Unstarted | Self::Running => MachineStatus::Running,
+            Self::Done { .. } => MachineStatus::Done,
+            Self::Stopped { .. } => MachineStatus::Stopped,
+            Self::Failed { .. } => MachineStatus::Error,
+        }
+    }
+
+    pub fn is_running(&self) -> bool {
+        matches!(self, Self::Running)
+    }
+
+    pub fn is_done(&self) -> bool {
+        matches!(self, Self::Done { .. })
+    }
+
+    pub fn output(&self) -> &Value {
+        static NULL_VALUE: Value = Value::Null;
+        match self {
+            Self::Done { output } => output,
+            _ => &NULL_VALUE,
+        }
+    }
+
+    pub fn error(&self) -> Option<&str> {
+        match self {
+            Self::Failed { error } => Some(error.as_str()),
+            Self::Stopped {
+                reason: StopReason::Aborted(msg) | StopReason::Error(msg),
+            } => Some(msg.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn stop_reason(&self) -> Option<StopReason> {
+        match self {
+            Self::Unstarted | Self::Running => None,
+            Self::Done { .. } => Some(StopReason::Completed),
+            Self::Stopped { reason } => Some(reason.clone()),
+            Self::Failed { error } => Some(StopReason::Error(error.clone())),
+        }
+    }
+}
+
+/// Unique identifier for a scheduled `after` or delayed `raise` timer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct TimerId(pub u64);
+
+/// Identifier for a dynamically spawned child actor.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ChildId(pub String);
+
+impl ChildId {
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl AsRef<str> for ChildId {
+    fn as_ref(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl Borrow<str> for ChildId {
+    fn borrow(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl fmt::Display for ChildId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl From<String> for ChildId {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+
+impl From<&str> for ChildId {
+    fn from(value: &str) -> Self {
+        Self(value.to_owned())
+    }
+}
+
+/// Typed external event recorded by `emit_event(...)` actions.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EmittedEvent {
+    pub event: String,
+    pub payload: Value,
+}
+
+impl fmt::Display for EmittedEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.event, self.payload)
+    }
+}
+
+/// Typed log entry recorded by `log_action(...)` actions.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LogEntry {
+    pub label: Option<String>,
+    pub value: Value,
+}
 
 /// Lifecycle status of a running or terminated statechart instance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -79,7 +219,7 @@ pub struct EngineEvent {
     /// When produced by an `after` timer, identifies the exact `(owner_node, after_index)`.
     pub after_source: Option<(NodeId, usize)>,
     /// Optional timer instance identifier checked by `Engine::step` to drop stale timers.
-    pub timer_id: Option<u64>,
+    pub timer_id: Option<TimerId>,
     /// When produced by a child `Final` or completed `Parallel`, identifies the exact owner node.
     pub done_source: Option<NodeId>,
 }
@@ -205,7 +345,7 @@ impl EngineEvent {
         self
     }
 
-    pub fn with_timer_id(mut self, timer_id: u64) -> Self {
+    pub fn with_timer_id(mut self, timer_id: TimerId) -> Self {
         self.timer_id = Some(timer_id);
         self
     }
@@ -295,7 +435,7 @@ pub struct InvokeSpec {
 #[derive(Debug, Clone)]
 pub struct SpawnSpec {
     pub token: InvokeToken,
-    pub id: String,
+    pub id: ChildId,
     pub src: ServiceRef,
     pub input: ValueExpr,
     pub auto_forward: bool,
@@ -308,7 +448,7 @@ pub struct StepEffects {
     pub start_invokes: Vec<InvokeSpec>,
     pub cancel_invokes: Vec<InvokeToken>,
     pub spawn_children: Vec<SpawnSpec>,
-    pub stop_children: Vec<String>,
+    pub stop_children: Vec<ChildId>,
 }
 
 /// Dense index into [`IrGraph::nodes`].

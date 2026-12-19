@@ -9,13 +9,11 @@ use starness_ir::{
 
 use super::clock::EngineClock;
 use super::types::{
-    ActorView, EngineEvent, EngineSnapshot, EventOrigin, FatalAbort, InvokeSpec, InvokeToken,
-    IrGraph, MachineStatus, NodeId, PersistedRaise, PersistedTimer, SpawnSpec, StepEffects,
-    StepReport, StopReason,
+    ActorView, ChildId, EmittedEvent, EngineConfig, EngineEvent, EngineLifecycle, EngineSnapshot,
+    EventOrigin, FatalAbort, InvokeSpec, InvokeToken, IrGraph, LogEntry, MachineStatus, NodeId,
+    PersistedRaise, PersistedTimer, SpawnSpec, StepEffects, StepReport, StopReason, TimerId,
 };
 use crate::ChartRuntimeError;
-
-const MAX_MICROSTEPS: usize = 1024;
 
 /// Evaluation hooks invoked by the pure macrostep kernel for host callbacks and Starlark slots.
 pub trait EngineHost {
@@ -95,7 +93,7 @@ enum TimerKind {
 
 #[derive(Debug, Clone)]
 struct PendingTimer {
-    id: u64,
+    id: TimerId,
     due_ms: f64,
     owner_node: Option<NodeId>,
     send_id: Option<String>,
@@ -143,24 +141,21 @@ struct SelectedTransition {
 pub struct Engine {
     graph: Arc<IrGraph>,
     clock: Arc<dyn EngineClock>,
-    status: MachineStatus,
+    config: EngineConfig,
+    lifecycle: EngineLifecycle,
     context: Value,
-    output: Value,
-    error: Option<String>,
-    stop_reason: Option<StopReason>,
     active: HashSet<NodeId>,
     shallow_history: HashMap<NodeId, Vec<NodeId>>,
     deep_history: HashMap<NodeId, Vec<NodeId>>,
-    emitted: Vec<Value>,
-    logs: Vec<(Option<String>, Value)>,
+    emitted: Vec<EmittedEvent>,
+    logs: Vec<LogEntry>,
     pending_timers: Vec<PendingTimer>,
-    active_timers: HashMap<u64, Option<NodeId>>,
+    active_timers: HashMap<TimerId, Option<NodeId>>,
     next_timer_id: u64,
     internal_queue: VecDeque<EngineEvent>,
     active_invokes: HashMap<NodeId, Vec<InvokeToken>>,
-    spawned_children: HashMap<String, InvokeToken>,
+    spawned_children: HashMap<ChildId, InvokeToken>,
     next_invoke_token: u64,
-    started: bool,
 }
 
 fn current_epoch_ms() -> i64 {
@@ -191,15 +186,21 @@ fn effective_remaining_ms(remaining_ms: f64, due_at_epoch_ms: Option<i64>, wall_
 
 impl Engine {
     pub fn new(graph: Arc<IrGraph>, clock: Arc<dyn EngineClock>) -> Self {
+        Self::with_config(graph, clock, EngineConfig::default())
+    }
+
+    pub fn with_config(
+        graph: Arc<IrGraph>,
+        clock: Arc<dyn EngineClock>,
+        config: EngineConfig,
+    ) -> Self {
         let context = graph.root_context.clone();
         Self {
             graph,
             clock,
-            status: MachineStatus::Running,
+            config,
+            lifecycle: EngineLifecycle::Unstarted,
             context,
-            output: Value::Null,
-            error: None,
-            stop_reason: None,
             active: HashSet::new(),
             shallow_history: HashMap::new(),
             deep_history: HashMap::new(),
@@ -212,7 +213,6 @@ impl Engine {
             active_invokes: HashMap::new(),
             spawned_children: HashMap::new(),
             next_invoke_token: 1,
-            started: false,
         }
     }
 
@@ -224,8 +224,16 @@ impl Engine {
         &self.clock
     }
 
+    pub fn config(&self) -> EngineConfig {
+        self.config
+    }
+
+    pub fn lifecycle(&self) -> &EngineLifecycle {
+        &self.lifecycle
+    }
+
     pub fn status(&self) -> MachineStatus {
-        self.status
+        self.lifecycle.status()
     }
 
     pub fn context(&self) -> &Value {
@@ -233,19 +241,19 @@ impl Engine {
     }
 
     pub fn output(&self) -> &Value {
-        &self.output
+        self.lifecycle.output()
     }
 
     pub fn error(&self) -> Option<&str> {
-        self.error.as_deref()
+        self.lifecycle.error()
     }
 
-    pub fn stop_reason(&self) -> Option<&StopReason> {
-        self.stop_reason.as_ref()
+    pub fn stop_reason(&self) -> Option<StopReason> {
+        self.lifecycle.stop_reason()
     }
 
     pub fn is_done(&self) -> bool {
-        self.status == MachineStatus::Done
+        self.lifecycle.is_done()
     }
 
     pub fn active_leaf_nodes(&self) -> Vec<NodeId> {
@@ -306,21 +314,21 @@ impl Engine {
         })
     }
 
-    pub fn take_emitted(&mut self) -> Vec<Value> {
+    pub fn take_emitted(&mut self) -> Vec<EmittedEvent> {
         std::mem::take(&mut self.emitted)
     }
 
-    pub fn take_logs(&mut self) -> Vec<(Option<String>, Value)> {
+    pub fn take_logs(&mut self) -> Vec<LogEntry> {
         std::mem::take(&mut self.logs)
     }
 
     pub fn view(&self, in_flight_invokes: usize) -> ActorView {
         ActorView {
             state_ids: self.active_leaf_full_ids(),
-            status: self.status,
-            output: self.output.clone(),
-            error: self.error.clone(),
-            stop_reason: self.stop_reason.clone(),
+            status: self.status(),
+            output: self.output().clone(),
+            error: self.error().map(str::to_owned),
+            stop_reason: self.stop_reason(),
             in_flight_invokes,
         }
     }
@@ -383,9 +391,9 @@ impl Engine {
             history,
             deep_history,
             context: self.context.clone(),
-            status: self.status,
-            output: self.output.clone(),
-            error: self.error.clone(),
+            status: self.status(),
+            output: self.output().clone(),
+            error: self.error().map(str::to_owned),
             pending_timers,
             pending_raises,
         }
@@ -403,50 +411,30 @@ impl Engine {
     }
 
     pub fn abort(&mut self, reason: String) -> StepEffects {
-        self.status = MachineStatus::Stopped;
-        self.error = Some(reason.clone());
-        self.stop_reason = Some(StopReason::Aborted(reason));
-        self.pending_timers.clear();
-        self.active_timers.clear();
-        self.internal_queue.clear();
-        let mut cancel_invokes = Vec::new();
-        for (_, tokens) in self.active_invokes.drain() {
-            cancel_invokes.extend(tokens);
-        }
-        let stop_children: Vec<String> = self.spawned_children.drain().map(|(id, _)| id).collect();
-        StepEffects {
-            start_invokes: Vec::new(),
-            cancel_invokes,
-            spawn_children: Vec::new(),
-            stop_children,
-        }
+        self.lifecycle = EngineLifecycle::Stopped {
+            reason: StopReason::Aborted(reason),
+        };
+        self.drain_cancellation_effects()
     }
 
     pub fn fail(&mut self, message: String) -> StepEffects {
-        self.status = MachineStatus::Error;
-        self.error = Some(message.clone());
-        self.stop_reason = Some(StopReason::Error(message));
-        self.pending_timers.clear();
-        self.active_timers.clear();
-        self.internal_queue.clear();
-        let mut cancel_invokes = Vec::new();
-        for (_, tokens) in self.active_invokes.drain() {
-            cancel_invokes.extend(tokens);
-        }
-        let stop_children: Vec<String> = self.spawned_children.drain().map(|(id, _)| id).collect();
-        StepEffects {
-            start_invokes: Vec::new(),
-            cancel_invokes,
-            spawn_children: Vec::new(),
-            stop_children,
-        }
+        self.lifecycle = EngineLifecycle::Failed { error: message };
+        self.drain_cancellation_effects()
     }
 
     pub fn stop(&mut self) -> StepEffects {
-        if self.status == MachineStatus::Running {
-            self.status = MachineStatus::Stopped;
-            self.stop_reason = Some(StopReason::Cancelled);
+        if matches!(
+            self.lifecycle,
+            EngineLifecycle::Unstarted | EngineLifecycle::Running
+        ) {
+            self.lifecycle = EngineLifecycle::Stopped {
+                reason: StopReason::Cancelled,
+            };
         }
+        self.drain_cancellation_effects()
+    }
+
+    fn drain_cancellation_effects(&mut self) -> StepEffects {
         self.pending_timers.clear();
         self.active_timers.clear();
         self.internal_queue.clear();
@@ -454,7 +442,7 @@ impl Engine {
         for (_, tokens) in self.active_invokes.drain() {
             cancel_invokes.extend(tokens);
         }
-        let stop_children: Vec<String> = self.spawned_children.drain().map(|(id, _)| id).collect();
+        let stop_children: Vec<ChildId> = self.spawned_children.drain().map(|(id, _)| id).collect();
         StepEffects {
             start_invokes: Vec::new(),
             cancel_invokes,
@@ -465,7 +453,7 @@ impl Engine {
 
     /// Starts the engine by entering the initial configuration and settling `always` / `on_done` / raised events.
     pub fn start(&mut self, host: &dyn EngineHost) -> Result<(StepReport, StepEffects), ChartRuntimeError> {
-        if self.started {
+        if !matches!(self.lifecycle, EngineLifecycle::Unstarted) {
             return Ok((
                 StepReport {
                     actions: Vec::new(),
@@ -475,7 +463,7 @@ impl Engine {
                 StepEffects::default(),
             ));
         }
-        self.started = true;
+        self.lifecycle = EngineLifecycle::Running;
         let Some(initial) = self.graph.root_initial_node() else {
             return Err(ChartRuntimeError::EngineCompile(format!(
                 "machine `{}` missing initial state `{}`",
@@ -525,7 +513,7 @@ impl Engine {
         snapshot: &EngineSnapshot,
         host: &dyn EngineHost,
     ) -> Result<(StepReport, StepEffects), ChartRuntimeError> {
-        self.started = true;
+        self.lifecycle = EngineLifecycle::Running;
         let ctx_compatible = !snapshot.context.is_null()
             && (!self.graph.root_context.is_object() || snapshot.context.is_object());
         if ctx_compatible {
@@ -533,10 +521,6 @@ impl Engine {
         } else {
             self.context = self.graph.root_context.clone();
         }
-        self.status = MachineStatus::Running;
-        self.error = None;
-        self.stop_reason = None;
-        self.output = snapshot.output.clone();
         self.active.clear();
         self.shallow_history.clear();
         self.deep_history.clear();
@@ -670,7 +654,7 @@ impl Engine {
         }
 
         if candidates.is_empty() {
-            self.started = false;
+            self.lifecycle = EngineLifecycle::Unstarted;
             return self.start(host);
         }
 
@@ -691,7 +675,7 @@ impl Engine {
         }
 
         if restored_nodes.is_empty() {
-            self.started = false;
+            self.lifecycle = EngineLifecycle::Unstarted;
             return self.start(host);
         }
 
@@ -747,19 +731,18 @@ impl Engine {
             let node = self.graph.node(node_id);
             if node.is_final && node.parent.is_none() {
                 let out = self.eval_node_final_output(node_id, host)?;
-                self.status = MachineStatus::Done;
-                self.stop_reason = Some(StopReason::Completed);
-                self.output = if !out.is_null() {
+                let output = if !out.is_null() {
                     out
                 } else if !snapshot.output.is_null() {
                     snapshot.output.clone()
                 } else {
                     self.graph.root_output.clone().unwrap_or(Value::Null)
                 };
+                self.lifecycle = EngineLifecycle::Done { output };
             }
         }
 
-        if self.status == MachineStatus::Running {
+        if self.lifecycle.is_running() {
             let prev_leaves = self.active_leaf_nodes();
             let wall_now_ms = current_epoch_ms();
             let now_ms = self.clock.now_ms();
@@ -806,7 +789,7 @@ impl Engine {
                 }
             }
             self.settle_microsteps(host, &mut actions, &mut effects)?;
-            if self.status == MachineStatus::Running {
+            if self.lifecycle.is_running() {
                 for node_id in ordered {
                     if !self.active.contains(&node_id) {
                         continue;
@@ -879,7 +862,7 @@ impl Engine {
         event: &EngineEvent,
         host: &dyn EngineHost,
     ) -> Result<(StepReport, StepEffects), ChartRuntimeError> {
-        if self.status != MachineStatus::Running {
+        if !self.lifecycle.is_running() {
             return Ok((
                 StepReport {
                     actions: Vec::new(),
@@ -896,7 +879,7 @@ impl Engine {
         let mut effects = StepEffects::default();
 
         let matched = self.handle_single_event(event, host, &mut actions, &mut effects)?;
-        if matched && self.status == MachineStatus::Running {
+        if matched && self.lifecycle.is_running() {
             self.settle_microsteps(host, &mut actions, &mut effects)?;
         }
 
@@ -913,7 +896,7 @@ impl Engine {
 
     /// Pops and returns the earliest timer whose `due_ms <= now_ms`.
     pub fn pop_due_timer(&mut self, now_ms: f64) -> Option<EngineEvent> {
-        if self.status != MachineStatus::Running {
+        if !self.lifecycle.is_running() {
             return None;
         }
         let mut best_idx: Option<usize> = None;
@@ -960,7 +943,7 @@ impl Engine {
     }
 
     /// Releases tracking for a finished/errored dynamically spawned child and returns whether it was still active.
-    pub fn complete_spawned_child(&mut self, id: &str, token: InvokeToken) -> bool {
+    pub fn complete_spawned_child(&mut self, id: &ChildId, token: InvokeToken) -> bool {
         if self.spawned_children.get(id) == Some(&token) {
             self.spawned_children.remove(id);
             true
@@ -976,13 +959,14 @@ impl Engine {
         effects: &mut StepEffects,
     ) -> Result<(), ChartRuntimeError> {
         let mut steps = 0usize;
+        let max_microsteps = self.config.max_microsteps;
         loop {
-            if self.status != MachineStatus::Running {
+            if !self.lifecycle.is_running() {
                 break;
             }
-            if steps >= MAX_MICROSTEPS {
+            if steps >= max_microsteps {
                 let msg = format!(
-                    "exceeded max microsteps ({MAX_MICROSTEPS}) evaluating always/internal/on_done transitions"
+                    "exceeded max microsteps ({max_microsteps}) evaluating always/internal/on_done transitions"
                 );
                 let cancel = self.fail(msg.clone());
                 effects.cancel_invokes.extend(cancel.cancel_invokes);
@@ -1673,13 +1657,12 @@ impl Engine {
             if node.is_final {
                 if node.parent.is_none() {
                     let out = self.eval_node_final_output(node_id, host)?;
-                    self.status = MachineStatus::Done;
-                    self.stop_reason = Some(StopReason::Completed);
-                    self.output = if !out.is_null() {
+                    let output = if !out.is_null() {
                         out
                     } else {
                         self.graph.root_output.clone().unwrap_or(Value::Null)
                     };
+                    self.lifecycle = EngineLifecycle::Done { output };
                 } else {
                     self.enqueue_done_events_for_final(node_id, host, None)?;
                 }
@@ -1962,17 +1945,10 @@ impl Engine {
                             host.eval_emit_slot(*slot, &self.context, event)?
                         }
                     };
-                    let mut map = match &resolved {
-                        Value::Object(m) => m.clone(),
-                        Value::Null => serde_json::Map::new(),
-                        other => {
-                            let mut m = serde_json::Map::new();
-                            m.insert("payload".to_owned(), other.clone());
-                            m
-                        }
-                    };
-                    map.insert("type".to_owned(), Value::String(ev_name.clone()));
-                    self.emitted.push(Value::Object(map));
+                    self.emitted.push(EmittedEvent {
+                        event: ev_name.clone(),
+                        payload: resolved.clone(),
+                    });
                     host.on_emitted(ev_name, &resolved);
                 }
                 ActionDef::SendTo {
@@ -2005,7 +1981,10 @@ impl Engine {
                     }
                 }
                 ActionDef::Log { expr } => {
-                    self.logs.push((None, expr.clone()));
+                    self.logs.push(LogEntry {
+                        label: None,
+                        value: expr.clone(),
+                    });
                 }
                 ActionDef::Assign(assign) => {
                     self.exec_assign(assign, event, host, actions)?;
@@ -2018,12 +1997,13 @@ impl Engine {
                 } => {
                     let token = InvokeToken(self.next_invoke_token);
                     self.next_invoke_token += 1;
-                    if self.spawned_children.insert(id.clone(), token).is_some() {
-                        effects.stop_children.push(id.clone());
+                    let child_id = ChildId(id.clone());
+                    if self.spawned_children.insert(child_id.clone(), token).is_some() {
+                        effects.stop_children.push(child_id.clone());
                     }
                     effects.spawn_children.push(SpawnSpec {
                         token,
-                        id: id.clone(),
+                        id: child_id,
                         src: src.clone(),
                         input: input.clone(),
                         auto_forward: *auto_forward,
@@ -2031,8 +2011,9 @@ impl Engine {
                     });
                 }
                 ActionDef::StopChild { id } => {
-                    self.spawned_children.remove(id);
-                    effects.stop_children.push(id.clone());
+                    let child_id = ChildId(id.clone());
+                    self.spawned_children.remove(&child_id);
+                    effects.stop_children.push(child_id);
                 }
             }
         }
@@ -2073,8 +2054,8 @@ impl Engine {
         }
     }
 
-    fn alloc_timer_id(&mut self, owner_node: Option<NodeId>) -> u64 {
-        let id = self.next_timer_id;
+    fn alloc_timer_id(&mut self, owner_node: Option<NodeId>) -> TimerId {
+        let id = TimerId(self.next_timer_id);
         self.next_timer_id += 1;
         self.active_timers.insert(id, owner_node);
         id

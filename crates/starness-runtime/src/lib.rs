@@ -1560,7 +1560,7 @@ impl StarnessSyncRunner {
     }
 
     /// Returns the terminal [`StopReason`], if the machine stopped or aborted.
-    pub fn stop_reason(&self) -> Option<&StopReason> {
+    pub fn stop_reason(&self) -> Option<StopReason> {
         self.engine.stop_reason()
     }
 
@@ -1659,12 +1659,12 @@ impl StarnessSyncRunner {
     }
 
     /// Drains events emitted by `emit_event(...)` actions.
-    pub fn take_emitted(&mut self) -> Vec<Value> {
+    pub fn take_emitted(&mut self) -> Vec<crate::engine::EmittedEvent> {
         self.engine.take_emitted()
     }
 
     /// Drains values written by `log_action(...)` actions.
-    pub fn take_logs(&mut self) -> Vec<(Option<String>, Value)> {
+    pub fn take_logs(&mut self) -> Vec<crate::engine::LogEntry> {
         self.engine.take_logs()
     }
 
@@ -2464,7 +2464,10 @@ chart = machine(
         assert!(!runner.has_tag("loading"));
         assert_eq!(
             runner.take_emitted(),
-            vec![json!({"type": "BOOT_READY", "ok": true})]
+            vec![crate::engine::EmittedEvent {
+                event: "BOOT_READY".to_owned(),
+                payload: json!({"ok": true}),
+            }]
         );
         assert_eq!(runner.take_logs().len(), 1);
 
@@ -3980,8 +3983,14 @@ chart = statechart(
         assert_eq!(
             emitted,
             vec![
-                json!({"type": "REPLY", "text": "Hello, Starness"}),
-                json!({"type": "REACT", "emoji": "👋"}),
+                crate::engine::EmittedEvent {
+                    event: "REPLY".to_owned(),
+                    payload: json!({"text": "Hello, Starness"}),
+                },
+                crate::engine::EmittedEvent {
+                    event: "REACT".to_owned(),
+                    payload: json!({"emoji": "👋"}),
+                },
             ]
         );
 
