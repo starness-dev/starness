@@ -176,6 +176,15 @@ impl ExecCtx {
         crate::builtins::secrets::scrub_json_with_entries(val, &guard)
     }
 
+    /// Scrubs registered secret values from both `Ok(Value)` and `Err` outcomes.
+    pub fn scrub_outcome(&self, res: anyhow::Result<Value>) -> anyhow::Result<Value> {
+        let guard = self
+            .redactions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::builtins::secrets::scrub_outcome_with_entries(res, &guard)
+    }
+
     /// Pre-call budget gate checked before LLM, decision, and ACP calls.
     pub fn check_budget_before_invoke(&self) -> anyhow::Result<()> {
         if let Some(hub) = &self.trace_hub {

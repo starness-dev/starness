@@ -52,7 +52,7 @@ pub async fn execute_decision(
 ) -> anyhow::Result<Value> {
     let mut scrubber = SecretScrubber::with_exec(exec);
     let res = execute_decision_inner(exec, &input, &mut scrubber).await;
-    scrubber.scrub_result(res)
+    scrubber.scrub_outcome(res)
 }
 
 async fn execute_decision_inner(

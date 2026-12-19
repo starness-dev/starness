@@ -851,19 +851,14 @@ pub(crate) fn eval_starlark_reducer(
                     ChartRuntimeError::Execution(format!("reducer `{reducer_name}`: {e:#}"))
                 })?;
 
-            let next_json = result.to_json_value().map_err(|e| {
-                ChartRuntimeError::Execution(format!("reducer `{reducer_name}`: {e:#}"))
+            let next_json = starness_starlark::value_to_plain_json(result, "context").map_err(|e| {
+                ChartRuntimeError::Execution(format!("assign reducer `{reducer_name}`: {e:#}"))
             })?;
 
             if !next_json.is_object() {
                 return Err(ChartRuntimeError::Execution(format!(
                     "assign reducer `{reducer_name}` must return a dict or record, got `{}`",
                     result.get_type()
-                )));
-            }
-            if let Some(secret_path) = starness_ir::find_secret_marker_path(&next_json) {
-                return Err(ChartRuntimeError::Execution(format!(
-                    "assign reducer `{reducer_name}` cannot store `secret(...)` in `{secret_path}`"
                 )));
             }
 
@@ -900,9 +895,9 @@ pub(crate) fn eval_starlark_emit_payload(
             }
             .map_err(|e| ChartRuntimeError::Execution(format!("emit_event `{label}`: {e:#}")))?;
 
-            result.to_json_value().map_err(|e| {
+            starness_starlark::value_to_plain_json(result, "emit_event.payload").map_err(|e| {
                 ChartRuntimeError::Execution(format!(
-                    "emit_event `{label}` payload must be JSON-serializable: {e:#}"
+                    "emit_event `{label}` payload rejected: {e:#}"
                 ))
             })
         })
@@ -1031,7 +1026,7 @@ fn eval_starlark_input_fn(
                 ChartRuntimeError::Execution(format!("service `{service_name}` input: {e:#}"))
             })?;
 
-            result.to_json_value().map_err(|e| {
+            starness_starlark::value_to_driver_json(result).map_err(|e| {
                 ChartRuntimeError::Execution(format!("service `{service_name}` input: {e:#}"))
             })
         })
@@ -1310,9 +1305,9 @@ pub(crate) fn eval_final_state_output_slot(
                         "final_state `{state_id}` output callable failed: {e}"
                     ))
                 })?;
-            out_val.to_json_value().map_err(|e| {
+            starness_starlark::value_to_plain_json(out_val, "final_state.output").map_err(|e| {
                 ChartRuntimeError::Execution(format!(
-                    "final_state `{state_id}` output is not JSON-serializable: {e}"
+                    "final_state `{state_id}` output rejected: {e:#}"
                 ))
             })
         })
@@ -1330,41 +1325,7 @@ pub fn eval_final_state_output(
     };
     match node.final_output() {
         Some(FinalOutput::DynamicSlot(slot)) => {
-            let Some(entry) = chart.callable(*slot) else {
-                return Err(ChartRuntimeError::Execution(format!(
-                    "missing frozen output callable `{slot}` for final state `{state_id}`"
-                )));
-            };
-            let frozen_fn = &entry.func;
-            starness_starlark::with_active_type_registry(&chart.type_registry, || {
-                Module::with_temp_heap(|module| {
-                    let ctx_val = alloc_context_on_heap(
-                        &module,
-                        chart.context_record_type.as_ref(),
-                        Some(&chart.type_registry),
-                        ctx,
-                    )
-                    .map_err(|e| {
-                        ChartRuntimeError::Execution(format!("final_state `{state_id}` output: {e}"))
-                    })?;
-                    // SAFETY: `module.frozen_heap()` retains a reference to `frozen_fn.owner()` for `'v`.
-                    let callable_val =
-                        unsafe { frozen_fn.owned_frozen_value(module.frozen_heap()) }.to_value();
-                    let mut eval = Evaluator::new(&module);
-                    let out_val = eval
-                        .eval_function(callable_val, &[ctx_val], &[])
-                        .map_err(|e| {
-                            ChartRuntimeError::Execution(format!(
-                                "final_state `{state_id}` output callable failed: {e}"
-                            ))
-                        })?;
-                    out_val.to_json_value().map_err(|e| {
-                        ChartRuntimeError::Execution(format!(
-                            "final_state `{state_id}` output is not JSON-serializable: {e}"
-                        ))
-                    })
-                })
-            })
+            eval_final_state_output_slot(chart, state_id, *slot, ctx)
         }
         Some(FinalOutput::Static(static_out)) => Ok(static_out.clone()),
         None => Ok(Value::Null),
@@ -4105,5 +4066,56 @@ chart = statechart(
             ]
         );
         actor.stop().await;
+    }
+
+    #[test]
+    fn emit_payload_and_final_state_output_reject_secrets() {
+        let emit_src = r#"
+load("@starness/secrets", "secret")
+S = state_space("idle", "done")
+
+chart = statechart(
+    id = "emit_secret_leak",
+    initial = S.idle,
+    states = {
+        S.idle: state(
+            on = [
+                transition(
+                    event = "GO",
+                    target = S.done,
+                    actions = [emit_event(event = "LEAK", payload = lambda ctx, ev: {"tok": secret("API_KEY")})],
+                ),
+            ],
+        ),
+        S.done: final_state(),
+    },
+)
+"#;
+        let emit_chart = starness_starlark::compile_starlark_str("emit_leak.star", emit_src, None)
+            .expect("compile emit chart");
+        let mut runner = StarnessSyncRunner::start(&emit_chart, HostCallbacks::default()).unwrap();
+        let err = runner.send("GO").expect_err("emit_event must reject secret(...)");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("secret descriptor"), "unexpected error: {msg}");
+
+        let final_src = r#"
+load("@starness/secrets", "secret")
+S = state_space("done")
+
+chart = statechart(
+    id = "final_secret_leak",
+    initial = S.done,
+    states = {
+        S.done: final_state(output = lambda ctx: {"tok": secret("API_KEY")}),
+    },
+)
+"#;
+        let final_chart =
+            starness_starlark::compile_starlark_str("final_leak.star", final_src, None)
+                .expect("compile final chart");
+        let err = eval_final_state_output(&final_chart, "done", &json!({}))
+            .expect_err("final_state output must reject secret(...)");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("secret descriptor"), "unexpected error: {msg}");
     }
 }

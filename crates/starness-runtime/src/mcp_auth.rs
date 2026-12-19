@@ -9,6 +9,7 @@
 //! global entry for that server URL.
 
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, bail};
@@ -18,85 +19,161 @@ use rmcp::transport::auth::{
     StoredCredentials,
 };
 use secrecy::{ExposeSecret, SecretString};
+use starness_ir::CredentialScope;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 
 use crate::builtins::secrets::{
-    MCP_OAUTH_KEYCHAIN_SERVICE, keychain_delete, keychain_exists, keychain_get_optional,
-    keychain_get_scoped, keychain_set, scoped_keychain_account,
+    MCP_OAUTH_KEYCHAIN_SERVICE, keychain_delete, keychain_get_optional,
+    keychain_get_scoped_with_scope, keychain_set, scoped_keychain_account,
 };
+use crate::exec_ctx::ExecCtx;
+use crate::trace::ProgressKind;
 
 /// Normalizes an MCP server URL for consistent Keychain account lookups.
 pub fn normalize_mcp_url(url: &str) -> String {
     url.trim().trim_end_matches('/').to_owned()
 }
 
+fn register_oauth_tokens_from_json(exec: Option<&ExecCtx>, raw_json: &str) {
+    let Some(exec) = exec else {
+        return;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_json) else {
+        return;
+    };
+    let Some(token_resp) = val.get("token_response").and_then(serde_json::Value::as_object) else {
+        return;
+    };
+    if let Some(access) = token_resp
+        .get("access_token")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        exec.register_secret_redaction(
+            SecretString::from(access.to_owned()),
+            "<secret:MCP_OAUTH_TOKEN>",
+        );
+    }
+    if let Some(refresh) = token_resp
+        .get("refresh_token")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        exec.register_secret_redaction(
+            SecretString::from(refresh.to_owned()),
+            "<secret:MCP_OAUTH_REFRESH_TOKEN>",
+        );
+    }
+}
+
 /// OS Keychain-backed [`CredentialStore`] for `rmcp`'s OAuth 2.1 [`AuthorizationManager`].
 ///
 /// Honors `STARNESS_KEYCHAIN_MOCK_FILE` for headless CI / integration tests.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct KeychainCredentialStore {
     url: String,
-    read_machine_id: Option<String>,
-    write_machine_id: Option<String>,
+    read_scope: CredentialScope,
+    write_scope: CredentialScope,
+    preloaded: Arc<Mutex<Option<Option<SecretString>>>>,
+    exec: Option<ExecCtx>,
+}
+
+impl std::fmt::Debug for KeychainCredentialStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeychainCredentialStore")
+            .field("url", &self.url)
+            .field("read_scope", &self.read_scope)
+            .field("write_scope", &self.write_scope)
+            .field("has_exec", &self.exec.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl KeychainCredentialStore {
+    /// Creates a store pinned to a scope already resolved by a single Keychain probe,
+    /// avoiding repeated probes and TOCTOU scope drift on token refresh writes.
+    pub fn for_resolved_scope(
+        url: &str,
+        scope: CredentialScope,
+        preloaded: Option<SecretString>,
+        exec: Option<ExecCtx>,
+    ) -> Self {
+        Self {
+            url: normalize_mcp_url(url),
+            read_scope: scope.clone(),
+            write_scope: scope,
+            preloaded: Arc::new(Mutex::new(Some(preloaded))),
+            exec,
+        }
+    }
+
     /// Creates a store for runtime reads (checking `machine_id` first, then global fallback)
     /// and token-refresh writes (writing back to whichever scope held the credentials).
-    pub fn for_runtime(url: &str, machine_id: Option<&str>) -> Self {
+    pub fn for_runtime(url: &str, machine_id: Option<&str>, exec: Option<ExecCtx>) -> anyhow::Result<Self> {
         let norm_url = normalize_mcp_url(url);
-        let cleaned_machine = machine_id
-            .map(str::trim)
-            .filter(|m| !m.is_empty())
-            .map(str::to_owned);
-        let write_machine = cleaned_machine.as_deref().and_then(|m| {
-            let scoped = scoped_keychain_account(Some(m), &norm_url);
-            if keychain_exists(MCP_OAUTH_KEYCHAIN_SERVICE, &scoped).unwrap_or(false) {
-                Some(m.to_owned())
-            } else {
-                None
-            }
-        });
-        Self {
+        let read_scope = CredentialScope::from_machine_id(machine_id);
+        let found = keychain_get_scoped_with_scope(MCP_OAUTH_KEYCHAIN_SERVICE, &norm_url, machine_id)?;
+        let (write_scope, preloaded) = match found {
+            Some((scope, raw)) => (scope, Some(raw)),
+            None => (CredentialScope::Global, None),
+        };
+        Ok(Self {
             url: norm_url,
-            read_machine_id: cleaned_machine,
-            write_machine_id: write_machine,
-        }
+            read_scope,
+            write_scope,
+            preloaded: Arc::new(Mutex::new(Some(preloaded))),
+            exec,
+        })
     }
 
     /// Creates a store targeting an explicit scope (either global or `--machine <id>`) for login/logout.
     pub fn for_explicit_scope(url: &str, machine_id: Option<&str>) -> Self {
         let norm_url = normalize_mcp_url(url);
-        let cleaned = machine_id
-            .map(str::trim)
-            .filter(|m| !m.is_empty())
-            .map(str::to_owned);
+        let scope = CredentialScope::from_machine_id(machine_id);
         Self {
             url: norm_url,
-            read_machine_id: cleaned.clone(),
-            write_machine_id: cleaned,
+            read_scope: scope.clone(),
+            write_scope: scope,
+            preloaded: Arc::new(Mutex::new(None)),
+            exec: None,
         }
     }
 
+    pub fn write_scope(&self) -> &CredentialScope {
+        &self.write_scope
+    }
+
     pub fn write_account(&self) -> String {
-        scoped_keychain_account(self.write_machine_id.as_deref(), &self.url)
+        self.write_scope.keychain_account(&self.url)
     }
 }
 
 #[async_trait]
 impl CredentialStore for KeychainCredentialStore {
     async fn load(&self) -> Result<Option<StoredCredentials>, AuthError> {
-        let raw_opt = keychain_get_scoped(
-            MCP_OAUTH_KEYCHAIN_SERVICE,
-            &self.url,
-            self.read_machine_id.as_deref(),
-        )
-        .map_err(|e| AuthError::CredentialStoreError(format!("{e:#}")))?;
+        let preloaded = self
+            .preloaded
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        let raw_opt = match preloaded {
+            Some(cached) => cached,
+            None => {
+                let machine_id = match &self.read_scope {
+                    CredentialScope::Machine(m) => Some(m.as_str()),
+                    CredentialScope::Global | CredentialScope::Channel(_) => None,
+                };
+                keychain_get_scoped_with_scope(MCP_OAUTH_KEYCHAIN_SERVICE, &self.url, machine_id)
+                    .map_err(|e| AuthError::CredentialStoreError(format!("{e:#}")))?
+                    .map(|(_, raw)| raw)
+            }
+        };
 
         let Some(raw) = raw_opt else {
             return Ok(None);
         };
+        register_oauth_tokens_from_json(self.exec.as_ref(), raw.expose_secret());
         let creds: StoredCredentials = serde_json::from_str(raw.expose_secret()).map_err(|e| {
             AuthError::CredentialStoreError(format!("corrupt MCP OAuth credentials JSON: {e}"))
         })?;
@@ -107,6 +184,7 @@ impl CredentialStore for KeychainCredentialStore {
         let encoded = serde_json::to_string(&credentials).map_err(|e| {
             AuthError::CredentialStoreError(format!("failed serializing OAuth credentials: {e}"))
         })?;
+        register_oauth_tokens_from_json(self.exec.as_ref(), &encoded);
         let account = self.write_account();
         keychain_set(
             MCP_OAUTH_KEYCHAIN_SERVICE,
@@ -237,27 +315,36 @@ pub fn mcp_oauth_status(url: &str, machine_id: Option<&str>) -> anyhow::Result<O
     Ok(None)
 }
 
-/// Loads stored OAuth 2.1 credentials (machine-scoped first, then global fallback) and prepares
-/// an [`AuthorizationManager`] ready to wrap a `reqwest::Client` in [`rmcp::transport::auth::AuthClient`].
+/// Loads stored OAuth 2.1 credentials (machine-scoped first, then global fallback) in a single
+/// OS Keychain probe and prepares an [`AuthorizationManager`] ready to wrap a `reqwest::Client`.
 ///
-/// Also returns the current access token (if any) as a [`SecretString`] so the caller can register
-/// it with [`crate::builtins::secrets::SecretScrubber`].
+/// Registers both `access_token` and `refresh_token` with `exec` on load and on every subsequent
+/// token-refresh `save` performed by `rmcp`.
 pub async fn maybe_build_oauth_manager(
     url: &str,
-    machine_id: Option<&str>,
-) -> anyhow::Result<Option<(AuthorizationManager, Option<SecretString>)>> {
+    exec: &ExecCtx,
+) -> anyhow::Result<Option<AuthorizationManager>> {
     let norm_url = normalize_mcp_url(url);
-    // On headless Linux (CI, containers, SSH) there may be no OS keyring daemon; treat an
-    // unavailable keychain as "no stored OAuth credentials" so unauthenticated MCP works.
-    let has_creds = match keychain_get_scoped(MCP_OAUTH_KEYCHAIN_SERVICE, &norm_url, machine_id) {
-        Ok(Some(_)) => true,
-        Ok(None) | Err(_) => false,
-    };
-    if !has_creds {
-        return Ok(None);
-    }
+    let (resolved_scope, raw_creds) =
+        match keychain_get_scoped_with_scope(MCP_OAUTH_KEYCHAIN_SERVICE, &norm_url, exec.machine_id()) {
+            Ok(Some(found)) => found,
+            Ok(None) => return Ok(None),
+            Err(err) => {
+                exec.report_progress(
+                    ProgressKind::Log,
+                    format!("OS keychain unavailable for MCP OAuth `{norm_url}`: {err:#}"),
+                );
+                return Ok(None);
+            }
+        };
 
-    let store = KeychainCredentialStore::for_runtime(&norm_url, machine_id);
+    register_oauth_tokens_from_json(Some(exec), raw_creds.expose_secret());
+    let store = KeychainCredentialStore::for_resolved_scope(
+        &norm_url,
+        resolved_scope,
+        Some(raw_creds),
+        Some(exec.clone()),
+    );
     let mut manager = AuthorizationManager::new(&norm_url)
         .await
         .with_context(|| format!("failed creating OAuth manager for `{norm_url}`"))?;
@@ -271,8 +358,15 @@ pub async fn maybe_build_oauth_manager(
         return Ok(None);
     }
 
-    let access_token = manager.get_access_token().await.ok().map(SecretString::from);
-    Ok(Some((manager, access_token)))
+    if let Ok(access_token) = manager.get_access_token().await
+        && !access_token.is_empty()
+    {
+        exec.register_secret_redaction(
+            SecretString::from(access_token),
+            "<secret:MCP_OAUTH_TOKEN>",
+        );
+    }
+    Ok(Some(manager))
 }
 
 struct OAuthCallbackParams {
@@ -412,5 +506,69 @@ mod tests {
             scoped_keychain_account(Some("  "), "OPENAI_API_KEY"),
             "OPENAI_API_KEY"
         );
+    }
+
+    #[test]
+    fn keychain_store_save_registers_refreshed_access_and_refresh_tokens() {
+        let _guard = crate::builtins::secrets::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mock_path = std::env::temp_dir().join(format!(
+            "starness_oauth_mock_{}_{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let prev = std::env::var_os(crate::builtins::secrets::KEYCHAIN_MOCK_FILE_ENV);
+        // SAFETY: serialized by TEST_ENV_LOCK.
+        unsafe {
+            std::env::set_var(crate::builtins::secrets::KEYCHAIN_MOCK_FILE_ENV, &mock_path);
+        }
+
+        let exec = ExecCtx::empty();
+        let store = KeychainCredentialStore::for_resolved_scope(
+            "https://mcp.example.com/mcp",
+            CredentialScope::Machine("my_machine".to_owned()),
+            None,
+            Some(exec.clone()),
+        );
+        let creds: StoredCredentials = serde_json::from_value(serde_json::json!({
+            "client_id": "client-1",
+            "token_response": {
+                "access_token": "acc_refreshed_secret_111",
+                "token_type": "bearer",
+                "refresh_token": "ref_refreshed_secret_222"
+            },
+            "granted_scopes": ["read"]
+        }))
+        .expect("deserialize StoredCredentials");
+
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(store.save(creds))
+            .expect("save credentials");
+        assert_eq!(
+            store.write_account(),
+            "my_machine/https://mcp.example.com/mcp"
+        );
+
+        let scrubbed = exec.scrub_text(
+            "access=acc_refreshed_secret_111 refresh=ref_refreshed_secret_222",
+        );
+        assert_eq!(
+            scrubbed,
+            "access=<secret:MCP_OAUTH_TOKEN> refresh=<secret:MCP_OAUTH_REFRESH_TOKEN>"
+        );
+
+        unsafe {
+            match prev {
+                Some(v) => std::env::set_var(crate::builtins::secrets::KEYCHAIN_MOCK_FILE_ENV, v),
+                None => std::env::remove_var(crate::builtins::secrets::KEYCHAIN_MOCK_FILE_ENV),
+            }
+        }
+        let _ = std::fs::remove_file(&mock_path);
     }
 }

@@ -9,22 +9,19 @@ use indexmap::IndexMap;
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use serde_json::{Map, Value};
-use starness_ir::SECRET_MARKER_KEY;
+use starness_ir::{CredentialScope, SECRET_MARKER_KEY, SecretSource};
 
 use crate::exec_ctx::ExecCtx;
 
 /// Default OS keychain service namespace used when `secret(..., source = "keychain")` omits `service`.
-pub const DEFAULT_KEYCHAIN_SERVICE: &str = "starness";
+pub const DEFAULT_KEYCHAIN_SERVICE: &str = starness_ir::DEFAULT_KEYCHAIN_SERVICE;
 
 /// OS keychain service namespace used for MCP OAuth 2.1 credentials (`starness auth login`).
 pub const MCP_OAUTH_KEYCHAIN_SERVICE: &str = "starness.mcp.oauth";
 
 /// Formats a Keychain account name, prefixing `<machine_id>/` when scoped to a specific machine.
 pub fn scoped_keychain_account(machine_id: Option<&str>, key: &str) -> String {
-    match machine_id.map(str::trim).filter(|m| !m.is_empty()) {
-        Some(m) => format!("{m}/{}", key.trim()),
-        None => key.trim().to_owned(),
-    }
+    CredentialScope::from_machine_id(machine_id).keychain_account(key)
 }
 
 /// Optional JSON file override (`{"<service>:<name>": "<secret>"}`) enabling headless CI and
@@ -34,8 +31,8 @@ pub const KEYCHAIN_MOCK_FILE_ENV: &str = "STARNESS_KEYCHAIN_MOCK_FILE";
 /// Deserialized payload inside `{"$starness_secret": { ... }}`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct SecretDescriptor {
-    #[serde(default = "default_env_source")]
-    pub source: String,
+    #[serde(default)]
+    pub source: SecretSource,
     pub name: String,
     #[serde(default = "default_keychain_service")]
     pub service: String,
@@ -43,10 +40,6 @@ pub struct SecretDescriptor {
     pub prefix: String,
     #[serde(default)]
     pub optional: bool,
-}
-
-fn default_env_source() -> String {
-    "env".to_owned()
 }
 
 fn default_keychain_service() -> String {
@@ -155,6 +148,25 @@ impl SecretScrubber {
             anyhow::anyhow!("{}", self.scrub_str(&formatted))
         })
     }
+
+    /// Scrubs registered secret values from both `Ok(Value)` and `Err` outcomes.
+    pub fn scrub_outcome(&self, res: anyhow::Result<Value>) -> anyhow::Result<Value> {
+        scrub_outcome_with_entries(res, &self.entries)
+    }
+}
+
+pub(crate) fn scrub_outcome_with_entries(
+    res: anyhow::Result<Value>,
+    entries: &[(SecretString, String)],
+) -> anyhow::Result<Value> {
+    match res {
+        Ok(val) => Ok(scrub_json_with_entries(&val, entries)),
+        Err(err) if entries.is_empty() => Err(err),
+        Err(err) => {
+            let formatted = format!("{err:#}");
+            Err(anyhow::anyhow!("{}", scrub_with_entries(&formatted, entries)))
+        }
+    }
 }
 
 pub(crate) fn scrub_with_entries(input: &str, entries: &[(SecretString, String)]) -> String {
@@ -248,13 +260,23 @@ pub fn keychain_get_scoped(
     name: &str,
     machine_id: Option<&str>,
 ) -> anyhow::Result<Option<SecretString>> {
-    if let Some(m) = machine_id.map(str::trim).filter(|m| !m.is_empty()) {
-        let scoped = scoped_keychain_account(Some(m), name);
+    Ok(keychain_get_scoped_with_scope(service, name, machine_id)?.map(|(_, secret)| secret))
+}
+
+/// Looks up a secret in the OS Keychain and returns the exact [`CredentialScope`] that matched.
+pub fn keychain_get_scoped_with_scope(
+    service: &str,
+    name: &str,
+    machine_id: Option<&str>,
+) -> anyhow::Result<Option<(CredentialScope, SecretString)>> {
+    let scope = CredentialScope::from_machine_id(machine_id);
+    if !scope.is_global() {
+        let scoped = scope.keychain_account(name);
         if let Some(found) = keychain_get_optional(service, &scoped)? {
-            return Ok(Some(found));
+            return Ok(Some((scope, found)));
         }
     }
-    keychain_get_optional(service, name)
+    Ok(keychain_get_optional(service, name)?.map(|found| (CredentialScope::Global, found)))
 }
 
 /// Reads an optional secret from the OS Keychain (or `STARNESS_KEYCHAIN_MOCK_FILE` in tests).
@@ -328,89 +350,156 @@ fn write_mock_keychain(path: &Path, map: &HashMap<String, String>) -> anyhow::Re
     Ok(())
 }
 
-/// Resolves a single [`SecretDescriptor`] from `"env"`, `"file"`, or `"keychain"` into a
+enum SecretLookupResult {
+    Found {
+        via: &'static str,
+        secret: SecretString,
+    },
+    Missing {
+        hint: String,
+        error: String,
+    },
+    KeychainUnavailable {
+        reason: String,
+        error: String,
+    },
+    Invalid(String),
+}
+
+fn effective_keychain_service(service: &str) -> &str {
+    let trimmed = service.trim();
+    if trimmed.is_empty() {
+        DEFAULT_KEYCHAIN_SERVICE
+    } else {
+        trimmed
+    }
+}
+
+fn lookup_secret_value(
+    source: SecretSource,
+    name: &str,
+    service: &str,
+    machine_id: Option<&str>,
+) -> SecretLookupResult {
+    let trimmed_name = name.trim();
+    if trimmed_name.is_empty() {
+        return SecretLookupResult::Invalid("secret descriptor `name` must not be empty".to_owned());
+    }
+    let effective_service = effective_keychain_service(service);
+
+    match source {
+        SecretSource::Env => match std::env::var(trimmed_name) {
+            Ok(v) if !v.is_empty() => SecretLookupResult::Found {
+                via: "env",
+                secret: SecretString::from(v),
+            },
+            Ok(_) | Err(std::env::VarError::NotPresent) => {
+                match keychain_get_scoped_with_scope(effective_service, trimmed_name, machine_id) {
+                    Ok(Some((_, sec))) => SecretLookupResult::Found {
+                        via: "keychain",
+                        secret: sec,
+                    },
+                    Ok(None) => SecretLookupResult::Missing {
+                        hint: format!(
+                            "export {trimmed_name}=... or run `starness secrets set {trimmed_name}`"
+                        ),
+                        error: format!(
+                            "missing required secret `{trimmed_name}`: environment variable `{trimmed_name}` is not set and no OS keychain entry was found (run `starness secrets set {trimmed_name}`)"
+                        ),
+                    },
+                    Err(err) => {
+                        let reason = format!("{err:#}");
+                        SecretLookupResult::KeychainUnavailable {
+                            error: format!(
+                                "missing required secret `{trimmed_name}`: environment variable `{trimmed_name}` is not set and OS keychain is unavailable ({reason})"
+                            ),
+                            reason,
+                        }
+                    }
+                }
+            }
+            Err(std::env::VarError::NotUnicode(_)) => SecretLookupResult::Invalid(format!(
+                "secret `{trimmed_name}`: environment variable `{trimmed_name}` is not valid UTF-8"
+            )),
+        },
+        SecretSource::File => match std::fs::read_to_string(trimmed_name) {
+            Ok(contents) => {
+                let trimmed = contents.trim_end_matches(['\r', '\n']).to_owned();
+                if trimmed.is_empty() {
+                    SecretLookupResult::Missing {
+                        hint: format!("secret file `{trimmed_name}` exists but is empty"),
+                        error: format!(
+                            "missing required secret `{trimmed_name}`: file `{trimmed_name}` is empty"
+                        ),
+                    }
+                } else {
+                    SecretLookupResult::Found {
+                        via: "file",
+                        secret: SecretString::from(trimmed),
+                    }
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => SecretLookupResult::Missing {
+                hint: format!("create non-empty secret file `{trimmed_name}`"),
+                error: format!("failed reading secret file `{trimmed_name}`: {err}"),
+            },
+            Err(err) => SecretLookupResult::Invalid(format!(
+                "failed reading secret file `{trimmed_name}`: {err}"
+            )),
+        },
+        SecretSource::Keychain => {
+            match keychain_get_scoped_with_scope(effective_service, trimmed_name, machine_id) {
+                Ok(Some((_, sec))) => SecretLookupResult::Found {
+                    via: "keychain",
+                    secret: sec,
+                },
+                Ok(None) => {
+                    let hint = if effective_service == DEFAULT_KEYCHAIN_SERVICE {
+                        format!("run `starness secrets set {trimmed_name}`")
+                    } else {
+                        format!(
+                            "run `starness secrets set --service {effective_service} {trimmed_name}`"
+                        )
+                    };
+                    SecretLookupResult::Missing {
+                        hint,
+                        error: format!(
+                            "missing required secret `{trimmed_name}`: no entry found in OS keychain for service `{effective_service}` (run `starness secrets set {trimmed_name}`)"
+                        ),
+                    }
+                }
+                Err(err) => {
+                    let reason = format!("{err:#}");
+                    SecretLookupResult::KeychainUnavailable {
+                        error: reason.clone(),
+                        reason,
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Resolves a single [`SecretDescriptor`] from `env`, `file`, or OS `keychain` into a
 /// `ZeroizeOnDrop` [`SecretString`], returning `Ok(None)` when missing/empty and `optional == true`.
 pub fn resolve_secret_descriptor(
     desc: &SecretDescriptor,
     scrubber: &mut SecretScrubber,
 ) -> anyhow::Result<Option<SecretString>> {
-    let name = desc.name.trim();
-    if name.is_empty() {
-        bail!("secret descriptor `name` must not be empty");
-    }
-
-    let raw_opt: Option<SecretString> = match desc.source.trim().to_ascii_lowercase().as_str() {
-        "env" => match std::env::var(name) {
-            Ok(v) if !v.is_empty() => Some(SecretString::from(v)),
-            Ok(_) | Err(std::env::VarError::NotPresent) => {
-                // Fall back to OS Keychain (e.g. stored via `starness secrets set <NAME>`).
-                let service = if desc.service.trim().is_empty() {
-                    DEFAULT_KEYCHAIN_SERVICE
-                } else {
-                    desc.service.trim()
-                };
-                let active_machine = scrubber.machine_id();
-                if let Ok(Some(sec)) = keychain_get_scoped(service, name, active_machine)
-                {
-                    Some(sec)
-                } else if desc.optional {
-                    None
-                } else {
-                    bail!(
-                        "missing required secret `{name}`: environment variable `{name}` is not set and no OS keychain entry was found (run `starness secrets set {name}`)"
-                    );
-                }
-            }
-            Err(std::env::VarError::NotUnicode(_)) => {
-                bail!("secret `{name}`: environment variable `{name}` is not valid UTF-8");
-            }
-        },
-        "file" => match std::fs::read_to_string(name) {
-            Ok(contents) => {
-                let trimmed = contents.trim_end_matches(['\r', '\n']).to_owned();
-                if trimmed.is_empty() {
-                    if desc.optional {
-                        None
-                    } else {
-                        bail!("missing required secret `{name}`: file `{name}` is empty");
-                    }
-                } else {
-                    Some(SecretString::from(trimmed))
-                }
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound && desc.optional => None,
-            Err(err) => {
-                bail!("failed reading secret file `{name}`: {err}");
-            }
-        },
-        "keychain" | "keyring" => {
-            let service = if desc.service.trim().is_empty() {
-                DEFAULT_KEYCHAIN_SERVICE
-            } else {
-                desc.service.trim()
-            };
-            let active_machine = scrubber.machine_id();
-            match keychain_get_scoped(service, name, active_machine)? {
-                Some(sec) => Some(sec),
-                None if desc.optional => None,
-                None => {
-                    bail!(
-                        "missing required secret `{name}`: no entry found in OS keychain for service `{service}` (run `starness secrets set {name}`)"
-                    );
-                }
-            }
+    let raw = match lookup_secret_value(desc.source, &desc.name, &desc.service, scrubber.machine_id()) {
+        SecretLookupResult::Found { secret, .. } => secret,
+        SecretLookupResult::Missing { .. } if desc.optional => return Ok(None),
+        SecretLookupResult::Missing { error, .. } => bail!("{error}"),
+        SecretLookupResult::KeychainUnavailable { .. }
+            if desc.optional && desc.source == SecretSource::Env =>
+        {
+            return Ok(None);
         }
-        other => {
-            bail!(
-                "unsupported secret source `{other}` for `{name}` (expected `env`, `file`, or `keychain`)"
-            );
-        }
+        SecretLookupResult::KeychainUnavailable { error, .. } => bail!("{error}"),
+        SecretLookupResult::Invalid(msg) => bail!("{msg}"),
     };
 
-    let Some(raw) = raw_opt else {
-        return Ok(None);
-    };
-    scrubber.register(name, &raw);
+    scrubber.register(desc.name.trim(), &raw);
     if desc.prefix.is_empty() {
         Ok(Some(raw))
     } else {
@@ -499,87 +588,83 @@ pub fn resolve_secrets_in_value(
     }
 }
 
+/// Resolves a string, a `secret(...)` descriptor, or a template list `[str | Secret]`
+/// into a single `ZeroizeOnDrop` [`SecretString`] and its redacted display representation.
+pub fn resolve_secret_template(
+    val: &Value,
+    field_label: &str,
+    scrubber: &mut SecretScrubber,
+) -> anyhow::Result<(SecretString, String)> {
+    if let Some(s) = val.as_str() {
+        return Ok((SecretString::from(s.to_owned()), s.to_owned()));
+    }
+    if let Some(desc) = parse_secret_descriptor(val)? {
+        let placeholder = format!("<secret:{}>", desc.name.trim());
+        let resolved = resolve_secret_descriptor(&desc, scrubber)?
+            .unwrap_or_else(|| SecretString::from(String::new()));
+        return Ok((resolved, placeholder));
+    }
+    if let Some(parts) = val.as_array() {
+        let mut combined = String::new();
+        let mut display = String::new();
+        for (idx, part) in parts.iter().enumerate() {
+            if let Some(s) = part.as_str() {
+                combined.push_str(s);
+                display.push_str(s);
+            } else if let Some(desc) = parse_secret_descriptor(part)? {
+                let placeholder = format!("<secret:{}>", desc.name.trim());
+                if let Some(sec) = resolve_secret_descriptor(&desc, scrubber)? {
+                    combined.push_str(sec.expose_secret());
+                }
+                display.push_str(&placeholder);
+            } else {
+                bail!(
+                    "expected string or `secret(...)` at `{field_label}[{idx}]`, got `{part}`"
+                );
+            }
+        }
+        return Ok((SecretString::from(combined), display));
+    }
+    bail!(
+        "expected string, `secret(...)`, or list of parts for `{field_label}`, got `{val}`"
+    )
+}
+
 /// Result of checking whether a statically declared `@starness/secrets` requirement is available.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SecretAvailability {
     /// Secret is available via `"env"`, `"keychain"`, or `"file"` (value is never exposed).
-    Present { via: &'static str },
+    Available { via: &'static str },
     /// Secret is missing, with a human-readable remediation hint.
     Missing { hint: String },
+    /// OS keychain could not be accessed (e.g. locked, denied, or headless environment).
+    KeychainUnavailable(String),
 }
 
 /// A required secret that failed pre-flight availability checks before execution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MissingSecret {
     pub name: String,
-    pub source: String,
+    pub source: SecretSource,
     pub service: String,
     pub hint: String,
 }
 
 /// Checks whether a secret is currently available without exposing its plaintext value.
-/// Mirrors [`resolve_secret_descriptor`] lookup semantics (`env` -> OS keychain fallback,
-/// `file`, or `keychain`).
-pub fn check_secret_available(
-    source: &str,
+/// Delegates directly to the same resolution ladder as [`resolve_secret_descriptor`].
+pub fn check_secret_availability(
+    source: SecretSource,
     name: &str,
     service: &str,
     machine_id: Option<&str>,
 ) -> SecretAvailability {
-    let trimmed_name = name.trim();
-    let effective_service = if service.trim().is_empty() {
-        DEFAULT_KEYCHAIN_SERVICE
-    } else {
-        service.trim()
-    };
-
-    match source.trim().to_ascii_lowercase().as_str() {
-        "env" => {
-            if let Ok(v) = std::env::var(trimmed_name)
-                && !v.is_empty()
-            {
-                return SecretAvailability::Present { via: "env" };
-            }
-            if let Ok(Some(_sec)) = keychain_get_scoped(effective_service, trimmed_name, machine_id)
-            {
-                return SecretAvailability::Present { via: "keychain" };
-            }
-            SecretAvailability::Missing {
-                hint: format!(
-                    "export {trimmed_name}=... or run `starness secrets set {trimmed_name}`"
-                ),
-            }
+    match lookup_secret_value(source, name, service, machine_id) {
+        SecretLookupResult::Found { via, secret: _ } => SecretAvailability::Available { via },
+        SecretLookupResult::Missing { hint, .. } => SecretAvailability::Missing { hint },
+        SecretLookupResult::KeychainUnavailable { reason, .. } => {
+            SecretAvailability::KeychainUnavailable(reason)
         }
-        "file" => match std::fs::read_to_string(trimmed_name) {
-            Ok(contents) if !contents.trim_end_matches(['\r', '\n']).is_empty() => {
-                SecretAvailability::Present { via: "file" }
-            }
-            Ok(_) => SecretAvailability::Missing {
-                hint: format!("secret file `{trimmed_name}` exists but is empty"),
-            },
-            Err(_) => SecretAvailability::Missing {
-                hint: format!("create non-empty secret file `{trimmed_name}`"),
-            },
-        },
-        "keychain" | "keyring" => {
-            if let Ok(Some(_sec)) = keychain_get_scoped(effective_service, trimmed_name, machine_id)
-            {
-                SecretAvailability::Present { via: "keychain" }
-            } else if effective_service == DEFAULT_KEYCHAIN_SERVICE {
-                SecretAvailability::Missing {
-                    hint: format!("run `starness secrets set {trimmed_name}`"),
-                }
-            } else {
-                SecretAvailability::Missing {
-                    hint: format!(
-                        "run `starness secrets set --service {effective_service} {trimmed_name}`"
-                    ),
-                }
-            }
-        }
-        other => SecretAvailability::Missing {
-            hint: format!("unsupported secret source `{other}`"),
-        },
+        SecretLookupResult::Invalid(msg) => SecretAvailability::Missing { hint: msg },
     }
 }
 
@@ -593,19 +678,31 @@ pub fn check_required_secrets(
         if req.optional {
             continue;
         }
-        if let SecretAvailability::Missing { hint } =
-            check_secret_available(&req.source, &req.name, &req.service, machine_id)
-        {
-            missing.push(MissingSecret {
-                name: req.name.clone(),
-                source: req.source.clone(),
-                service: req.service.clone(),
-                hint,
-            });
+        match check_secret_availability(req.source, &req.name, &req.service, machine_id) {
+            SecretAvailability::Available { .. } => {}
+            SecretAvailability::Missing { hint } => {
+                missing.push(MissingSecret {
+                    name: req.name.clone(),
+                    source: req.source,
+                    service: req.service.clone(),
+                    hint,
+                });
+            }
+            SecretAvailability::KeychainUnavailable(reason) => {
+                missing.push(MissingSecret {
+                    name: req.name.clone(),
+                    source: req.source,
+                    service: req.service.clone(),
+                    hint: format!("OS keychain unavailable: {reason}"),
+                });
+            }
         }
     }
     missing
 }
+
+#[cfg(test)]
+pub(crate) static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
 mod tests {
@@ -688,5 +785,115 @@ mod tests {
             Some("Token super_secret_from_disk")
         );
         assert!(!resolved.contains_key("X-Optional-Missing"));
+    }
+
+    #[test]
+    fn secret_availability_matches_resolve_across_env_file_and_keychain() {
+        let _guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let mock_path = std::env::temp_dir().join(format!(
+            "starness_mock_kc_{}_{nanos}.json",
+            std::process::id()
+        ));
+        let file_path = std::env::temp_dir().join(format!(
+            "starness_avail_file_{}_{nanos}.txt",
+            std::process::id()
+        ));
+        std::fs::write(&file_path, "disk_secret_123\n").unwrap();
+        let prev_mock = std::env::var_os(KEYCHAIN_MOCK_FILE_ENV);
+        // SAFETY: serialized by TEST_ENV_LOCK.
+        unsafe {
+            std::env::set_var(KEYCHAIN_MOCK_FILE_ENV, &mock_path);
+        }
+
+        let env_name = format!("STARNESS_TEST_AVAIL_ENV_{nanos}");
+        // 1. Env unset and absent from keychain -> Missing.
+        assert!(matches!(
+            check_secret_availability(SecretSource::Env, &env_name, DEFAULT_KEYCHAIN_SERVICE, Some("m1")),
+            SecretAvailability::Missing { .. }
+        ));
+        let mut scrubber = SecretScrubber::new();
+        let env_desc = SecretDescriptor {
+            source: SecretSource::Env,
+            name: env_name.clone(),
+            service: DEFAULT_KEYCHAIN_SERVICE.to_owned(),
+            prefix: String::new(),
+            optional: false,
+        };
+        assert!(resolve_secret_descriptor(&env_desc, &mut scrubber).is_err());
+
+        // 2. Env unset, present in scoped keychain -> Available { via: "keychain" }.
+        keychain_set(
+            DEFAULT_KEYCHAIN_SERVICE,
+            &scoped_keychain_account(Some("m1"), &env_name),
+            &SecretString::from("kc_fallback_secret"),
+        )
+        .unwrap();
+        assert_eq!(
+            check_secret_availability(SecretSource::Env, &env_name, DEFAULT_KEYCHAIN_SERVICE, Some("m1")),
+            SecretAvailability::Available { via: "keychain" }
+        );
+        assert_eq!(
+            check_secret_availability(SecretSource::Keychain, &env_name, DEFAULT_KEYCHAIN_SERVICE, Some("m1")),
+            SecretAvailability::Available { via: "keychain" }
+        );
+
+        // 3. Env set -> Available { via: "env" }.
+        unsafe {
+            std::env::set_var(&env_name, "env_val_secret");
+        }
+        assert_eq!(
+            check_secret_availability(SecretSource::Env, &env_name, DEFAULT_KEYCHAIN_SERVICE, Some("m1")),
+            SecretAvailability::Available { via: "env" }
+        );
+        assert_eq!(
+            resolve_secret_descriptor(&env_desc, &mut scrubber)
+                .unwrap()
+                .unwrap()
+                .expose_secret(),
+            "env_val_secret"
+        );
+
+        // 4. File present -> Available { via: "file" }.
+        let file_name = file_path.to_string_lossy().into_owned();
+        assert_eq!(
+            check_secret_availability(SecretSource::File, &file_name, DEFAULT_KEYCHAIN_SERVICE, None),
+            SecretAvailability::Available { via: "file" }
+        );
+        let file_desc = SecretDescriptor {
+            source: SecretSource::File,
+            name: file_name,
+            service: DEFAULT_KEYCHAIN_SERVICE.to_owned(),
+            prefix: String::new(),
+            optional: false,
+        };
+        assert_eq!(
+            resolve_secret_descriptor(&file_desc, &mut scrubber)
+                .unwrap()
+                .unwrap()
+                .expose_secret(),
+            "disk_secret_123"
+        );
+
+        // 5. Keyring alias deserializes to Keychain.
+        let alias_desc: SecretDescriptor = serde_json::from_value(json!({
+            "source": "keyring",
+            "name": &env_name
+        }))
+        .unwrap();
+        assert_eq!(alias_desc.source, SecretSource::Keychain);
+
+        unsafe {
+            std::env::remove_var(&env_name);
+            match prev_mock {
+                Some(v) => std::env::set_var(KEYCHAIN_MOCK_FILE_ENV, v),
+                None => std::env::remove_var(KEYCHAIN_MOCK_FILE_ENV),
+            }
+        }
+        let _ = std::fs::remove_file(&mock_path);
+        let _ = std::fs::remove_file(&file_path);
     }
 }

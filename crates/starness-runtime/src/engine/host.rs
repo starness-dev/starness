@@ -185,6 +185,7 @@ impl ChartEngineHost {
             anyhow::bail!("missing service `{}`", spec.service_name)
         })();
 
+        let result = exec.scrub_outcome(result);
         exec.finished(result.as_ref().map_err(|e| format!("{e:#}")), started);
         result
     }
@@ -275,6 +276,7 @@ impl ChartEngineHost {
         .await
         .map_err(|e| e.context(format!("service `{service_name}`")));
 
+        let res = exec.scrub_outcome(res);
         exec.finished(res.as_ref().map_err(|e| format!("{e:#}")), started);
         res
     }

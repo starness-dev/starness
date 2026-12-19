@@ -22,7 +22,7 @@ pub async fn execute_command(
 ) -> anyhow::Result<Value> {
     let mut scrubber = SecretScrubber::with_exec(exec);
     let res = execute_command_inner(exec, &input, &mut scrubber).await;
-    scrubber.scrub_result(res)
+    scrubber.scrub_outcome(res)
 }
 
 async fn execute_command_inner(
@@ -253,5 +253,61 @@ mod tests {
         // SAFETY: signal 0 checks whether `grandchild_pid` still exists.
         let alive = unsafe { kill(grandchild_pid, 0) } == 0;
         assert!(!alive, "grandchild pid {grandchild_pid} survived timeout");
+    }
+
+    #[tokio::test]
+    async fn echoed_secret_on_zero_exit_is_scrubbed_from_output_and_trace() {
+        let secret_val = "exec_ok_super_secret_987654";
+        let secret_file = std::env::temp_dir().join(format!(
+            "starness_exec_secret_{}_{}.txt",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::write(&secret_file, secret_val).unwrap();
+
+        let hub = std::sync::Arc::new(crate::trace::TraceHub::new(
+            "exec_scrub_test",
+            std::collections::HashMap::new(),
+        ));
+        let exec = ExecCtx::new(
+            Some(std::sync::Arc::clone(&hub)),
+            Some(crate::exec_ctx::InvokeMeta {
+                invoke_id: "inv_1".to_owned(),
+                state: "run".to_owned(),
+                src: "__starness_builtin_exec__".to_owned(),
+                ordinal: 0,
+            }),
+        );
+        let input = json!({
+            "cmd": ["sh", "-c", "printf 'out:%s\\n' \"$MY_TOK\"; printf 'err:%s\\n' \"$MY_TOK\" >&2"],
+            "env": {
+                "MY_TOK": {
+                    "$starness_secret": {
+                        "source": "file",
+                        "name": secret_file.to_string_lossy(),
+                        "prefix": "",
+                        "optional": false
+                    }
+                }
+            },
+            "check": true
+        });
+
+        let out = execute_command(&exec, Value::Null, input)
+            .await
+            .expect("exit 0");
+        let _ = std::fs::remove_file(&secret_file);
+
+        let serialized_out = serde_json::to_string(&out).unwrap();
+        assert!(!serialized_out.contains(secret_val), "leaked in Ok: {serialized_out}");
+        assert!(serialized_out.contains("out:<secret:"), "{serialized_out}");
+        assert!(serialized_out.contains("err:<secret:"), "{serialized_out}");
+
+        let trace_json = serde_json::to_string(&hub.history()).unwrap();
+        assert!(!trace_json.contains(secret_val), "leaked in trace: {trace_json}");
+        assert!(trace_json.contains("<secret:"), "{trace_json}");
     }
 }
