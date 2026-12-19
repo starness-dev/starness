@@ -33,8 +33,92 @@ invoke_statechart = __starness_invoke_statechart__
 statechart_spec = __starness_statechart_spec__
 statechart_output = __starness_statechart_output__
 statechart_final_state = __starness_statechart_final_state__
-statechart_usage = __starness_statechart_usage__
-statechart_duration_ms = __starness_statechart_duration_ms__
+
+TokenUsage = record(
+    input_tokens = field(int, 0),
+    output_tokens = field(int, 0),
+    cache_read_tokens = field(int | None, None),
+    cache_write_tokens = field(int | None, None),
+    reasoning_tokens = field(int | None, None),
+    total_tokens = field(int, 0),
+)
+
+UsageTotals = record(
+    tokens = field(TokenUsage, TokenUsage()),
+    metered_cost_usd = field(float, 0.0),
+    equivalent_cost_usd = field(float, 0.0),
+    calls = field(int, 0),
+    unpriced_calls = field(int, 0),
+)
+
+StateChartUsage = record(
+    totals = field(UsageTotals, UsageTotals()),
+    by_state = field(dict[str, UsageTotals], {}),
+    by_model = field(dict[str, UsageTotals], {}),
+    budget_exceeded = field(bool, False),
+    budget_exceeded_reason = field(str | None, None),
+    calls = field(list[dict[str, typing.Any]], []),
+)
+
+def _unwrap_statechart_payload(event: dict) -> dict:
+    out = event.get("output")
+    if type(out) == "dict" and "final_state" in out:
+        return out
+    return event
+
+def _opt_int(val) -> int | None:
+    if val == None:
+        return None
+    return int(val)
+
+def _parse_token_usage(raw) -> TokenUsage:
+    if type(raw) != "dict":
+        return TokenUsage()
+    return TokenUsage(
+        input_tokens = int(raw.get("input_tokens", 0)),
+        output_tokens = int(raw.get("output_tokens", 0)),
+        cache_read_tokens = _opt_int(raw.get("cache_read_tokens")),
+        cache_write_tokens = _opt_int(raw.get("cache_write_tokens")),
+        reasoning_tokens = _opt_int(raw.get("reasoning_tokens")),
+        total_tokens = int(raw.get("total_tokens", 0)),
+    )
+
+def _parse_usage_totals(raw) -> UsageTotals:
+    if type(raw) != "dict":
+        return UsageTotals()
+    return UsageTotals(
+        tokens = _parse_token_usage(raw.get("tokens")),
+        metered_cost_usd = float(raw.get("metered_cost_usd", 0.0)),
+        equivalent_cost_usd = float(raw.get("equivalent_cost_usd", 0.0)),
+        calls = int(raw.get("calls", 0)),
+        unpriced_calls = int(raw.get("unpriced_calls", 0)),
+    )
+
+def _parse_totals_map(raw) -> dict[str, UsageTotals]:
+    if type(raw) != "dict":
+        return {}
+    return {str(k): _parse_usage_totals(v) for k, v in raw.items()}
+
+def statechart_usage(event: dict) -> StateChartUsage:
+    payload = _unwrap_statechart_payload(event)
+    raw = payload.get("usage")
+    if type(raw) != "dict":
+        return StateChartUsage()
+    reason = raw.get("budget_exceeded_reason")
+    raw_calls = raw.get("calls")
+    return StateChartUsage(
+        totals = _parse_usage_totals(raw.get("totals")),
+        by_state = _parse_totals_map(raw.get("by_state")),
+        by_model = _parse_totals_map(raw.get("by_model")),
+        budget_exceeded = bool(raw.get("budget_exceeded", False)),
+        budget_exceeded_reason = None if reason == None else str(reason),
+        calls = raw_calls if type(raw_calls) == "list" else [],
+    )
+
+def statechart_duration_ms(event: dict) -> int:
+    payload = _unwrap_statechart_payload(event)
+    val = payload.get("duration_ms")
+    return 0 if val == None else int(val)
 "#;
 
 /// Virtual Starlark module source for `@starness/secrets`.

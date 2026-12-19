@@ -5,17 +5,20 @@ description: Typed vertical multi-statechart composition with invoke_statechart,
 
 Compose independent `.star` statecharts vertically with full static typechecking, in-process execution, automatic cancellation, parent-child USD budget roll-up, and correlated nested traces.
 
-All six primitives are available directly in the **Starlark prelude** and are also re-exported from `@starness/statechart`:
+`invoke_statechart`, `statechart_spec`, `statechart_output`, and `statechart_final_state` are available directly in the **Starlark prelude** and re-exported from `@starness/statechart`. Typed usage & timing helpers (`statechart_usage`, `statechart_duration_ms`, and the `StateChartUsage` / `UsageTotals` / `TokenUsage` records) are exported from `@starness/statechart`:
 
 ```python
 load(
     "@starness/statechart",
+    "StateChartUsage",
+    "TokenUsage",
+    "UsageTotals",
     "invoke_statechart",
-    "statechart_spec",
-    "statechart_output",
-    "statechart_final_state",
-    "statechart_usage",
     "statechart_duration_ms",
+    "statechart_final_state",
+    "statechart_output",
+    "statechart_spec",
+    "statechart_usage",
 )
 ```
 
@@ -130,7 +133,7 @@ S.verify: state(
 
 - **`statechart_output(ev, OutputRecord)`** — Extracts the child's evaluated terminal output from `ev` (or an `invoke_all` item) and instantiates/validates it as `OutputRecord`. Omit the second argument to return raw JSON/`dict`.
 - **`statechart_final_state(ev) -> str`** — Returns the terminal `StateId` string reached by the child (e.g. `"submitted"`, `"needs_rework"`).
-- **`statechart_usage(ev) -> dict`** — Returns the child's isolated `UsageReport` dict (`totals`, `by_state`, `by_model`, `budget_exceeded`, `calls`) for that invocation (while its spend also continues to roll up into the parent's `UsageTracker`). Works identically for `invoke_statechart`, `invoke_all` items, and `@starness/test` `stub_statechart(..., usage = ...)` / `real_statechart = True`.
+- **`statechart_usage(ev) -> StateChartUsage`** — Returns the child's isolated, statically typed `StateChartUsage` record (`totals: UsageTotals`, `by_state: dict[str, UsageTotals]`, `by_model: dict[str, UsageTotals]`, `budget_exceeded: bool`, `budget_exceeded_reason: str | None`, `calls: list[dict]`) for that invocation (while its spend also continues to roll up into the parent's `UsageTracker`). Access fields directly with static typechecking (e.g. `u.totals.tokens.total_tokens`, `u.totals.metered_cost_usd`, `u.totals.calls`). Works identically for `invoke_statechart`, `invoke_all` items, and `@starness/test` `stub_statechart(..., usage = ...)` / `real_statechart = True`.
 - **`statechart_duration_ms(ev) -> int`** — Returns the wall-clock duration in milliseconds of the child statechart invocation.
 
 ---

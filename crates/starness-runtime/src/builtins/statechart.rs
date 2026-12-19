@@ -558,7 +558,7 @@ chart = statechart(
 "#;
         let parent_src = r#"
 load("metered_child.star", "ChildCtx", child_chart = "chart")
-load("@starness/statechart", "invoke_statechart", "statechart_usage", "statechart_duration_ms")
+load("@starness/statechart", "StateChartUsage", "invoke_statechart", "statechart_duration_ms", "statechart_usage")
 
 ParentCtx = record(
     a_tokens = field(int, 0),
@@ -568,30 +568,29 @@ ParentCtx = record(
     b_tokens = field(int, 0),
     b_cost = field(float, 0.0),
     b_calls = field(int, 0),
+    b_model_tokens = field(int, 0),
 )
 S = state_space("run_a", "run_b", "done")
 
 def save_a(ctx: ParentCtx, ev: dict) -> ParentCtx:
-    u = statechart_usage(ev)
-    t = u.get("totals", {})
-    tok = t.get("tokens", {})
+    u: StateChartUsage = statechart_usage(ev)
     return update(
         ctx,
-        a_tokens = int(tok.get("total_tokens", 0)),
-        a_cost = float(t.get("metered_cost_usd", 0.0)),
-        a_calls = int(t.get("calls", 0)),
+        a_tokens = u.totals.tokens.total_tokens,
+        a_cost = u.totals.metered_cost_usd,
+        a_calls = u.totals.calls,
         a_duration_ms = statechart_duration_ms(ev),
     )
 
 def save_b(ctx: ParentCtx, ev: dict) -> ParentCtx:
-    u = statechart_usage(ev)
-    t = u.get("totals", {})
-    tok = t.get("tokens", {})
+    u: StateChartUsage = statechart_usage(ev)
+    model_b = u.by_model["test:model-b"]
     return update(
         ctx,
-        b_tokens = int(tok.get("total_tokens", 0)),
-        b_cost = float(t.get("metered_cost_usd", 0.0)),
-        b_calls = int(t.get("calls", 0)),
+        b_tokens = u.totals.tokens.total_tokens,
+        b_cost = u.totals.metered_cost_usd,
+        b_calls = u.totals.calls,
+        b_model_tokens = model_b.tokens.total_tokens,
     )
 
 chart = statechart(
@@ -691,6 +690,7 @@ chart = statechart(
         assert_eq!(ctx["b_tokens"].as_i64(), Some(500));
         assert!((ctx["b_cost"].as_f64().unwrap() - 0.20).abs() < 1e-6);
         assert_eq!(ctx["b_calls"].as_i64(), Some(1));
+        assert_eq!(ctx["b_model_tokens"].as_i64(), Some(500));
 
         let parent_totals = actor.usage_report().totals;
         assert_eq!(parent_totals.tokens.total_tokens, 650);
