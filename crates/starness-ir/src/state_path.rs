@@ -62,8 +62,8 @@ impl StatePath {
         self.leaf() == Some(state_id)
     }
 
-    /// Returns `true` when `query` matches this active path as a full path, relative path,
-    /// root state, intermediate compound state, or leaf state.
+    /// Returns `true` when `query` matches this active path. Rooted queries (`<machine_id>.<path>`)
+    /// match only from the machine root; relative queries match any contiguous segment window.
     pub fn matches_query(&self, machine_id: &str, query: &str) -> bool {
         let q = Self::parse(query);
         if q.segments.is_empty() || self.segments.is_empty() {
@@ -73,16 +73,20 @@ impl StatePath {
             return true;
         }
         let rel = self.strip_machine_prefix(machine_id);
-        let q_rel = q.strip_machine_prefix(machine_id);
-        if rel.segments == q_rel.segments {
-            return true;
+        let query_is_rooted = q.segments.len() > 1
+            && q.segments
+                .first()
+                .is_some_and(|s| s.as_str() == machine_id);
+        if query_is_rooted {
+            let q_rel = q.strip_machine_prefix(machine_id);
+            return rel.segments.starts_with(&q_rel.segments);
         }
-        if q_rel.segments.len() > rel.segments.len() {
+        if q.segments.len() > rel.segments.len() {
             return false;
         }
         rel.segments
-            .windows(q_rel.segments.len())
-            .any(|w| w == q_rel.segments.as_slice())
+            .windows(q.segments.len())
+            .any(|w| w == q.segments.as_slice())
     }
 }
 
@@ -131,10 +135,12 @@ mod tests {
         assert!(active.matches_query("wf", "parent"));
         assert!(active.matches_query("wf", "wf.parent"));
         assert!(active.matches_query("wf", "mid"));
+        assert!(active.matches_query("wf", "wf.parent.mid"));
         assert!(active.matches_query("wf", "parent.mid"));
         assert!(active.matches_query("wf", "mid.leaf"));
         assert!(active.matches_query("wf", "leaf"));
-        assert!(active.matches_query("wf", "wf.leaf"));
+        assert!(!active.matches_query("wf", "wf.leaf"));
+        assert!(!active.matches_query("wf", "wf.mid"));
 
         assert!(!active.matches_query("wf", "wf"));
         assert!(!active.matches_query("wf", "par"));
