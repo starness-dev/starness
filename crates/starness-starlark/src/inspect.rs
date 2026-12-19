@@ -1167,7 +1167,7 @@ fn collect_child_statecharts_info(
     out: &mut Vec<ChildStateChartInfo>,
 ) {
     for (state_id, node) in states {
-        for inv in &node.invoke {
+        for inv in node.invoke() {
             if inv.src == BUILTIN_STATECHART_SERVICE {
                 let slot_key = inv
                     .input
@@ -1215,12 +1215,8 @@ fn collect_child_statecharts_info(
                 }
             }
         }
-        match &node.kind {
-            StateKind::Compound { states: children, .. }
-            | StateKind::Parallel { states: children } => {
-                collect_child_statecharts_info(children, compiled, out);
-            }
-            StateKind::Atomic | StateKind::Final | StateKind::History { .. } => {}
+        if let Some(children) = node.children() {
+            collect_child_statecharts_info(children, compiled, out);
         }
     }
 }
@@ -1252,9 +1248,9 @@ fn walk_ir_states(
         stats.ids.push(id.as_str().to_owned());
 
         let child_states: Option<&IndexMap<StateId, StateNodeDef>> = match &node.kind {
-            StateKind::Atomic => {
+            StateKind::Atomic(body) => {
                 stats.atomic += 1;
-                if node.invoke.is_empty() && !node.on.is_empty() {
+                if body.invoke.is_empty() && !body.on.is_empty() {
                     *has_hitl = true;
                 }
                 None
@@ -1263,11 +1259,11 @@ fn walk_ir_states(
                 stats.compound += 1;
                 Some(states)
             }
-            StateKind::Parallel { states } => {
+            StateKind::Parallel { states, .. } => {
                 stats.parallel += 1;
                 Some(states)
             }
-            StateKind::Final => {
+            StateKind::Final { .. } => {
                 stats.final_states += 1;
                 stats.final_ids.push(id.as_str().to_owned());
                 None
@@ -1278,13 +1274,13 @@ fn walk_ir_states(
             }
         };
 
-        for tr in &node.on {
+        for tr in node.on() {
             if !tr.event.is_empty() {
                 events.insert(tr.event.clone());
             }
         }
 
-        for inv in &node.invoke {
+        for inv in node.invoke() {
             let kind = service_kind(&inv.src).to_owned();
             let entry = cap_map
                 .entry((kind.clone(), inv.src.clone()))

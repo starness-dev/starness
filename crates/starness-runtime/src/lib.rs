@@ -65,8 +65,8 @@ use std::sync::Arc;
 use indexmap::IndexMap;
 use serde_json::{Map, Value};
 use starness_ir::{
-    ActionDef, DelayRef, GuardRef, InvokeDef, MachineDef, OutcomeDef, StateId, StateKind,
-    StateNodeDef, StatePath, TransitionDef,
+    ActionDef, DelayRef, FinalOutput, GuardRef, InvokeDef, MachineDef, OutcomeDef, SendTarget,
+    StateId, StateKind, StateNodeDef, StatePath, TransitionDef, TransitionKind,
 };
 use starness_starlark::{
     BUILTIN_ACP_SERVICE, BUILTIN_DECIDE_SERVICE, BUILTIN_EXEC_SERVICE, BUILTIN_HTTP_SERVICE,
@@ -467,18 +467,18 @@ fn format_transition_label(
 ) -> String {
     let mut label = tr.event.replace([';', '\n'], " ");
 
-    if let Some(guard) = &tr.guard {
+    if let Some(guard) = tr.guard() {
         let g = format_guard_label(guard, guard_labels);
         label.push_str(&format!(" [{g}]"));
     }
 
     let mut effects: Vec<String> = Vec::new();
-    if let Some(assign) = &tr.assign {
+    if let Some(assign) = tr.assign() {
         let key = assign.runtime_name();
         let fn_name = reducer_labels.get(&key).cloned().unwrap_or(key);
         effects.push(format!("assign {fn_name}"));
     }
-    effects.extend(tr.actions.iter().map(ActionDef::diagram_label));
+    effects.extend(tr.actions().iter().map(ActionDef::diagram_label));
 
     if !effects.is_empty() {
         label.push_str(" / ");
@@ -557,7 +557,9 @@ fn emit_mermaid_node(
     }
 
     match &node.kind {
-        StateKind::Compound { initial, states } => {
+        StateKind::Compound {
+            initial, states, ..
+        } => {
             if mid == state_id.as_str() {
                 lines.push(format!("{pad}state {mid} {{"));
             } else {
@@ -584,7 +586,7 @@ fn emit_mermaid_node(
             }
             lines.push(format!("{pad}}}"));
         }
-        StateKind::Parallel { states } => {
+        StateKind::Parallel { states, .. } => {
             if mid == state_id.as_str() {
                 lines.push(format!("{pad}state {mid} {{"));
             } else {
@@ -614,22 +616,22 @@ fn emit_mermaid_node(
             }
             lines.push(format!("{pad}}}"));
         }
-        StateKind::Atomic | StateKind::Final | StateKind::History { .. } => {}
+        StateKind::Atomic(_) | StateKind::Final { .. } | StateKind::History { .. } => {}
     }
 
     if !node.tags.is_empty() {
         lines.push(format!("{pad}{mid} : tags [{}]", node.tags.join(", ")));
     }
-    if !node.entry.is_empty() {
-        let entry_labels: Vec<String> = node.entry.iter().map(ActionDef::diagram_label).collect();
+    if !node.entry().is_empty() {
+        let entry_labels: Vec<String> = node.entry().iter().map(ActionDef::diagram_label).collect();
         lines.push(format!("{pad}{mid} : entry / {}", entry_labels.join(", ")));
     }
-    if !node.exit.is_empty() {
-        let exit_labels: Vec<String> = node.exit.iter().map(ActionDef::diagram_label).collect();
+    if !node.exit().is_empty() {
+        let exit_labels: Vec<String> = node.exit().iter().map(ActionDef::diagram_label).collect();
         lines.push(format!("{pad}{mid} : exit / {}", exit_labels.join(", ")));
     }
 
-    for inv in &node.invoke {
+    for inv in node.invoke() {
         let inv_name = format_invoke_id_label(inv);
         let inv_display = format_invoke_src_label(inv);
         lines.push(format!("{pad}{mid} : invoke / {inv_display}"));
@@ -661,7 +663,7 @@ fn emit_mermaid_node(
         }
     }
 
-    for outcome in &node.on_done {
+    for outcome in node.on_done() {
         emit_outcome_mermaid(
             &mid,
             &pad,
@@ -674,7 +676,7 @@ fn emit_mermaid_node(
         );
     }
 
-    for outcome in &node.always {
+    for outcome in node.always() {
         emit_outcome_mermaid(
             &mid,
             &pad,
@@ -687,7 +689,7 @@ fn emit_mermaid_node(
         );
     }
 
-    for after_def in &node.after {
+    for after_def in node.after() {
         let delay_display = match &after_def.delay {
             DelayRef::FixedMs(ms) => format!("{ms}ms"),
             DelayRef::Named(name) => name.clone(),
@@ -710,26 +712,29 @@ fn emit_mermaid_node(
         }
     }
 
-    for tr in &node.on {
-        if tr.forbidden {
-            lines.push(format!("{pad}{mid} : forbid {}", tr.event));
-            continue;
-        }
-        let label = format_transition_label(tr, guard_labels, reducer_labels);
-        match &tr.target {
-            Some(target) => {
-                edges.push(format!(
-                    "    {mid} --> {} : {label}",
-                    mermaid_safe_id(target.as_str())
-                ));
+    for tr in node.on() {
+        match &tr.kind {
+            TransitionKind::Forbid => {
+                lines.push(format!("{pad}{mid} : forbid {}", tr.event));
             }
-            None => {
-                lines.push(format!("{pad}{mid} : internal {label}"));
+            TransitionKind::Transition { target, .. } => {
+                let label = format_transition_label(tr, guard_labels, reducer_labels);
+                match target {
+                    Some(target) => {
+                        edges.push(format!(
+                            "    {mid} --> {} : {label}",
+                            mermaid_safe_id(target.as_str())
+                        ));
+                    }
+                    None => {
+                        lines.push(format!("{pad}{mid} : internal {label}"));
+                    }
+                }
             }
         }
     }
 
-    if matches!(node.kind, StateKind::Final) {
+    if matches!(node.kind, StateKind::Final { .. }) {
         edges.push(format!("    {mid} --> [*]"));
     }
 }
@@ -849,12 +854,13 @@ fn emit_outcome_mermaid(
 ) {
     let synthetic = TransitionDef {
         event: trigger_label.to_owned(),
-        target: outcome.target.clone(),
-        guard: outcome.guard.clone(),
-        actions: outcome.actions.clone(),
-        assign: outcome.assign.clone(),
-        reenter: outcome.reenter,
-        forbidden: false,
+        kind: TransitionKind::Transition {
+            target: outcome.target.clone(),
+            guard: outcome.guard.clone(),
+            actions: outcome.actions.clone(),
+            assign: outcome.assign.clone(),
+            reenter: outcome.reenter,
+        },
         description: outcome.description.clone(),
         span: outcome.span.clone(),
     };
@@ -874,7 +880,7 @@ fn add_root_child_state(
     node: &StateNodeDef,
 ) -> MachineBuilder {
     match &node.kind {
-        StateKind::Final => builder.final_state_with(state_id.as_str(), |sb| {
+        StateKind::Final { .. } => builder.final_state_with(state_id.as_str(), |sb| {
             configure_state_node(sb, state_id, node)
         }),
         StateKind::Parallel { .. } => builder.parallel_state(state_id.as_str(), |sb| {
@@ -894,7 +900,7 @@ fn add_root_child_state(
             }
             builder.history(state_id.as_str(), h)
         }
-        StateKind::Atomic | StateKind::Compound { .. } => {
+        StateKind::Atomic(_) | StateKind::Compound { .. } => {
             builder.state(state_id.as_str(), |sb| configure_state_node(sb, state_id, node))
         }
     }
@@ -906,7 +912,7 @@ fn add_nested_child_state(
     node: &StateNodeDef,
 ) -> StateBuilder {
     match &node.kind {
-        StateKind::Final => builder.final_state_with(state_id.as_str(), |sb| {
+        StateKind::Final { .. } => builder.final_state_with(state_id.as_str(), |sb| {
             configure_state_node(sb, state_id, node)
         }),
         StateKind::Parallel { .. } => builder.parallel_state(state_id.as_str(), |sb| {
@@ -926,7 +932,7 @@ fn add_nested_child_state(
             }
             builder.history(state_id.as_str(), h)
         }
-        StateKind::Atomic | StateKind::Compound { .. } => {
+        StateKind::Atomic(_) | StateKind::Compound { .. } => {
             builder.state(state_id.as_str(), |sb| configure_state_node(sb, state_id, node))
         }
     }
@@ -948,34 +954,36 @@ fn configure_state_node(
     if let Some(desc) = &node.description {
         sb = sb.description(desc);
     }
-    if let Some(out) = &node.output {
+    if let Some(FinalOutput::Static(out)) = node.final_output() {
         sb = sb.output(out.clone());
     }
 
-    for entry_action in &node.entry {
+    for entry_action in node.entry() {
         sb = sb.entry(lower_action_to_builder(entry_action));
     }
-    for exit_action in &node.exit {
+    for exit_action in node.exit() {
         sb = sb.exit(lower_action_to_builder(exit_action));
     }
 
     match &node.kind {
-        StateKind::Compound { initial, states } => {
+        StateKind::Compound {
+            initial, states, ..
+        } => {
             sb = sb.initial(initial.as_str());
             for (child_id, child_node) in states {
                 sb = add_nested_child_state(sb, child_id, child_node);
             }
         }
-        StateKind::Parallel { states } => {
+        StateKind::Parallel { states, .. } => {
             for (child_id, child_node) in states {
                 sb = add_nested_child_state(sb, child_id, child_node);
             }
         }
-        StateKind::Atomic | StateKind::Final | StateKind::History { .. } => {}
+        StateKind::Atomic(_) | StateKind::Final { .. } | StateKind::History { .. } => {}
     }
 
     let mut grouped: IndexMap<&str, Vec<BuilderTransition>> = IndexMap::new();
-    for tr in &node.on {
+    for tr in node.on() {
         grouped
             .entry(tr.event.as_str())
             .or_default()
@@ -985,18 +993,18 @@ fn configure_state_node(
         sb = sb.on(event_name, branches);
     }
 
-    if !node.on_done.is_empty() {
+    if !node.on_done().is_empty() {
         sb = sb.on_done(
-            node.on_done
+            node.on_done()
                 .iter()
                 .map(lower_outcome_to_builder)
                 .collect::<Vec<_>>(),
         );
     }
 
-    if !node.always.is_empty() {
+    if !node.always().is_empty() {
         sb = sb.always(
-            node.always
+            node.always()
                 .iter()
                 .map(lower_outcome_to_builder)
                 .collect::<Vec<_>>(),
@@ -1004,7 +1012,7 @@ fn configure_state_node(
     }
 
     let mut after_grouped: IndexMap<String, (DelayKey, Vec<BuilderTransition>)> = IndexMap::new();
-    for after_def in &node.after {
+    for after_def in node.after() {
         let dk = lower_delay_ref_to_key(&after_def.delay);
         let key_str = dk.key();
         let entry = after_grouped
@@ -1018,7 +1026,7 @@ fn configure_state_node(
         sb = sb.after(delay_key, branches);
     }
 
-    for inv in &node.invoke {
+    for inv in node.invoke() {
         sb = sb.invoke(lower_invoke_to_builder(inv, state_id));
     }
 
@@ -1080,14 +1088,21 @@ fn lower_action_to_builder(action: &ActionDef) -> BuilderAction {
             ba
         }
         ActionDef::SendTo {
-            to,
+            target: SendTarget::Parent,
+            event,
+            payload,
+            delay: None,
+            id: None,
+        } => BuilderAction::named("sendParent").param("event", build_event_object(event, payload)),
+        ActionDef::SendTo {
+            target,
             event,
             payload,
             delay,
             id,
         } => {
             let mut ba = BuilderAction::named("sendTo")
-                .param("to", to.as_str())
+                .param("to", target.as_str())
                 .param("event", build_event_object(event, payload));
             if let Some(d) = delay {
                 ba = ba.delay(lower_delay_ref_to_key(d));
@@ -1096,9 +1111,6 @@ fn lower_action_to_builder(action: &ActionDef) -> BuilderAction {
                 ba = ba.id(send_id);
             }
             ba
-        }
-        ActionDef::SendParent { event, payload } => {
-            BuilderAction::named("sendParent").param("event", build_event_object(event, payload))
         }
         ActionDef::Log { expr } => BuilderAction::log(expr.clone()),
     }
@@ -1160,34 +1172,43 @@ fn lower_outcome_to_builder(outcome: &OutcomeDef) -> BuilderTransition {
 }
 
 fn lower_transition_to_builder(tr: &TransitionDef) -> BuilderTransition {
-    if tr.forbidden {
-        let mut fb = BuilderTransition::forbidden();
-        if let Some(desc) = &tr.description {
-            fb = fb.description(desc);
+    match &tr.kind {
+        TransitionKind::Forbid => {
+            let mut fb = BuilderTransition::forbidden();
+            if let Some(desc) = &tr.description {
+                fb = fb.description(desc);
+            }
+            fb
         }
-        return fb;
+        TransitionKind::Transition {
+            target,
+            guard,
+            actions,
+            assign,
+            reenter,
+        } => {
+            let mut bt = match target {
+                Some(target) => BuilderTransition::to(format!("#{}", target.as_str())),
+                None => BuilderTransition::targetless(),
+            };
+            if *reenter {
+                bt = bt.reenter();
+            }
+            if let Some(desc) = &tr.description {
+                bt = bt.description(desc);
+            }
+            if let Some(guard_ref) = guard {
+                bt = bt.guard(lower_guard_to_builder(guard_ref));
+            }
+            if let Some(assign_ref) = assign {
+                bt = bt.action(BuilderAction::named(assign_ref.runtime_name()));
+            }
+            for action in actions {
+                bt = bt.action(lower_action_to_builder(action));
+            }
+            bt
+        }
     }
-
-    let mut bt = match &tr.target {
-        Some(target) => BuilderTransition::to(format!("#{}", target.as_str())),
-        None => BuilderTransition::targetless(),
-    };
-    if tr.reenter {
-        bt = bt.reenter();
-    }
-    if let Some(desc) = &tr.description {
-        bt = bt.description(desc);
-    }
-    if let Some(guard_ref) = &tr.guard {
-        bt = bt.guard(lower_guard_to_builder(guard_ref));
-    }
-    if let Some(assign_ref) = &tr.assign {
-        bt = bt.action(BuilderAction::named(assign_ref.runtime_name()));
-    }
-    for action in &tr.actions {
-        bt = bt.action(lower_action_to_builder(action));
-    }
-    bt
 }
 
 fn lower_guard_to_builder(guard: &GuardRef) -> BuilderGuard {
@@ -1509,32 +1530,26 @@ fn collect_declared_named_actions(
     out: &mut HashSet<String>,
 ) {
     for node in states.values() {
-        push_named_actions(&node.entry, out);
-        push_named_actions(&node.exit, out);
-        for tr in &node.on {
-            push_named_actions(&tr.actions, out);
+        push_named_actions(node.entry(), out);
+        push_named_actions(node.exit(), out);
+        for tr in node.on() {
+            push_named_actions(tr.actions(), out);
         }
-        for outcome in node.always.iter().chain(node.on_done.iter()) {
+        for outcome in node.always().iter().chain(node.on_done().iter()) {
             push_named_actions(&outcome.actions, out);
         }
-        for after_def in &node.after {
+        for after_def in node.after() {
             for outcome in &after_def.outcomes {
                 push_named_actions(&outcome.actions, out);
             }
         }
-        for inv in &node.invoke {
+        for inv in node.invoke() {
             for outcome in inv.on_done.iter().chain(inv.on_error.iter()) {
                 push_named_actions(&outcome.actions, out);
             }
         }
-        match &node.kind {
-            StateKind::Compound {
-                states: children, ..
-            }
-            | StateKind::Parallel { states: children } => {
-                collect_declared_named_actions(children, out);
-            }
-            StateKind::Atomic | StateKind::Final | StateKind::History { .. } => {}
+        if let Some(children) = node.children() {
+            collect_declared_named_actions(children, out);
         }
     }
 }
@@ -1918,7 +1933,7 @@ fn new_instance_trace_hub(
 pub fn machine_is_completable(ir: &MachineDef) -> bool {
     ir.states
         .values()
-        .any(|node| matches!(node.kind, StateKind::Final))
+        .any(|node| matches!(node.kind, StateKind::Final { .. }))
 }
 
 fn actions_have_delayed_send(actions: &[ActionDef]) -> bool {
@@ -1946,21 +1961,20 @@ pub fn active_states_have_autonomous_work(ir: &MachineDef, active_paths: &[Strin
             let Some(node) = current_map.get(seg) else {
                 break;
             };
-            if !node.invoke.is_empty()
-                || !node.after.is_empty()
-                || actions_have_delayed_send(&node.entry)
+            if !node.invoke().is_empty()
+                || !node.after().is_empty()
+                || actions_have_delayed_send(node.entry())
                 || node
-                    .on
+                    .on()
                     .iter()
-                    .any(|tr| actions_have_delayed_send(&tr.actions))
+                    .any(|tr| actions_have_delayed_send(tr.actions()))
             {
                 return true;
             }
-            match &node.kind {
-                StateKind::Compound { states, .. } | StateKind::Parallel { states } => {
-                    current_map = states;
-                }
-                StateKind::Atomic | StateKind::Final | StateKind::History { .. } => break,
+            if let Some(states) = node.children() {
+                current_map = states;
+            } else {
+                break;
             }
         }
     }
@@ -1970,9 +1984,7 @@ pub fn active_states_have_autonomous_work(ir: &MachineDef, active_paths: &[Strin
 fn collect_top_level_final_outputs(ir: &MachineDef) -> HashMap<String, Value> {
     let mut map = HashMap::new();
     for (sid, node) in &ir.states {
-        if matches!(node.kind, StateKind::Final)
-            && let Some(out) = &node.output
-        {
+        if let Some(FinalOutput::Static(out)) = node.final_output() {
             map.insert(sid.as_str().to_owned(), out.clone());
         }
     }
@@ -2003,13 +2015,10 @@ fn find_state_node<'a>(
         return Some(node);
     }
     for node in states.values() {
-        match &node.kind {
-            StateKind::Compound { states: c, .. } | StateKind::Parallel { states: c } => {
-                if let Some(found) = find_state_node(c, state_id) {
-                    return Some(found);
-                }
-            }
-            StateKind::Atomic | StateKind::Final | StateKind::History { .. } => {}
+        if let Some(c) = node.children()
+            && let Some(found) = find_state_node(c, state_id)
+        {
+            return Some(found);
         }
     }
     None
@@ -2024,46 +2033,46 @@ pub fn eval_final_state_output(
     let Some(node) = find_state_node(&chart.ir.states, state_id) else {
         return Ok(Value::Null);
     };
-    if let Some(slot_name) = &node.output_fn {
-        let Some(frozen_fn) = chart.outputs.get(slot_name) else {
-            return Err(ChartRuntimeError::Execution(format!(
-                "missing frozen output callable `{slot_name}` for final state `{state_id}`"
-            )));
-        };
-        return starness_starlark::with_active_type_registry(&chart.type_registry, || {
-            Module::with_temp_heap(|module| {
-                let ctx_val = alloc_context_on_heap(
-                    &module,
-                    chart.context_record_type.as_ref(),
-                    Some(&chart.type_registry),
-                    ctx,
-                )
-                .map_err(|e| {
-                    ChartRuntimeError::Execution(format!("final_state `{state_id}` output: {e}"))
-                })?;
-                // SAFETY: `module.frozen_heap()` retains a reference to `frozen_fn.owner()` for `'v`.
-                let callable_val =
-                    unsafe { frozen_fn.owned_frozen_value(module.frozen_heap()) }.to_value();
-                let mut eval = Evaluator::new(&module);
-                let out_val = eval
-                    .eval_function(callable_val, &[ctx_val], &[])
+    match node.final_output() {
+        Some(FinalOutput::DynamicSlot(slot_name)) => {
+            let Some(frozen_fn) = chart.outputs.get(slot_name) else {
+                return Err(ChartRuntimeError::Execution(format!(
+                    "missing frozen output callable `{slot_name}` for final state `{state_id}`"
+                )));
+            };
+            starness_starlark::with_active_type_registry(&chart.type_registry, || {
+                Module::with_temp_heap(|module| {
+                    let ctx_val = alloc_context_on_heap(
+                        &module,
+                        chart.context_record_type.as_ref(),
+                        Some(&chart.type_registry),
+                        ctx,
+                    )
                     .map_err(|e| {
-                        ChartRuntimeError::Execution(format!(
-                            "final_state `{state_id}` output callable failed: {e}"
-                        ))
+                        ChartRuntimeError::Execution(format!("final_state `{state_id}` output: {e}"))
                     })?;
-                out_val.to_json_value().map_err(|e| {
-                    ChartRuntimeError::Execution(format!(
-                        "final_state `{state_id}` output is not JSON-serializable: {e}"
-                    ))
+                    // SAFETY: `module.frozen_heap()` retains a reference to `frozen_fn.owner()` for `'v`.
+                    let callable_val =
+                        unsafe { frozen_fn.owned_frozen_value(module.frozen_heap()) }.to_value();
+                    let mut eval = Evaluator::new(&module);
+                    let out_val = eval
+                        .eval_function(callable_val, &[ctx_val], &[])
+                        .map_err(|e| {
+                            ChartRuntimeError::Execution(format!(
+                                "final_state `{state_id}` output callable failed: {e}"
+                            ))
+                        })?;
+                    out_val.to_json_value().map_err(|e| {
+                        ChartRuntimeError::Execution(format!(
+                            "final_state `{state_id}` output is not JSON-serializable: {e}"
+                        ))
+                    })
                 })
             })
-        });
+        }
+        Some(FinalOutput::Static(static_out)) => Ok(static_out.clone()),
+        None => Ok(Value::Null),
     }
-    if let Some(static_out) = &node.output {
-        return Ok(static_out.clone());
-    }
-    Ok(Value::Null)
 }
 
 /// Synchronous statechart runner backed by `xstate_statemachine::SyncInterpreter`.

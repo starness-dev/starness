@@ -3535,9 +3535,9 @@ fn render_ir_tree(
         let kind_tag = match &node.kind {
             StateKind::Compound { .. } => "▸",
             StateKind::Parallel { .. } => "∥",
-            StateKind::Final => "◉",
+            StateKind::Final { .. } => "◉",
             StateKind::History { .. } => "H",
-            StateKind::Atomic => "•",
+            StateKind::Atomic(_) => "•",
         };
         let style = if is_active {
             Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
@@ -3549,10 +3549,9 @@ fn render_ir_tree(
             format!("{pad}{kind_tag} {}{marker}", sid.as_str()),
             style,
         ));
-        for tr in &node.on {
-            if !tr.forbidden {
-                let target = tr
-                    .target
+        for tr in node.on() {
+            if let starness_ir::TransitionKind::Transition { target, .. } = &tr.kind {
+                let target = target
                     .as_ref()
                     .map(|t| format!(" -> {}", t.as_str()))
                     .unwrap_or_else(|| " (internal)".to_owned());
@@ -3562,11 +3561,8 @@ fn render_ir_tree(
                 ));
             }
         }
-        match &node.kind {
-            StateKind::Compound { states: kids, .. } | StateKind::Parallel { states: kids } => {
-                render_ir_tree(kids, active_states, depth + 1, out);
-            }
-            StateKind::Atomic | StateKind::Final | StateKind::History { .. } => {}
+        if let Some(kids) = node.children() {
+            render_ir_tree(kids, active_states, depth + 1, out);
         }
     }
 }
@@ -5103,14 +5099,13 @@ fn active_states_have_invoke(ir: &MachineDef, active_paths: &[String]) -> bool {
             let Some(node) = current_map.get(seg) else {
                 break;
             };
-            if !node.invoke.is_empty() {
+            if !node.invoke().is_empty() {
                 return true;
             }
-            match &node.kind {
-                StateKind::Compound { states, .. } | StateKind::Parallel { states } => {
-                    current_map = states;
-                }
-                StateKind::Atomic | StateKind::Final | StateKind::History { .. } => break,
+            if let Some(states) = node.children() {
+                current_map = states;
+            } else {
+                break;
             }
         }
     }

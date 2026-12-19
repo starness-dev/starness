@@ -713,11 +713,11 @@ fn collect_machine_index<'a>(
         }
         let grandparent = parent.and_then(|p| parent_of.get(p).cloned());
 
-        for tr in &node.on {
+        for tr in node.on() {
             handled_events.insert(tr.event.clone());
         }
 
-        for inv in &node.invoke {
+        for inv in node.invoke() {
             let kind = InvokeKind::from_service_src(&inv.src);
             let is_batch = inv.src == BUILTIN_BATCH_SERVICE;
             let agent_id = inv
@@ -751,18 +751,15 @@ fn collect_machine_index<'a>(
             });
         }
 
-        match &node.kind {
-            StateKind::Compound { states: ch, .. } | StateKind::Parallel { states: ch } => {
-                collect_machine_index(
-                    Some(&s),
-                    ch,
-                    state_map,
-                    parent_of,
-                    invokes,
-                    handled_events,
-                );
-            }
-            StateKind::Atomic | StateKind::Final | StateKind::History { .. } => {}
+        if let Some(ch) = node.children() {
+            collect_machine_index(
+                Some(&s),
+                ch,
+                state_map,
+                parent_of,
+                invokes,
+                handled_events,
+            );
         }
     }
 }
@@ -1572,7 +1569,7 @@ fn parse_expectation<'v>(
                 "assert_terminal",
             )?;
             let node = idx.states[st.as_str()];
-            if !matches!(node.kind, StateKind::Final) {
+            if !matches!(node.kind, StateKind::Final { .. }) {
                 bail!(
                     "{owner_label}: assert_terminal(`{st}`) targets non-final state `{st}` in machine `{}`",
                     idx.ir.id

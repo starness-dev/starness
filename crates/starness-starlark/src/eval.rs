@@ -612,11 +612,9 @@ fn state_exists_in_machine(ir: &MachineDef, target: &StateId) -> bool {
         if nodes.contains_key(target) {
             return true;
         }
-        nodes.values().any(|n| match &n.kind {
-            starness_ir::StateKind::Compound { states, .. }
-            | starness_ir::StateKind::Parallel { states } => search(states, target),
-            _ => false,
-        })
+        nodes
+            .values()
+            .any(|n| n.children().is_some_and(|states| search(states, target)))
     }
     search(&ir.states, target)
 }

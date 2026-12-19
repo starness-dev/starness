@@ -232,9 +232,8 @@ chart = machine(
 "#;
         let compiled = compile_starlark_str("smart_lock.star", src, None)
             .expect("guard combinators should compile");
-        let guard = compiled.ir.states[&starness_ir::StateId::from("locked")].on[0]
-            .guard
-            .as_ref()
+        let guard = compiled.ir.states[&starness_ir::StateId::from("locked")].on()[0]
+            .guard()
             .expect("expected guard");
         assert_eq!(
             guard,
@@ -289,15 +288,15 @@ chart = machine(
             .expect("built-in @starness/* modules should typecheck and compile");
         assert_eq!(compiled.inputs.len(), 2);
         assert_eq!(
-            compiled.ir.states[&starness_ir::StateId::from("fetching")].invoke[0].src,
+            compiled.ir.states[&starness_ir::StateId::from("fetching")].invoke()[0].src,
             BUILTIN_HTTP_SERVICE
         );
         assert_eq!(
-            compiled.ir.states[&starness_ir::StateId::from("coding")].invoke[0].src,
+            compiled.ir.states[&starness_ir::StateId::from("coding")].invoke()[0].src,
             BUILTIN_ACP_SERVICE
         );
         assert_eq!(
-            compiled.ir.states[&starness_ir::StateId::from("testing")].invoke[0].src,
+            compiled.ir.states[&starness_ir::StateId::from("testing")].invoke()[0].src,
             BUILTIN_EXEC_SERVICE
         );
     }
@@ -480,11 +479,11 @@ chart = machine(
             .expect("@starness/mcp should typecheck and compile");
         assert_eq!(compiled.inputs.len(), 2);
         assert_eq!(
-            compiled.ir.states[&starness_ir::StateId::from("opening_pr")].invoke[0].src,
+            compiled.ir.states[&starness_ir::StateId::from("opening_pr")].invoke()[0].src,
             BUILTIN_MCP_SERVICE
         );
         assert_eq!(
-            compiled.ir.states[&starness_ir::StateId::from("opening_pr")].invoke[0].id.as_deref(),
+            compiled.ir.states[&starness_ir::StateId::from("opening_pr")].invoke()[0].id.as_deref(),
             Some("github_create_pull_request")
         );
     }
@@ -544,7 +543,7 @@ chart = machine(
 "#;
         let compiled = compile_starlark_str("secrets_compile_ok.star", valid_src, None)
             .expect("@starness/secrets should compile without resolving env/keychain");
-        let http_input = &compiled.ir.states[&starness_ir::StateId::from("calling_http")].invoke[0].input;
+        let http_input = &compiled.ir.states[&starness_ir::StateId::from("calling_http")].invoke()[0].input;
         assert_eq!(
             http_input["headers"]["Authorization"]["$starness_secret"]["source"],
             "keychain"
@@ -680,7 +679,7 @@ chart = machine(
 
         let compiled = compile_starlark_str("decide_check.star", src, None)
             .expect("@starness/decide should statically typecheck and compile");
-        let inv = &compiled.ir.states[&starness_ir::StateId::from("triaging")].invoke[0];
+        let inv = &compiled.ir.states[&starness_ir::StateId::from("triaging")].invoke()[0];
         assert_eq!(inv.src, BUILTIN_DECIDE_SERVICE);
         assert_eq!(inv.id.as_deref(), Some("typesafe_decision"));
         assert_eq!(
@@ -789,7 +788,7 @@ chart = machine(
 
         let compiled = compile_starlark_str("llm_compile_check.star", src, None)
             .expect("@starness/llm should statically typecheck and compile");
-        let inv = &compiled.ir.states[&starness_ir::StateId::from("drafting")].invoke[0];
+        let inv = &compiled.ir.states[&starness_ir::StateId::from("drafting")].invoke()[0];
         assert_eq!(inv.src, BUILTIN_LLM_SERVICE);
         assert_eq!(inv.input["model"]["model"], "openai::gpt-4o-mini");
         assert_eq!(inv.input["model"]["reasoning_effort"], "low");
@@ -807,7 +806,7 @@ chart = machine(
             serde_json::json!(false)
         );
 
-        let inv2 = &compiled.ir.states[&starness_ir::StateId::from("summarizing")].invoke[0];
+        let inv2 = &compiled.ir.states[&starness_ir::StateId::from("summarizing")].invoke()[0];
         assert_eq!(inv2.input["model"]["model"], "gemini-2.5-flash");
         assert_eq!(inv2.input["schema"]["name"], "TweetBox");
         assert_eq!(inv2.input["stream"], false);
@@ -910,7 +909,7 @@ chart = machine(
 
         let compiled = compile_starlark_str("llm_multiturn_check.star", src, None)
             .expect("@starness/llm multi-turn messages, tools, attachments, and cache should compile");
-        let inv = &compiled.ir.states[&starness_ir::StateId::from("thinking")].invoke[0];
+        let inv = &compiled.ir.states[&starness_ir::StateId::from("thinking")].invoke()[0];
         assert_eq!(inv.src, BUILTIN_LLM_SERVICE);
         assert_eq!(inv.input["system_cache"], "ephemeral");
         assert_eq!(inv.input["tool_choice"], "auto");
@@ -1074,7 +1073,10 @@ chart: StateMachine = machine(
             .states
             .get(&starness_ir::StateId::from("reviewing"))
             .expect("reviewing parallel state");
-        let starness_ir::StateKind::Parallel { states: regions } = &reviewing.kind else {
+        let starness_ir::StateKind::Parallel {
+            states: regions, ..
+        } = &reviewing.kind
+        else {
             panic!("expected Parallel state, got {:?}", reviewing.kind);
         };
         let claude = regions
@@ -1083,6 +1085,7 @@ chart: StateMachine = machine(
         let starness_ir::StateKind::Compound {
             initial,
             states: claude_states,
+            ..
         } = &claude.kind
         else {
             panic!("expected Compound region, got {:?}", claude.kind);

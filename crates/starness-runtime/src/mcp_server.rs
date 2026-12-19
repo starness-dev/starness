@@ -26,7 +26,7 @@ use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, Stream
 use rmcp::{ErrorData as McpError, RoleServer, ServerHandler, ServiceExt};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
-use starness_ir::{MachineDef, StateId, StateKind, StateNodeDef};
+use starness_ir::{MachineDef, StateId, StateNodeDef};
 use starness_starlark::CompiledChart;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::Mutex as AsyncMutex;
@@ -261,8 +261,12 @@ fn collect_events_recursive(
     out: &mut IndexMap<String, EventToolSpec>,
 ) {
     for (sid, node) in states {
-        for tr in &node.on {
-            if tr.forbidden || tr.event == "*" || tr.event.starts_with("done.") || tr.event.starts_with("error.") {
+        for tr in node.on() {
+            if tr.is_forbidden()
+                || tr.event == "*"
+                || tr.event.starts_with("done.")
+                || tr.event.starts_with("error.")
+            {
                 continue;
             }
             let entry = out
@@ -272,7 +276,7 @@ fn collect_events_recursive(
                     transitions: Vec::new(),
                     descriptions: Vec::new(),
                 });
-            let edge = match &tr.target {
+            let edge = match tr.target() {
                 Some(tgt) => format!("{sid} -> {tgt}"),
                 None => format!("{sid} (internal)"),
             };
@@ -286,12 +290,8 @@ fn collect_events_recursive(
                 entry.descriptions.push(desc.clone());
             }
         }
-        match &node.kind {
-            StateKind::Compound { states: children, .. }
-            | StateKind::Parallel { states: children } => {
-                collect_events_recursive(children, out);
-            }
-            StateKind::Atomic | StateKind::Final | StateKind::History { .. } => {}
+        if let Some(children) = node.children() {
+            collect_events_recursive(children, out);
         }
     }
 }

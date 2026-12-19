@@ -111,7 +111,9 @@ fn set_compound_initials_along_path(node: &mut StateNodeDef, remaining: &[StateI
         return;
     };
     match &mut node.kind {
-        StateKind::Compound { initial, states } => {
+        StateKind::Compound {
+            initial, states, ..
+        } => {
             if states.contains_key(next_seg) {
                 *initial = next_seg.clone();
                 if let Some(child) = states.get_mut(next_seg) {
@@ -119,12 +121,12 @@ fn set_compound_initials_along_path(node: &mut StateNodeDef, remaining: &[StateI
                 }
             }
         }
-        StateKind::Parallel { states } => {
+        StateKind::Parallel { states, .. } => {
             if let Some(region) = states.get_mut(next_seg) {
                 set_compound_initials_along_path(region, rest);
             }
         }
-        StateKind::Atomic | StateKind::Final | StateKind::History { .. } => {}
+        StateKind::Atomic(_) | StateKind::Final { .. } | StateKind::History { .. } => {}
     }
 }
 
@@ -147,10 +149,12 @@ fn set_history_default_recursive(
                 }
                 set_history_default_recursive(children, target_compound, last_child);
             }
-            StateKind::Parallel { states: children } => {
+            StateKind::Parallel {
+                states: children, ..
+            } => {
                 set_history_default_recursive(children, target_compound, last_child);
             }
-            StateKind::Atomic | StateKind::Final | StateKind::History { .. } => {}
+            StateKind::Atomic(_) | StateKind::Final { .. } | StateKind::History { .. } => {}
         }
     }
 }
@@ -1590,11 +1594,8 @@ fn collect_states_with_ui(
         if has_direct || has_tag {
             out.push(sid.as_str().to_owned());
         }
-        match &node.kind {
-            StateKind::Compound { states: kids, .. } | StateKind::Parallel { states: kids } => {
-                collect_states_with_ui(kids, ui_sheet, out);
-            }
-            StateKind::Atomic | StateKind::Final | StateKind::History { .. } => {}
+        if let Some(kids) = node.children() {
+            collect_states_with_ui(kids, ui_sheet, out);
         }
     }
 }

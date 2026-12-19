@@ -140,6 +140,38 @@ impl DelayRef {
     }
 }
 
+/// Target actor for [`ActionDef::SendTo`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SendTarget {
+    Parent,
+    SelfActor,
+    Child(String),
+}
+
+impl SendTarget {
+    pub fn parse(raw: &str) -> Self {
+        match raw {
+            "parent" => Self::Parent,
+            "self" => Self::SelfActor,
+            other => Self::Child(other.to_owned()),
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Parent => "parent",
+            Self::SelfActor => "self",
+            Self::Child(id) => id.as_str(),
+        }
+    }
+}
+
+impl fmt::Display for SendTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Pure IR representation of an action: either a named host callback or an XState built-in action.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ActionDef {
@@ -163,18 +195,13 @@ pub enum ActionDef {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         payload_fn: Option<String>,
     },
-    /// Sends an event to another actor (`"parent"`, `"self"`, child id, or system id).
+    /// Sends an event to another actor (`parent`, `self`, child id, or system id).
     SendTo {
-        to: String,
+        target: SendTarget,
         event: String,
         payload: serde_json::Value,
         delay: Option<DelayRef>,
         id: Option<String>,
-    },
-    /// Sends an event to the parent actor when running as an invoked child machine.
-    SendParent {
-        event: String,
-        payload: serde_json::Value,
     },
     /// Appends a static JSON value to the interpreter's log buffer (`take_logs()`).
     Log { expr: serde_json::Value },
@@ -193,8 +220,14 @@ impl ActionDef {
             Self::Raise { event, .. } => format!("raise {event}"),
             Self::Cancel { send_id } => format!("cancel {send_id}"),
             Self::Emit { event, .. } => format!("emit {event}"),
-            Self::SendTo { to, event, .. } => format!("sendTo {to} {event}"),
-            Self::SendParent { event, .. } => format!("sendParent {event}"),
+            Self::SendTo {
+                target: SendTarget::Parent,
+                event,
+                delay: None,
+                id: None,
+                ..
+            } => format!("sendParent {event}"),
+            Self::SendTo { target, event, .. } => format!("sendTo {target} {event}"),
             Self::Log { .. } => "log".to_owned(),
         }
     }
@@ -212,26 +245,100 @@ impl From<String> for ActionDef {
     }
 }
 
+/// Active event handler payload: either a transition branch or an explicit ancestor-blocking `forbid`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum TransitionKind {
+    Transition {
+        /// `None` indicates an internal self-transition without exiting/re-entering the state.
+        target: Option<StateId>,
+        guard: Option<GuardRef>,
+        actions: Vec<ActionDef>,
+        assign: Option<AssignRef>,
+        /// When `true`, forces exiting and re-entering the source state on self/descendant transitions.
+        #[serde(default)]
+        reenter: bool,
+    },
+    /// Consumes `event` and blocks ancestor handlers (`forbid(event = ...)`).
+    Forbid,
+}
+
 /// Transition definition attached to a state node (`on`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TransitionDef {
     pub event: String,
-    /// `None` indicates an internal self-transition without exiting/re-entering the state.
-    pub target: Option<StateId>,
-    pub guard: Option<GuardRef>,
-    pub actions: Vec<ActionDef>,
-    pub assign: Option<AssignRef>,
-    /// When `true`, forces exiting and re-entering the source state on self/descendant transitions.
-    #[serde(default)]
-    pub reenter: bool,
-    /// When `true`, consumes `event` and blocks ancestor handlers (`forbid(event = ...)`).
-    #[serde(default)]
-    pub forbidden: bool,
+    pub kind: TransitionKind,
     #[serde(default)]
     pub description: Option<String>,
     /// Source call-site span captured when compiling from Starlark.
     #[serde(skip)]
     pub span: Option<SourceSpan>,
+}
+
+impl TransitionDef {
+    pub fn is_forbidden(&self) -> bool {
+        matches!(self.kind, TransitionKind::Forbid)
+    }
+
+    pub fn target(&self) -> Option<&StateId> {
+        match &self.kind {
+            TransitionKind::Transition { target, .. } => target.as_ref(),
+            TransitionKind::Forbid => None,
+        }
+    }
+
+    pub fn guard(&self) -> Option<&GuardRef> {
+        match &self.kind {
+            TransitionKind::Transition { guard, .. } => guard.as_ref(),
+            TransitionKind::Forbid => None,
+        }
+    }
+
+    pub fn actions(&self) -> &[ActionDef] {
+        match &self.kind {
+            TransitionKind::Transition { actions, .. } => actions.as_slice(),
+            TransitionKind::Forbid => &[],
+        }
+    }
+
+    pub fn assign(&self) -> Option<&AssignRef> {
+        match &self.kind {
+            TransitionKind::Transition { assign, .. } => assign.as_ref(),
+            TransitionKind::Forbid => None,
+        }
+    }
+
+    pub fn reenter(&self) -> bool {
+        match &self.kind {
+            TransitionKind::Transition { reenter, .. } => *reenter,
+            TransitionKind::Forbid => false,
+        }
+    }
+}
+
+/// Typed origin of a transition target validated during [`MachineDef::validate_spanned`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TransitionOrigin {
+    Event(String),
+    Always,
+    After,
+    OnDone,
+    InvokeDone { src: String },
+    InvokeError { src: String },
+    HistoryDefault,
+}
+
+impl fmt::Display for TransitionOrigin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Event(ev) => f.write_str(ev),
+            Self::Always => f.write_str("always"),
+            Self::After => f.write_str("after"),
+            Self::OnDone => f.write_str("on_done"),
+            Self::InvokeDone { src } => write!(f, "invoke({src}).on_done"),
+            Self::InvokeError { src } => write!(f, "invoke({src}).on_error"),
+            Self::HistoryDefault => f.write_str("history.target"),
+        }
+    }
 }
 
 /// Transition branch used by `always`, `after`, `on_done`, and `invoke` (`on_done` / `on_error`).
@@ -279,18 +386,57 @@ pub struct InvokeDef {
     pub span: Option<SourceSpan>,
 }
 
-/// Structural classification of a state node.
+/// Mutually exclusive output specification for a `Final` state node.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum FinalOutput {
+    Static(serde_json::Value),
+    DynamicSlot(String),
+}
+
+/// Lifecycle, transition, timer, and invocation behavior shared by `Atomic`, `Compound`, and `Parallel` states.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ActiveStateBody {
+    #[serde(default)]
+    pub entry: Vec<ActionDef>,
+    #[serde(default)]
+    pub exit: Vec<ActionDef>,
+    #[serde(default)]
+    pub on: Vec<TransitionDef>,
+    #[serde(default)]
+    pub always: Vec<OutcomeDef>,
+    #[serde(default)]
+    pub after: Vec<AfterDef>,
+    #[serde(default)]
+    pub invoke: Vec<InvokeDef>,
+}
+
+/// Structural classification and variant-specific payload of a state node.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum StateKind {
-    Atomic,
+    Atomic(ActiveStateBody),
     Compound {
         initial: StateId,
         states: IndexMap<StateId, StateNodeDef>,
+        #[serde(default)]
+        body: ActiveStateBody,
+        #[serde(default)]
+        on_done: Vec<OutcomeDef>,
     },
     Parallel {
         states: IndexMap<StateId, StateNodeDef>,
+        #[serde(default)]
+        body: ActiveStateBody,
+        #[serde(default)]
+        on_done: Vec<OutcomeDef>,
     },
-    Final,
+    Final {
+        #[serde(default)]
+        entry: Vec<ActionDef>,
+        #[serde(default)]
+        exit: Vec<ActionDef>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output: Option<FinalOutput>,
+    },
     History {
         deep: bool,
         default_target: Option<StateId>,
@@ -301,24 +447,6 @@ pub enum StateKind {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StateNodeDef {
     pub kind: StateKind,
-    pub entry: Vec<ActionDef>,
-    pub exit: Vec<ActionDef>,
-    pub on: Vec<TransitionDef>,
-    #[serde(default)]
-    pub always: Vec<OutcomeDef>,
-    #[serde(default)]
-    pub after: Vec<AfterDef>,
-    #[serde(default)]
-    pub invoke: Vec<InvokeDef>,
-    /// Completion transitions for `Compound` (child reached `Final`) or `Parallel` (all regions reached `Final`).
-    #[serde(default)]
-    pub on_done: Vec<OutcomeDef>,
-    /// Output payload produced when a `Final` state is entered.
-    #[serde(default)]
-    pub output: Option<serde_json::Value>,
-    /// Dynamic Starlark output callable slot (e.g. `__starlark_output_0`) evaluated on entering a `Final` state.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub output_fn: Option<String>,
     /// State tags (e.g. `["loading", "modal"]`) queryable at runtime.
     #[serde(default)]
     pub tags: Vec<String>,
@@ -336,16 +464,7 @@ pub struct StateNodeDef {
 impl StateNodeDef {
     pub fn atomic() -> Self {
         Self {
-            kind: StateKind::Atomic,
-            entry: Vec::new(),
-            exit: Vec::new(),
-            on: Vec::new(),
-            always: Vec::new(),
-            after: Vec::new(),
-            invoke: Vec::new(),
-            on_done: Vec::new(),
-            output: None,
-            output_fn: None,
+            kind: StateKind::Atomic(ActiveStateBody::default()),
             tags: Vec::new(),
             meta: None,
             description: None,
@@ -355,20 +474,99 @@ impl StateNodeDef {
 
     pub fn final_state() -> Self {
         Self {
-            kind: StateKind::Final,
-            entry: Vec::new(),
-            exit: Vec::new(),
-            on: Vec::new(),
-            always: Vec::new(),
-            after: Vec::new(),
-            invoke: Vec::new(),
-            on_done: Vec::new(),
-            output: None,
-            output_fn: None,
+            kind: StateKind::Final {
+                entry: Vec::new(),
+                exit: Vec::new(),
+                output: None,
+            },
             tags: Vec::new(),
             meta: None,
             description: None,
             span: None,
+        }
+    }
+
+    pub fn body(&self) -> Option<&ActiveStateBody> {
+        match &self.kind {
+            StateKind::Atomic(body)
+            | StateKind::Compound { body, .. }
+            | StateKind::Parallel { body, .. } => Some(body),
+            StateKind::Final { .. } | StateKind::History { .. } => None,
+        }
+    }
+
+    pub fn body_mut(&mut self) -> Option<&mut ActiveStateBody> {
+        match &mut self.kind {
+            StateKind::Atomic(body)
+            | StateKind::Compound { body, .. }
+            | StateKind::Parallel { body, .. } => Some(body),
+            StateKind::Final { .. } | StateKind::History { .. } => None,
+        }
+    }
+
+    pub fn entry(&self) -> &[ActionDef] {
+        match &self.kind {
+            StateKind::Atomic(body)
+            | StateKind::Compound { body, .. }
+            | StateKind::Parallel { body, .. } => body.entry.as_slice(),
+            StateKind::Final { entry, .. } => entry.as_slice(),
+            StateKind::History { .. } => &[],
+        }
+    }
+
+    pub fn exit(&self) -> &[ActionDef] {
+        match &self.kind {
+            StateKind::Atomic(body)
+            | StateKind::Compound { body, .. }
+            | StateKind::Parallel { body, .. } => body.exit.as_slice(),
+            StateKind::Final { exit, .. } => exit.as_slice(),
+            StateKind::History { .. } => &[],
+        }
+    }
+
+    pub fn on(&self) -> &[TransitionDef] {
+        self.body().map_or(&[], |b| b.on.as_slice())
+    }
+
+    pub fn always(&self) -> &[OutcomeDef] {
+        self.body().map_or(&[], |b| b.always.as_slice())
+    }
+
+    pub fn after(&self) -> &[AfterDef] {
+        self.body().map_or(&[], |b| b.after.as_slice())
+    }
+
+    pub fn invoke(&self) -> &[InvokeDef] {
+        self.body().map_or(&[], |b| b.invoke.as_slice())
+    }
+
+    pub fn on_done(&self) -> &[OutcomeDef] {
+        match &self.kind {
+            StateKind::Compound { on_done, .. } | StateKind::Parallel { on_done, .. } => {
+                on_done.as_slice()
+            }
+            StateKind::Atomic(_) | StateKind::Final { .. } | StateKind::History { .. } => &[],
+        }
+    }
+
+    pub fn children(&self) -> Option<&IndexMap<StateId, StateNodeDef>> {
+        match &self.kind {
+            StateKind::Compound { states, .. } | StateKind::Parallel { states, .. } => Some(states),
+            StateKind::Atomic(_) | StateKind::Final { .. } | StateKind::History { .. } => None,
+        }
+    }
+
+    pub fn children_mut(&mut self) -> Option<&mut IndexMap<StateId, StateNodeDef>> {
+        match &mut self.kind {
+            StateKind::Compound { states, .. } | StateKind::Parallel { states, .. } => Some(states),
+            StateKind::Atomic(_) | StateKind::Final { .. } | StateKind::History { .. } => None,
+        }
+    }
+
+    pub fn final_output(&self) -> Option<&FinalOutput> {
+        match &self.kind {
+            StateKind::Final { output, .. } => output.as_ref(),
+            _ => None,
         }
     }
 }
@@ -432,25 +630,13 @@ pub enum IrValidationError {
         initial: StateId,
     },
 
-    #[error("final state `{state}` cannot declare outgoing transitions")]
-    FinalStateHasTransitions { state: StateId },
-
-    #[error("final state `{state}` cannot declare `invoke` services")]
-    FinalStateHasInvocations { state: StateId },
-
     #[error("history pseudo-state `{state}` must be nested inside a compound state")]
     InvalidHistoryPlacement { state: StateId },
 
-    #[error("history pseudo-state `{state}` cannot declare entry/exit actions, transitions, or invocations")]
-    HistoryStateHasBehavior { state: StateId },
-
-    #[error("state `{state}` declares `on_done` but is neither a compound nor parallel state")]
-    InvalidOnDoneState { state: StateId },
-
-    #[error("transition on `{event}` from state `{from}` targets undeclared state `{target}`")]
+    #[error("transition on `{origin}` from state `{from}` targets undeclared state `{target}`")]
     UnknownTargetState {
         from: StateId,
-        event: String,
+        origin: TransitionOrigin,
         target: StateId,
     },
 
@@ -475,9 +661,6 @@ pub enum IrValidationError {
 
     #[error("invalid machine budget: {reason}")]
     InvalidBudget { reason: String },
-
-    #[error("invalid `output` on state `{state}`: {reason}")]
-    InvalidOutputFn { state: StateId, reason: String },
 
     #[error("recursive statechart invocation cycle detected: {}", .cycle.join(" -> "))]
     StateChartInvokeCycle { cycle: Vec<String> },
@@ -547,11 +730,11 @@ impl MachineDef {
         fn walk(states: &IndexMap<StateId, StateNodeDef>, out: &mut Vec<StateId>) {
             for (id, node) in states {
                 match &node.kind {
-                    StateKind::Final => out.push(id.clone()),
-                    StateKind::Compound { states, .. } | StateKind::Parallel { states } => {
+                    StateKind::Final { .. } => out.push(id.clone()),
+                    StateKind::Compound { states, .. } | StateKind::Parallel { states, .. } => {
                         walk(states, out);
                     }
-                    StateKind::Atomic | StateKind::History { .. } => {}
+                    StateKind::Atomic(_) | StateKind::History { .. } => {}
                 }
             }
         }
@@ -565,34 +748,38 @@ impl MachineDef {
         fn walk(states: &IndexMap<StateId, StateNodeDef>, out: &mut IrSummary) {
             for node in states.values() {
                 out.total_states += 1;
-                out.transitions += node.on.len()
-                    + node.always.len()
-                    + node.on_done.len()
+                out.transitions += node.on().len()
+                    + node.always().len()
+                    + node.on_done().len()
                     + node
-                        .after
+                        .after()
                         .iter()
                         .map(|a| a.outcomes.len())
                         .sum::<usize>()
                     + node
-                        .invoke
+                        .invoke()
                         .iter()
                         .map(|i| i.on_done.len() + i.on_error.len())
                         .sum::<usize>();
-                out.invokes += node.invoke.len();
-                for inv in &node.invoke {
+                out.invokes += node.invoke().len();
+                for inv in node.invoke() {
                     out.secrets_in_invokes += find_all_secret_marker_paths(&inv.input).len();
                 }
                 match &node.kind {
-                    StateKind::Atomic => out.atomic_states += 1,
-                    StateKind::Compound { states: children, .. } => {
+                    StateKind::Atomic(_) => out.atomic_states += 1,
+                    StateKind::Compound {
+                        states: children, ..
+                    } => {
                         out.compound_states += 1;
                         walk(children, out);
                     }
-                    StateKind::Parallel { states: children } => {
+                    StateKind::Parallel {
+                        states: children, ..
+                    } => {
                         out.parallel_states += 1;
                         walk(children, out);
                     }
-                    StateKind::Final => out.final_states += 1,
+                    StateKind::Final { .. } => out.final_states += 1,
                     StateKind::History { .. } => out.history_states += 1,
                 }
             }
@@ -668,7 +855,9 @@ impl MachineDef {
         for (state_id, record) in &registry {
             let node_span = || record.node.span.clone().or_else(|| self.span.clone());
             match &record.node.kind {
-                StateKind::Compound { initial, states } => {
+                StateKind::Compound {
+                    initial, states, ..
+                } => {
                     let has_non_history = states
                         .values()
                         .any(|child| !matches!(child.kind, StateKind::History { .. }));
@@ -692,61 +881,11 @@ impl MachineDef {
                         ));
                     }
                 }
-                StateKind::Parallel { states } => {
+                StateKind::Parallel { states, .. } => {
                     if states.is_empty() {
                         raw_errors.push((
                             IrValidationError::EmptyParallelState {
                                 state: state_id.clone(),
-                            },
-                            node_span(),
-                            None,
-                        ));
-                    }
-                }
-                StateKind::Final => {
-                    if !record.node.on.is_empty()
-                        || !record.node.always.is_empty()
-                        || !record.node.after.is_empty()
-                        || !record.node.on_done.is_empty()
-                    {
-                        let first_span = record
-                            .node
-                            .on
-                            .first()
-                            .and_then(|t| t.span.clone())
-                            .or_else(|| record.node.always.first().and_then(|o| o.span.clone()))
-                            .or_else(|| record.node.after.first().and_then(|a| a.span.clone()))
-                            .or_else(|| record.node.on_done.first().and_then(|o| o.span.clone()))
-                            .or_else(node_span);
-                        raw_errors.push((
-                            IrValidationError::FinalStateHasTransitions {
-                                state: state_id.clone(),
-                            },
-                            first_span,
-                            None,
-                        ));
-                    }
-                    if !record.node.invoke.is_empty() {
-                        let first_span = record
-                            .node
-                            .invoke
-                            .first()
-                            .and_then(|i| i.span.clone())
-                            .or_else(node_span);
-                        raw_errors.push((
-                            IrValidationError::FinalStateHasInvocations {
-                                state: state_id.clone(),
-                            },
-                            first_span,
-                            None,
-                        ));
-                    }
-                    if record.node.output.is_some() && record.node.output_fn.is_some() {
-                        raw_errors.push((
-                            IrValidationError::InvalidOutputFn {
-                                state: state_id.clone(),
-                                reason: "final state cannot declare both static `output` and dynamic `output_fn`"
-                                    .to_owned(),
                             },
                             node_span(),
                             None,
@@ -768,29 +907,13 @@ impl MachineDef {
                             None,
                         ));
                     }
-                    if !record.node.entry.is_empty()
-                        || !record.node.exit.is_empty()
-                        || !record.node.on.is_empty()
-                        || !record.node.always.is_empty()
-                        || !record.node.after.is_empty()
-                        || !record.node.invoke.is_empty()
-                        || !record.node.on_done.is_empty()
-                    {
-                        raw_errors.push((
-                            IrValidationError::HistoryStateHasBehavior {
-                                state: state_id.clone(),
-                            },
-                            node_span(),
-                            None,
-                        ));
-                    }
                     if let Some(target) = default_target
                         && !registry.contains_key(target)
                     {
                         raw_errors.push((
                             IrValidationError::UnknownTargetState {
                                 from: state_id.clone(),
-                                event: "history.target".to_owned(),
+                                origin: TransitionOrigin::HistoryDefault,
                                 target: target.clone(),
                             },
                             node_span(),
@@ -798,65 +921,40 @@ impl MachineDef {
                         ));
                     }
                 }
-                StateKind::Atomic => {
-                    if !record.node.on_done.is_empty() {
-                        let first_span = record
-                            .node
-                            .on_done
-                            .first()
-                            .and_then(|o| o.span.clone())
-                            .or_else(node_span);
+                StateKind::Atomic(_) | StateKind::Final { .. } => {}
+            }
+
+            for transition in record.node.on() {
+                let tr_span = transition.span.clone().or_else(node_span);
+                if let TransitionKind::Transition { target, guard, .. } = &transition.kind {
+                    if let Some(target) = target
+                        && !registry.contains_key(target)
+                    {
                         raw_errors.push((
-                            IrValidationError::InvalidOnDoneState {
-                                state: state_id.clone(),
+                            IrValidationError::UnknownTargetState {
+                                from: state_id.clone(),
+                                origin: TransitionOrigin::Event(transition.event.clone()),
+                                target: target.clone(),
                             },
-                            first_span,
+                            tr_span.clone(),
                             None,
                         ));
+                    }
+                    if let Some(g) = guard {
+                        self.validate_guard_refs(
+                            state_id,
+                            g,
+                            tr_span.as_ref(),
+                            &registry,
+                            &mut raw_errors,
+                        );
                     }
                 }
             }
 
-            if !matches!(record.node.kind, StateKind::Final) && record.node.output_fn.is_some() {
-                raw_errors.push((
-                    IrValidationError::InvalidOutputFn {
-                        state: state_id.clone(),
-                        reason: "`output_fn` is only valid on `final_state(...)`".to_owned(),
-                    },
-                    node_span(),
-                    None,
-                ));
-            }
-
-            for transition in &record.node.on {
-                let tr_span = transition.span.clone().or_else(node_span);
-                if let Some(target) = &transition.target
-                    && !registry.contains_key(target)
-                {
-                    raw_errors.push((
-                        IrValidationError::UnknownTargetState {
-                            from: state_id.clone(),
-                            event: transition.event.clone(),
-                            target: target.clone(),
-                        },
-                        tr_span.clone(),
-                        None,
-                    ));
-                }
-                if let Some(g) = &transition.guard {
-                    self.validate_guard_refs(
-                        state_id,
-                        g,
-                        tr_span.as_ref(),
-                        &registry,
-                        &mut raw_errors,
-                    );
-                }
-            }
-
-            for (label, outcomes) in [
-                ("always", record.node.always.as_slice()),
-                ("on_done", record.node.on_done.as_slice()),
+            for (origin, outcomes) in [
+                (TransitionOrigin::Always, record.node.always()),
+                (TransitionOrigin::OnDone, record.node.on_done()),
             ] {
                 for outcome in outcomes {
                     let out_span = outcome.span.clone().or_else(node_span);
@@ -866,7 +964,7 @@ impl MachineDef {
                         raw_errors.push((
                             IrValidationError::UnknownTargetState {
                                 from: state_id.clone(),
-                                event: label.to_owned(),
+                                origin: origin.clone(),
                                 target: target.clone(),
                             },
                             out_span.clone(),
@@ -885,7 +983,7 @@ impl MachineDef {
                 }
             }
 
-            for after_def in &record.node.after {
+            for after_def in record.node.after() {
                 for outcome in &after_def.outcomes {
                     let out_span = outcome
                         .span
@@ -898,7 +996,7 @@ impl MachineDef {
                         raw_errors.push((
                             IrValidationError::UnknownTargetState {
                                 from: state_id.clone(),
-                                event: "after".to_owned(),
+                                origin: TransitionOrigin::After,
                                 target: target.clone(),
                             },
                             out_span.clone(),
@@ -917,10 +1015,20 @@ impl MachineDef {
                 }
             }
 
-            for inv in &record.node.invoke {
-                for (suffix, outcomes) in [
-                    ("on_done", inv.on_done.as_slice()),
-                    ("on_error", inv.on_error.as_slice()),
+            for inv in record.node.invoke() {
+                for (origin, outcomes) in [
+                    (
+                        TransitionOrigin::InvokeDone {
+                            src: inv.src.clone(),
+                        },
+                        inv.on_done.as_slice(),
+                    ),
+                    (
+                        TransitionOrigin::InvokeError {
+                            src: inv.src.clone(),
+                        },
+                        inv.on_error.as_slice(),
+                    ),
                 ] {
                     for outcome in outcomes {
                         let out_span = outcome
@@ -934,7 +1042,7 @@ impl MachineDef {
                             raw_errors.push((
                                 IrValidationError::UnknownTargetState {
                                     from: state_id.clone(),
-                                    event: format!("invoke({}).{suffix}", inv.src),
+                                    origin: origin.clone(),
                                     target: target.clone(),
                                 },
                                 out_span.clone(),
@@ -1084,22 +1192,16 @@ impl MachineDef {
                 );
             }
 
-            match &node.kind {
-                StateKind::Compound {
-                    states: children, ..
-                }
-                | StateKind::Parallel { states: children } => {
-                    Self::collect_states(
-                        machine_id,
-                        Some(state_id),
-                        children,
-                        machine_span,
-                        registry,
-                        errors,
-                        has_duplicates,
-                    );
-                }
-                StateKind::Atomic | StateKind::Final | StateKind::History { .. } => {}
+            if let Some(children) = node.children() {
+                Self::collect_states(
+                    machine_id,
+                    Some(state_id),
+                    children,
+                    machine_span,
+                    registry,
+                    errors,
+                    has_duplicates,
+                );
             }
         }
     }
@@ -1122,7 +1224,7 @@ impl MachineDef {
 
         let mut parallel_regions: HashMap<&StateId, Vec<&StateId>> = HashMap::new();
         for (id, rec) in registry {
-            if let StateKind::Parallel { states } = &rec.node.kind {
+            if let StateKind::Parallel { states, .. } = &rec.node.kind {
                 parallel_regions.insert(
                     id,
                     states
@@ -1144,12 +1246,14 @@ impl MachineDef {
                     queue.push_back(WorkItem::Activate(state_id.clone()));
                     if default_entered.insert(state_id.clone()) {
                         match &rec.node.kind {
-                            StateKind::Compound { initial, states } => {
+                            StateKind::Compound {
+                                initial, states, ..
+                            } => {
                                 if states.contains_key(initial) {
                                     queue.push_back(WorkItem::EnterDefault(initial.clone()));
                                 }
                             }
-                            StateKind::Parallel { states } => {
+                            StateKind::Parallel { states, .. } => {
                                 for (region_id, region_node) in states {
                                     if !matches!(region_node.kind, StateKind::History { .. }) {
                                         queue.push_back(WorkItem::EnterDefault(region_id.clone()));
@@ -1163,14 +1267,15 @@ impl MachineDef {
                                     queue.push_back(WorkItem::EnterDefault(target.clone()));
                                 } else if let Some(parent_id) = &rec.parent
                                     && let Some(parent_rec) = registry.get(parent_id)
-                                    && let StateKind::Compound { initial, states } =
-                                        &parent_rec.node.kind
+                                    && let StateKind::Compound {
+                                        initial, states, ..
+                                    } = &parent_rec.node.kind
                                     && states.contains_key(initial)
                                 {
                                     queue.push_back(WorkItem::EnterDefault(initial.clone()));
                                 }
                             }
-                            StateKind::Atomic | StateKind::Final => {}
+                            StateKind::Atomic(_) | StateKind::Final { .. } => {}
                         }
                     }
                 }
@@ -1190,16 +1295,18 @@ impl MachineDef {
                             }
                         }
 
-                        for tr in &rec.node.on {
-                            if !tr.forbidden
-                                && let Some(target) = &tr.target
+                        for tr in rec.node.on() {
+                            if let TransitionKind::Transition {
+                                target: Some(target),
+                                ..
+                            } = &tr.kind
                                 && registry.contains_key(target)
                             {
                                 queue.push_back(WorkItem::EnterDefault(target.clone()));
                             }
                         }
 
-                        for outcome in rec.node.always.iter().chain(rec.node.on_done.iter()) {
+                        for outcome in rec.node.always().iter().chain(rec.node.on_done().iter()) {
                             if let Some(target) = &outcome.target
                                 && registry.contains_key(target)
                             {
@@ -1207,7 +1314,7 @@ impl MachineDef {
                             }
                         }
 
-                        for after_def in &rec.node.after {
+                        for after_def in rec.node.after() {
                             for outcome in &after_def.outcomes {
                                 if let Some(target) = &outcome.target
                                     && registry.contains_key(target)
@@ -1217,7 +1324,7 @@ impl MachineDef {
                             }
                         }
 
-                        for inv in &rec.node.invoke {
+                        for inv in rec.node.invoke() {
                             for outcome in inv.on_done.iter().chain(inv.on_error.iter()) {
                                 if let Some(target) = &outcome.target
                                     && registry.contains_key(target)
@@ -1263,13 +1370,13 @@ impl MachineDef {
             let Some(rec) = registry.get(&id) else {
                 break;
             };
-            for tr in &rec.node.on {
-                if tr.forbidden {
+            for tr in rec.node.on() {
+                if tr.is_forbidden() {
                     forbidden.insert(tr.event.clone());
                 }
             }
-            for tr in &rec.node.on {
-                if !tr.forbidden
+            for tr in rec.node.on() {
+                if !tr.is_forbidden()
                     && !forbidden.contains(&tr.event)
                     && seen.insert(tr.event.clone())
                 {
@@ -1563,14 +1670,31 @@ mod tests {
     ) -> TransitionDef {
         TransitionDef {
             event: event.to_owned(),
-            target: target.map(StateId::from),
-            guard,
-            actions,
-            assign,
-            reenter: false,
-            forbidden: false,
+            kind: TransitionKind::Transition {
+                target: target.map(StateId::from),
+                guard,
+                actions,
+                assign,
+                reenter: false,
+            },
             description: None,
             span: None,
+        }
+    }
+
+    fn forbid_tr(event: &str) -> TransitionDef {
+        TransitionDef {
+            event: event.to_owned(),
+            kind: TransitionKind::Forbid,
+            description: None,
+            span: None,
+        }
+    }
+
+    fn atomic_with(body: ActiveStateBody) -> StateNodeDef {
+        StateNodeDef {
+            kind: StateKind::Atomic(body),
+            ..StateNodeDef::atomic()
         }
     }
 
@@ -1578,10 +1702,8 @@ mod tests {
         let mut processing_children = IndexMap::new();
         processing_children.insert(
             StateId::from("charging"),
-            StateNodeDef {
-                kind: StateKind::Atomic,
+            atomic_with(ActiveStateBody {
                 entry: vec!["CHARGE_CARD".into()],
-                exit: vec![],
                 on: vec![
                     plain_tr("CHARGE_OK", Some("fulfilled"), None, vec![], None),
                     plain_tr(
@@ -1592,15 +1714,14 @@ mod tests {
                         Some(AssignRef::StarlarkSlot(0)),
                     ),
                 ],
-                ..StateNodeDef::atomic()
-            },
+                ..ActiveStateBody::default()
+            }),
         );
 
         let mut states = IndexMap::new();
         states.insert(
             StateId::from("validating"),
-            StateNodeDef {
-                kind: StateKind::Atomic,
+            atomic_with(ActiveStateBody {
                 on: vec![
                     plain_tr(
                         "APPROVED",
@@ -1617,8 +1738,8 @@ mod tests {
                         None,
                     ),
                 ],
-                ..StateNodeDef::atomic()
-            },
+                ..ActiveStateBody::default()
+            }),
         );
         states.insert(
             StateId::from("processing"),
@@ -1626,16 +1747,23 @@ mod tests {
                 kind: StateKind::Compound {
                     initial: StateId::from("charging"),
                     states: processing_children,
+                    body: ActiveStateBody {
+                        on: vec![plain_tr("CANCEL", Some("rejected"), None, vec![], None)],
+                        ..ActiveStateBody::default()
+                    },
+                    on_done: Vec::new(),
                 },
-                on: vec![plain_tr("CANCEL", Some("rejected"), None, vec![], None)],
                 ..StateNodeDef::atomic()
             },
         );
         states.insert(
             StateId::from("fulfilled"),
             StateNodeDef {
-                kind: StateKind::Final,
-                entry: vec!["NOTIFY_USER".into()],
+                kind: StateKind::Final {
+                    entry: vec!["NOTIFY_USER".into()],
+                    exit: Vec::new(),
+                    output: None,
+                },
                 ..StateNodeDef::final_state()
             },
         );
@@ -1698,30 +1826,16 @@ mod tests {
             .states
             .get_mut(&StateId::from("validating"))
             .unwrap()
+            .body_mut()
+            .unwrap()
             .on
             .push(plain_tr("GHOST", Some("phantom"), None, vec![], None));
 
         let err = machine.validate().expect_err("expected validation failure");
         assert!(err.contains(&IrValidationError::UnknownTargetState {
             from: StateId::from("validating"),
-            event: "GHOST".into(),
+            origin: TransitionOrigin::Event("GHOST".into()),
             target: StateId::from("phantom"),
-        }));
-    }
-
-    #[test]
-    fn outgoing_transition_on_final_state_fails() {
-        let mut machine = sample_order_workflow();
-        machine
-            .states
-            .get_mut(&StateId::from("fulfilled"))
-            .unwrap()
-            .on
-            .push(plain_tr("RETRY", Some("validating"), None, vec![], None));
-
-        let err = machine.validate().expect_err("expected validation failure");
-        assert!(err.contains(&IrValidationError::FinalStateHasTransitions {
-            state: StateId::from("fulfilled"),
         }));
     }
 
@@ -1773,6 +1887,8 @@ mod tests {
                 kind: StateKind::Compound {
                     initial: StateId::from("a_init"),
                     states: region_a_children,
+                    body: ActiveStateBody::default(),
+                    on_done: Vec::new(),
                 },
                 ..StateNodeDef::atomic()
             },
@@ -1783,6 +1899,8 @@ mod tests {
                 kind: StateKind::Compound {
                     initial: StateId::from("b_init"),
                     states: region_b_children,
+                    body: ActiveStateBody::default(),
+                    on_done: Vec::new(),
                 },
                 ..StateNodeDef::atomic()
             },
@@ -1794,6 +1912,8 @@ mod tests {
             StateNodeDef {
                 kind: StateKind::Parallel {
                     states: parallel_regions,
+                    body: ActiveStateBody::default(),
+                    on_done: Vec::new(),
                 },
                 ..StateNodeDef::atomic()
             },
@@ -1821,8 +1941,7 @@ mod tests {
         let mut states = IndexMap::new();
         states.insert(
             StateId::from("fetching"),
-            StateNodeDef {
-                kind: StateKind::Atomic,
+            atomic_with(ActiveStateBody {
                 invoke: vec![InvokeDef {
                     id: Some("fetch_user".into()),
                     src: "FETCH_USER".into(),
@@ -1847,8 +1966,8 @@ mod tests {
                     }],
                     span: None,
                 }],
-                ..StateNodeDef::atomic()
-            },
+                ..ActiveStateBody::default()
+            }),
         );
         states.insert(StateId::from("ready"), StateNodeDef::final_state());
         states.insert(StateId::from("errored"), StateNodeDef::final_state());
@@ -1872,6 +1991,8 @@ mod tests {
             .states
             .get_mut(&StateId::from("fetching"))
             .unwrap()
+            .body_mut()
+            .unwrap()
             .invoke[0]
             .on_done[0]
             .target = Some(StateId::from("missing_state"));
@@ -1879,7 +2000,9 @@ mod tests {
         let err = machine.validate().expect_err("expected unknown target");
         assert!(err.contains(&IrValidationError::UnknownTargetState {
             from: StateId::from("fetching"),
-            event: "invoke(FETCH_USER).on_done".into(),
+            origin: TransitionOrigin::InvokeDone {
+                src: "FETCH_USER".into(),
+            },
             target: StateId::from("missing_state"),
         }));
     }
@@ -1899,11 +2022,10 @@ mod tests {
         );
         compound_children.insert(
             StateId::from("step_a"),
-            StateNodeDef {
-                kind: StateKind::Atomic,
+            atomic_with(ActiveStateBody {
                 on: vec![plain_tr("NEXT", Some("step_b"), None, vec![], None)],
-                ..StateNodeDef::atomic()
-            },
+                ..ActiveStateBody::default()
+            }),
         );
         compound_children.insert(StateId::from("step_b"), StateNodeDef::final_state());
 
@@ -1914,24 +2036,26 @@ mod tests {
                 kind: StateKind::Compound {
                     initial: StateId::from("step_a"),
                     states: compound_children,
+                    body: ActiveStateBody {
+                        on: vec![plain_tr("PAUSE", Some("paused"), None, vec![], None)],
+                        ..ActiveStateBody::default()
+                    },
+                    on_done: vec![OutcomeDef {
+                        target: Some(StateId::from("done")),
+                        guard: None,
+                        actions: vec![],
+                        assign: None,
+                        reenter: false,
+                        description: None,
+                        span: None,
+                    }],
                 },
-                on: vec![plain_tr("PAUSE", Some("paused"), None, vec![], None)],
-                on_done: vec![OutcomeDef {
-                    target: Some(StateId::from("done")),
-                    guard: None,
-                    actions: vec![],
-                    assign: None,
-                    reenter: false,
-                    description: None,
-                    span: None,
-                }],
                 ..StateNodeDef::atomic()
             },
         );
         root_states.insert(
             StateId::from("paused"),
-            StateNodeDef {
-                kind: StateKind::Atomic,
+            atomic_with(ActiveStateBody {
                 on: vec![plain_tr(
                     "RESUME",
                     Some("hist"),
@@ -1941,8 +2065,8 @@ mod tests {
                     vec![],
                     None,
                 )],
-                ..StateNodeDef::atomic()
-            },
+                ..ActiveStateBody::default()
+            }),
         );
         root_states.insert(StateId::from("done"), StateNodeDef::final_state());
 
@@ -1962,12 +2086,18 @@ mod tests {
         assert_eq!(machine.validate(), Ok(()));
 
         // Corrupt `state_in` target -> should report `UnknownStateInGuard`.
-        machine
+        let TransitionKind::Transition { guard, .. } = &mut machine
             .states
             .get_mut(&StateId::from("paused"))
             .unwrap()
+            .body_mut()
+            .unwrap()
             .on[0]
-            .guard = Some(GuardRef::StateIn(StateId::from("ghost_state")));
+            .kind
+        else {
+            panic!("expected transition");
+        };
+        *guard = Some(GuardRef::StateIn(StateId::from("ghost_state")));
 
         let err = machine.validate().expect_err("expected UnknownStateInGuard");
         assert!(err.contains(&IrValidationError::UnknownStateInGuard {
@@ -1981,28 +2111,11 @@ mod tests {
         let mut states = IndexMap::new();
         let mut review = StateNodeDef::atomic();
         review.tags.push("review_gate".to_owned());
-        review.on.push(TransitionDef {
-            event: "APPROVE".to_owned(),
-            target: Some(StateId::from("done")),
-            guard: None,
-            actions: vec![],
-            assign: None,
-            reenter: false,
-            description: None,
-            forbidden: false,
-            span: None,
-        });
-        review.on.push(TransitionDef {
-            event: "DELETE".to_owned(),
-            target: None,
-            guard: None,
-            actions: vec![],
-            assign: None,
-            reenter: false,
-            description: None,
-            forbidden: true,
-            span: None,
-        });
+        let review_body = review.body_mut().unwrap();
+        review_body
+            .on
+            .push(plain_tr("APPROVE", Some("done"), None, vec![], None));
+        review_body.on.push(forbid_tr("DELETE"));
         states.insert(StateId::from("review"), review);
         states.insert(StateId::from("done"), StateNodeDef::final_state());
 
@@ -2132,30 +2245,94 @@ mod tests {
     }
 
     #[test]
-    fn validates_final_state_output_fn_and_cycle_error() {
-        let mut states = IndexMap::new();
-        let mut start = StateNodeDef::atomic();
-        start.output_fn = Some("__starlark_output_0".to_owned());
-        start.on.push(TransitionDef {
-            event: "GO".to_owned(),
-            target: Some(StateId::from("done")),
-            guard: None,
-            assign: None,
-            actions: Vec::new(),
-            reenter: false,
-            forbidden: false,
-            description: None,
-            span: None,
-        });
-        let mut done = StateNodeDef::final_state();
-        done.output = Some(json!({"ok": true}));
-        done.output_fn = Some("__starlark_output_1".to_owned());
-        states.insert(StateId::from("start"), start);
-        states.insert(StateId::from("done"), done);
+    fn send_target_and_transition_origin_preserve_external_labels() {
+        assert_eq!(SendTarget::parse("parent"), SendTarget::Parent);
+        assert_eq!(SendTarget::parse("self"), SendTarget::SelfActor);
+        assert_eq!(
+            SendTarget::parse("worker_1"),
+            SendTarget::Child("worker_1".to_owned())
+        );
 
+        let send_parent = ActionDef::SendTo {
+            target: SendTarget::Parent,
+            event: "DONE".to_owned(),
+            payload: json!({}),
+            delay: None,
+            id: None,
+        };
+        assert_eq!(send_parent.diagram_label(), "sendParent DONE");
+
+        let send_child = ActionDef::SendTo {
+            target: SendTarget::Child("worker_1".to_owned()),
+            event: "PING".to_owned(),
+            payload: json!({}),
+            delay: None,
+            id: None,
+        };
+        assert_eq!(send_child.diagram_label(), "sendTo worker_1 PING");
+
+        assert_eq!(TransitionOrigin::Event("GO".into()).to_string(), "GO");
+        assert_eq!(TransitionOrigin::Always.to_string(), "always");
+        assert_eq!(TransitionOrigin::After.to_string(), "after");
+        assert_eq!(TransitionOrigin::OnDone.to_string(), "on_done");
+        assert_eq!(
+            TransitionOrigin::InvokeDone { src: "HTTP".into() }.to_string(),
+            "invoke(HTTP).on_done"
+        );
+        assert_eq!(
+            TransitionOrigin::InvokeError { src: "HTTP".into() }.to_string(),
+            "invoke(HTTP).on_error"
+        );
+        assert_eq!(
+            TransitionOrigin::HistoryDefault.to_string(),
+            "history.target"
+        );
+
+        let cycle = IrValidationError::StateChartInvokeCycle {
+            cycle: vec!["a".to_owned(), "b".to_owned(), "a".to_owned()],
+        };
+        assert_eq!(
+            cycle.to_string(),
+            "recursive statechart invocation cycle detected: a -> b -> a"
+        );
+    }
+
+    #[test]
+    fn forbid_blocks_ancestor_event_in_allowed_events() {
+        let mut children = IndexMap::new();
+        children.insert(
+            StateId::from("child"),
+            atomic_with(ActiveStateBody {
+                on: vec![
+                    forbid_tr("STOP"),
+                    plain_tr("NEXT", Some("done"), None, vec![], None),
+                ],
+                ..ActiveStateBody::default()
+            }),
+        );
+        let mut states = IndexMap::new();
+        states.insert(
+            StateId::from("parent"),
+            StateNodeDef {
+                kind: StateKind::Compound {
+                    initial: StateId::from("child"),
+                    states: children,
+                    body: ActiveStateBody {
+                        on: vec![
+                            plain_tr("STOP", Some("done"), None, vec![], None),
+                            plain_tr("CANCEL", Some("done"), None, vec![], None),
+                        ],
+                        ..ActiveStateBody::default()
+                    },
+                    on_done: Vec::new(),
+                },
+                ..StateNodeDef::atomic()
+            },
+        );
+        states.insert(StateId::from("done"), StateNodeDef::final_state());
         let def = MachineDef {
-            id: "test_output_fn".to_owned(),
-            initial: StateId::from("start"),
+            id: "forbid_test".to_owned(),
+            initial: StateId::from("parent"),
             context: json!({}),
             states,
             output: None,
@@ -2166,34 +2343,28 @@ mod tests {
             secret_spans: HashMap::new(),
             state_in_spans: HashMap::new(),
         };
-        let errs = def.validate().expect_err("expected InvalidOutputFn errors");
-        assert!(errs.iter().any(|e| matches!(
-            e,
-            IrValidationError::InvalidOutputFn { state, .. } if state.as_str() == "start"
-        )));
-        assert!(errs.iter().any(|e| matches!(
-            e,
-            IrValidationError::InvalidOutputFn { state, .. } if state.as_str() == "done"
-        )));
-
-        let cycle = IrValidationError::StateChartInvokeCycle {
-            cycle: vec!["a".to_owned(), "b".to_owned(), "a".to_owned()],
-        };
+        assert_eq!(def.validate(), Ok(()));
         assert_eq!(
-            cycle.to_string(),
-            "recursive statechart invocation cycle detected: a -> b -> a"
+            def.allowed_events_for_active_states(&["forbid_test.parent.child".to_owned()]),
+            vec!["NEXT".to_owned(), "CANCEL".to_owned()]
         );
-        assert_eq!(def.final_state_ids(), vec![StateId::from("done")]);
     }
 
     #[test]
     fn spanned_diagnostics_include_codes_fuzzy_suggestions_and_snippets() {
         let mut machine = sample_order_workflow();
         machine.span = Some(SourceSpan::new("order.star", 4, 1, 16, 1));
-        machine.states.get_mut(&StateId::from("validating")).unwrap().on[0].target =
-            Some(StateId::from("processng"));
-        machine.states.get_mut(&StateId::from("validating")).unwrap().on[0].span =
-            Some(SourceSpan::new("order.star", 10, 17, 10, 58));
+        let first_tr = &mut machine
+            .states
+            .get_mut(&StateId::from("validating"))
+            .unwrap()
+            .body_mut()
+            .unwrap()
+            .on[0];
+        if let TransitionKind::Transition { target, .. } = &mut first_tr.kind {
+            *target = Some(StateId::from("processng"));
+        }
+        first_tr.span = Some(SourceSpan::new("order.star", 10, 17, 10, 58));
 
         let mut orphan = StateNodeDef::atomic();
         orphan.span = Some(SourceSpan::new("order.star", 12, 16, 12, 23));
@@ -2270,19 +2441,18 @@ mod tests {
             IrValidationError::EmptyCompoundState { state: "s".into() },
             IrValidationError::EmptyParallelState { state: "s".into() },
             IrValidationError::MissingInitialState { parent: None, initial: "s".into() },
-            IrValidationError::FinalStateHasTransitions { state: "s".into() },
-            IrValidationError::FinalStateHasInvocations { state: "s".into() },
             IrValidationError::InvalidHistoryPlacement { state: "s".into() },
-            IrValidationError::HistoryStateHasBehavior { state: "s".into() },
-            IrValidationError::InvalidOnDoneState { state: "s".into() },
-            IrValidationError::UnknownTargetState { from: "a".into(), event: "E".into(), target: "b".into() },
+            IrValidationError::UnknownTargetState {
+                from: "a".into(),
+                origin: TransitionOrigin::Event("E".into()),
+                target: "b".into(),
+            },
             IrValidationError::UnknownStateInGuard { from: "a".into(), target: "b".into() },
             IrValidationError::UnreachableState { state: "s".into(), initial: "i".into() },
             IrValidationError::SecretInContext { path: "context.k".into() },
             IrValidationError::UnknownUiState { machine: "m".into(), state: "s".into() },
             IrValidationError::UnknownUiEvent { state: "s".into(), event: "E".into(), allowed: "A".into() },
             IrValidationError::InvalidBudget { reason: "r".into() },
-            IrValidationError::InvalidOutputFn { state: "s".into(), reason: "r".into() },
             IrValidationError::StateChartInvokeCycle { cycle: vec!["a".into(), "a".into()] },
             IrValidationError::InvalidStateChartInvoke { state: "s".into(), reason: "r".into() },
         ];
@@ -2292,6 +2462,6 @@ mod tests {
             assert!(!code.is_empty());
             assert!(seen.insert(code), "duplicate error code `{code}`");
         }
-        assert_eq!(seen.len(), 19);
+        assert_eq!(seen.len(), 14);
     }
 }

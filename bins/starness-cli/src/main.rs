@@ -14,7 +14,7 @@ use clap::{Parser, Subcommand};
 use indexmap::IndexMap;
 use serde_json::Value;
 use starness_ir::{
-    ActionDef, DiagnosticRenderOptions, IrDiagnostic, StateId, StateKind, StateNodeDef,
+    ActionDef, DiagnosticRenderOptions, IrDiagnostic, StateId, StateNodeDef,
     UiViewSheet, format_ir_diagnostics,
 };
 use starness_runtime::builtins::acp::serve_chart_as_acp_agent;
@@ -3398,33 +3398,27 @@ fn collect_actions_and_services(
     services: &mut HashSet<String>,
 ) {
     for node in states.values() {
-        push_named(&node.entry, actions);
-        push_named(&node.exit, actions);
-        for tr in &node.on {
-            push_named(&tr.actions, actions);
+        push_named(node.entry(), actions);
+        push_named(node.exit(), actions);
+        for tr in node.on() {
+            push_named(tr.actions(), actions);
         }
-        for outcome in node.always.iter().chain(node.on_done.iter()) {
+        for outcome in node.always().iter().chain(node.on_done().iter()) {
             push_named(&outcome.actions, actions);
         }
-        for after_def in &node.after {
+        for after_def in node.after() {
             for outcome in &after_def.outcomes {
                 push_named(&outcome.actions, actions);
             }
         }
-        for inv in &node.invoke {
+        for inv in node.invoke() {
             services.insert(inv.src.clone());
             for outcome in inv.on_done.iter().chain(inv.on_error.iter()) {
                 push_named(&outcome.actions, actions);
             }
         }
-        match &node.kind {
-            StateKind::Compound {
-                states: children, ..
-            }
-            | StateKind::Parallel { states: children } => {
-                collect_actions_and_services(children, actions, services);
-            }
-            StateKind::Atomic | StateKind::Final | StateKind::History { .. } => {}
+        if let Some(children) = node.children() {
+            collect_actions_and_services(children, actions, services);
         }
     }
 }

@@ -16,7 +16,7 @@ use starlark::environment::Module;
 use starlark::eval::Evaluator;
 use starlark::values::structs::AllocStruct;
 use starlark::values::{Heap, OwnedFrozenValue, Value as StarlarkValue};
-use starness_ir::{BudgetDef, SECRET_MARKER_KEY, StateId, StateKind, StateNodeDef, StatePath};
+use starness_ir::{BudgetDef, SECRET_MARKER_KEY, StateId, StateNodeDef, StatePath};
 use starness_starlark::{
     AcpStubOutput, ArtifactMode, BUILTIN_ACP_SERVICE, BUILTIN_BATCH_SERVICE,
     BUILTIN_DECIDE_SERVICE, BUILTIN_EXEC_SERVICE, BUILTIN_HTTP_SERVICE, BUILTIN_LLM_SERVICE,
@@ -1324,11 +1324,8 @@ fn collect_parent_map(
         if let Some(p) = parent {
             out.insert(s.clone(), p.to_owned());
         }
-        match &node.kind {
-            StateKind::Compound { states: ch, .. } | StateKind::Parallel { states: ch } => {
-                collect_parent_map(Some(&s), ch, out);
-            }
-            StateKind::Atomic | StateKind::Final | StateKind::History { .. } => {}
+        if let Some(ch) = node.children() {
+            collect_parent_map(Some(&s), ch, out);
         }
     }
 }

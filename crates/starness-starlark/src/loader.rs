@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use indexmap::IndexMap;
 use starness_ir::{
     AssignRef, DelayRef, DiagnosticRenderOptions, GuardRef, IrDiagnostic, IrValidationError,
-    MachineDef, SourceSpan, StateId, StateKind, StateNodeDef, format_ir_diagnostics,
+    MachineDef, SourceSpan, StateId, StateNodeDef, format_ir_diagnostics,
 };
 use dupe::{Dupe, OptionDupedExt};
 use starlark::environment::{FrozenModule, Module};
@@ -1297,7 +1297,7 @@ fn collect_max_depth_bounded_slots(states: &IndexMap<StateId, StateNodeDef>) -> 
     let mut bounded = HashSet::new();
     fn walk(states: &IndexMap<StateId, StateNodeDef>, bounded: &mut HashSet<String>) {
         for node in states.values() {
-            for inv in &node.invoke {
+            for inv in node.invoke() {
                 if inv.src == BUILTIN_STATECHART_SERVICE
                     && inv.input.get("max_depth").is_some_and(|v| v.is_u64())
                     && let Some(slot) = inv
@@ -1309,11 +1309,8 @@ fn collect_max_depth_bounded_slots(states: &IndexMap<StateId, StateNodeDef>) -> 
                     bounded.insert(slot.to_owned());
                 }
             }
-            match &node.kind {
-                StateKind::Compound { states: c, .. } | StateKind::Parallel { states: c } => {
-                    walk(c, bounded);
-                }
-                StateKind::Atomic | StateKind::Final | StateKind::History { .. } => {}
+            if let Some(c) = node.children() {
+                walk(c, bounded);
             }
         }
     }
@@ -1446,7 +1443,7 @@ fn find_statechart_slot_span(
     slot_key: &str,
 ) -> Option<SourceSpan> {
     for node in states.values() {
-        for inv in &node.invoke {
+        for inv in node.invoke() {
             if inv.src == BUILTIN_STATECHART_SERVICE
                 && inv
                     .input
@@ -1458,13 +1455,10 @@ fn find_statechart_slot_span(
                 return inv.span.clone().or_else(|| node.span.clone());
             }
         }
-        match &node.kind {
-            StateKind::Compound { states: c, .. } | StateKind::Parallel { states: c } => {
-                if let Some(found) = find_statechart_slot_span(c, slot_key) {
-                    return Some(found);
-                }
-            }
-            StateKind::Atomic | StateKind::Final | StateKind::History { .. } => {}
+        if let Some(c) = node.children()
+            && let Some(found) = find_statechart_slot_span(c, slot_key)
+        {
+            return Some(found);
         }
     }
     None
@@ -1497,7 +1491,7 @@ fn validate_statechart_invokes(compiled: &CompiledChart) -> Result<(), ChartComp
         diagnostics: &mut Vec<IrDiagnostic>,
     ) {
         for (state_id, node) in states {
-            for inv in &node.invoke {
+            for inv in node.invoke() {
                 if inv.src != BUILTIN_STATECHART_SERVICE {
                     continue;
                 }
@@ -1704,11 +1698,8 @@ fn validate_statechart_invokes(compiled: &CompiledChart) -> Result<(), ChartComp
                 }
             }
 
-            match &node.kind {
-                StateKind::Compound { states: c, .. } | StateKind::Parallel { states: c } => {
-                    walk_states(c, compiled, diagnostics);
-                }
-                StateKind::Atomic | StateKind::Final | StateKind::History { .. } => {}
+            if let Some(c) = node.children() {
+                walk_states(c, compiled, diagnostics);
             }
         }
     }
