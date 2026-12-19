@@ -6,7 +6,7 @@ use futures::stream::{self, StreamExt};
 use serde_json::{Value, json};
 
 use crate::builtins::{exec, http, mcp, statechart};
-use starness_starlark::{INVOKE_STATECHART_REF_KEY, INVOKE_STATECHART_SLOT_KEY};
+use starness_starlark::INVOKE_STATECHART_REF_KEY;
 use crate::trace::{ProgressKind, report_progress};
 
 const DEFAULT_MAX_CONCURRENCY: usize = 4;
@@ -36,12 +36,7 @@ fn infer_kind(explicit: Option<&str>, spec: &Value) -> anyhow::Result<String> {
     if obj.contains_key("server") && obj.contains_key("tool") {
         return Ok("mcp".to_owned());
     }
-    if obj.contains_key(INVOKE_STATECHART_REF_KEY)
-        || obj
-            .get("chart")
-            .and_then(Value::as_object)
-            .is_some_and(|c| c.contains_key(INVOKE_STATECHART_SLOT_KEY))
-    {
+    if obj.contains_key(INVOKE_STATECHART_REF_KEY) || obj.get("chart").is_some_and(Value::is_u64) {
         return Ok("statechart".to_owned());
     }
     bail!(

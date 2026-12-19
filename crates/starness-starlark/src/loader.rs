@@ -4,9 +4,9 @@ use std::sync::{Arc, Mutex};
 
 use indexmap::IndexMap;
 use starness_ir::{
-    AssignRef, BuiltinService, DelayRef, DiagnosticRenderOptions, FinalOutput, GuardRef,
-    IrDiagnostic, IrValidationError, MachineDef, NamedTypeSchema, SourceSpan, StateId,
-    StateNodeDef, TypeShape, format_ir_diagnostics,
+    CallableId, ChildChartId, DiagnosticRenderOptions, EffectSpec, IrDiagnostic,
+    IrValidationError, MachineDef, NamedTypeSchema, SourceSpan, StateId, StateNodeDef, ToolId,
+    TypeShape, format_ir_diagnostics,
 };
 use dupe::{Dupe, OptionDupedExt};
 use starlark::environment::{FrozenModule, Module};
@@ -24,10 +24,54 @@ use crate::schema::{TypeRegistry, parse_type_expr, with_active_type_registry};
 use crate::stdlib::resolve_builtin_module;
 use crate::testing::{CompiledTestSuite, FrozenStarlarkTestSuite, validate_json_against_shape};
 use crate::types::{
-    AgentToolDataGen, ArtifactMode, FrozenStarlarkMachine, INVOKE_INPUT_SLOT_KEY,
-    INVOKE_STATECHART_REF_KEY, INVOKE_STATECHART_SLOT_KEY, IrValidationReport,
-    starlark_input_slot_name, starlark_statechart_slot_name, starlark_tool_slot_name,
+    AgentToolDataGen, ArtifactMode, FrozenStarlarkMachine, IrValidationReport,
 };
+
+/// Compile-time parameter arity for a Starlark callable slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallableArity {
+    One,
+    Two,
+    OneOrTwo,
+}
+
+impl CallableArity {
+    pub fn detect(val: starlark::values::Value<'_>) -> Self {
+        let Some(spec) = val.parameters_spec() else {
+            return Self::OneOrTwo;
+        };
+        let one = spec.can_fill_with_args(1, &[]);
+        let two = spec.can_fill_with_args(2, &[]);
+        match (one, two) {
+            (true, false) => Self::One,
+            (false, true) => Self::Two,
+            _ => Self::OneOrTwo,
+        }
+    }
+}
+
+/// Extracts a readable function name from a Starlark callable once at compile time.
+pub fn extract_callable_name(val: starlark::values::Value<'_>, fallback: &str) -> String {
+    let raw = val.to_str();
+    let trimmed = raw
+        .trim_start_matches("<function ")
+        .trim_start_matches('<')
+        .trim_end_matches('>');
+    let candidate = trimmed.rsplit('.').next().unwrap_or(trimmed).trim();
+    if candidate.is_empty() {
+        fallback.to_owned()
+    } else {
+        candidate.to_owned()
+    }
+}
+
+/// Frozen Starlark callable bundled with compile-time name and arity metadata.
+#[derive(Debug, Clone)]
+pub struct CompiledCallable {
+    pub func: OwnedFrozenValue,
+    pub name: String,
+    pub arity: CallableArity,
+}
 
 /// Frozen, pre-validated MCP tool definition extracted from a `.star` statechart.
 #[derive(Debug, Clone)]
@@ -76,15 +120,15 @@ impl CompiledAgentTool {
 #[derive(Debug, Clone)]
 pub struct CompiledChart {
     pub ir: MachineDef,
-    pub guards: HashMap<String, OwnedFrozenValue>,
-    pub reducers: HashMap<String, OwnedFrozenValue>,
-    pub delays: HashMap<String, OwnedFrozenValue>,
-    pub inputs: HashMap<String, OwnedFrozenValue>,
-    pub emit_payloads: HashMap<String, OwnedFrozenValue>,
-    pub outputs: HashMap<String, OwnedFrozenValue>,
-    pub tools: HashMap<String, CompiledAgentTool>,
-    /// Compiled child statecharts indexed by both slot name (`__starlark_statechart_N`) and child `ir.id`.
-    pub child_charts: HashMap<String, Arc<CompiledChart>>,
+    /// Unified frozen callable table indexed by [`CallableId`].
+    pub callables: Vec<CompiledCallable>,
+    /// Pre-validated MCP agent tools indexed by [`ToolId`].
+    pub tools: Vec<CompiledAgentTool>,
+    /// Statically referenced child statecharts indexed by [`ChildChartId`].
+    /// Entries are `None` only for bounded self-recursive slots that defer to `child_charts_by_id`.
+    pub child_charts: Vec<Option<Arc<CompiledChart>>>,
+    /// Compiled child statecharts indexed by child `ir.id` (for dynamic `invoke_all` + `statechart_spec`).
+    pub child_charts_by_id: HashMap<String, Arc<CompiledChart>>,
     pub type_registry: TypeRegistry,
     /// Optional frozen `RecordType` constructor if `machine(context = ...)` used a Starlark `record(...)`.
     pub context_record_type: Option<OwnedFrozenValue>,
@@ -92,6 +136,23 @@ pub struct CompiledChart {
     pub ast_scan: AstScan,
     /// Loaded user `.star` source text keyed by module identifier for diagnostic snippets.
     pub loaded_sources: HashMap<String, String>,
+}
+
+impl CompiledChart {
+    pub fn callable(&self, id: CallableId) -> Option<&CompiledCallable> {
+        self.callables.get(id.0)
+    }
+
+    pub fn tool(&self, id: ToolId) -> Option<&CompiledAgentTool> {
+        self.tools.get(id.0)
+    }
+
+    pub fn child_chart(&self, id: ChildChartId, chart_id: &str) -> Option<&Arc<CompiledChart>> {
+        self.child_charts
+            .get(id.0)
+            .and_then(Option::as_ref)
+            .or_else(|| self.child_charts_by_id.get(chart_id))
+    }
 }
 
 /// Errors produced when parsing, typechecking, or evaluating a `.star` statechart.
@@ -1073,54 +1134,21 @@ fn compile_frozen_machine_inner(
     let this_id = machine.ir.0.id.clone();
     visiting.push(this_id.clone());
 
-    let mut guards = HashMap::with_capacity(machine.guard_slots.len());
-    for (slot, frozen_fn) in machine.guard_slots.iter().copied().enumerate() {
-        let name = GuardRef::starlark_slot_name(slot);
+    let mut callables = Vec::with_capacity(machine.callable_slots.len());
+    for (slot, frozen_fn) in machine.callable_slots.iter().copied().enumerate() {
+        let fallback = format!("__starlark_callable_{slot}");
+        let val = frozen_fn.to_value();
+        let name = extract_callable_name(val, &fallback);
+        let arity = CallableArity::detect(val);
         // SAFETY: `frozen_fn` was frozen into `heap` (or a transitive dependency kept alive by `heap`).
-        let owned = unsafe { OwnedFrozenValue::new(heap.dupe(), frozen_fn) };
-        guards.insert(name, owned);
-    }
-
-    let mut reducers = HashMap::with_capacity(machine.reducer_slots.len());
-    for (slot, frozen_fn) in machine.reducer_slots.iter().copied().enumerate() {
-        let name = AssignRef::starlark_slot_name(slot);
-        let owned = unsafe { OwnedFrozenValue::new(heap.dupe(), frozen_fn) };
-        reducers.insert(name, owned);
-    }
-
-    let mut delays = HashMap::with_capacity(machine.delay_slots.len());
-    for (slot, frozen_fn) in machine.delay_slots.iter().copied().enumerate() {
-        let name = DelayRef::starlark_slot_name(slot);
-        let owned = unsafe { OwnedFrozenValue::new(heap.dupe(), frozen_fn) };
-        delays.insert(name, owned);
-    }
-
-    let mut inputs = HashMap::with_capacity(machine.input_slots.len());
-    for (slot, frozen_fn) in machine.input_slots.iter().copied().enumerate() {
-        let name = starlark_input_slot_name(slot);
-        let owned = unsafe { OwnedFrozenValue::new(heap.dupe(), frozen_fn) };
-        inputs.insert(name, owned);
-    }
-
-    let mut emit_payloads = HashMap::with_capacity(machine.emit_slots.len());
-    for (slot, frozen_fn) in machine.emit_slots.iter().copied().enumerate() {
-        let name = starness_ir::ActionDef::emit_slot_name(slot);
-        let owned = unsafe { OwnedFrozenValue::new(heap.dupe(), frozen_fn) };
-        emit_payloads.insert(name, owned);
-    }
-
-    let mut outputs = HashMap::with_capacity(machine.output_slots.len());
-    for (slot, frozen_fn) in machine.output_slots.iter().copied().enumerate() {
-        let name = FinalOutput::slot_name(slot);
-        let owned = unsafe { OwnedFrozenValue::new(heap.dupe(), frozen_fn) };
-        outputs.insert(name, owned);
+        let func = unsafe { OwnedFrozenValue::new(heap.dupe(), frozen_fn) };
+        callables.push(CompiledCallable { func, name, arity });
     }
 
     let type_registry = TypeRegistry::from_frozen_modules(loaded_modules);
 
-    let mut tools = HashMap::with_capacity(machine.tool_slots.len());
-    for (slot, frozen_tool) in machine.tool_slots.iter().enumerate() {
-        let slot_key = starlark_tool_slot_name(slot);
+    let mut tools = Vec::with_capacity(machine.tool_slots.len());
+    for frozen_tool in &machine.tool_slots {
         let compiled_tool = match frozen_tool {
             AgentToolDataGen::Artifact {
                 name,
@@ -1174,7 +1202,7 @@ fn compile_frozen_machine_inner(
                 }
             }
         };
-        tools.insert(slot_key, compiled_tool);
+        tools.push(compiled_tool);
     }
 
     let context_record_type = machine
@@ -1194,24 +1222,26 @@ fn compile_frozen_machine_inner(
     let bounded_slots = collect_max_depth_bounded_slots(&ir.states);
 
     // Recursively compile statically referenced child statecharts with cycle detection.
-    let mut child_charts: HashMap<String, Arc<CompiledChart>> = HashMap::new();
+    let mut child_charts: Vec<Option<Arc<CompiledChart>>> =
+        Vec::with_capacity(machine.child_chart_slots.len());
+    let mut child_charts_by_id: HashMap<String, Arc<CompiledChart>> = HashMap::new();
     for (slot, frozen_child_val) in machine.child_chart_slots.iter().copied().enumerate() {
-        let slot_key = starlark_statechart_slot_name(slot);
+        let chart_slot_id = ChildChartId(slot);
         let child_machine = frozen_child_val
             .to_value()
             .downcast_ref::<FrozenStarlarkMachine>()
             .ok_or_else(|| {
                 ChartCompileError::Eval(format!(
-                    "child statechart slot `{slot_key}` is not a FrozenStarlarkMachine"
+                    "child statechart slot `{chart_slot_id}` is not a FrozenStarlarkMachine"
                 ))
             })?;
         let child_id = child_machine.ir.0.id.clone();
         if let Some(pos) = visiting.iter().position(|id| id == &child_id) {
-            if !bounded_slots.contains(&slot_key) {
+            if !bounded_slots.contains(&chart_slot_id) {
                 let mut cycle = visiting[pos..].to_vec();
                 cycle.push(child_id);
                 visiting.pop();
-                let span = find_statechart_slot_span(&machine.ir.0.states, &slot_key)
+                let span = find_statechart_slot_span(&machine.ir.0.states, chart_slot_id)
                     .or_else(|| machine.ir.0.span.clone());
                 let diag = IrDiagnostic::new(IrValidationError::StateChartInvokeCycle { cycle }, span)
                     .with_help(
@@ -1222,7 +1252,8 @@ fn compile_frozen_machine_inner(
                     sources: loaded_sources.clone(),
                 });
             }
-            // Bounded recursive reference: skip re-compiling to avoid infinite compile recursion.
+            // Bounded recursive reference: preserve index alignment with `None`.
+            child_charts.push(None);
             continue;
         }
         let compiled_child = Arc::new(compile_frozen_machine_inner(
@@ -1234,8 +1265,8 @@ fn compile_frozen_machine_inner(
             visiting,
             false,
         )?);
-        child_charts.insert(slot_key, Arc::clone(&compiled_child));
-        child_charts.entry(child_id).or_insert(compiled_child);
+        child_charts.push(Some(Arc::clone(&compiled_child)));
+        child_charts_by_id.entry(child_id).or_insert(compiled_child);
     }
 
     // Also index any `StateChart` exported by loaded modules so dynamic `invoke_all` +
@@ -1248,7 +1279,7 @@ fn compile_frozen_machine_inner(
                 {
                     let loaded_id = loaded_machine.ir.0.id.clone();
                     if loaded_id != this_id
-                        && !child_charts.contains_key(&loaded_id)
+                        && !child_charts_by_id.contains_key(&loaded_id)
                         && !visiting.contains(&loaded_id)
                     {
                         let compiled_child = Arc::new(compile_frozen_machine_inner(
@@ -1260,7 +1291,7 @@ fn compile_frozen_machine_inner(
                             visiting,
                             false,
                         )?);
-                        child_charts.insert(loaded_id, compiled_child);
+                        child_charts_by_id.insert(loaded_id, compiled_child);
                     }
                 }
             }
@@ -1271,14 +1302,10 @@ fn compile_frozen_machine_inner(
 
     let compiled = CompiledChart {
         ir,
-        guards,
-        reducers,
-        delays,
-        inputs,
-        emit_payloads,
-        outputs,
+        callables,
         tools,
         child_charts,
+        child_charts_by_id,
         type_registry,
         context_record_type,
         ast_scan,
@@ -1291,20 +1318,20 @@ fn compile_frozen_machine_inner(
     Ok(compiled)
 }
 
-fn collect_max_depth_bounded_slots(states: &IndexMap<StateId, StateNodeDef>) -> HashSet<String> {
+fn collect_max_depth_bounded_slots(
+    states: &IndexMap<StateId, StateNodeDef>,
+) -> HashSet<ChildChartId> {
     let mut bounded = HashSet::new();
-    fn walk(states: &IndexMap<StateId, StateNodeDef>, bounded: &mut HashSet<String>) {
+    fn walk(states: &IndexMap<StateId, StateNodeDef>, bounded: &mut HashSet<ChildChartId>) {
         for node in states.values() {
             for inv in node.invoke() {
-                if inv.src.builtin() == Some(BuiltinService::Statechart)
-                    && inv.input.get("max_depth").is_some_and(|v| v.is_u64())
-                    && let Some(slot) = inv
-                        .input
-                        .get("chart")
-                        .and_then(|c| c.get(INVOKE_STATECHART_SLOT_KEY))
-                        .and_then(serde_json::Value::as_str)
+                if let EffectSpec::Statechart {
+                    chart,
+                    max_depth: Some(_),
+                    ..
+                } = &inv.effect
                 {
-                    bounded.insert(slot.to_owned());
+                    bounded.insert(*chart);
                 }
             }
             if let Some(c) = node.children() {
@@ -1416,23 +1443,18 @@ fn resolve_final_output_schemas(
 
 fn find_statechart_slot_span(
     states: &IndexMap<StateId, StateNodeDef>,
-    slot_key: &str,
+    target: ChildChartId,
 ) -> Option<SourceSpan> {
     for node in states.values() {
         for inv in node.invoke() {
-            if inv.src.builtin() == Some(BuiltinService::Statechart)
-                && inv
-                    .input
-                    .get("chart")
-                    .and_then(|c| c.get(INVOKE_STATECHART_SLOT_KEY))
-                    .and_then(serde_json::Value::as_str)
-                    == Some(slot_key)
+            if let EffectSpec::Statechart { chart, .. } = &inv.effect
+                && *chart == target
             {
                 return inv.span.clone().or_else(|| node.span.clone());
             }
         }
         if let Some(c) = node.children()
-            && let Some(found) = find_statechart_slot_span(c, slot_key)
+            && let Some(found) = find_statechart_slot_span(c, target)
         {
             return Some(found);
         }
@@ -1468,23 +1490,17 @@ fn validate_statechart_invokes(compiled: &CompiledChart) -> Result<(), ChartComp
     ) {
         for (state_id, node) in states {
             for inv in node.invoke() {
-                if inv.src.builtin() != Some(BuiltinService::Statechart) {
-                    continue;
-                }
-                let inv_span = inv.span.clone().or_else(|| node.span.clone());
-                let slot_key = inv
-                    .input
-                    .get("chart")
-                    .and_then(|c| c.get(INVOKE_STATECHART_SLOT_KEY))
-                    .and_then(serde_json::Value::as_str);
-                let ref_id = inv
-                    .input
-                    .get(INVOKE_STATECHART_REF_KEY)
-                    .and_then(serde_json::Value::as_str);
-                let Some(child) = slot_key
-                    .and_then(|k| compiled.child_charts.get(k))
-                    .or_else(|| ref_id.and_then(|k| compiled.child_charts.get(k)))
+                let EffectSpec::Statechart {
+                    chart,
+                    chart_id,
+                    input,
+                    ..
+                } = &inv.effect
                 else {
+                    continue;
+                };
+                let inv_span = inv.span.clone().or_else(|| node.span.clone());
+                let Some(child) = compiled.child_chart(*chart, chart_id) else {
                     continue;
                 };
 
@@ -1494,12 +1510,10 @@ fn validate_statechart_invokes(compiled: &CompiledChart) -> Result<(), ChartComp
                     shape: TypeShape::Record(fields),
                     ..
                 }) = child.ir.schema.context.as_ref()
-                    && let Some(raw_input) = inv.input.get("input")
+                    && let Some(raw_input) = input.as_literal()
+                    && !raw_input.is_null()
                 {
-                    let is_dynamic_slot = raw_input
-                        .as_object()
-                        .is_some_and(|o| o.contains_key(INVOKE_INPUT_SLOT_KEY));
-                    if !raw_input.is_null() && !is_dynamic_slot {
+                    {
                         if let Some(obj) = raw_input.as_object() {
                             for (k, v) in obj {
                                 let Some(field_shape) = fields.iter().find(|f| f.name == *k) else {

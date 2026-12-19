@@ -8,7 +8,10 @@ pub use diagnostics::{
     DiagnosticRenderOptions, DiagnosticSeverity, IrDiagnostic, SourceSpan, SpannedDiagnostic,
     did_you_mean, format_ir_diagnostics, format_spanned_diagnostic, format_spanned_diagnostics,
 };
-pub use effect::{BuiltinService, EmitPayload, ServiceRef};
+pub use effect::{
+    BuiltinService, CallableId, ChildChartId, EffectSpec, EmitPayload, ServiceRef, ToolId,
+    ValueExpr,
+};
 pub use schema::{EventDef, MachineSchema, NamedTypeSchema, RecordFieldShape, TypeShape};
 pub use state_path::StatePath;
 pub use usage::{
@@ -68,8 +71,8 @@ impl AsRef<str> for StateId {
 pub enum GuardRef {
     /// Named host-provided guard.
     Named(String),
-    /// Index into the compiled Starlark module's frozen guard callable table.
-    StarlarkSlot(usize),
+    /// Index into the compiled Starlark module's frozen callable table.
+    StarlarkSlot(CallableId),
     /// Built-in Harel `In(state)` predicate checking whether another state is currently active.
     StateIn(StateId),
     /// Logical AND over child guards (short-circuiting).
@@ -82,8 +85,8 @@ pub enum GuardRef {
 
 impl GuardRef {
     /// Deterministic generated name for a Starlark guard slot.
-    pub fn starlark_slot_name(slot: usize) -> String {
-        format!("__starlark_guard_{slot}")
+    pub fn starlark_slot_name(slot: CallableId) -> String {
+        format!("__starlark_guard_{}", slot.0)
     }
 
     /// Deterministic name used to bind this guard expression in the runtime logic table.
@@ -108,14 +111,14 @@ impl GuardRef {
 /// Reference to a pure `(ctx, event) -> ctx` Starlark context reducer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AssignRef {
-    /// Index into the compiled Starlark module's frozen reducer callable table.
-    StarlarkSlot(usize),
+    /// Index into the compiled Starlark module's frozen callable table.
+    StarlarkSlot(CallableId),
 }
 
 impl AssignRef {
     /// Deterministic generated name for a Starlark assign reducer slot.
-    pub fn starlark_slot_name(slot: usize) -> String {
-        format!("__starlark_assign_{slot}")
+    pub fn starlark_slot_name(slot: CallableId) -> String {
+        format!("__starlark_assign_{}", slot.0)
     }
 
     /// Name used to bind this assign action in the runtime logic table.
@@ -133,14 +136,14 @@ pub enum DelayRef {
     FixedMs(u64),
     /// Named host-configured delay.
     Named(String),
-    /// Index into the compiled Starlark module's frozen delay callable table `(ctx, event) -> ms`.
-    StarlarkSlot(usize),
+    /// Index into the compiled Starlark module's frozen callable table `(ctx, event) -> ms`.
+    StarlarkSlot(CallableId),
 }
 
 impl DelayRef {
     /// Deterministic generated name for a Starlark delay callable slot.
-    pub fn starlark_slot_name(slot: usize) -> String {
-        format!("__starlark_delay_{slot}")
+    pub fn starlark_slot_name(slot: CallableId) -> String {
+        format!("__starlark_delay_{}", slot.0)
     }
 }
 
@@ -209,8 +212,8 @@ pub enum ActionDef {
 
 impl ActionDef {
     /// Deterministic generated name for a Starlark `emit_event` dynamic payload slot.
-    pub fn emit_slot_name(slot: usize) -> String {
-        format!("__starlark_emit_{slot}")
+    pub fn emit_slot_name(slot: CallableId) -> String {
+        format!("__starlark_emit_{}", slot.0)
     }
 
     /// Short label for diagrams.
@@ -371,12 +374,10 @@ pub struct AfterDef {
 /// Service or child actor invoked on entry to a state and cancelled on exit.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InvokeDef {
-    /// Optional invocation identifier (defaults to `src` / owning state id).
+    /// Optional invocation identifier (defaults to service label / owning state id).
     pub id: Option<String>,
-    /// Registered host or built-in service identifier.
-    pub src: ServiceRef,
-    /// Static JSON input passed to the service (`Null` when omitted).
-    pub input: serde_json::Value,
+    /// Typed effect specification.
+    pub effect: EffectSpec,
     /// Candidate transitions evaluated when the service resolves (`event["output"]`).
     pub on_done: Vec<OutcomeDef>,
     /// Candidate transitions evaluated when the service fails (`event["error"]`).
@@ -386,17 +387,23 @@ pub struct InvokeDef {
     pub span: Option<SourceSpan>,
 }
 
+impl InvokeDef {
+    pub fn service_ref(&self) -> ServiceRef {
+        self.effect.service_ref()
+    }
+}
+
 /// Mutually exclusive output specification for a `Final` state node.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum FinalOutput {
     Static(serde_json::Value),
-    DynamicSlot(usize),
+    DynamicSlot(CallableId),
 }
 
 impl FinalOutput {
     /// Deterministic generated name for a Starlark `final_state(output = fn)` callable slot.
-    pub fn slot_name(slot: usize) -> String {
-        format!("__starlark_output_{slot}")
+    pub fn slot_name(slot: CallableId) -> String {
+        format!("__starlark_output_{}", slot.0)
     }
 }
 
@@ -822,7 +829,9 @@ impl MachineDef {
                         .sum::<usize>();
                 out.invokes += node.invoke().len();
                 for inv in node.invoke() {
-                    out.secrets_in_invokes += find_all_secret_marker_paths(&inv.input).len();
+                    inv.effect.walk_literals(&mut |lit| {
+                        out.secrets_in_invokes += find_all_secret_marker_paths(lit).len();
+                    });
                 }
                 match &node.kind {
                     StateKind::Atomic(_) => out.atomic_states += 1,
@@ -1079,13 +1088,13 @@ impl MachineDef {
                 for (origin, outcomes) in [
                     (
                         TransitionOrigin::InvokeDone {
-                            src: inv.src.as_service_name().to_owned(),
+                            src: inv.service_ref().as_service_name().to_owned(),
                         },
                         inv.on_done.as_slice(),
                     ),
                     (
                         TransitionOrigin::InvokeError {
-                            src: inv.src.as_service_name().to_owned(),
+                            src: inv.service_ref().as_service_name().to_owned(),
                         },
                         inv.on_error.as_slice(),
                     ),
@@ -1771,7 +1780,7 @@ mod tests {
                         Some("failed"),
                         None,
                         vec![],
-                        Some(AssignRef::StarlarkSlot(0)),
+                        Some(AssignRef::StarlarkSlot(CallableId(0))),
                     ),
                 ],
                 ..ActiveStateBody::default()
@@ -1786,7 +1795,7 @@ mod tests {
                     plain_tr(
                         "APPROVED",
                         Some("processing"),
-                        Some(GuardRef::StarlarkSlot(0)),
+                        Some(GuardRef::StarlarkSlot(CallableId(0))),
                         vec![],
                         None,
                     ),
@@ -2002,8 +2011,10 @@ mod tests {
             atomic_with(ActiveStateBody {
                 invoke: vec![InvokeDef {
                     id: Some("fetch_user".into()),
-                    src: "FETCH_USER".into(),
-                    input: json!({"id": 42}),
+                    effect: EffectSpec::Custom {
+                        service: "FETCH_USER".into(),
+                        input: ValueExpr::Literal(json!({"id": 42})),
+                    },
                     on_done: vec![OutcomeDef {
                         target: Some(StateId::from("ready")),
                         guard: None,

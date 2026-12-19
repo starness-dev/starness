@@ -22,7 +22,7 @@ use starness_starlark::{
     BUILTIN_DECIDE_SERVICE, BUILTIN_EXEC_SERVICE, BUILTIN_HTTP_SERVICE, BUILTIN_LLM_SERVICE,
     BUILTIN_MCP_SERVICE, BUILTIN_STATECHART_SERVICE, CompiledAgentTool, CompiledChart,
     CompiledTestSuite, DecideStubOutput, DecisionAnswerVal, ExecStubOutput, Expectation,
-    HttpStubOutput, INVOKE_STATECHART_REF_KEY, INVOKE_STATECHART_SLOT_KEY, INVOKE_TOOL_SLOT_KEY,
+    HttpStubOutput, INVOKE_STATECHART_REF_KEY,
     InvokeKind, LlmStubOutput, McpStubOutput, ScenarioSpec, ScenarioStep, StateChartStubOutput,
     StubError, StubKey, StubPayload, StubPlan, StubResult, StubSpec, ToolCallVal, alloc_plain_json,
     with_active_type_registry,
@@ -758,8 +758,8 @@ impl StubInvoker {
         let mut compiled_tools: Vec<CompiledAgentTool> = Vec::new();
         let mut declared_tools = Vec::new();
         for item in &tool_refs {
-            if let Some(slot) = item.get(INVOKE_TOOL_SLOT_KEY).and_then(JsonValue::as_str)
-                && let Some(t) = self.chart.tools.get(slot)
+            if let Some(tool_idx) = item.as_u64().and_then(|n| usize::try_from(n).ok())
+                && let Some(t) = self.chart.tools.get(tool_idx)
             {
                 declared_tools.push(t.name().to_owned());
                 compiled_tools.push(t.clone());
@@ -1082,14 +1082,18 @@ impl StubInvoker {
         batch_item_id: Option<&str>,
     ) -> anyhow::Result<JsonValue> {
         let (state, invoke_id) = current_invoke_meta("statechart");
-        let slot_key = input
+        let chart_slot = input
             .get("chart")
-            .and_then(|c| c.get(INVOKE_STATECHART_SLOT_KEY))
-            .and_then(JsonValue::as_str);
+            .and_then(JsonValue::as_u64)
+            .and_then(|n| usize::try_from(n).ok());
         let ref_id = input
             .get(INVOKE_STATECHART_REF_KEY)
             .and_then(JsonValue::as_str);
-        let chart_id = ref_id.or(slot_key).unwrap_or("statechart").to_owned();
+        let slot_label = chart_slot.map(|i| format!("#{i}"));
+        let chart_id = ref_id
+            .or(slot_label.as_deref())
+            .unwrap_or("statechart")
+            .to_owned();
         let child_input = input
             .get("input")
             .map(redact_secrets_json)
@@ -1113,9 +1117,9 @@ impl StubInvoker {
         };
 
         if st.real_statechart {
-            let child_chart_arc = slot_key
-                .and_then(|k| self.chart.child_charts.get(k))
-                .or_else(|| ref_id.and_then(|k| self.chart.child_charts.get(k)))
+            let child_chart_arc = chart_slot
+                .and_then(|idx| self.chart.child_charts.get(idx).and_then(Option::as_ref))
+                .or_else(|| ref_id.and_then(|k| self.chart.child_charts_by_id.get(k)))
                 .cloned()
                 .ok_or_else(|| {
                     anyhow::anyhow!(
@@ -1250,10 +1254,7 @@ impl StubInvoker {
                     } else if spec.get("url").is_some() {
                         "http".to_owned()
                     } else if spec.get(INVOKE_STATECHART_REF_KEY).is_some()
-                        || spec
-                            .get("chart")
-                            .and_then(JsonValue::as_object)
-                            .is_some_and(|c| c.contains_key(INVOKE_STATECHART_SLOT_KEY))
+                        || spec.get("chart").is_some_and(JsonValue::is_u64)
                     {
                         "statechart".to_owned()
                     } else {

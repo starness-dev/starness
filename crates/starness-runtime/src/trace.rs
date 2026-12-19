@@ -604,6 +604,7 @@ pub(crate) struct InvokeMeta {
     pub invoke_id: String,
     pub state: String,
     pub src: String,
+    pub ordinal: usize,
 }
 
 /// Splits a raw service input into its invoke metadata (if present) and the user's input.
@@ -621,12 +622,18 @@ pub(crate) fn split_invoke_envelope(raw: &Value, src: &str) -> (Option<InvokeMet
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned();
+        let ordinal = meta
+            .get("ordinal")
+            .and_then(Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(0);
         let inner = map.get("input").cloned().unwrap_or(Value::Null);
         return (
             Some(InvokeMeta {
                 invoke_id,
                 state,
                 src: src.to_owned(),
+                ordinal,
             }),
             inner,
         );

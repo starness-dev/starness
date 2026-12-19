@@ -19,14 +19,13 @@ use starlark::values::{
     Value, ValueLike, starlark_value,
 };
 use starness_ir::{
-    BuiltinService, InvokeDef, MachineDef, RecordFieldShape, ServiceRef, StateId, StateKind,
-    StateNodeDef, TypeShape,
+    BuiltinService, EffectSpec, InvokeDef, MachineDef, RecordFieldShape, ServiceRef, StateId,
+    StateKind, StateNodeDef, ToolId, TypeShape,
 };
 
 use crate::loader::CompiledChart;
 use crate::types::{
-    AgentToolDataGen, ArtifactMode, FrozenStarlarkMachine, INVOKE_STATECHART_REF_KEY,
-    INVOKE_STATECHART_SLOT_KEY, INVOKE_TOOL_SLOT_KEY, StarlarkMachine, StarlarkStateId,
+    AgentToolDataGen, ArtifactMode, FrozenStarlarkMachine, StarlarkMachine, StarlarkStateId,
 };
 
 /// Unique structural key for binding a stub without input matchers.
@@ -442,10 +441,12 @@ struct MachineIndex<'a, 'v> {
     parent_of: HashMap<String, String>,
     invokes: Vec<IndexedInvoke<'a>>,
     handled_events: HashSet<String>,
-    tool_shapes: HashMap<String, ToolMeta>,
+    tool_shapes: HashMap<ToolId, ToolMeta>,
     context_fields: Option<HashMap<String, TypeShape>>,
-    child_charts: HashMap<String, ChildChartMeta>,
-    child_values: HashMap<String, Value<'v>>,
+    child_charts: Vec<Option<ChildChartMeta>>,
+    child_charts_by_id: HashMap<String, ChildChartMeta>,
+    child_values: Vec<Value<'v>>,
+    child_values_by_id: HashMap<String, Value<'v>>,
 }
 
 struct ToolMeta {
@@ -485,8 +486,10 @@ impl<'a, 'v> MachineIndex<'a, 'v> {
 
         let mut tool_shapes = HashMap::new();
         let mut context_fields = None;
-        let mut child_charts = HashMap::new();
-        let mut child_values = HashMap::new();
+        let mut child_charts = Vec::new();
+        let mut child_charts_by_id = HashMap::new();
+        let mut child_values = Vec::new();
+        let mut child_values_by_id = HashMap::new();
 
         fn extract_child_meta<'v>(val: Value<'v>) -> Option<ChildChartMeta> {
             let (ir, initial_rec, final_meta) = if let Some(m) = val.downcast_ref::<StarlarkMachine<'v>>() {
@@ -569,7 +572,7 @@ impl<'a, 'v> MachineIndex<'a, 'v> {
                 } = tool
                 {
                     tool_shapes.insert(
-                        crate::types::starlark_tool_slot_name(idx),
+                        ToolId(idx),
                         ToolMeta {
                             name: name.clone(),
                             mode: *mode,
@@ -578,16 +581,17 @@ impl<'a, 'v> MachineIndex<'a, 'v> {
                     );
                 }
             }
-            for (idx, child_val) in m.child_chart_slots.iter().copied().enumerate() {
+            for child_val in m.child_chart_slots.iter().copied() {
+                child_values.push(child_val);
                 if let Some(meta) = extract_child_meta(child_val) {
-                    let slot_name = crate::types::starlark_statechart_slot_name(idx);
                     let cid = meta.id.clone();
-                    child_values.insert(slot_name.clone(), child_val);
-                    child_values.entry(cid.clone()).or_insert(child_val);
-                    child_charts.insert(slot_name, meta);
+                    child_values_by_id.entry(cid.clone()).or_insert(child_val);
+                    child_charts.push(Some(meta));
                     if let Some(meta2) = extract_child_meta(child_val) {
-                        child_charts.entry(cid).or_insert(meta2);
+                        child_charts_by_id.entry(cid).or_insert(meta2);
                     }
+                } else {
+                    child_charts.push(None);
                 }
             }
             if let Some(ctx_schema) = &ir.schema.context {
@@ -602,7 +606,7 @@ impl<'a, 'v> MachineIndex<'a, 'v> {
                 } = tool
                 {
                     tool_shapes.insert(
-                        crate::types::starlark_tool_slot_name(idx),
+                        ToolId(idx),
                         ToolMeta {
                             name: name.clone(),
                             mode: *mode,
@@ -611,17 +615,18 @@ impl<'a, 'v> MachineIndex<'a, 'v> {
                     );
                 }
             }
-            for (idx, child_val) in m.child_chart_slots.iter().copied().enumerate() {
+            for child_val in m.child_chart_slots.iter().copied() {
                 let cv = child_val.to_value();
+                child_values.push(cv);
                 if let Some(meta) = extract_child_meta(cv) {
-                    let slot_name = crate::types::starlark_statechart_slot_name(idx);
                     let cid = meta.id.clone();
-                    child_values.insert(slot_name.clone(), cv);
-                    child_values.entry(cid.clone()).or_insert(cv);
-                    child_charts.insert(slot_name, meta);
+                    child_values_by_id.entry(cid.clone()).or_insert(cv);
+                    child_charts.push(Some(meta));
                     if let Some(meta2) = extract_child_meta(cv) {
-                        child_charts.entry(cid).or_insert(meta2);
+                        child_charts_by_id.entry(cid).or_insert(meta2);
                     }
+                } else {
+                    child_charts.push(None);
                 }
             }
             if let Some(ctx_schema) = &ir.schema.context {
@@ -640,7 +645,9 @@ impl<'a, 'v> MachineIndex<'a, 'v> {
             tool_shapes,
             context_fields,
             child_charts,
+            child_charts_by_id,
             child_values,
+            child_values_by_id,
         }
     }
 
@@ -734,25 +741,30 @@ fn collect_machine_index<'a>(
         }
 
         for inv in node.invoke() {
-            let kind = InvokeKind::from_service_ref(&inv.src);
-            let is_batch = inv.src.builtin() == Some(BuiltinService::Batch);
-            let agent_id = inv
-                .input
-                .get("agent")
-                .and_then(|a| a.get("id"))
-                .and_then(JsonValue::as_str)
-                .map(str::to_owned);
-            let mcp_server_id = inv
-                .input
-                .get("server")
-                .and_then(|sv| sv.get("id"))
-                .and_then(JsonValue::as_str)
-                .map(str::to_owned);
-            let mcp_tool = inv
-                .input
-                .get("tool")
-                .and_then(JsonValue::as_str)
-                .map(str::to_owned);
+            let service = inv.service_ref();
+            let kind = InvokeKind::from_service_ref(&service);
+            let is_batch = matches!(inv.effect, EffectSpec::Batch { .. });
+            let (agent_id, mcp_server_id, mcp_tool) = match &inv.effect {
+                EffectSpec::Acp { agent, .. } => (
+                    agent
+                        .get_literal_field("id")
+                        .and_then(JsonValue::as_str)
+                        .map(str::to_owned),
+                    None,
+                    None,
+                ),
+                EffectSpec::Mcp { server, tool, .. } => (
+                    None,
+                    server
+                        .get_literal_field("id")
+                        .and_then(JsonValue::as_str)
+                        .map(str::to_owned),
+                    tool.as_literal()
+                        .and_then(JsonValue::as_str)
+                        .map(str::to_owned),
+                ),
+                _ => (None, None, None),
+            };
             invokes.push(IndexedInvoke {
                 state_id: s.clone(),
                 parent_state: parent.map(str::to_owned),
@@ -1042,22 +1054,16 @@ fn parse_stub_entry<'v>(
         {
             // Find the target child machine to statically validate nested `stubs = [...]`.
             let matching = idx.matching_invokes(&key);
-            if let Some(inv) = matching.first() {
-                let slot_key = inv
-                    .invoke_def
-                    .input
-                    .get("chart")
-                    .and_then(|c| c.get(INVOKE_STATECHART_SLOT_KEY))
-                    .and_then(JsonValue::as_str);
-                let ref_id = inv
-                    .invoke_def
-                    .input
-                    .get(INVOKE_STATECHART_REF_KEY)
-                    .and_then(JsonValue::as_str);
-                if let Some(child_val) = slot_key
-                    .and_then(|k| idx.child_values.get(k))
-                    .or_else(|| ref_id.and_then(|k| idx.child_values.get(k)))
+            if let Some(inv) = matching.first()
+                && let EffectSpec::Statechart {
+                    chart, chart_id, ..
+                } = &inv.invoke_def.effect
+                && let Some(child_val) = idx
+                    .child_values
+                    .get(chart.0)
+                    .or_else(|| idx.child_values_by_id.get(chart_id))
                     .copied()
+            {
                 {
                     let child_ir = if let Some(m) = child_val.downcast_ref::<StarlarkMachine<'v>>() {
                         Some(&m.ir.0)
@@ -1872,7 +1878,9 @@ fn validate_payload_for_invoke(
 ) -> anyhow::Result<()> {
     match payload {
         StubPayload::Decide(dec) => {
-            if let Some(questions) = inv.invoke_def.input.get("questions").and_then(JsonValue::as_object) {
+            if let EffectSpec::Decide { questions, .. } = &inv.invoke_def.effect
+                && let Some(questions) = questions.as_literal().and_then(JsonValue::as_object)
+            {
                 for (q_key, ans) in &dec.answers {
                     let Some(q_def) = questions.get(q_key) else {
                         let declared: Vec<&str> = questions.keys().map(String::as_str).collect();
@@ -1987,20 +1995,14 @@ fn validate_payload_for_invoke(
             if st.real_statechart {
                 return Ok(());
             }
-            let slot_key = inv
-                .invoke_def
-                .input
-                .get("chart")
-                .and_then(|c| c.get(INVOKE_STATECHART_SLOT_KEY))
-                .and_then(JsonValue::as_str);
-            let ref_id = inv
-                .invoke_def
-                .input
-                .get(INVOKE_STATECHART_REF_KEY)
-                .and_then(JsonValue::as_str);
-            if let Some(child_meta) = slot_key
-                .and_then(|k| idx.child_charts.get(k))
-                .or_else(|| ref_id.and_then(|k| idx.child_charts.get(k)))
+            if let EffectSpec::Statechart {
+                chart, chart_id, ..
+            } = &inv.invoke_def.effect
+                && let Some(child_meta) = idx
+                    .child_charts
+                    .get(chart.0)
+                    .and_then(Option::as_ref)
+                    .or_else(|| idx.child_charts_by_id.get(chart_id))
             {
                 if !child_meta.final_states.iter().any(|s| s == &st.final_state) {
                     bail!(
@@ -2053,11 +2055,9 @@ fn declared_artifact_tools<'a>(
     idx: &'a MachineIndex<'_, '_>,
 ) -> HashMap<String, &'a ToolMeta> {
     let mut map = HashMap::new();
-    if let Some(arr) = inv.invoke_def.input.get("tools").and_then(JsonValue::as_array) {
-        for item in arr {
-            if let Some(slot) = item.get(INVOKE_TOOL_SLOT_KEY).and_then(JsonValue::as_str)
-                && let Some(meta) = idx.tool_shapes.get(slot)
-            {
+    if let EffectSpec::Acp { tools, .. } = &inv.invoke_def.effect {
+        for tid in tools {
+            if let Some(meta) = idx.tool_shapes.get(tid) {
                 map.insert(meta.name.clone(), meta);
             }
         }
