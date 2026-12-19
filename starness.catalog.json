@@ -3456,7 +3456,9 @@
             "states": [
               "calling_mcp"
             ],
-            "details": []
+            "details": [
+              "npx"
+            ]
           }
         ],
         "secrets": [
