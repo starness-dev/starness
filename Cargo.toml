@@ -6,6 +6,7 @@ members = [
     "crates/starness-runtime",
     "bins/starness-cli",
 ]
+exclude = ["fuzz"]
 
 [workspace.package]
 version = "0.2.2"

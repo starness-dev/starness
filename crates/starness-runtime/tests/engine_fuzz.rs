@@ -25,7 +25,7 @@ use starness_runtime::engine::{
     SimulatedClock,
 };
 use starness_runtime::{ChartRuntimeError, HostCallbacks, StarnessActor, StarnessSyncRunner};
-use starness_starlark::compile_starlark_str;
+use starness_starlark::{AstScan, CompiledChart, TypeRegistry, compile_starlark_str};
 
 fn assert_valid_configuration(engine: &Engine) {
     let graph = engine.graph();
@@ -73,6 +73,9 @@ fn assert_valid_configuration(engine: &Engine) {
             );
         } else if node.is_parallel {
             for &region in &node.children {
+                if graph.node(region).is_history {
+                    continue;
+                }
                 assert!(
                     active.contains(&region),
                     "parallel `{}` missing active region `{}`",
@@ -713,6 +716,614 @@ chart = statechart(
                 prop_assert_eq!(sync_snap.history, async_snap.history);
                 prop_assert_eq!(sync_snap.deep_history, async_snap.deep_history);
                 prop_assert_eq!(sync_snap.context, async_snap.context);
+                prop_assert_eq!(sync_snap.output, async_snap.output);
+            }
+            actor.stop().await;
+            Ok(())
+        }).unwrap();
+    }
+}
+
+// ============================================================================
+// Structural Topology Generator (`arb_machine_def`) + Random-Topology Fuzzing
+// ============================================================================
+
+const TOPO_EVENTS: &[&str] = &["E0", "E1", "E2", "E3", "E4", "E5"];
+
+#[derive(Debug, Clone)]
+enum NodeTemplate {
+    Atomic {
+        has_after: bool,
+        has_invoke: bool,
+        forbid_idx: Option<usize>,
+    },
+    Compound {
+        children: Vec<NodeTemplate>,
+        add_history: Option<bool>, // Some(deep)
+        add_final: bool,
+    },
+    Parallel {
+        regions: Vec<NodeTemplate>, // each is a Compound
+    },
+}
+
+fn arb_atomic_template(include_after: bool) -> impl Strategy<Value = NodeTemplate> {
+    (
+        if include_after {
+            any::<bool>().boxed()
+        } else {
+            Just(false).boxed()
+        },
+        any::<bool>(),
+        prop::option::of(0..TOPO_EVENTS.len()),
+    )
+        .prop_map(|(has_after, has_invoke, forbid_idx)| NodeTemplate::Atomic {
+            has_after,
+            has_invoke,
+            forbid_idx,
+        })
+}
+
+fn arb_node_template(depth: u32, include_after: bool) -> BoxedStrategy<NodeTemplate> {
+    if depth == 0 {
+        return arb_atomic_template(include_after).boxed();
+    }
+    prop_oneof![
+        3 => arb_atomic_template(include_after),
+        2 => (
+            prop::collection::vec(arb_node_template(depth - 1, include_after), 2..=3),
+            prop::option::of(any::<bool>()),
+            any::<bool>(),
+        ).prop_map(|(children, add_history, add_final)| NodeTemplate::Compound {
+            children,
+            add_history,
+            add_final,
+        }),
+        1 => prop::collection::vec(
+            (
+                prop::collection::vec(arb_node_template(depth - 1, include_after), 2..=2),
+                any::<bool>(),
+            ).prop_map(|(children, add_final)| NodeTemplate::Compound {
+                children,
+                add_history: None,
+                add_final,
+            }),
+            2..=2,
+        ).prop_map(|regions| NodeTemplate::Parallel { regions }),
+    ]
+    .boxed()
+}
+
+#[derive(Debug, Clone)]
+struct TopoSpec {
+    roots: Vec<NodeTemplate>,
+    extra_edges: Vec<(usize, usize, Option<usize>, bool)>, // (src_idx, ev_idx, target_idx, reenter)
+    always_edges: Vec<(usize, usize)>,                     // (src_idx, target_idx > src_idx)
+    on_done_targets: Vec<(usize, Option<usize>)>,          // (node_idx, target_idx)
+}
+
+fn arb_topo_spec(include_after: bool) -> impl Strategy<Value = TopoSpec> {
+    (
+        prop::collection::vec(arb_node_template(2, include_after), 2..=4),
+        prop::collection::vec(
+            (
+                0usize..40,
+                0usize..TOPO_EVENTS.len(),
+                prop::option::of(0usize..40),
+                any::<bool>(),
+            ),
+            4..=16,
+        ),
+        prop::collection::vec((0usize..40, 0usize..40), 0..=3),
+        prop::collection::vec((0usize..40, prop::option::of(0usize..40)), 0..=6),
+    )
+        .prop_map(|(roots, extra_edges, always_edges, on_done_targets)| TopoSpec {
+            roots,
+            extra_edges,
+            always_edges,
+            on_done_targets,
+        })
+}
+
+fn build_machine_from_spec(spec: &TopoSpec, acyclic_invokes: bool) -> MachineDef {
+    fn instantiate(
+        tmpl: &NodeTemplate,
+        next_id: &mut usize,
+        all_ids: &mut Vec<StateId>,
+        non_final_ids: &mut Vec<StateId>,
+    ) -> (StateId, StateNodeDef) {
+        let id = StateId::new(format!("s{}", *next_id));
+        *next_id += 1;
+        all_ids.push(id.clone());
+        non_final_ids.push(id.clone());
+
+        match tmpl {
+            NodeTemplate::Atomic {
+                has_after,
+                has_invoke,
+                forbid_idx,
+            } => {
+                let mut on = Vec::new();
+                if let Some(fi) = forbid_idx {
+                    on.push(TransitionDef {
+                        event: TOPO_EVENTS[*fi].to_owned(),
+                        kind: TransitionKind::Forbid,
+                        description: None,
+                        span: None,
+                    });
+                }
+                let after = if *has_after {
+                    vec![AfterDef {
+                        delay: DelayRef::FixedMs(15),
+                        outcomes: vec![],
+                        span: None,
+                    }]
+                } else {
+                    vec![]
+                };
+                let invoke = if *has_invoke {
+                    vec![InvokeDef {
+                        id: Some(format!("inv_{id}")),
+                        effect: EffectSpec::Custom {
+                            service: "SVC".into(),
+                            input: ValueExpr::null(),
+                        },
+                        on_done: vec![],
+                        on_error: vec![],
+                        span: None,
+                    }]
+                } else {
+                    vec![]
+                };
+                (
+                    id,
+                    node(StateKind::Atomic(ActiveStateBody {
+                        entry: vec![],
+                        exit: vec![],
+                        on,
+                        always: vec![],
+                        after,
+                        invoke,
+                    })),
+                )
+            }
+            NodeTemplate::Compound {
+                children,
+                add_history,
+                add_final,
+            } => {
+                let mut child_map = IndexMap::new();
+                let mut child_order = Vec::new();
+                for ch in children {
+                    let (cid, cnode) = instantiate(ch, next_id, all_ids, non_final_ids);
+                    child_order.push(cid.clone());
+                    child_map.insert(cid, cnode);
+                }
+                let initial = child_order[0].clone();
+
+                let mut extra_targets = Vec::new();
+                if let Some(deep) = add_history {
+                    let hid = StateId::new(format!("s{}", *next_id));
+                    *next_id += 1;
+                    all_ids.push(hid.clone());
+                    let default_target = child_order.last().cloned();
+                    child_map.insert(
+                        hid.clone(),
+                        node(StateKind::History {
+                            deep: *deep,
+                            default_target,
+                        }),
+                    );
+                    extra_targets.push(hid);
+                }
+                if *add_final {
+                    let fid = StateId::new(format!("s{}", *next_id));
+                    *next_id += 1;
+                    all_ids.push(fid.clone());
+                    child_map.insert(fid.clone(), final_node(Some(FinalOutput::Static(json!(1)))));
+                    extra_targets.push(fid);
+                }
+
+                // Wire a reachability backbone among compound children.
+                for idx in 0..child_order.len() {
+                    let cur = &child_order[idx];
+                    let next = &child_order[(idx + 1) % child_order.len()];
+                    if let Some(body) = child_map.get_mut(cur).and_then(StateNodeDef::body_mut) {
+                        body.on.push(tr(TOPO_EVENTS[idx % TOPO_EVENTS.len()], next.as_str()));
+                    }
+                }
+                for (i, target) in extra_targets.iter().enumerate() {
+                    if let Some(body) = child_map
+                        .get_mut(&initial)
+                        .and_then(StateNodeDef::body_mut)
+                    {
+                        body.on.push(tr(
+                            TOPO_EVENTS[(i + 3) % TOPO_EVENTS.len()],
+                            target.as_str(),
+                        ));
+                    }
+                }
+
+                (
+                    id,
+                    compound(
+                        initial.as_str(),
+                        child_map,
+                        ActiveStateBody::default(),
+                        vec![],
+                    ),
+                )
+            }
+            NodeTemplate::Parallel { regions } => {
+                let mut region_map = IndexMap::new();
+                for r in regions {
+                    let (rid, rnode) = instantiate(r, next_id, all_ids, non_final_ids);
+                    region_map.insert(rid, rnode);
+                }
+                (id, parallel(region_map, ActiveStateBody::default(), vec![]))
+            }
+        }
+    }
+
+    let mut next_id = 0usize;
+    let mut all_ids = Vec::new();
+    let mut non_final_ids = Vec::new();
+    let mut root_states = IndexMap::new();
+    let mut root_order = Vec::new();
+
+    for tmpl in &spec.roots {
+        let (id, st) = instantiate(tmpl, &mut next_id, &mut all_ids, &mut non_final_ids);
+        root_order.push(id.clone());
+        root_states.insert(id, st);
+    }
+
+    let done_id = StateId::new(format!("s{next_id}"));
+    all_ids.push(done_id.clone());
+    root_states.insert(
+        done_id.clone(),
+        final_node(Some(FinalOutput::Static(json!({"ok": true})))),
+    );
+
+    // Wire root-level reachability backbone.
+    for idx in 0..root_order.len() {
+        let cur = &root_order[idx];
+        let next = &root_order[(idx + 1) % root_order.len()];
+        if let Some(body) = root_states.get_mut(cur).and_then(StateNodeDef::body_mut) {
+            body.on
+                .push(tr(TOPO_EVENTS[(idx + 1) % TOPO_EVENTS.len()], next.as_str()));
+        }
+    }
+    if let Some(body) = root_states
+        .get_mut(&root_order[0])
+        .and_then(StateNodeDef::body_mut)
+    {
+        body.on.push(tr("E5", done_id.as_str()));
+    }
+
+    fn visit_mut<F: FnMut(&StateId, &mut StateNodeDef)>(
+        states: &mut IndexMap<StateId, StateNodeDef>,
+        f: &mut F,
+    ) {
+        for (id, node) in states.iter_mut() {
+            f(id, node);
+            if let Some(children) = node.children_mut() {
+                visit_mut(children, f);
+            }
+        }
+    }
+
+    // Overlay strictly forward `always` edges (acyclic by index).
+    for &(src_raw, tgt_raw) in &spec.always_edges {
+        let a = src_raw % all_ids.len();
+        let b = tgt_raw % all_ids.len();
+        if a < b {
+            let src_id = &all_ids[a];
+            let tgt_id = &all_ids[b];
+            visit_mut(&mut root_states, &mut |id, st| {
+                if id == src_id
+                    && matches!(st.kind, StateKind::Atomic(_))
+                    && let Some(body) = st.body_mut()
+                    && body.always.is_empty()
+                {
+                    body.always.push(outcome(tgt_id.as_str()));
+                }
+            });
+        }
+    }
+
+    // Collect safe top-level targets (root-level Atomic with no invoke/always, plus root Final)
+    // AFTER `always` edges are overlaid so acyclic parity invokes always terminate cleanly.
+    let mut safe_invoke_targets: Vec<StateId> = vec![done_id.clone()];
+    for (id, st) in &root_states {
+        if let StateKind::Atomic(body) = &st.kind
+            && body.invoke.is_empty()
+            && body.always.is_empty()
+        {
+            safe_invoke_targets.push(id.clone());
+        }
+    }
+
+    // Populate `after` and `invoke` outcomes with valid targets.
+    let all_ids_snapshot = all_ids.clone();
+    let mut fill_idx = 0usize;
+    visit_mut(&mut root_states, &mut |id, st| {
+        let my_pos = all_ids_snapshot
+            .iter()
+            .position(|x| x == id)
+            .unwrap_or(0);
+        if let Some(body) = st.body_mut() {
+            for aft in &mut body.after {
+                let target = &all_ids_snapshot[fill_idx % all_ids_snapshot.len()];
+                fill_idx += 1;
+                aft.outcomes.push(outcome(target.as_str()));
+            }
+            for inv in &mut body.invoke {
+                let (t_ok, t_err) = if acyclic_invokes {
+                    let ok = &safe_invoke_targets[fill_idx % safe_invoke_targets.len()];
+                    let err = &safe_invoke_targets[(fill_idx + 1) % safe_invoke_targets.len()];
+                    (ok, err)
+                } else {
+                    let tail_start = (my_pos + 1).min(all_ids_snapshot.len() - 1);
+                    let tail_len = all_ids_snapshot.len() - tail_start;
+                    (
+                        &all_ids_snapshot[tail_start + (fill_idx % tail_len)],
+                        &all_ids_snapshot[tail_start + ((fill_idx + 1) % tail_len)],
+                    )
+                };
+                fill_idx += 2;
+                inv.on_done.push(outcome(t_ok.as_str()));
+                inv.on_error.push(outcome(t_err.as_str()));
+            }
+        }
+    });
+
+    // Overlay random extra `on` transitions (including self-transitions, reenter, targetless, cross-boundary).
+    for &(src_raw, ev_idx, tgt_raw, reenter) in &spec.extra_edges {
+        let src_id = &non_final_ids[src_raw % non_final_ids.len()];
+        let target = tgt_raw.map(|ti| all_ids[ti % all_ids.len()].clone());
+        let ev = TOPO_EVENTS[ev_idx % TOPO_EVENTS.len()];
+        visit_mut(&mut root_states, &mut |id, st| {
+            if id == src_id
+                && let Some(body) = st.body_mut()
+            {
+                body.on.push(TransitionDef {
+                    event: ev.to_owned(),
+                    kind: TransitionKind::Transition {
+                        target: target.clone(),
+                        guard: None,
+                        actions: vec![],
+                        assign: None,
+                        reenter,
+                    },
+                    description: None,
+                    span: None,
+                });
+            }
+        });
+    }
+
+    // Overlay `on_done` outcomes on Compound and Parallel nodes.
+    for &(node_raw, tgt_raw) in &spec.on_done_targets {
+        let nid = &non_final_ids[node_raw % non_final_ids.len()];
+        let tgt = tgt_raw.map(|ti| all_ids[ti % all_ids.len()].clone());
+        visit_mut(&mut root_states, &mut |id, st| {
+            if id == nid {
+                match &mut st.kind {
+                    StateKind::Compound { on_done, .. } | StateKind::Parallel { on_done, .. }
+                        if on_done.is_empty() =>
+                    {
+                        on_done.push(OutcomeDef {
+                            target: tgt.clone(),
+                            guard: None,
+                            actions: vec![],
+                            assign: None,
+                            reenter: false,
+                            description: None,
+                            span: None,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        });
+    }
+
+    let ir = MachineDef {
+        id: "topo".into(),
+        initial: root_order[0].clone(),
+        context: json!({}),
+        states: root_states,
+        output: None,
+        description: None,
+        budget: None,
+        schema: MachineSchema::default(),
+        span: None,
+        spans: MachineSpans::default(),
+    };
+    ir.validate()
+        .expect("generated random topology MachineDef must pass validate()");
+    ir
+}
+
+fn arb_machine_def(include_after: bool, acyclic_invokes: bool) -> impl Strategy<Value = MachineDef> {
+    arb_topo_spec(include_after).prop_map(move |spec| build_machine_from_spec(&spec, acyclic_invokes))
+}
+
+#[derive(Debug, Clone)]
+enum TopoOp {
+    Event(usize),
+    AdvanceMs(u64),
+    CompleteInvoke(bool),
+    RoundTripRehydrate,
+}
+
+fn arb_topo_op() -> impl Strategy<Value = TopoOp> {
+    prop_oneof![
+        5 => (0usize..TOPO_EVENTS.len()).prop_map(TopoOp::Event),
+        2 => prop::sample::select(&[5u64, 20][..]).prop_map(TopoOp::AdvanceMs),
+        2 => any::<bool>().prop_map(TopoOp::CompleteInvoke),
+        1 => Just(TopoOp::RoundTripRehydrate),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    #[test]
+    fn fuzz_random_topologies_preserve_invariants_and_rehydrate(
+        ir in arb_machine_def(true, false),
+        ops in prop::collection::vec(arb_topo_op(), 1..20),
+    ) {
+        let graph = Arc::new(IrGraph::from_ir(&ir));
+        let clock = Arc::new(SimulatedClock::new());
+        let mut engine = Engine::new(graph.clone(), clock.clone());
+        let host = NoopHost;
+
+        let Ok((_, fx)) = engine.start(&host) else {
+            // Bounded microstep exhaustion is a valid error mode on cyclic random topologies.
+            return Ok(());
+        };
+        assert_valid_configuration(&engine);
+        let mut pending_invokes = fx.start_invokes;
+
+        for op in ops {
+            if engine.status() != MachineStatus::Running {
+                break;
+            }
+            match op {
+                TopoOp::Event(ei) => {
+                    let ev = EngineEvent::external(TOPO_EVENTS[ei % TOPO_EVENTS.len()], Value::Null);
+                    let Ok((_, step_fx)) = engine.step(&ev, &host) else {
+                        break;
+                    };
+                    pending_invokes.retain(|s| !step_fx.cancel_invokes.contains(&s.token));
+                    pending_invokes.extend(step_fx.start_invokes);
+                    assert_valid_configuration(&engine);
+                }
+                TopoOp::AdvanceMs(ms) => {
+                    clock.advance_ms(ms as f64);
+                    while let Some(timer_ev) = engine.pop_due_timer(clock.now_ms()) {
+                        let Ok((_, step_fx)) = engine.step(&timer_ev, &host) else {
+                            break;
+                        };
+                        pending_invokes.retain(|s| !step_fx.cancel_invokes.contains(&s.token));
+                        pending_invokes.extend(step_fx.start_invokes);
+                        assert_valid_configuration(&engine);
+                    }
+                }
+                TopoOp::CompleteInvoke(fail) => {
+                    if let Some(spec) = pending_invokes.pop() {
+                        let ev = if fail {
+                            EngineEvent::error_actor(spec.owner_node, spec.ordinal, &spec.invoke_id, "err".into())
+                                .with_invoke_token(spec.token)
+                        } else {
+                            EngineEvent::done_actor(spec.owner_node, spec.ordinal, &spec.invoke_id, json!({}))
+                                .with_invoke_token(spec.token)
+                        };
+                        let Ok((_, step_fx)) = engine.step(&ev, &host) else {
+                            break;
+                        };
+                        pending_invokes.retain(|s| !step_fx.cancel_invokes.contains(&s.token));
+                        pending_invokes.extend(step_fx.start_invokes);
+                        assert_valid_configuration(&engine);
+                    }
+                }
+                TopoOp::RoundTripRehydrate => {
+                    let snap = engine.snapshot();
+                    let mut fresh = Engine::new(graph.clone(), clock.clone());
+                    let Ok((_, reh_fx)) = fresh.rehydrate(&snap, &host) else {
+                        break;
+                    };
+                    assert_valid_configuration(&fresh);
+                    engine = fresh;
+                    pending_invokes = reh_fx.start_invokes;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fuzz_random_topologies_sync_async_parity(
+        ir in arb_machine_def(false, true),
+        ops in prop::collection::vec((0usize..TOPO_EVENTS.len(), any::<bool>()), 1..12),
+    ) {
+        let chart = CompiledChart {
+            ir,
+            callables: Vec::new(),
+            tools: Vec::new(),
+            child_charts: Vec::new(),
+            child_charts_by_id: HashMap::new(),
+            type_registry: TypeRegistry::default(),
+            context_record_type: None,
+            ast_scan: AstScan::default(),
+            loaded_sources: HashMap::new(),
+        };
+
+        let sync_fail = Arc::new(AtomicBool::new(false));
+        let async_fail = Arc::new(AtomicBool::new(false));
+        let sf = Arc::clone(&sync_fail);
+        let af = Arc::clone(&async_fail);
+
+        let sync_cb = HostCallbacks::new().on_sync_service("SVC", move |_ctx, _inp| {
+            if sf.load(Ordering::SeqCst) {
+                anyhow::bail!("svc err")
+            } else {
+                Ok(json!({"ok": true}))
+            }
+        });
+        let async_cb = HostCallbacks::new().on_async_service("SVC", move |_ctx, _inp| {
+            let f = af.load(Ordering::SeqCst);
+            async move {
+                if f {
+                    anyhow::bail!("svc err")
+                } else {
+                    Ok(json!({"ok": true}))
+                }
+            }
+        });
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async move {
+            let sync_res = StarnessSyncRunner::start(&chart, sync_cb);
+            let async_res = StarnessActor::spawn(&chart, async_cb);
+            let (Ok(mut runner), Ok(actor)) = (sync_res, async_res) else {
+                return Ok(());
+            };
+            {
+                let mut rx = actor.subscribe();
+                while rx.borrow().in_flight_invokes > 0 && rx.borrow().status == MachineStatus::Running {
+                    if rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            }
+            for (ei, fail) in ops {
+                sync_fail.store(fail, Ordering::SeqCst);
+                async_fail.store(fail, Ordering::SeqCst);
+                let ev = TOPO_EVENTS[ei % TOPO_EVENTS.len()];
+                let s_res = runner.send(ev);
+                let a_res = actor.send(ev).await;
+                if s_res.is_err() || a_res.is_err() {
+                    break;
+                }
+                let mut rx = actor.subscribe();
+                while rx.borrow().in_flight_invokes > 0 && rx.borrow().status == MachineStatus::Running {
+                    if rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+                let sync_snap = runner.snapshot();
+                let Ok(async_snap) = actor.snapshot().await else {
+                    break;
+                };
+                prop_assert_eq!(sync_snap.active_states, async_snap.active_states);
+                prop_assert_eq!(sync_snap.status, async_snap.status);
+                prop_assert_eq!(sync_snap.history, async_snap.history);
+                prop_assert_eq!(sync_snap.deep_history, async_snap.deep_history);
                 prop_assert_eq!(sync_snap.output, async_snap.output);
             }
             actor.stop().await;

@@ -1,0 +1,33 @@
+[package]
+name = "starness-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+arbitrary = { version = "1", features = ["derive"] }
+indexmap = "2.6"
+libfuzzer-sys = "0.4"
+serde_json = "1.0"
+starness-ir = { path = "../crates/starness-ir" }
+starness-runtime = { path = "../crates/starness-runtime" }
+
+[[bin]]
+name = "fuzz_rehydrate"
+path = "fuzz_targets/fuzz_rehydrate.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_event_sequence"
+path = "fuzz_targets/fuzz_event_sequence.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
+members = ["."]
