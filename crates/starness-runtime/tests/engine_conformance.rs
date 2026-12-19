@@ -344,6 +344,7 @@ fn tr(event: &str, target: Option<&str>, reenter: bool) -> TransitionDef {
         event: event.to_owned(),
         kind: TransitionKind::Transition {
             target: target.map(StateId::new),
+            extra_targets: Vec::new(),
             guard: None,
             actions: Vec::new(),
             assign: None,
@@ -366,6 +367,7 @@ fn tr_with(
         event: event.to_owned(),
         kind: TransitionKind::Transition {
             target: target.map(StateId::new),
+            extra_targets: Vec::new(),
             guard,
             actions,
             assign,
@@ -388,6 +390,7 @@ fn forbid_ev(event: &str) -> TransitionDef {
 fn outcome(target: &str, guard: Option<GuardRef>, actions: Vec<ActionDef>) -> OutcomeDef {
     OutcomeDef {
         target: Some(StateId::new(target)),
+        extra_targets: Vec::new(),
         guard,
         actions,
         assign: None,
@@ -1476,4 +1479,320 @@ chart = statechart(
         Err(e) => e,
     };
     assert!(err.to_string().contains("max microsteps"));
+}
+
+#[test]
+fn entry_and_exit_assign_reducers_execute_in_lca_order_from_starlark() {
+    let src = r#"
+Ctx = record(log = field(list[str], []))
+S = state_space("outer", "a", "b", "outside")
+
+def append_step(label):
+    return lambda ctx, _ev: update(ctx, log = ctx.log + [label])
+
+chart = statechart(
+    id = "entry_exit_assign",
+    initial = S.outer,
+    context = Ctx(),
+    states = {
+        S.outer: compound_state(
+            initial = S.a,
+            entry = [assign(append_step("enter:outer"))],
+            exit = [assign(append_step("exit:outer"))],
+            states = {
+                S.a: state(
+                    entry = [assign(append_step("enter:a"))],
+                    exit = [assign(append_step("exit:a"))],
+                    on = [
+                        transition(
+                            event = "TO_B",
+                            target = S.b,
+                            assign = append_step("tr:a->b"),
+                        ),
+                    ],
+                ),
+                S.b: state(
+                    entry = [assign(append_step("enter:b"))],
+                    exit = [assign(append_step("exit:b"))],
+                    on = [
+                        transition(
+                            event = "LEAVE",
+                            target = S.outside,
+                            assign = append_step("tr:b->outside"),
+                        ),
+                    ],
+                ),
+            },
+        ),
+        S.outside: final_state(
+            entry = [assign(append_step("enter:outside"))],
+        ),
+    },
+)
+"#;
+    let chart = compile_starlark_str("entry_exit_assign.star", src, None).expect("compile");
+    let mut runner = StarnessSyncRunner::start(&chart, HostCallbacks::new()).expect("start");
+    assert_eq!(runner.context()["log"], json!(["enter:outer", "enter:a"]));
+
+    runner.send("TO_B").expect("TO_B");
+    assert_eq!(
+        runner.context()["log"],
+        json!(["enter:outer", "enter:a", "exit:a", "tr:a->b", "enter:b"])
+    );
+
+    runner.send("LEAVE").expect("LEAVE");
+    assert!(runner.is_done());
+    assert_eq!(
+        runner.context()["log"],
+        json!([
+            "enter:outer",
+            "enter:a",
+            "exit:a",
+            "tr:a->b",
+            "enter:b",
+            "exit:b",
+            "exit:outer",
+            "tr:b->outside",
+            "enter:outside"
+        ])
+    );
+}
+
+#[test]
+fn wildcard_and_prefix_event_matching_precedence_ancestor_fallback_and_forbid() {
+    let src = r#"
+Ctx = record(hits = field(list[str], []))
+S = state_space("parent", "child", "locked")
+
+def hit(label):
+    return lambda ctx, ev: update(ctx, hits = ctx.hits + [label + ":" + ev["type"]])
+
+chart = statechart(
+    id = "wildcard_match",
+    initial = S.parent,
+    context = Ctx(),
+    states = {
+        S.parent: compound_state(
+            initial = S.child,
+            on = [
+                transition(event = "*", assign = hit("parent_any")),
+                transition(event = "net.*", assign = hit("parent_net")),
+                transition(event = "net.http.*", assign = hit("parent_http")),
+            ],
+            states = {
+                S.child: state(
+                    on = [
+                        transition(event = "net.http.get", assign = hit("child_exact")),
+                        transition(event = "LOCK", target = S.locked),
+                    ],
+                ),
+                S.locked: state(
+                    on = [
+                        forbid(event = "net.*"),
+                        transition(event = "net.http.health", assign = hit("locked_exact")),
+                    ],
+                ),
+            },
+        ),
+    },
+)
+"#;
+    let chart = compile_starlark_str("wildcard_match.star", src, None).expect("compile");
+    let mut runner = StarnessSyncRunner::start(&chart, HostCallbacks::new()).expect("start");
+
+    // Exact match on child beats parent prefix/wildcard.
+    runner.send("net.http.get").expect("exact");
+    // Longest prefix on parent (`net.http.*`) beats shorter prefix (`net.*`) and `*`.
+    runner.send("net.http.post").expect("long prefix");
+    // Shorter prefix (`net.*`) beats `*`.
+    runner.send("net.tcp.open").expect("short prefix");
+    // Catch-all `*` matches unrelated events.
+    runner.send("other.event").expect("catch-all");
+
+    assert_eq!(
+        runner.context()["hits"],
+        json!([
+            "child_exact:net.http.get",
+            "parent_http:net.http.post",
+            "parent_net:net.tcp.open",
+            "parent_any:other.event"
+        ])
+    );
+
+    // Enter locked state where `forbid("net.*")` blocks parent `net.*` / `net.http.*` / `*`,
+    // while exact `net.http.health` still wins by specificity!
+    runner.send("LOCK").expect("LOCK");
+    runner.send("net.http.post").expect("forbidden prefix");
+    runner.send("net.http.health").expect("exact beats forbid prefix");
+    runner.send("misc.ping").expect("non-net still falls back to parent *");
+
+    assert_eq!(
+        runner.context()["hits"],
+        json!([
+            "child_exact:net.http.get",
+            "parent_http:net.http.post",
+            "parent_net:net.tcp.open",
+            "parent_any:other.event",
+            "locked_exact:net.http.health",
+            "parent_any:misc.ping"
+        ])
+    );
+}
+
+#[test]
+fn multi_target_transition_enters_parallel_regions_atomically_and_rejects_conflicts() {
+    let src = r#"
+S = state_space("idle", "work", "r1", "a1", "a2", "r2", "b1", "b2", "r3", "c1")
+chart = statechart(
+    id = "multi_target",
+    initial = S.idle,
+    states = {
+        S.idle: state(
+            on = [
+                transition(event = "JUMP_BOTH", target = [S.a2, S.b2]),
+            ],
+        ),
+        S.work: parallel_state(
+            states = {
+                S.r1: compound_state(
+                    initial = S.a1,
+                    states = {
+                        S.a1: state(),
+                        S.a2: state(),
+                    },
+                ),
+                S.r2: compound_state(
+                    initial = S.b1,
+                    states = {
+                        S.b1: state(),
+                        S.b2: state(),
+                    },
+                ),
+                S.r3: compound_state(
+                    initial = S.c1,
+                    states = {
+                        S.c1: state(),
+                    },
+                ),
+            },
+            on = [
+                transition(event = "RESET", target = S.idle),
+            ],
+        ),
+    },
+)
+"#;
+    let chart = compile_starlark_str("multi_target.star", src, None).expect("compile");
+    let mut runner = StarnessSyncRunner::start(&chart, HostCallbacks::new()).expect("start");
+    assert_eq!(runner.active_states(), vec!["idle"]);
+
+    runner.send("JUMP_BOTH").expect("JUMP_BOTH");
+    let active = runner.active_states();
+    assert_eq!(active, vec!["work.r1.a2", "work.r2.b2", "work.r3.c1"]);
+
+    // Conflicting sibling targets in a Compound state must be rejected statically.
+    let bad_src = r#"
+S = state_space("a", "b", "c")
+chart = statechart(
+    id = "bad_multi",
+    initial = S.a,
+    states = {
+        S.a: state(on = [transition(event = "GO", target = [S.b, S.c])]),
+        S.b: state(),
+        S.c: state(),
+    },
+)
+"#;
+    let err = compile_starlark_str("bad_multi.star", bad_src, None)
+        .expect_err("conflicting multi-target should fail static validation");
+    assert!(err.to_string().contains("conflicting targets"));
+}
+
+#[test]
+fn scoped_duplicate_local_state_ids_work_with_history_state_in_on_done_and_rehydrate() {
+    let src = r#"
+S = state_space("work", "r1", "r2", "idle", "done", "hist", "paused", "finished")
+chart = statechart(
+    id = "scoped_ids",
+    initial = S.work,
+    states = {
+        S.work: parallel_state(
+            states = {
+                S.r1: compound_state(
+                    initial = S.idle,
+                    states = {
+                        S.idle: state(
+                            on = [transition(event = "R1_DONE", target = S.done)],
+                        ),
+                        S.done: final_state(),
+                        S.hist: shallow_history(target = S.idle),
+                    },
+                ),
+                S.r2: compound_state(
+                    initial = S.idle,
+                    states = {
+                        S.idle: state(
+                            on = [
+                                transition(
+                                    event = "R2_DONE",
+                                    target = S.done,
+                                    guard = state_in(state_id("work.r1.done")),
+                                ),
+                            ],
+                        ),
+                        S.done: final_state(),
+                    },
+                ),
+            },
+            on = [
+                transition(event = "PAUSE", target = S.paused),
+            ],
+            on_done = S.finished,
+        ),
+        S.paused: state(
+            on = [
+                transition(event = "RESUME_R1_HIST", target = state_id("work.r1.hist")),
+            ],
+        ),
+        S.finished: final_state(),
+    },
+)
+"#;
+    let chart = compile_starlark_str("scoped_ids.star", src, None).expect("compile");
+    let mut runner = StarnessSyncRunner::start(&chart, HostCallbacks::new()).expect("start");
+    assert_eq!(runner.active_states(), vec!["work.r1.idle", "work.r2.idle"]);
+
+    // R2_DONE guarded on `work.r1.done` should NOT fire yet.
+    runner.send("R2_DONE").expect("R2_DONE blocked");
+    assert_eq!(runner.active_states(), vec!["work.r1.idle", "work.r2.idle"]);
+
+    // Complete r1 -> work.r1.done.
+    runner.send("R1_DONE").expect("R1_DONE");
+    assert_eq!(runner.active_states(), vec!["work.r1.done", "work.r2.idle"]);
+
+    // Pause, snapshot, rehydrate into fresh Engine, resume via `work.r1.hist`!
+    runner.send("PAUSE").expect("PAUSE");
+    assert_eq!(runner.active_states(), vec!["paused"]);
+    let snap = runner.snapshot();
+
+    let graph = Arc::new(IrGraph::from_ir(&chart.ir));
+    let mut engine = Engine::new(graph, Arc::new(SimulatedClock::new()));
+    let host = starness_runtime::engine::ChartEngineHost::new(
+        Arc::new(chart.clone()),
+        HostCallbacks::new(),
+        None,
+        0,
+    );
+    engine.rehydrate(&snap, &host).expect("rehydrate");
+    engine
+        .step(&EngineEvent::external("RESUME_R1_HIST", json!({})), &host)
+        .expect("resume");
+    assert_eq!(engine.active_leaf_rel_ids(), vec!["work.r1.done", "work.r2.idle"]);
+
+    // Now R2_DONE guard passes and parallel `on_done` transitions to `finished`.
+    engine
+        .step(&EngineEvent::external("R2_DONE", json!({})), &host)
+        .expect("R2_DONE");
+    assert!(engine.is_done());
+    assert_eq!(engine.active_leaf_rel_ids(), vec!["finished"]);
 }

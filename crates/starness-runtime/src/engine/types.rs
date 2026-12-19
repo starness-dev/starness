@@ -312,7 +312,7 @@ pub struct IrGraph {
     pub root_output: Option<Value>,
     pub nodes: Vec<IrNode>,
     pub root_children: Vec<NodeId>,
-    by_state_id: HashMap<StateId, NodeId>,
+    by_state_id: HashMap<StateId, Vec<NodeId>>,
     by_rel_path: HashMap<String, NodeId>,
 }
 
@@ -365,7 +365,7 @@ impl IrGraph {
                     } => (false, false, false, true, *deep, default_target.clone()),
                 };
 
-            self.by_state_id.entry(state_id.clone()).or_insert(id);
+            self.by_state_id.entry(state_id.clone()).or_default().push(id);
             self.by_rel_path.insert(dotted_rel.clone(), id);
 
             self.nodes.push(IrNode {
@@ -429,26 +429,38 @@ impl IrGraph {
             .iter()
             .copied()
             .find(|id| self.nodes[id.0].key == self.root_initial)
-            .or_else(|| self.by_state_id.get(&self.root_initial).copied())
+            .or_else(|| self.resolve_state_id(&self.root_initial))
     }
 
     pub fn resolve_state_id(&self, state_id: &StateId) -> Option<NodeId> {
-        self.by_state_id.get(state_id).copied()
+        self.by_state_id
+            .get(state_id)
+            .and_then(|v| v.first().copied())
     }
 
     pub fn resolve_rel_path(&self, rel_path: &str) -> Option<NodeId> {
         self.by_rel_path.get(rel_path).copied()
     }
 
-    /// Resolves a target `StateId`, preferring a sibling/child within `scope` before global `#id`.
+    /// Resolves a target `StateId` scoped relative to `scope`:
+    /// dotted path (`r2.idle` / `#machine.r2.idle`) -> own children -> siblings ->
+    /// ancestor children -> root children -> unique global fallback.
     pub fn resolve_target(&self, scope: NodeId, target: &StateId) -> Option<NodeId> {
+        let trimmed = target.as_str().strip_prefix('#').unwrap_or(target.as_str());
+        if trimmed.contains('.') {
+            let rel = starness_ir::StatePath::parse(trimmed)
+                .strip_machine_prefix(&self.machine_id)
+                .as_dotted();
+            return self.by_rel_path.get(&rel).copied();
+        }
+        let key = StateId::new(trimmed);
         let mut cursor = Some(scope);
         while let Some(node_id) = cursor {
             if let Some(child) = self.nodes[node_id.0]
                 .children
                 .iter()
                 .copied()
-                .find(|cid| &self.nodes[cid.0].key == target)
+                .find(|cid| self.nodes[cid.0].key == key)
             {
                 return Some(child);
             }
@@ -457,8 +469,12 @@ impl IrGraph {
         self.root_children
             .iter()
             .copied()
-            .find(|cid| &self.nodes[cid.0].key == target)
-            .or_else(|| self.by_state_id.get(target).copied())
+            .find(|cid| self.nodes[cid.0].key == key)
+            .or_else(|| {
+                self.by_state_id
+                    .get(&key)
+                    .and_then(|v| (v.len() == 1).then_some(v[0]))
+            })
     }
 
     pub fn is_descendant(&self, node: NodeId, ancestor: NodeId) -> bool {
@@ -490,6 +506,21 @@ impl IrGraph {
                 return Some(p);
             }
             cur_b = self.nodes[p.0].parent;
+        }
+        None
+    }
+
+    /// Lowest common compound ancestor (LCCA) of `nodes` (`None` represents machine root).
+    pub fn find_lcca_many(&self, nodes: &[NodeId]) -> Option<NodeId> {
+        let (&first, rest) = nodes.split_first()?;
+        let mut cur = self.nodes[first.0].parent;
+        while let Some(p) = cur {
+            if self.nodes[p.0].is_compound
+                && rest.iter().all(|&other| self.is_descendant(other, p))
+            {
+                return Some(p);
+            }
+            cur = self.nodes[p.0].parent;
         }
         None
     }

@@ -776,6 +776,7 @@ pub enum ActionDataGen<V: ValueLifetimeless> {
         #[trace(unsafe_ignore)]
         expr: JsonHolder,
     },
+    Assign(V),
 }
 
 unsafe impl<'v> Coerce<ActionDataGen<Value<'v>>> for ActionDataGen<FrozenValue> {}
@@ -822,6 +823,7 @@ pub fn clone_action_to_value<'v, V: ValueLike<'v>>(
             id: id.clone(),
         },
         ActionDataGen::Log { expr } => ActionDataGen::Log { expr: expr.clone() },
+        ActionDataGen::Assign(v) => ActionDataGen::Assign(v.to_value()),
     }
 }
 
@@ -874,10 +876,51 @@ impl<'v> UnpackValue<'v> for ActionInput<'v> {
     }
 }
 
+/// Polymorphic transition target input: accepts a single `StateId` or `list[StateId]`.
+pub struct TargetInput(pub Vec<String>);
+
+impl TargetInput {
+    pub fn split(self) -> anyhow::Result<(Option<String>, Vec<String>)> {
+        let mut iter = self.0.into_iter();
+        let Some(first) = iter.next() else {
+            anyhow::bail!("transition `target` list must not be empty");
+        };
+        Ok((Some(first), iter.collect()))
+    }
+}
+
+impl StarlarkTypeRepr for TargetInput {
+    type Canonical = Self;
+
+    fn starlark_type_repr() -> Ty {
+        Ty::union2(
+            StarlarkStateId::starlark_type_repr(),
+            UnpackList::<&StarlarkStateId>::starlark_type_repr(),
+        )
+    }
+}
+
+impl<'v> UnpackValue<'v> for TargetInput {
+    type Error = starlark::Error;
+
+    fn unpack_value_impl(value: Value<'v>) -> Result<Option<Self>, Self::Error> {
+        if let Some(sid) = StarlarkStateId::from_value(value) {
+            return Ok(Some(Self(vec![sid.0.0.clone()])));
+        }
+        if let Ok(Some(list)) = UnpackList::<&StarlarkStateId>::unpack_value_impl(value) {
+            return Ok(Some(Self(
+                list.items.into_iter().map(|s| s.0.0.clone()).collect(),
+            )));
+        }
+        Ok(None)
+    }
+}
+
 #[derive(Debug, Clone, Trace, Freeze, Allocative)]
 pub enum TransitionKindDataGen<V: ValueLifetimeless> {
     Transition {
         target: Option<String>,
+        extra_targets: Vec<String>,
         guard: Option<GuardExprGen<V>>,
         actions: Vec<ActionDataGen<V>>,
         assign: Option<V>,
@@ -939,12 +982,14 @@ pub fn clone_transition_to_value<'v, V: ValueLike<'v>>(
     let kind = match &tr.kind {
         TransitionKindDataGen::Transition {
             target,
+            extra_targets,
             guard,
             actions,
             assign,
             reenter,
         } => TransitionKindDataGen::Transition {
             target: target.clone(),
+            extra_targets: extra_targets.clone(),
             guard: guard.as_ref().map(clone_guard_expr_to_value),
             actions: actions.iter().map(clone_action_to_value).collect(),
             assign: assign.map(|v| v.to_value()),
@@ -963,6 +1008,7 @@ pub fn clone_transition_to_value<'v, V: ValueLike<'v>>(
 #[derive(Debug, Clone, Trace, Freeze, Allocative)]
 pub struct OutcomeDataGen<V: ValueLifetimeless> {
     pub target: Option<String>,
+    pub extra_targets: Vec<String>,
     pub guard: Option<GuardExprGen<V>>,
     pub actions: Vec<ActionDataGen<V>>,
     pub assign: Option<V>,
@@ -979,6 +1025,7 @@ pub fn clone_outcome_to_value<'v, V: ValueLike<'v>>(
 ) -> OutcomeDataGen<Value<'v>> {
     OutcomeDataGen {
         target: out.target.clone(),
+        extra_targets: out.extra_targets.clone(),
         guard: out.guard.as_ref().map(clone_guard_expr_to_value),
         actions: out.actions.iter().map(clone_action_to_value).collect(),
         assign: out.assign.map(|v| v.to_value()),
@@ -1033,6 +1080,7 @@ impl<'v> UnpackValue<'v> for OutcomeBranchInput<'v> {
         if let Some(sid) = StarlarkStateId::from_value(value) {
             return Ok(Some(Self(OutcomeDataGen {
                 target: Some(sid.0.0.clone()),
+                extra_targets: Vec::new(),
                 guard: None,
                 actions: Vec::new(),
                 assign: None,
@@ -1844,6 +1892,9 @@ fn lower_action<'v>(
             id,
         },
         ActionDataGen::Log { expr } => ActionDef::Log { expr: expr.0 },
+        ActionDataGen::Assign(val) => {
+            ActionDef::Assign(AssignRef::StarlarkSlot(push_callable(callable_slots, val)))
+        }
     }
 }
 
@@ -1856,6 +1907,7 @@ fn lower_transition<'v>(
     let kind = match tr.kind {
         TransitionKindDataGen::Transition {
             target,
+            extra_targets,
             guard,
             actions,
             assign,
@@ -1865,6 +1917,7 @@ fn lower_transition<'v>(
             let assign = assign.map(|val| AssignRef::StarlarkSlot(push_callable(callable_slots, val)));
             TransitionKind::Transition {
                 target: target.map(StateId),
+                extra_targets: extra_targets.into_iter().map(StateId).collect(),
                 guard,
                 actions: actions
                     .into_iter()
@@ -1898,6 +1951,7 @@ fn lower_outcome<'v>(
         .map(|val| AssignRef::StarlarkSlot(push_callable(callable_slots, val)));
     OutcomeDef {
         target: out.target.map(StateId),
+        extra_targets: out.extra_targets.into_iter().map(StateId).collect(),
         guard,
         actions: out
             .actions

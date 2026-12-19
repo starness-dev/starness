@@ -183,6 +183,7 @@ fn tr(event: &str, target: &str) -> TransitionDef {
         event: event.to_owned(),
         kind: TransitionKind::Transition {
             target: Some(StateId::new(target)),
+            extra_targets: Vec::new(),
             guard: None,
             actions: vec![],
             assign: None,
@@ -196,6 +197,7 @@ fn tr(event: &str, target: &str) -> TransitionDef {
 fn outcome(target: &str) -> OutcomeDef {
     OutcomeDef {
         target: Some(StateId::new(target)),
+        extra_targets: Vec::new(),
         guard: None,
         actions: vec![],
         assign: None,
@@ -1090,6 +1092,7 @@ fn build_machine_from_spec(spec: &TopoSpec, acyclic_invokes: bool) -> MachineDef
                     event: ev.to_owned(),
                     kind: TransitionKind::Transition {
                         target: target.clone(),
+                        extra_targets: Vec::new(),
                         guard: None,
                         actions: vec![],
                         assign: None,
@@ -1114,6 +1117,7 @@ fn build_machine_from_spec(spec: &TopoSpec, acyclic_invokes: bool) -> MachineDef
                     {
                         on_done.push(OutcomeDef {
                             target: tgt.clone(),
+                            extra_targets: Vec::new(),
                             guard: None,
                             actions: vec![],
                             assign: None,

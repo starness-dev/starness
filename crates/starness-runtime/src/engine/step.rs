@@ -101,10 +101,38 @@ struct PendingTimer {
     kind: TimerKind,
 }
 
+/// Matches an event pattern against an incoming event type:
+/// - Exact match: `"foo.bar"` matches `"foo.bar"`
+/// - Prefix wildcard: `"foo.*"` matches `"foo.bar"`, `"foo.bar.baz"`
+/// - Catch-all wildcard: `"*"` matches any event type
+pub fn event_matches(pattern: &str, event_type: &str) -> bool {
+    event_match_specificity(pattern, event_type).is_some()
+}
+
+/// Returns `(tier, prefix_len)` where higher is more specific:
+/// exact `(2, len)` > longest prefix `(1, prefix_len)` > catch-all `(0, 0)`.
+fn event_match_specificity(pattern: &str, event_type: &str) -> Option<(u8, usize)> {
+    if pattern == event_type {
+        return Some((2, pattern.len()));
+    }
+    if pattern == "*" {
+        return Some((0, 0));
+    }
+    if let Some(prefix) = pattern.strip_suffix(".*")
+        && !prefix.is_empty()
+        && event_type.len() > prefix.len()
+        && event_type.starts_with(prefix)
+        && event_type.as_bytes()[prefix.len()] == b'.'
+    {
+        return Some((1, prefix.len()));
+    }
+    None
+}
+
 #[derive(Debug, Clone)]
 struct SelectedTransition {
     source: NodeId,
-    target: Option<NodeId>,
+    targets: Vec<NodeId>,
     reenter: bool,
     assign: Option<AssignRef>,
     actions: Vec<ActionDef>,
@@ -273,7 +301,7 @@ impl Engine {
         for (&compound_id, saved) in &self.shallow_history {
             if let Some(first) = saved.first() {
                 history.insert(
-                    self.graph.node(compound_id).key.as_str().to_owned(),
+                    self.graph.node(compound_id).dotted_rel.clone(),
                     self.graph.node(*first).key.as_str().to_owned(),
                 );
             }
@@ -884,13 +912,10 @@ impl Engine {
                     .get(ordinal)
                     .map(|i| i.on_done.clone())
                     .unwrap_or_default();
-                match self.pick_outcome(&outcomes, event, host)? {
+                match self.pick_outcome(owner, &outcomes, event, host)? {
                     Some(outcome) => vec![SelectedTransition {
                         source: owner,
-                        target: outcome
-                            .target
-                            .as_ref()
-                            .and_then(|t| self.graph.resolve_target(owner, t)),
+                        targets: self.resolve_targets(owner, &outcome.all_targets()),
                         reenter: outcome.reenter,
                         assign: outcome.assign.clone(),
                         actions: outcome.actions.clone(),
@@ -917,13 +942,10 @@ impl Engine {
                     .get(ordinal)
                     .map(|i| i.on_error.clone())
                     .unwrap_or_default();
-                match self.pick_outcome(&outcomes, event, host)? {
+                match self.pick_outcome(owner, &outcomes, event, host)? {
                     Some(outcome) => vec![SelectedTransition {
                         source: owner,
-                        target: outcome
-                            .target
-                            .as_ref()
-                            .and_then(|t| self.graph.resolve_target(owner, t)),
+                        targets: self.resolve_targets(owner, &outcome.all_targets()),
                         reenter: outcome.reenter,
                         assign: outcome.assign.clone(),
                         actions: outcome.actions.clone(),
@@ -960,13 +982,10 @@ impl Engine {
                     .get(after_index)
                     .map(|a| a.outcomes.clone())
                     .unwrap_or_default();
-                match self.pick_outcome(&outcomes, event, host)? {
+                match self.pick_outcome(owner, &outcomes, event, host)? {
                     Some(outcome) => vec![SelectedTransition {
                         source: owner,
-                        target: outcome
-                            .target
-                            .as_ref()
-                            .and_then(|t| self.graph.resolve_target(owner, t)),
+                        targets: self.resolve_targets(owner, &outcome.all_targets()),
                         reenter: outcome.reenter,
                         assign: outcome.assign.clone(),
                         actions: outcome.actions.clone(),
@@ -985,14 +1004,11 @@ impl Engine {
                     if matches_source
                         && !node.on_done.is_empty()
                         && self.is_node_done(node_id)
-                        && let Some(outcome) = self.pick_outcome(&node.on_done, event, host)?
+                        && let Some(outcome) = self.pick_outcome(node_id, &node.on_done, event, host)?
                     {
                         found.push(SelectedTransition {
                             source: node_id,
-                            target: outcome
-                                .target
-                                .as_ref()
-                                .and_then(|t| self.graph.resolve_target(node_id, t)),
+                            targets: self.resolve_targets(node_id, &outcome.all_targets()),
                             reenter: outcome.reenter,
                             assign: outcome.assign.clone(),
                             actions: outcome.actions.clone(),
@@ -1024,6 +1040,12 @@ impl Engine {
         Ok(true)
     }
 
+    fn resolve_targets(&self, scope: NodeId, raw: &[&StateId]) -> Vec<NodeId> {
+        raw.iter()
+            .filter_map(|t| self.graph.resolve_target(scope, t))
+            .collect()
+    }
+
     fn select_event_transitions(
         &self,
         event: &EngineEvent,
@@ -1041,11 +1063,20 @@ impl Engine {
                     break;
                 }
                 let node = self.graph.node(node_id);
+                let mut matching: Vec<((u8, usize), usize)> = node
+                    .on
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, tr)| {
+                        event_match_specificity(&tr.event, &event.event_type).map(|spec| (spec, idx))
+                    })
+                    .collect();
+                // Exact > longest prefix > "*", preserving declaration order on ties.
+                matching.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
                 let mut handled_here = false;
-                for tr in &node.on {
-                    if tr.event != event.event_type {
-                        continue;
-                    }
+                for (_, tr_idx) in matching {
+                    let tr = &node.on[tr_idx];
                     match &tr.kind {
                         TransitionKind::Forbid => {
                             forbidden = true;
@@ -1059,30 +1090,28 @@ impl Engine {
                             break;
                         }
                         TransitionKind::Transition {
-                            target,
                             guard,
                             actions,
                             assign,
                             reenter,
+                            ..
                         } => {
                             let ok = match guard {
-                                Some(g) => self.eval_guard(g, event, host)?,
+                                Some(g) => self.eval_guard(node_id, g, event, host)?,
                                 None => true,
                             };
                             if ok {
-                                let resolved = target
-                                    .as_ref()
-                                    .and_then(|t| self.graph.resolve_target(node_id, t));
+                                let resolved = self.resolve_targets(node_id, &tr.all_targets());
                                 // Avoid duplicating an ancestor transition already selected via a sibling leaf.
                                 let duplicate = selected.iter().any(|existing| {
                                     existing.source == node_id
-                                        && existing.target == resolved
+                                        && existing.targets == resolved
                                         && existing.reenter == *reenter
                                 });
                                 if !duplicate {
                                     selected.push(SelectedTransition {
                                         source: node_id,
-                                        target: resolved,
+                                        targets: resolved,
                                         reenter: *reenter,
                                         assign: assign.clone(),
                                         actions: actions.clone(),
@@ -1119,21 +1148,18 @@ impl Engine {
             while let Some(node_id) = cursor {
                 let node = self.graph.node(node_id);
                 if !node.always.is_empty()
-                    && let Some(outcome) = self.pick_outcome(&node.always, event, host)?
+                    && let Some(outcome) = self.pick_outcome(node_id, &node.always, event, host)?
                 {
-                    let resolved = outcome
-                        .target
-                        .as_ref()
-                        .and_then(|t| self.graph.resolve_target(node_id, t));
+                    let resolved = self.resolve_targets(node_id, &outcome.all_targets());
                     let duplicate = selected.iter().any(|existing| {
                         existing.source == node_id
-                            && existing.target == resolved
+                            && existing.targets == resolved
                             && existing.reenter == outcome.reenter
                     });
                     if !duplicate {
                         selected.push(SelectedTransition {
                             source: node_id,
-                            target: resolved,
+                            targets: resolved,
                             reenter: outcome.reenter,
                             assign: outcome.assign.clone(),
                             actions: outcome.actions.clone(),
@@ -1268,13 +1294,14 @@ impl Engine {
 
     fn pick_outcome<'a>(
         &self,
+        scope: NodeId,
         outcomes: &'a [OutcomeDef],
         event: &EngineEvent,
         host: &dyn EngineHost,
     ) -> Result<Option<&'a OutcomeDef>, ChartRuntimeError> {
         for outcome in outcomes {
             let ok = match &outcome.guard {
-                Some(g) => self.eval_guard(g, event, host)?,
+                Some(g) => self.eval_guard(scope, g, event, host)?,
                 None => true,
             };
             if ok {
@@ -1286,6 +1313,7 @@ impl Engine {
 
     fn eval_guard(
         &self,
+        scope: NodeId,
         guard: &GuardRef,
         event: &EngineEvent,
         host: &dyn EngineHost,
@@ -1293,10 +1321,16 @@ impl Engine {
         match guard {
             GuardRef::Named(name) => host.eval_guard_named(name, &self.context, event),
             GuardRef::StarlarkSlot(slot) => host.eval_guard_slot(*slot, &self.context, event),
-            GuardRef::StateIn(state_id) => Ok(self.matches_state_id(state_id)),
+            GuardRef::StateIn(state_id) => {
+                if let Some(resolved) = self.graph.resolve_target(scope, state_id) {
+                    Ok(self.active.contains(&resolved))
+                } else {
+                    Ok(self.matches_state_id(state_id))
+                }
+            }
             GuardRef::AllOf(items) => {
                 for item in items {
-                    if !self.eval_guard(item, event, host)? {
+                    if !self.eval_guard(scope, item, event, host)? {
                         return Ok(false);
                     }
                 }
@@ -1304,40 +1338,55 @@ impl Engine {
             }
             GuardRef::AnyOf(items) => {
                 for item in items {
-                    if self.eval_guard(item, event, host)? {
+                    if self.eval_guard(scope, item, event, host)? {
                         return Ok(true);
                     }
                 }
                 Ok(false)
             }
-            GuardRef::Not(inner) => Ok(!self.eval_guard(inner, event, host)?),
+            GuardRef::Not(inner) => Ok(!self.eval_guard(scope, inner, event, host)?),
         }
     }
 
     fn compute_transition_domain(&self, tr: &SelectedTransition) -> Option<Option<NodeId>> {
-        let target = tr.target?;
-        let target_node = self.graph.node(target);
-        let target_anchor = if target_node.is_history {
-            target_node.parent.unwrap_or(target)
-        } else {
-            target
+        if tr.targets.is_empty() {
+            return None;
+        }
+        let anchor = |target: NodeId| -> NodeId {
+            let target_node = self.graph.node(target);
+            if target_node.is_history {
+                target_node.parent.unwrap_or(target)
+            } else {
+                target
+            }
         };
 
         let src_node = self.graph.node(tr.source);
-        if !tr.reenter && !src_node.is_history {
-            if target == tr.source {
-                // Internal self-transition: keep source active (exits descendants if compound/parallel, nothing if atomic).
-                return Some(Some(tr.source));
+        if tr.targets.len() == 1 {
+            let target = tr.targets[0];
+            let target_anchor = anchor(target);
+            if !tr.reenter && !src_node.is_history {
+                if target == tr.source {
+                    // Internal self-transition: keep source active (exits descendants if compound/parallel, nothing if atomic).
+                    return Some(Some(tr.source));
+                }
+                if src_node.is_compound
+                    && (target_anchor == tr.source
+                        || self.graph.is_descendant(target_anchor, tr.source))
+                {
+                    // Internal transition from a Compound state to a descendant: domain is source.
+                    return Some(Some(tr.source));
+                }
             }
-            if src_node.is_compound
-                && (target_anchor == tr.source || self.graph.is_descendant(target_anchor, tr.source))
-            {
-                // Internal transition from a Compound state to a descendant: domain is source.
-                return Some(Some(tr.source));
-            }
+            return Some(self.graph.find_lcca(tr.source, target_anchor));
         }
 
-        Some(self.graph.find_lcca(tr.source, target_anchor))
+        let mut all_nodes = Vec::with_capacity(tr.targets.len() + 1);
+        all_nodes.push(tr.source);
+        for &t in &tr.targets {
+            all_nodes.push(anchor(t));
+        }
+        Some(self.graph.find_lcca_many(&all_nodes))
     }
 
     fn compute_exit_set(&self, tr: &SelectedTransition) -> HashSet<NodeId> {
@@ -1369,10 +1418,10 @@ impl Engine {
         let mut enter_set = HashSet::new();
 
         for tr in transitions {
-            let Some(target) = tr.target else {
+            if tr.targets.is_empty() {
                 continue;
-            };
-            if !tr.reenter && target == tr.source {
+            }
+            if tr.targets.len() == 1 && !tr.reenter && tr.targets[0] == tr.source {
                 let src_node = self.graph.node(tr.source);
                 if src_node.is_compound {
                     exit_set.extend(self.compute_exit_set(tr));
@@ -1391,7 +1440,7 @@ impl Engine {
             }
             exit_set.extend(self.compute_exit_set(tr));
             let domain = self.compute_transition_domain(tr).flatten();
-            self.add_target_and_ancestors_to_enter(target, domain, &mut enter_set);
+            self.add_targets_and_ancestors_to_enter(&tr.targets, domain, &mut enter_set);
         }
 
         // 1. Exit states (deepest-first, reverse declaration order).
@@ -1516,6 +1565,91 @@ impl Engine {
             self.queue_node_invokes(node_id, effects);
         }
         Ok(())
+    }
+
+    fn add_targets_and_ancestors_to_enter(
+        &self,
+        targets: &[NodeId],
+        domain: Option<NodeId>,
+        enter_set: &mut HashSet<NodeId>,
+    ) {
+        if targets.len() == 1 {
+            self.add_target_and_ancestors_to_enter(targets[0], domain, enter_set);
+            return;
+        }
+        // Pass 1: add every explicit target + its descendants + its ancestors up to `domain`,
+        // deferring default parallel-region fill until all targets are recorded.
+        let mut parallel_ancestors = Vec::new();
+        for &target in targets {
+            self.add_target_subtree_only(target, domain, enter_set, &mut parallel_ancestors);
+        }
+        // Pass 2: fill in any orthogonal parallel regions not explicitly targeted.
+        for anc in parallel_ancestors {
+            for &region in &self.graph.node(anc).children {
+                if !self.graph.node(region).is_history && !self.subtree_intersects(region, enter_set)
+                {
+                    self.add_descendants_to_enter(region, enter_set);
+                }
+            }
+        }
+    }
+
+    fn add_target_subtree_only(
+        &self,
+        target: NodeId,
+        domain: Option<NodeId>,
+        enter_set: &mut HashSet<NodeId>,
+        parallel_ancestors: &mut Vec<NodeId>,
+    ) {
+        let target_node = self.graph.node(target);
+        if target_node.is_history {
+            if let Some(p) = target_node.parent {
+                let saved = if target_node.history_deep {
+                    self.deep_history.get(&p)
+                } else {
+                    self.shallow_history.get(&p)
+                };
+                if let Some(restored) = saved {
+                    for &rid in restored {
+                        self.add_descendants_to_enter(rid, enter_set);
+                        let mut cur = self.graph.node(rid).parent;
+                        while let Some(anc) = cur {
+                            if Some(anc) == domain {
+                                break;
+                            }
+                            enter_set.insert(anc);
+                            if self.graph.node(anc).is_parallel && !parallel_ancestors.contains(&anc)
+                            {
+                                parallel_ancestors.push(anc);
+                            }
+                            cur = self.graph.node(anc).parent;
+                        }
+                    }
+                    return;
+                }
+                if let Some(default_id) = &target_node.history_default_target
+                    && let Some(default_node) = self.graph.resolve_target(p, default_id)
+                {
+                    self.add_target_subtree_only(default_node, domain, enter_set, parallel_ancestors);
+                    return;
+                }
+                self.add_target_subtree_only(p, domain, enter_set, parallel_ancestors);
+            }
+            return;
+        }
+
+        self.add_descendants_to_enter(target, enter_set);
+        let mut cur = self.graph.node(target).parent;
+        while let Some(anc) = cur {
+            if Some(anc) == domain {
+                break;
+            }
+            enter_set.insert(anc);
+            if self.graph.node(anc).is_parallel && !parallel_ancestors.contains(&anc) {
+                parallel_ancestors.push(anc);
+            }
+            cur = self.graph.node(anc).parent;
+        }
     }
 
     fn add_target_and_ancestors_to_enter(
@@ -1747,6 +1881,9 @@ impl Engine {
                 }
                 ActionDef::Log { expr } => {
                     self.logs.push((None, expr.clone()));
+                }
+                ActionDef::Assign(assign) => {
+                    self.exec_assign(assign, event, host, actions)?;
                 }
             }
         }

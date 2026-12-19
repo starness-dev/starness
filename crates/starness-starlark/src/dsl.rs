@@ -32,7 +32,8 @@ use crate::types::{
     StarlarkAction, StarlarkAfter, StarlarkAgentTool, StarlarkBudget, StarlarkGuard,
     StarlarkInvoke, StarlarkMachine, StarlarkOutcome, StarlarkSecret, StarlarkStateId,
     StarlarkStateNode, StarlarkStateSpace, StarlarkTransition, StateNodeDataGen, SymbolOrEnum,
-    TransitionDataGen, TransitionKindDataGen, TypeShapeHolder, build_and_validate_machine, clone_invoke_to_value,
+    TargetInput, TransitionDataGen, TransitionKindDataGen, TypeShapeHolder,
+    build_and_validate_machine, clone_invoke_to_value,
     clone_node_to_value, clone_transition_to_value, unpack_invoke_input_value,
 };
 
@@ -412,10 +413,17 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
         })
     }
 
+    /// Built-in action that runs a pure `(ctx, event) -> ctx` context reducer in `entry`, `exit`, or `actions`.
+    fn assign<'v>(reducer: AssignCallable<'v>) -> anyhow::Result<StarlarkAction<'v>> {
+        Ok(StarlarkAction {
+            data: ActionDataGen::Assign(reducer.0),
+        })
+    }
+
     /// Declares a typed state transition.
     fn transition<'v>(
         #[starlark(require = named)] event: SymbolOrEnum,
-        #[starlark(require = named)] target: Option<&StarlarkStateId>,
+        #[starlark(require = named)] target: Option<TargetInput>,
         #[starlark(require = named)] guard: Option<GuardInput<'v>>,
         #[starlark(require = named, default = UnpackList::default())] actions: UnpackList<
             ActionInput<'v>,
@@ -425,11 +433,16 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
         #[starlark(require = named)] description: Option<&str>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> anyhow::Result<StarlarkTransition<'v>> {
+        let (primary_target, extra_targets) = match target {
+            Some(t) => t.split()?,
+            None => (None, Vec::new()),
+        };
         Ok(StarlarkTransition {
             data: TransitionDataGen {
                 event: event.0,
                 kind: TransitionKindDataGen::Transition {
-                    target: target.map(|t| t.0.0.clone()),
+                    target: primary_target,
+                    extra_targets,
                     guard: guard.map(|g| g.0),
                     actions: actions.items.into_iter().map(|a| a.0).collect(),
                     assign: assign.map(|c| c.0),
@@ -457,6 +470,7 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
                 event: event.0,
                 kind: TransitionKindDataGen::Transition {
                     target: None,
+                    extra_targets: Vec::new(),
                     guard: guard.map(|g| g.0),
                     actions: actions.items.into_iter().map(|a| a.0).collect(),
                     assign: assign.map(|c| c.0),
@@ -486,7 +500,7 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
 
     /// Declares a transition outcome branch used by `always`, `after`, `on_done`, and `invoke`.
     fn outcome<'v>(
-        #[starlark(require = named)] target: Option<&StarlarkStateId>,
+        #[starlark(require = named)] target: Option<TargetInput>,
         #[starlark(require = named)] guard: Option<GuardInput<'v>>,
         #[starlark(require = named, default = UnpackList::default())] actions: UnpackList<
             ActionInput<'v>,
@@ -496,9 +510,14 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
         #[starlark(require = named)] description: Option<&str>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> anyhow::Result<StarlarkOutcome<'v>> {
+        let (primary_target, extra_targets) = match target {
+            Some(t) => t.split()?,
+            None => (None, Vec::new()),
+        };
         Ok(StarlarkOutcome {
             data: OutcomeDataGen {
-                target: target.map(|t| t.0.0.clone()),
+                target: primary_target,
+                extra_targets,
                 guard: guard.map(|g| g.0),
                 actions: actions.items.into_iter().map(|a| a.0).collect(),
                 assign: assign.map(|c| c.0),
@@ -512,7 +531,7 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
     /// Declares a delayed (`after`) timer transition fired after `delay`.
     fn after<'v>(
         #[starlark(require = named)] delay: DelayInput<'v>,
-        #[starlark(require = named)] target: Option<&StarlarkStateId>,
+        #[starlark(require = named)] target: Option<TargetInput>,
         #[starlark(require = named)] guard: Option<GuardInput<'v>>,
         #[starlark(require = named, default = UnpackList::default())] actions: UnpackList<
             ActionInput<'v>,
@@ -542,15 +561,22 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
                 }
                 branches.0
             }
-            (None, _) => vec![OutcomeDataGen {
-                target: target.map(|t| t.0.0.clone()),
-                guard: guard.map(|g| g.0),
-                actions: actions.items.into_iter().map(|a| a.0).collect(),
-                assign: assign.map(|c| c.0),
-                reenter,
-                description: description.map(str::to_owned),
-                span: span.clone(),
-            }],
+            (None, _) => {
+                let (primary_target, extra_targets) = match target {
+                    Some(t) => t.split()?,
+                    None => (None, Vec::new()),
+                };
+                vec![OutcomeDataGen {
+                    target: primary_target,
+                    extra_targets,
+                    guard: guard.map(|g| g.0),
+                    actions: actions.items.into_iter().map(|a| a.0).collect(),
+                    assign: assign.map(|c| c.0),
+                    reenter,
+                    description: description.map(str::to_owned),
+                    span: span.clone(),
+                }]
+            }
         };
         stamp_outcome_spans(&mut resolved_outcomes, &span);
 
@@ -928,6 +954,7 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
                 if cloned_inv.on_done.is_empty() {
                     cloned_inv.on_done.push(OutcomeDataGen {
                         target: Some(done_id.clone()),
+                        extra_targets: Vec::new(),
                         guard: None,
                         actions: Vec::new(),
                         assign: None,
@@ -945,6 +972,7 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
                 if cloned_inv.on_error.is_empty() {
                     cloned_inv.on_error.push(OutcomeDataGen {
                         target: Some(done_id.clone()),
+                        extra_targets: Vec::new(),
                         guard: None,
                         actions: Vec::new(),
                         assign: None,

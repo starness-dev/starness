@@ -576,17 +576,22 @@ fn emit_mermaid_node(
             TransitionKind::Forbid => {
                 lines.push(format!("{pad}{mid} : forbid {}", tr.event));
             }
-            TransitionKind::Transition { target, .. } => {
+            TransitionKind::Transition {
+                target,
+                extra_targets,
+                ..
+            } => {
                 let label = format_transition_label(tr, callables);
-                match target {
-                    Some(target) => {
+                let all_targets: Vec<&StateId> =
+                    target.iter().chain(extra_targets.iter()).collect();
+                if all_targets.is_empty() {
+                    lines.push(format!("{pad}{mid} : internal {label}"));
+                } else {
+                    for t in all_targets {
                         edges.push(format!(
                             "    {mid} --> {} : {label}",
-                            mermaid_safe_id(target.as_str())
+                            mermaid_safe_id(t.as_str())
                         ));
-                    }
-                    None => {
-                        lines.push(format!("{pad}{mid} : internal {label}"));
                     }
                 }
             }
@@ -713,6 +718,7 @@ fn emit_outcome_mermaid(
         event: trigger_label.to_owned(),
         kind: TransitionKind::Transition {
             target: outcome.target.clone(),
+            extra_targets: outcome.extra_targets.clone(),
             guard: outcome.guard.clone(),
             actions: outcome.actions.clone(),
             assign: outcome.assign.clone(),
@@ -722,12 +728,16 @@ fn emit_outcome_mermaid(
         span: outcome.span.clone(),
     };
     let label = format_transition_label(&synthetic, callables);
-    match &outcome.target {
-        Some(target) => edges.push(format!(
-            "    {mid} --> {} : {label}",
-            mermaid_safe_id(target.as_str())
-        )),
-        None => lines.push(format!("{pad}{mid} : internal {label}")),
+    let all_targets = outcome.all_targets();
+    if all_targets.is_empty() {
+        lines.push(format!("{pad}{mid} : internal {label}"));
+    } else {
+        for target in all_targets {
+            edges.push(format!(
+                "    {mid} --> {} : {label}",
+                mermaid_safe_id(target.as_str())
+            ));
+        }
     }
 }
 
