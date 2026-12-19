@@ -13,6 +13,7 @@ use starlark::syntax::AstModule;
 use starlark_syntax::syntax::ast::{
     ArgumentP, AstExpr, AstLiteral, AstStmt, BinOp, ExprP, LoadP, StmtP,
 };
+use starness_ir::model::ProviderId;
 use starness_ir::{SECRET_MARKER_KEY, StateId, StateKind, StateNodeDef};
 
 use crate::loader::CompiledChart;
@@ -64,7 +65,7 @@ pub struct StateChartInvokeAstHint {
 /// A statically discovered `@starness/decide` model call site in user `.star` AST.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct DecisionModelSite {
-    /// Normalized provider (`"openai"`, `"gemini"`, `"typesafe"`, `"openrouter"`, `"cloudflare"`).
+    /// Canonical provider key (`"openai"`, `"google"`, `"typesafe"`, `"openrouter"`, `"cloudflare-workers-ai"`).
     pub provider: String,
     /// Literal model string passed by user code.
     pub model: String,
@@ -233,8 +234,10 @@ pub fn scan_ast_module(ast: &AstModule) -> AstScan {
     let mut exec_fns: HashSet<String> = HashSet::new();
     let mut llm_fns: HashSet<String> = HashSet::new();
     let mut acp_fns: HashSet<String> = HashSet::new();
+    let mut acp_preset_fns: HashMap<String, &'static str> = HashMap::new();
     let mut mcp_stdio_fns: HashSet<String> = HashSet::new();
     let mut mcp_http_fns: HashSet<String> = HashSet::new();
+    let mut mcp_server_fns: HashSet<String> = HashSet::new();
     let mut http_fns: HashSet<String> = HashSet::new();
     let mut decide_fns: HashSet<String> = HashSet::new();
     let mut decide_provider_fns: HashMap<String, String> = HashMap::new();
@@ -248,8 +251,10 @@ pub fn scan_ast_module(ast: &AstModule) -> AstScan {
         &mut exec_fns,
         &mut llm_fns,
         &mut acp_fns,
+        &mut acp_preset_fns,
         &mut mcp_stdio_fns,
         &mut mcp_http_fns,
+        &mut mcp_server_fns,
         &mut http_fns,
         &mut decide_fns,
         &mut decide_provider_fns,
@@ -261,8 +266,10 @@ pub fn scan_ast_module(ast: &AstModule) -> AstScan {
         exec_fns,
         llm_fns,
         acp_fns,
+        acp_preset_fns,
         mcp_stdio_fns,
         mcp_http_fns,
+        mcp_server_fns,
         http_fns,
         decide_fns,
         decide_provider_fns,
@@ -279,11 +286,13 @@ struct CallScanCtx {
     exec_fns: HashSet<String>,
     llm_fns: HashSet<String>,
     acp_fns: HashSet<String>,
+    acp_preset_fns: HashMap<String, &'static str>,
     mcp_stdio_fns: HashSet<String>,
     mcp_http_fns: HashSet<String>,
+    mcp_server_fns: HashSet<String>,
     http_fns: HashSet<String>,
     decide_fns: HashSet<String>,
-    /// Local alias -> normalized provider (`"openai"`, `"gemini"`, `"typesafe"`, `"openrouter"`, `"cloudflare"`).
+    /// Local alias -> canonical provider key (`"openai"`, `"google"`, `"typesafe"`, `"openrouter"`, `"cloudflare-workers-ai"`).
     decide_provider_fns: HashMap<String, String>,
     /// Local alias for `decision_model`.
     decide_router_fns: HashSet<String>,
@@ -297,8 +306,10 @@ fn collect_loads(
     exec_fns: &mut HashSet<String>,
     llm_fns: &mut HashSet<String>,
     acp_fns: &mut HashSet<String>,
+    acp_preset_fns: &mut HashMap<String, &'static str>,
     mcp_stdio_fns: &mut HashSet<String>,
     mcp_http_fns: &mut HashSet<String>,
+    mcp_server_fns: &mut HashSet<String>,
     http_fns: &mut HashSet<String>,
     decide_fns: &mut HashSet<String>,
     decide_provider_fns: &mut HashMap<String, String>,
@@ -309,10 +320,15 @@ fn collect_loads(
         if raw_mod.starts_with("@starness/") {
             let normalized = raw_mod.strip_suffix(".star").unwrap_or(raw_mod);
             modules.insert(normalized.to_owned());
+            let canonical_mod = if normalized == "@starness/agents" {
+                "@starness/acp"
+            } else {
+                normalized
+            };
             for arg in args {
                 let local = arg.local.node.ident.as_str();
                 let their = arg.their.node.as_str();
-                match (normalized, their) {
+                match (canonical_mod, their) {
                     ("@starness/secrets", "secret") => {
                         secret_fns.insert(local.to_owned());
                     }
@@ -322,38 +338,50 @@ fn collect_loads(
                     ("@starness/llm", "invoke_llm" | "llm_model") => {
                         llm_fns.insert(local.to_owned());
                     }
-                    ("@starness/acp", "invoke_agent" | "acp_agent") => {
+                    ("@starness/acp", "invoke_agent" | "acp_agent" | "agent_spec") => {
                         acp_fns.insert(local.to_owned());
                     }
-                    ("@starness/mcp", "mcp_stdio") => {
+                    ("@starness/acp", "claude_agent") => {
+                        acp_preset_fns.insert(local.to_owned(), "claude");
+                    }
+                    ("@starness/acp", "codex_agent") => {
+                        acp_preset_fns.insert(local.to_owned(), "codex");
+                    }
+                    ("@starness/acp", "agy_agent") => {
+                        acp_preset_fns.insert(local.to_owned(), "agy");
+                    }
+                    ("@starness/mcp", "mcp_stdio_server") => {
                         mcp_stdio_fns.insert(local.to_owned());
                     }
-                    ("@starness/mcp", "mcp_http") => {
+                    ("@starness/mcp", "mcp_http_server") => {
                         mcp_http_fns.insert(local.to_owned());
+                    }
+                    ("@starness/mcp", "mcp_server") => {
+                        mcp_server_fns.insert(local.to_owned());
                     }
                     ("@starness/http", "http_request" | "invoke_http") => {
                         http_fns.insert(local.to_owned());
                     }
-                    (
-                        "@starness/decide",
-                        "invoke_decision" | "decide_yes_no" | "decide_choose" | "decide_score",
-                    ) => {
+                    ("@starness/decide", "invoke_decision") => {
                         decide_fns.insert(local.to_owned());
                     }
                     ("@starness/decide", "openai_decision") => {
-                        decide_provider_fns.insert(local.to_owned(), "openai".to_owned());
+                        decide_provider_fns.insert(local.to_owned(), ProviderId::OpenAi.as_str().to_owned());
                     }
                     ("@starness/decide", "gemini_decision") => {
-                        decide_provider_fns.insert(local.to_owned(), "gemini".to_owned());
+                        decide_provider_fns.insert(local.to_owned(), ProviderId::Google.as_str().to_owned());
                     }
                     ("@starness/decide", "jev") => {
-                        decide_provider_fns.insert(local.to_owned(), "typesafe".to_owned());
+                        decide_provider_fns.insert(local.to_owned(), ProviderId::TypeSafe.as_str().to_owned());
                     }
                     ("@starness/decide", "openrouter_decision") => {
-                        decide_provider_fns.insert(local.to_owned(), "openrouter".to_owned());
+                        decide_provider_fns.insert(local.to_owned(), ProviderId::OpenRouter.as_str().to_owned());
                     }
                     ("@starness/decide", "cloudflare_decision") => {
-                        decide_provider_fns.insert(local.to_owned(), "cloudflare".to_owned());
+                        decide_provider_fns.insert(
+                            local.to_owned(),
+                            ProviderId::CloudflareWorkersAi.as_str().to_owned(),
+                        );
                     }
                     ("@starness/decide", "decision_model") => {
                         decide_router_fns.insert(local.to_owned());
@@ -371,8 +399,10 @@ fn collect_loads(
             exec_fns,
             llm_fns,
             acp_fns,
+            acp_preset_fns,
             mcp_stdio_fns,
             mcp_http_fns,
+            mcp_server_fns,
             http_fns,
             decide_fns,
             decide_provider_fns,
@@ -691,8 +721,18 @@ fn walk_expr(expr: &AstExpr, ctx: &CallScanCtx, scan: &mut AstScan) {
                     scan.uses_ctx_llm_model = true;
                 }
             }
+        } else if let Some(default_cmd) = ctx.acp_preset_fns.get(fn_name) {
+            let cmd = find_named_arg(&call_args.args, "command")
+                .and_then(expr_as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(default_cmd);
+            scan.capability_details
+                .entry("acp".to_owned())
+                .or_default()
+                .insert(cmd.to_owned());
         } else if ctx.acp_fns.contains(fn_name) {
-            for key in ["agent", "command", "preset"] {
+            for key in ["agent", "command", "preset", "name"] {
                 if let Some(val) = find_named_arg(&call_args.args, key).and_then(expr_as_str)
                     && !val.trim().is_empty()
                 {
@@ -701,6 +741,16 @@ fn walk_expr(expr: &AstExpr, ctx: &CallScanCtx, scan: &mut AstScan) {
                         .or_default()
                         .insert(val.trim().to_owned());
                 }
+            }
+            if let Some(pos0) = find_positional_arg(&call_args.args, 0)
+                .and_then(expr_as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                scan.capability_details
+                    .entry("acp".to_owned())
+                    .or_default()
+                    .insert(pos0.to_owned());
             }
             if let Some(cmd_expr) = find_named_arg(&call_args.args, "cmd")
                 && let ExprP::List(items) = &cmd_expr.node
@@ -733,6 +783,26 @@ fn walk_expr(expr: &AstExpr, ctx: &CallScanCtx, scan: &mut AstScan) {
                     .entry("mcp".to_owned())
                     .or_default()
                     .insert(summarize_url(url));
+            }
+        } else if ctx.mcp_server_fns.contains(fn_name) {
+            if let Some(url) = find_named_arg(&call_args.args, "url")
+                .and_then(expr_as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                scan.capability_details
+                    .entry("mcp".to_owned())
+                    .or_default()
+                    .insert(summarize_url(url));
+            } else if let Some(cmd) = find_named_arg(&call_args.args, "command")
+                .and_then(expr_as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                scan.capability_details
+                    .entry("mcp".to_owned())
+                    .or_default()
+                    .insert(cmd.to_owned());
             }
         } else if ctx.http_fns.contains(fn_name) {
             if let Some(url) = find_named_arg(&call_args.args, "url").and_then(expr_as_str)
@@ -943,14 +1013,9 @@ fn expr_references_ctx_attr(expr: &AstExpr, attr_name: &str) -> bool {
 
 /// Mirrors `@starness/decide`'s `decision_model(model)` provider auto-inference.
 pub fn infer_decision_provider(model: &str) -> &'static str {
-    let lower = model.trim().to_ascii_lowercase();
-    if lower.starts_with("gemini") {
-        "gemini"
-    } else if lower.contains('/') {
-        "openrouter"
-    } else {
-        "openai"
-    }
+    ProviderId::infer_for_decision_model(model)
+        .as_static_str()
+        .unwrap_or("openai")
 }
 
 fn normalize_secret_source(raw: &str) -> String {
@@ -1563,5 +1628,82 @@ chart = statechart(
             .find(|c| c.kind == "exec")
             .expect("exec cap");
         assert_eq!(exec_cap.details, vec!["git"]);
+    }
+
+    #[test]
+    fn collect_loads_tracks_agents_alias_mcp_servers_and_canonical_decide_providers() {
+        let src = r#"
+load("@starness/agents", "agent_spec", "claude_agent", "codex_agent", "agy_agent", "invoke_agent")
+load("@starness/mcp", "mcp_stdio_server", "mcp_http_server", "mcp_server", "invoke_mcp")
+load("@starness/decide", "gemini_decision", "cloudflare_decision", "decision_model", "invoke_decision", "noul")
+
+_c = claude_agent(id = "rev")
+_x = codex_agent(id = "fix")
+_a = agy_agent(id = "plan")
+_s = agent_spec("claude", read_only = True)
+_m1 = mcp_stdio_server(id = "gh", command = "npx", args = [])
+_m2 = mcp_http_server(id = "lin", url = "https://mcp.example.com/v1")
+_m3 = mcp_server(id = "local", command = "uvx")
+_m4 = mcp_server(id = "remote", url = "https://api.example.org/mcp")
+_d1 = gemini_decision("gemini-decision-1")
+_d2 = cloudflare_decision("clef")
+_d3 = decision_model("typesafe/jev-1.14")
+
+S = state_space("work", "done", "failed")
+chart = statechart(
+    id = "inspect_loads",
+    initial = S.work,
+    states = {
+        S.work: state(
+            invoke = invoke_decision(
+                provider = _d1,
+                evidence = {"ok": True},
+                questions = {"q": noul("ok?")},
+                on_done = S.done,
+                on_error = S.failed,
+            ),
+        ),
+        S.done: final_state(),
+        S.failed: final_state(),
+    },
+)
+"#;
+        let compiled = compile_starlark_str("inspect_loads.star", src, None).expect("compile");
+        let scan = &compiled.ast_scan;
+
+        assert!(scan.modules.contains("@starness/agents"));
+        assert!(scan.modules.contains("@starness/mcp"));
+        assert!(scan.modules.contains("@starness/decide"));
+
+        let acp = scan.capability_details.get("acp").expect("acp details");
+        assert!(acp.contains("claude"), "acp={acp:?}");
+        assert!(acp.contains("codex"), "acp={acp:?}");
+        assert!(acp.contains("agy"), "acp={acp:?}");
+
+        let mcp = scan.capability_details.get("mcp").expect("mcp details");
+        assert!(mcp.contains("npx"), "mcp={mcp:?}");
+        assert!(mcp.contains("mcp.example.com"), "mcp={mcp:?}");
+        assert!(mcp.contains("uvx"), "mcp={mcp:?}");
+        assert!(mcp.contains("api.example.org"), "mcp={mcp:?}");
+
+        assert!(scan.decision_model_sites.contains(&DecisionModelSite {
+            provider: "google".to_owned(),
+            model: "gemini-decision-1".to_owned(),
+            has_custom_endpoint: false,
+        }));
+        assert!(scan.decision_model_sites.contains(&DecisionModelSite {
+            provider: "cloudflare-workers-ai".to_owned(),
+            model: "clef".to_owned(),
+            has_custom_endpoint: false,
+        }));
+        assert!(scan.decision_model_sites.contains(&DecisionModelSite {
+            provider: "openrouter".to_owned(),
+            model: "typesafe/jev-1.14".to_owned(),
+            has_custom_endpoint: false,
+        }));
+
+        assert_eq!(infer_decision_provider("gemini-decision-1"), "google");
+        assert_eq!(infer_decision_provider("typesafe/jev-1.14"), "openrouter");
+        assert_eq!(infer_decision_provider("gpt-6-luna"), "openai");
     }
 }
