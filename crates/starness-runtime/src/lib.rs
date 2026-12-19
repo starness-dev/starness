@@ -66,7 +66,7 @@ use indexmap::IndexMap;
 use serde_json::{Map, Value};
 use starness_ir::{
     ActionDef, DelayRef, GuardRef, InvokeDef, MachineDef, OutcomeDef, StateId, StateKind,
-    StateNodeDef, TransitionDef,
+    StateNodeDef, StatePath, TransitionDef,
 };
 use starness_starlark::{
     BUILTIN_ACP_SERVICE, BUILTIN_DECIDE_SERVICE, BUILTIN_EXEC_SERVICE, BUILTIN_HTTP_SERVICE,
@@ -1869,13 +1869,9 @@ fn json_to_starlark_value<'v>(json: &Value, heap: Heap<'v>) -> StarlarkVal<'v> {
 }
 
 fn state_matches_query(machine_id: &str, active_ids: &[String], query: &str) -> bool {
-    let prefixed = format!("{machine_id}.{query}");
-    active_ids.iter().any(|active| {
-        active == query
-            || active == &prefixed
-            || active.starts_with(&format!("{prefixed}."))
-            || active.ends_with(&format!(".{query}"))
-    })
+    active_ids
+        .iter()
+        .any(|active| StatePath::parse(active).matches_query(machine_id, query))
 }
 
 /// Readable labels for internal action names (Starlark reducer slots -> `assign <fn>`).
@@ -1944,12 +1940,10 @@ fn actions_have_delayed_send(actions: &[ActionDef]) -> bool {
 /// in-flight `invoke`, an `after` timer, or a delayed `raise_event` / `send_to`.
 pub fn active_states_have_autonomous_work(ir: &MachineDef, active_paths: &[String]) -> bool {
     for raw_path in active_paths {
-        let trimmed = raw_path
-            .strip_prefix(&format!("{}.", ir.id))
-            .unwrap_or(raw_path.as_str());
+        let path = StatePath::parse(raw_path).strip_machine_prefix(&ir.id);
         let mut current_map = &ir.states;
-        for seg in trimmed.split('.') {
-            let Some(node) = current_map.get(&StateId::from(seg)) else {
+        for seg in path.segments() {
+            let Some(node) = current_map.get(seg) else {
                 break;
             };
             if !node.invoke.is_empty()
@@ -2221,11 +2215,14 @@ impl StarnessSyncRunner {
 
     /// Returns active relative state paths stripped of `<machine_id>.` prefix.
     pub fn active_states(&self) -> Vec<String> {
-        let prefix = format!("{}.", self.machine_id);
         self.inner
             .state_ids()
             .into_iter()
-            .map(|s| s.strip_prefix(&prefix).unwrap_or(&s).to_owned())
+            .map(|s| {
+                StatePath::parse(&s)
+                    .strip_machine_prefix(&self.machine_id)
+                    .as_dotted()
+            })
             .collect()
     }
 
@@ -2445,12 +2442,15 @@ impl StarnessActor {
 
     /// Returns active relative state paths stripped of `<machine_id>.` prefix.
     pub fn active_states(&self) -> Vec<String> {
-        let prefix = format!("{}.", self.machine_id);
         self.inner
             .view()
             .state_ids
             .into_iter()
-            .map(|s| s.strip_prefix(&prefix).unwrap_or(&s).to_owned())
+            .map(|s| {
+                StatePath::parse(&s)
+                    .strip_machine_prefix(&self.machine_id)
+                    .as_dotted()
+            })
             .collect()
     }
 

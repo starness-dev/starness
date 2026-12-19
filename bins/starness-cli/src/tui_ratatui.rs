@@ -30,7 +30,7 @@ use ratatui::widgets::{
 };
 use ratatui::{Frame, Terminal};
 use serde_json::{Map, Value, json};
-use starness_ir::{MachineDef, StateId, StateKind, StateNodeDef, UiViewSheet};
+use starness_ir::{MachineDef, StateId, StateKind, StateNodeDef, StatePath, UiViewSheet};
 use starness_runtime::{
     ProgressKind, StarnessActor, TraceEvent, TraceRecord, active_states_have_autonomous_work,
 };
@@ -3531,7 +3531,7 @@ fn render_ir_tree(
     for (sid, node) in states {
         let is_active = active_states
             .iter()
-            .any(|a| a == sid.as_str() || a.rsplit('.').next() == Some(sid.as_str()));
+            .any(|a| StatePath::parse(a).matches_state_id(sid));
         let kind_tag = match &node.kind {
             StateKind::Compound { .. } => "▸",
             StateKind::Parallel { .. } => "∥",
@@ -5097,12 +5097,10 @@ fn diff_draft_payload(
 
 fn active_states_have_invoke(ir: &MachineDef, active_paths: &[String]) -> bool {
     for raw_path in active_paths {
-        let trimmed = raw_path
-            .strip_prefix(&format!("{}.", ir.id))
-            .unwrap_or(raw_path.as_str());
+        let path = StatePath::parse(raw_path).strip_machine_prefix(&ir.id);
         let mut current_map = &ir.states;
-        for seg in trimmed.split('.') {
-            let Some(node) = current_map.get(&StateId::from(seg)) else {
+        for seg in path.segments() {
+            let Some(node) = current_map.get(seg) else {
                 break;
             };
             if !node.invoke.is_empty() {

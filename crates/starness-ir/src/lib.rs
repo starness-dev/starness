@@ -1,10 +1,12 @@
 pub mod diagnostics;
 pub mod model;
+pub mod state_path;
 pub mod usage;
 pub use diagnostics::{
     DiagnosticRenderOptions, DiagnosticSeverity, IrDiagnostic, SourceSpan, SpannedDiagnostic,
     did_you_mean, format_ir_diagnostics, format_spanned_diagnostic, format_spanned_diagnostics,
 };
+pub use state_path::StatePath;
 pub use usage::{
     BUDGET_EXCEEDED_EVENT, BUDGET_WARNING_EVENT, BillingMode, BudgetDef, BudgetExceededAction,
     CostSource, ModelPricing, TokenUsage, UsageCost, UsageTotals,
@@ -1292,8 +1294,9 @@ impl MachineDef {
         let mut out = Vec::new();
         let mut seen = HashSet::new();
         for active in active_states {
-            let leaf = active.rsplit('.').next().unwrap_or(active.as_str());
-            let sid = StateId::from(leaf);
+            let Some(sid) = StatePath::parse(active).leaf().cloned() else {
+                continue;
+            };
             for ev in Self::allowed_events_from_registry(&sid, &registry) {
                 if seen.insert(ev.clone()) {
                     out.push(ev);
@@ -1338,8 +1341,7 @@ impl UiViewSheet {
 
         // 1. Direct state views (leaf -> ancestor)
         for active in active_states {
-            let leaf = active.rsplit('.').next().unwrap_or(active.as_str());
-            let mut cursor = Some(StateId::from(leaf));
+            let mut cursor = StatePath::parse(active).leaf().cloned();
             while let Some(id) = cursor {
                 if let Some(ui_val) = self.views.get(&id)
                     && let Some(resolved) = resolve_ui_spec_value(ui_val, context)
@@ -1355,8 +1357,7 @@ impl UiViewSheet {
 
         // 2. Tag views (leaf -> ancestor)
         for active in active_states {
-            let leaf = active.rsplit('.').next().unwrap_or(active.as_str());
-            let mut cursor = Some(StateId::from(leaf));
+            let mut cursor = StatePath::parse(active).leaf().cloned();
             while let Some(id) = cursor {
                 let Some(rec) = registry.get(&id) else {
                     break;
