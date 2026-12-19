@@ -270,7 +270,7 @@
         {
           "path": "catalog/acp/builder-verifier-loop_test.star",
           "role": "test",
-          "sha256": "2b66a3de0278d9c73c5e85aa423ac97feb8e55bd3bf10c391c806d77cc9f57a7"
+          "sha256": "e714b7ca0108bafc26df0471d2a7cfbc7547e88ee1fcc87287a193dccd5b13bd"
         }
       ],
       "inspection": {
