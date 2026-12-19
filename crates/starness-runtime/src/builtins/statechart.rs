@@ -9,6 +9,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
+use std::time::Instant;
 
 use anyhow::{Context as _, bail};
 use serde_json::{Map, Value, json};
@@ -173,6 +174,8 @@ pub async fn execute_statechart(_ctx: Value, input: Value) -> anyhow::Result<Val
         None => crate::new_trace_hub(&run_chart),
     };
 
+    let started = Instant::now();
+
     // Spawn child actor inside nested depth scope, guarded by RAII drop cancellation.
     let actor = StarnessActor::spawn_with_hub_and_depth(
         &run_chart,
@@ -221,11 +224,16 @@ pub async fn execute_statechart(_ctx: Value, input: Value) -> anyhow::Result<Val
         );
     }
 
+    let usage_report = child_hub.usage_tracker().report();
+    let duration_ms = started.elapsed().as_millis() as u64;
+
     Ok(json!({
         "statechart": run_chart.ir.id,
         "final_state": final_state,
         "output": evaluated_output,
         "context": final_ctx,
+        "usage": usage_report,
+        "duration_ms": duration_ms,
     }))
 }
 
@@ -525,5 +533,168 @@ chart = statechart(
             dropped_flag.load(std::sync::atomic::Ordering::SeqCst),
             "child in-flight invoke should be cancelled via kill_on_drop when parent exits state"
         );
+    }
+
+    #[tokio::test]
+    async fn exposes_isolated_child_usage_and_duration_in_on_done() {
+        let child_src = r#"
+ChildCtx = record(label = field(str, ""))
+S = state_space("work", "done")
+chart = statechart(
+    id = "metered_child",
+    initial = S.work,
+    context = ChildCtx(),
+    states = {
+        S.work: state(
+            invoke = invoke(
+                src = "meter_call",
+                input = lambda ctx: {"label": ctx.label},
+                on_done = S.done,
+            ),
+        ),
+        S.done: final_state(output = {"ok": True}),
+    },
+)
+"#;
+        let parent_src = r#"
+load("metered_child.star", "ChildCtx", child_chart = "chart")
+load("@starness/statechart", "StateChartUsage", "invoke_statechart", "statechart_duration_ms", "statechart_usage")
+
+ParentCtx = record(
+    a_tokens = field(int, 0),
+    a_cost = field(float, 0.0),
+    a_calls = field(int, 0),
+    a_duration_ms = field(int, -1),
+    b_tokens = field(int, 0),
+    b_cost = field(float, 0.0),
+    b_calls = field(int, 0),
+    b_model_tokens = field(int, 0),
+)
+S = state_space("run_a", "run_b", "done")
+
+def save_a(ctx: ParentCtx, ev: dict) -> ParentCtx:
+    u: StateChartUsage = statechart_usage(ev)
+    return update(
+        ctx,
+        a_tokens = u.totals.tokens.total_tokens,
+        a_cost = u.totals.metered_cost_usd,
+        a_calls = u.totals.calls,
+        a_duration_ms = statechart_duration_ms(ev),
+    )
+
+def save_b(ctx: ParentCtx, ev: dict) -> ParentCtx:
+    u: StateChartUsage = statechart_usage(ev)
+    model_b = u.by_model["test:model-b"]
+    return update(
+        ctx,
+        b_tokens = u.totals.tokens.total_tokens,
+        b_cost = u.totals.metered_cost_usd,
+        b_calls = u.totals.calls,
+        b_model_tokens = model_b.tokens.total_tokens,
+    )
+
+chart = statechart(
+    id = "usage_parent",
+    initial = S.run_a,
+    context = ParentCtx(),
+    states = {
+        S.run_a: state(
+            invoke = invoke_statechart(
+                id = "child_a",
+                chart = child_chart,
+                input = ChildCtx(label = "a"),
+                on_done = outcome(target = S.run_b, assign = save_a),
+            ),
+        ),
+        S.run_b: state(
+            invoke = invoke_statechart(
+                id = "child_b",
+                chart = child_chart,
+                input = ChildCtx(label = "b"),
+                on_done = outcome(target = S.done, assign = save_b),
+            ),
+        ),
+        S.done: final_state(),
+    },
+)
+"#;
+        let resolver = InMemoryResolver::new(HashMap::from([(
+            "metered_child.star".to_owned(),
+            child_src.to_owned(),
+        )]));
+        let compiled = compile_with_resolver("parent.star", parent_src, "chart", &resolver)
+            .expect("should compile");
+
+        let callbacks = HostCallbacks::with_builtins().on_async_service(
+            "meter_call",
+            |_ctx, inp| async move {
+                let label = inp
+                    .get("label")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_owned();
+                if label == "a" {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    report_usage(UsageSample {
+                        provider: "test".to_owned(),
+                        model: "model-a".to_owned(),
+                        billing: BillingMode::Api,
+                        tokens: TokenUsage {
+                            input_tokens: 120,
+                            output_tokens: 30,
+                            cache_read_tokens: None,
+                            cache_write_tokens: None,
+                            reasoning_tokens: None,
+                            total_tokens: 150,
+                        },
+                        metered_cost_usd: Some(0.05),
+                        equivalent_cost_usd: None,
+                        cost_source: CostSource::ProviderReported,
+                    })?;
+                } else {
+                    report_usage(UsageSample {
+                        provider: "test".to_owned(),
+                        model: "model-b".to_owned(),
+                        billing: BillingMode::Api,
+                        tokens: TokenUsage {
+                            input_tokens: 400,
+                            output_tokens: 100,
+                            cache_read_tokens: None,
+                            cache_write_tokens: None,
+                            reasoning_tokens: None,
+                            total_tokens: 500,
+                        },
+                        metered_cost_usd: Some(0.20),
+                        equivalent_cost_usd: None,
+                        cost_source: CostSource::ProviderReported,
+                    })?;
+                }
+                Ok(json!({"label": label}))
+            },
+        );
+
+        let actor = StarnessActor::spawn(&compiled, callbacks).expect("should spawn");
+        actor.wait_done().await.expect("parent should finish");
+        assert!(actor.is_in("done"));
+
+        let ctx = actor.context().await.expect("context");
+        assert_eq!(ctx["a_tokens"].as_i64(), Some(150));
+        assert!((ctx["a_cost"].as_f64().unwrap() - 0.05).abs() < 1e-6);
+        assert_eq!(ctx["a_calls"].as_i64(), Some(1));
+        assert!(
+            ctx["a_duration_ms"].as_i64().unwrap_or(-1) >= 1,
+            "expected positive duration_ms for child_a, got {:?}",
+            ctx["a_duration_ms"]
+        );
+
+        assert_eq!(ctx["b_tokens"].as_i64(), Some(500));
+        assert!((ctx["b_cost"].as_f64().unwrap() - 0.20).abs() < 1e-6);
+        assert_eq!(ctx["b_calls"].as_i64(), Some(1));
+        assert_eq!(ctx["b_model_tokens"].as_i64(), Some(500));
+
+        let parent_totals = actor.usage_report().totals;
+        assert_eq!(parent_totals.tokens.total_tokens, 650);
+        assert_eq!(parent_totals.calls, 2);
+        assert!((parent_totals.metered_cost_usd - 0.25).abs() < 1e-6);
     }
 }

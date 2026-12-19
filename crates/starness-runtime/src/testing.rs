@@ -1160,11 +1160,12 @@ impl StubInvoker {
                 ),
                 None => crate::new_trace_hub(&run_chart),
             };
+            let started = std::time::Instant::now();
             let clock = xstate_statemachine::core::SimulatedClock::new();
             let runner = StarnessSyncRunner::start_with_hub_and_clock(
                 &run_chart,
                 child_callbacks,
-                child_hub,
+                Arc::clone(&child_hub),
                 Arc::new(clock.clone()),
                 Some(clock),
             )
@@ -1181,19 +1182,24 @@ impl StubInvoker {
             let final_ctx = runner.context().clone();
             let evaluated_output = eval_final_state_output(&run_chart, &final_state, &final_ctx)
                 .map_err(|e| anyhow::anyhow!("child statechart `{chart_id}` output failed: {e}"))?;
+            let usage_report = child_hub.usage_tracker().report();
+            let duration_ms = started.elapsed().as_millis() as u64;
             return Ok(json!({
                 "statechart": run_chart.ir.id,
                 "final_state": final_state,
                 "output": evaluated_output,
                 "context": final_ctx,
+                "usage": usage_report,
+                "duration_ms": duration_ms,
             }));
         }
 
+        let child_tracker = crate::usage::UsageTracker::new(None);
         if let Some(u) = st.usage {
             let input_tokens = u.input_tokens;
             let output_tokens = u.output_tokens;
             let total_tokens = input_tokens.saturating_add(output_tokens);
-            crate::trace::report_usage(crate::usage::UsageSample {
+            let sample = crate::usage::UsageSample {
                 provider: "statechart".to_owned(),
                 model: chart_id.clone(),
                 billing: starness_ir::BillingMode::Api,
@@ -1208,7 +1214,9 @@ impl StubInvoker {
                 metered_cost_usd: u.reported_cost_usd,
                 equivalent_cost_usd: None,
                 cost_source: starness_ir::CostSource::ProviderReported,
-            })?;
+            };
+            child_tracker.record("stub_statechart", &st.final_state, "statechart", sample.clone());
+            crate::trace::report_usage(sample)?;
         }
 
         Ok(json!({
@@ -1216,6 +1224,8 @@ impl StubInvoker {
             "final_state": st.final_state,
             "output": st.output,
             "context": st.context.unwrap_or_else(|| json!({})),
+            "usage": child_tracker.report(),
+            "duration_ms": 0_u64,
         }))
     }
 
