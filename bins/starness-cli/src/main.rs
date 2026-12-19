@@ -3398,7 +3398,7 @@ fn collect_actions_and_services(
             }
         }
         for inv in node.invoke() {
-            services.insert(inv.src.as_service_name().to_owned());
+            services.insert(inv.service_ref().as_service_name().to_owned());
             for outcome in inv.on_done.iter().chain(inv.on_error.iter()) {
                 push_named(&outcome.actions, actions);
             }

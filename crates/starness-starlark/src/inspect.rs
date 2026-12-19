@@ -15,11 +15,10 @@ use starlark_syntax::syntax::ast::{
 };
 use starness_ir::model::ProviderId;
 use starness_ir::{
-    BuiltinService, SECRET_MARKER_KEY, ServiceRef, StateId, StateKind, StateNodeDef,
+    EffectSpec, SECRET_MARKER_KEY, ServiceRef, StateId, StateKind, StateNodeDef,
 };
 
 use crate::loader::CompiledChart;
-use crate::types::{INVOKE_STATECHART_REF_KEY, INVOKE_STATECHART_SLOT_KEY};
 
 /// Default OS keychain service namespace (matches `@starness/secrets` default).
 pub const DEFAULT_SECRET_KEYCHAIN_SERVICE: &str = "starness";
@@ -1155,53 +1154,46 @@ fn collect_child_statecharts_info(
 ) {
     for (state_id, node) in states {
         for inv in node.invoke() {
-            if inv.src.builtin() == Some(BuiltinService::Statechart) {
-                let slot_key = inv
-                    .input
-                    .get("chart")
-                    .and_then(|c| c.get(INVOKE_STATECHART_SLOT_KEY))
-                    .and_then(JsonValue::as_str);
-                let ref_id = inv
-                    .input
-                    .get(INVOKE_STATECHART_REF_KEY)
-                    .and_then(JsonValue::as_str);
-                let child = slot_key
-                    .and_then(|k| compiled.child_charts.get(k))
-                    .or_else(|| ref_id.and_then(|k| compiled.child_charts.get(k)));
-                if let Some(child_chart) = child {
-                    let input_schema = child_chart
-                        .ir
-                        .schema
-                        .context
-                        .as_ref()
-                        .map(|ctx| ctx.json_schema.clone());
-                    let final_states = child_chart
-                        .ir
-                        .final_state_ids()
-                        .into_iter()
-                        .map(|s| s.as_str().to_owned())
-                        .collect();
-                    let terminal_outputs = child_chart
-                        .ir
-                        .schema
-                        .final_outputs
-                        .iter()
-                        .map(|(fs, fo)| TerminalOutputInfo {
-                            state: fs.as_str().to_owned(),
-                            record_type: fo.name.clone(),
-                            schema: fo.json_schema.clone(),
-                        })
-                        .collect();
-                    out.push(ChildStateChartInfo {
-                        state: state_id.as_str().to_owned(),
-                        invoke_id: inv.id.clone(),
-                        chart_id: child_chart.ir.id.clone(),
-                        input_schema,
-                        final_states,
-                        terminal_outputs,
-                        budget: inv.input.get("budget").cloned(),
-                    });
-                }
+            if let EffectSpec::Statechart {
+                chart,
+                chart_id,
+                budget,
+                ..
+            } = &inv.effect
+                && let Some(child_chart) = compiled.child_chart(*chart, chart_id)
+            {
+                let input_schema = child_chart
+                    .ir
+                    .schema
+                    .context
+                    .as_ref()
+                    .map(|ctx| ctx.json_schema.clone());
+                let final_states = child_chart
+                    .ir
+                    .final_state_ids()
+                    .into_iter()
+                    .map(|s| s.as_str().to_owned())
+                    .collect();
+                let terminal_outputs = child_chart
+                    .ir
+                    .schema
+                    .final_outputs
+                    .iter()
+                    .map(|(fs, fo)| TerminalOutputInfo {
+                        state: fs.as_str().to_owned(),
+                        record_type: fo.name.clone(),
+                        schema: fo.json_schema.clone(),
+                    })
+                    .collect();
+                out.push(ChildStateChartInfo {
+                    state: state_id.as_str().to_owned(),
+                    invoke_id: inv.id.clone(),
+                    chart_id: child_chart.ir.id.clone(),
+                    input_schema,
+                    final_states,
+                    terminal_outputs,
+                    budget: budget.as_ref().and_then(|b| serde_json::to_value(b).ok()),
+                });
             }
         }
         if let Some(children) = node.children() {
@@ -1256,17 +1248,20 @@ fn walk_ir_states(
         }
 
         for inv in node.invoke() {
-            let kind = match &inv.src {
+            let service = inv.service_ref();
+            let kind = match &service {
                 ServiceRef::Builtin(b) => b.display_kind(),
                 ServiceRef::Custom(_) => "custom",
             };
             let entry = cap_map
-                .entry((kind.to_owned(), inv.src.as_service_name().to_owned()))
+                .entry((kind.to_owned(), service.as_service_name().to_owned()))
                 .or_default();
             entry.0.insert(id.as_str().to_owned());
 
-            collect_ir_secrets(&inv.input, ir_secrets);
-            collect_static_invoke_details(inv.src.builtin(), &inv.input, &mut entry.1);
+            inv.effect.walk_literals(&mut |lit| {
+                collect_ir_secrets(lit, ir_secrets);
+            });
+            collect_static_invoke_details(&inv.effect, &mut entry.1);
         }
 
         if let Some(children) = child_states {
@@ -1323,82 +1318,77 @@ fn collect_ir_secrets(val: &JsonValue, out: &mut Vec<SecretRequirement>) {
     }
 }
 
-fn collect_static_invoke_details(
-    service: Option<BuiltinService>,
-    input: &JsonValue,
-    details: &mut BTreeSet<String>,
-) {
-    let Some(obj) = input.as_object() else {
-        return;
-    };
-    match service {
-        Some(BuiltinService::Exec) => {
-            if let Some(cmd) = obj
-                .get("cmd")
+fn push_non_empty(details: &mut BTreeSet<String>, raw: Option<&str>) {
+    if let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) {
+        details.insert(s.to_owned());
+    }
+}
+
+fn collect_static_invoke_details(effect: &EffectSpec, details: &mut BTreeSet<String>) {
+    match effect {
+        EffectSpec::Exec { spec } => {
+            let cmd = spec
+                .get_literal_field("cmd")
                 .and_then(JsonValue::as_array)
                 .and_then(|arr| arr.first())
+                .and_then(JsonValue::as_str);
+            push_non_empty(details, cmd);
+        }
+        EffectSpec::Llm { model, .. } => {
+            let name = model
+                .as_literal()
+                .and_then(JsonValue::as_str)
+                .or_else(|| model.get_literal_field("model").and_then(JsonValue::as_str));
+            push_non_empty(details, name);
+        }
+        EffectSpec::Decide { provider, .. } => {
+            let model = provider
+                .get_literal_field("model")
+                .and_then(JsonValue::as_str);
+            push_non_empty(details, model);
+        }
+        EffectSpec::Acp { agent, .. } => {
+            push_non_empty(
+                details,
+                agent.get_literal_field("id").and_then(JsonValue::as_str),
+            );
+            push_non_empty(
+                details,
+                agent
+                    .get_literal_field("command")
+                    .and_then(JsonValue::as_str),
+            );
+        }
+        EffectSpec::Mcp { server, tool, .. } => {
+            push_non_empty(
+                details,
+                server.get_literal_field("id").and_then(JsonValue::as_str),
+            );
+            push_non_empty(
+                details,
+                server
+                    .get_literal_field("command")
+                    .and_then(JsonValue::as_str),
+            );
+            if let Some(url) = server
+                .get_literal_field("url")
                 .and_then(JsonValue::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                details.insert(cmd.to_owned());
+                details.insert(summarize_url(url));
             }
+            push_non_empty(details, tool.as_literal().and_then(JsonValue::as_str));
         }
-        Some(BuiltinService::Llm | BuiltinService::Decide) => {
-            if let Some(model) = obj
-                .get("model")
-                .and_then(JsonValue::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                details.insert(model.to_owned());
-            }
-        }
-        Some(BuiltinService::Acp) => {
-            for key in ["agent", "command", "preset"] {
-                if let Some(val) = obj
-                    .get(key)
-                    .and_then(JsonValue::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    details.insert(val.to_owned());
-                }
-            }
-            if let Some(cmd) = obj
-                .get("cmd")
-                .and_then(JsonValue::as_array)
-                .and_then(|arr| arr.first())
-                .and_then(JsonValue::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                details.insert(cmd.to_owned());
-            }
-        }
-        Some(BuiltinService::Mcp) => {
-            if let Some(server) = obj.get("server").and_then(JsonValue::as_object) {
-                if let Some(cmd) = server
-                    .get("command")
-                    .and_then(JsonValue::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    details.insert(cmd.to_owned());
-                }
-                if let Some(url) = server
-                    .get("url")
-                    .and_then(JsonValue::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    details.insert(summarize_url(url));
-                }
-            }
-        }
-        Some(BuiltinService::Http) => {
-            if let Some(url) = obj
-                .get("url")
+        EffectSpec::Http { request } => {
+            push_non_empty(
+                details,
+                request
+                    .get_literal_field("method")
+                    .and_then(JsonValue::as_str),
+            );
+            if let Some(url) = request
+                .get_literal_field("url")
                 .and_then(JsonValue::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -1406,7 +1396,10 @@ fn collect_static_invoke_details(
                 details.insert(summarize_url(url));
             }
         }
-        Some(BuiltinService::Batch | BuiltinService::Statechart) | None => {}
+        EffectSpec::Statechart { chart_id, .. } => {
+            push_non_empty(details, Some(chart_id.as_str()));
+        }
+        EffectSpec::Batch { .. } | EffectSpec::Custom { .. } => {}
     }
 }
 
@@ -1679,5 +1672,112 @@ chart = statechart(
         assert_eq!(infer_decision_provider("gemini-decision-1"), "google");
         assert_eq!(infer_decision_provider("typesafe/jev-1.14"), "openrouter");
         assert_eq!(infer_decision_provider("gpt-6-luna"), "openai");
+    }
+
+    #[test]
+    fn collect_static_invoke_details_reads_typed_effect_spec_fields() {
+        use serde_json::json;
+        use starness_ir::{ChildChartId, ValueExpr};
+
+        let mut details = BTreeSet::new();
+        collect_static_invoke_details(
+            &EffectSpec::Llm {
+                model: ValueExpr::Literal(json!({"model": "openai::gpt-5"})),
+                prompt: ValueExpr::null(),
+                messages: ValueExpr::null(),
+                system: ValueExpr::null(),
+                system_cache: ValueExpr::null(),
+                context: ValueExpr::null(),
+                tools: ValueExpr::Literal(json!([])),
+                tool_choice: ValueExpr::null(),
+                schema: ValueExpr::null(),
+                stream: true,
+                timeout_ms: None,
+            },
+            &mut details,
+        );
+        collect_static_invoke_details(
+            &EffectSpec::Llm {
+                model: ValueExpr::Literal(json!("anthropic::claude-sonnet-4")),
+                prompt: ValueExpr::null(),
+                messages: ValueExpr::null(),
+                system: ValueExpr::null(),
+                system_cache: ValueExpr::null(),
+                context: ValueExpr::null(),
+                tools: ValueExpr::Literal(json!([])),
+                tool_choice: ValueExpr::null(),
+                schema: ValueExpr::null(),
+                stream: true,
+                timeout_ms: None,
+            },
+            &mut details,
+        );
+        collect_static_invoke_details(
+            &EffectSpec::Decide {
+                provider: ValueExpr::Literal(json!({"provider": "google", "model": "gemini-decision-1"})),
+                evidence: ValueExpr::null(),
+                questions: ValueExpr::null(),
+                images: ValueExpr::null(),
+                timeout_ms: None,
+            },
+            &mut details,
+        );
+        collect_static_invoke_details(
+            &EffectSpec::Acp {
+                agent: ValueExpr::Literal(json!({"id": "reviewer", "command": "codex"})),
+                prompt: ValueExpr::null(),
+                context: ValueExpr::null(),
+                tools: vec![],
+            },
+            &mut details,
+        );
+        collect_static_invoke_details(
+            &EffectSpec::Mcp {
+                server: ValueExpr::Literal(json!({"id": "github", "command": "npx"})),
+                tool: ValueExpr::Literal(json!("create_pr")),
+                arguments: ValueExpr::Literal(json!({})),
+                check_tool_error: true,
+            },
+            &mut details,
+        );
+        collect_static_invoke_details(
+            &EffectSpec::Exec {
+                spec: ValueExpr::Literal(json!({"cmd": ["cargo", "test"]})),
+            },
+            &mut details,
+        );
+        collect_static_invoke_details(
+            &EffectSpec::Http {
+                request: ValueExpr::Literal(json!({"method": "POST", "url": "https://api.example.com/hook"})),
+            },
+            &mut details,
+        );
+        collect_static_invoke_details(
+            &EffectSpec::Statechart {
+                chart: ChildChartId(0),
+                chart_id: "verify_flow".to_owned(),
+                input: ValueExpr::null(),
+                budget: None,
+                max_depth: None,
+            },
+            &mut details,
+        );
+
+        for expected in [
+            "openai::gpt-5",
+            "anthropic::claude-sonnet-4",
+            "gemini-decision-1",
+            "reviewer",
+            "codex",
+            "github",
+            "npx",
+            "create_pr",
+            "cargo",
+            "POST",
+            "api.example.com",
+            "verify_flow",
+        ] {
+            assert!(details.contains(expected), "missing `{expected}` in {details:?}");
+        }
     }
 }

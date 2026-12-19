@@ -14,8 +14,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, bail};
 use serde_json::{Map, Value, json};
 use starness_starlark::{
-    ArtifactMode, CompiledAgentTool, INVOKE_TOOL_SLOT_KEY, TypeRegistry,
-    instantiate_record_with_registry,
+    ArtifactMode, CompiledAgentTool, TypeRegistry, instantiate_record_with_registry,
 };
 use starlark::environment::Module;
 use starlark::eval::Evaluator;
@@ -59,7 +58,7 @@ t.join(timeout=2.0)
 /// Per-invocation Starlark tool evaluation context bound via `tokio::task_local!`.
 #[derive(Clone)]
 pub(crate) struct ToolRuntimeScope {
-    pub tools: Arc<HashMap<String, CompiledAgentTool>>,
+    pub tools: Arc<Vec<CompiledAgentTool>>,
     pub type_registry: Arc<TypeRegistry>,
     pub context_record_type: Option<OwnedFrozenValue>,
     pub ctx_snapshot: Value,
@@ -173,17 +172,19 @@ impl TurnMcpServer {
         let mut initial_artifacts = Map::new();
 
         for item in tool_refs {
-            let slot_name = item
-                .get(INVOKE_TOOL_SLOT_KEY)
-                .and_then(Value::as_str)
+            let tool_idx = item
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
                 .ok_or_else(|| {
-                    anyhow::anyhow!("invalid tool entry in `invoke_agent`: expected tool slot ref, got {item}")
+                    anyhow::anyhow!(
+                        "invalid tool entry in `invoke_agent`: expected tool id, got {item}"
+                    )
                 })?;
             let compiled = runtime_scope
                 .tools
-                .get(slot_name)
+                .get(tool_idx)
                 .cloned()
-                .ok_or_else(|| anyhow::anyhow!("missing compiled MCP tool slot `{slot_name}`"))?;
+                .ok_or_else(|| anyhow::anyhow!("missing compiled MCP tool id `{tool_idx}`"))?;
             let tool_name = compiled.name().to_owned();
             if tools_by_name.contains_key(&tool_name) {
                 bail!("duplicate MCP tool name `{tool_name}` in `invoke_agent`");

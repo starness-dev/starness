@@ -65,11 +65,11 @@ use std::sync::Arc;
 use indexmap::IndexMap;
 use serde_json::{Map, Value};
 use starness_ir::{
-    ActionDef, BuiltinService, DelayRef, EmitPayload, FinalOutput, GuardRef, InvokeDef, MachineDef,
-    OutcomeDef, SendTarget, ServiceRef, StateId, StateKind, StateNodeDef, StatePath, TransitionDef,
-    TransitionKind,
+    ActionDef, AssignRef, CallableId, DelayRef, EffectSpec, EmitPayload, FinalOutput, GuardRef,
+    InvokeDef, MachineDef, OutcomeDef, SendTarget, StateId, StateKind, StateNodeDef, StatePath,
+    TransitionDef, TransitionKind, ValueExpr,
 };
-use starness_starlark::{CompiledChart, INVOKE_INPUT_SLOT_KEY, INVOKE_STATECHART_REF_KEY};
+use starness_starlark::{CallableArity, CompiledCallable, CompiledChart};
 use starlark::environment::Module;
 use starlark::eval::Evaluator;
 use starlark::values::dict::AllocDict;
@@ -341,42 +341,13 @@ fn assign_custom_ids_recursive(state: &mut StateConfig) {
 /// Renders a clean Harel `stateDiagram-v2` Mermaid diagram from a [`CompiledChart`].
 pub fn render_mermaid(chart: &CompiledChart) -> Result<String, ChartRuntimeError> {
     let _machine = compile_ir_to_machine(&chart.ir)?;
-
-    let guard_labels: HashMap<String, String> = chart
-        .guards
-        .iter()
-        .map(|(slot_name, val)| (slot_name.clone(), extract_starlark_fn_name(val, slot_name)))
-        .collect();
-
-    let reducer_labels: HashMap<String, String> = chart
-        .reducers
-        .iter()
-        .map(|(slot_name, val)| (slot_name.clone(), extract_starlark_fn_name(val, slot_name)))
-        .collect();
-
-    let delay_labels: HashMap<String, String> = chart
-        .delays
-        .iter()
-        .map(|(slot_name, val)| (slot_name.clone(), extract_starlark_fn_name(val, slot_name)))
-        .collect();
-
-    Ok(render_harel_mermaid(
-        &chart.ir,
-        &guard_labels,
-        &reducer_labels,
-        &delay_labels,
-    ))
+    Ok(render_harel_mermaid(&chart.ir, &chart.callables))
 }
 
 /// Renders a Harel `stateDiagram-v2` Mermaid diagram directly from [`MachineDef`].
 pub fn render_ir_mermaid(ir: &MachineDef) -> Result<String, ChartRuntimeError> {
     let _machine = compile_ir_to_machine(ir)?;
-    Ok(render_harel_mermaid(
-        ir,
-        &HashMap::new(),
-        &HashMap::new(),
-        &HashMap::new(),
-    ))
+    Ok(render_harel_mermaid(ir, &[]))
 }
 
 /// Renders the raw `xstate_core::export::to_mermaid` output if needed for XState compatibility.
@@ -399,18 +370,11 @@ const MERMAID_KEYWORDS: &[&str] = &[
     "hide",
 ];
 
-fn extract_starlark_fn_name(val: &OwnedFrozenValue, fallback: &str) -> String {
-    let raw = val.value().to_str();
-    let trimmed = raw
-        .trim_start_matches("<function ")
-        .trim_start_matches('<')
-        .trim_end_matches('>');
-    let candidate = trimmed.rsplit('.').next().unwrap_or(trimmed).trim();
-    if candidate.is_empty() {
-        fallback.to_owned()
-    } else {
-        candidate.to_owned()
-    }
+fn callable_label(callables: &[CompiledCallable], slot: CallableId, fallback: String) -> String {
+    callables
+        .get(slot.0)
+        .map(|c| c.name.clone())
+        .unwrap_or(fallback)
 }
 
 fn mermaid_safe_id(raw: &str) -> String {
@@ -435,44 +399,42 @@ fn mermaid_safe_id(raw: &str) -> String {
     }
 }
 
-fn format_guard_label(guard: &GuardRef, guard_labels: &HashMap<String, String>) -> String {
+fn format_guard_label(guard: &GuardRef, callables: &[CompiledCallable]) -> String {
     match guard {
         GuardRef::Named(name) => name.clone(),
         GuardRef::StarlarkSlot(slot) => {
-            let key = GuardRef::starlark_slot_name(*slot);
-            guard_labels.get(&key).cloned().unwrap_or(key)
+            callable_label(callables, *slot, GuardRef::starlark_slot_name(*slot))
         }
         GuardRef::StateIn(state_id) => format!("in {state_id}"),
         GuardRef::AllOf(items) => items
             .iter()
-            .map(|g| format_guard_label(g, guard_labels))
+            .map(|g| format_guard_label(g, callables))
             .collect::<Vec<_>>()
             .join(" && "),
         GuardRef::AnyOf(items) => items
             .iter()
-            .map(|g| format_guard_label(g, guard_labels))
+            .map(|g| format_guard_label(g, callables))
             .collect::<Vec<_>>()
             .join(" || "),
-        GuardRef::Not(inner) => format!("!{}", format_guard_label(inner, guard_labels)),
+        GuardRef::Not(inner) => format!("!{}", format_guard_label(inner, callables)),
     }
 }
 
-fn format_transition_label(
-    tr: &TransitionDef,
-    guard_labels: &HashMap<String, String>,
-    reducer_labels: &HashMap<String, String>,
-) -> String {
+fn format_transition_label(tr: &TransitionDef, callables: &[CompiledCallable]) -> String {
     let mut label = tr.event.replace([';', '\n'], " ");
 
     if let Some(guard) = tr.guard() {
-        let g = format_guard_label(guard, guard_labels);
+        let g = format_guard_label(guard, callables);
         label.push_str(&format!(" [{g}]"));
     }
 
     let mut effects: Vec<String> = Vec::new();
     if let Some(assign) = tr.assign() {
-        let key = assign.runtime_name();
-        let fn_name = reducer_labels.get(&key).cloned().unwrap_or(key);
+        let fn_name = match assign {
+            AssignRef::StarlarkSlot(slot) => {
+                callable_label(callables, *slot, AssignRef::starlark_slot_name(*slot))
+            }
+        };
         effects.push(format!("assign {fn_name}"));
     }
     effects.extend(tr.actions().iter().map(ActionDef::diagram_label));
@@ -485,12 +447,7 @@ fn format_transition_label(
     label
 }
 
-fn render_harel_mermaid(
-    ir: &MachineDef,
-    guard_labels: &HashMap<String, String>,
-    reducer_labels: &HashMap<String, String>,
-    delay_labels: &HashMap<String, String>,
-) -> String {
+fn render_harel_mermaid(ir: &MachineDef, callables: &[CompiledCallable]) -> String {
     let mut lines = vec![
         "stateDiagram-v2".to_owned(),
         format!("    [*] --> {}", mermaid_safe_id(ir.initial.as_str())),
@@ -498,16 +455,7 @@ fn render_harel_mermaid(
     let mut edges = Vec::new();
 
     for (state_id, node) in &ir.states {
-        emit_mermaid_node(
-            state_id,
-            node,
-            1,
-            guard_labels,
-            reducer_labels,
-            delay_labels,
-            &mut lines,
-            &mut edges,
-        );
+        emit_mermaid_node(state_id, node, 1, callables, &mut lines, &mut edges);
     }
 
     if !edges.is_empty() {
@@ -518,14 +466,11 @@ fn render_harel_mermaid(
     lines.join("\n")
 }
 
-#[allow(clippy::too_many_arguments)]
 fn emit_mermaid_node(
     state_id: &StateId,
     node: &StateNodeDef,
     depth: usize,
-    guard_labels: &HashMap<String, String>,
-    reducer_labels: &HashMap<String, String>,
-    delay_labels: &HashMap<String, String>,
+    callables: &[CompiledCallable],
     lines: &mut Vec<String>,
     edges: &mut Vec<String>,
 ) {
@@ -574,9 +519,7 @@ fn emit_mermaid_node(
                     child_id,
                     child_node,
                     depth + 1,
-                    guard_labels,
-                    reducer_labels,
-                    delay_labels,
+                    callables,
                     lines,
                     edges,
                 );
@@ -604,9 +547,7 @@ fn emit_mermaid_node(
                     region_id,
                     region_node,
                     depth + 1,
-                    guard_labels,
-                    reducer_labels,
-                    delay_labels,
+                    callables,
                     lines,
                     edges,
                 );
@@ -639,8 +580,7 @@ fn emit_mermaid_node(
                 &pad,
                 &format!("done.invoke.{inv_name}"),
                 outcome,
-                guard_labels,
-                reducer_labels,
+                callables,
                 lines,
                 edges,
             );
@@ -652,8 +592,7 @@ fn emit_mermaid_node(
                 &pad,
                 &format!("error.invoke.{inv_name}"),
                 outcome,
-                guard_labels,
-                reducer_labels,
+                callables,
                 lines,
                 edges,
             );
@@ -661,29 +600,11 @@ fn emit_mermaid_node(
     }
 
     for outcome in node.on_done() {
-        emit_outcome_mermaid(
-            &mid,
-            &pad,
-            "onDone",
-            outcome,
-            guard_labels,
-            reducer_labels,
-            lines,
-            edges,
-        );
+        emit_outcome_mermaid(&mid, &pad, "onDone", outcome, callables, lines, edges);
     }
 
     for outcome in node.always() {
-        emit_outcome_mermaid(
-            &mid,
-            &pad,
-            "always",
-            outcome,
-            guard_labels,
-            reducer_labels,
-            lines,
-            edges,
-        );
+        emit_outcome_mermaid(&mid, &pad, "always", outcome, callables, lines, edges);
     }
 
     for after_def in node.after() {
@@ -691,8 +612,7 @@ fn emit_mermaid_node(
             DelayRef::FixedMs(ms) => format!("{ms}ms"),
             DelayRef::Named(name) => name.clone(),
             DelayRef::StarlarkSlot(slot) => {
-                let key = DelayRef::starlark_slot_name(*slot);
-                delay_labels.get(&key).cloned().unwrap_or(key)
+                callable_label(callables, *slot, DelayRef::starlark_slot_name(*slot))
             }
         };
         for outcome in &after_def.outcomes {
@@ -701,8 +621,7 @@ fn emit_mermaid_node(
                 &pad,
                 &format!("after {delay_display}"),
                 outcome,
-                guard_labels,
-                reducer_labels,
+                callables,
                 lines,
                 edges,
             );
@@ -715,7 +634,7 @@ fn emit_mermaid_node(
                 lines.push(format!("{pad}{mid} : forbid {}", tr.event));
             }
             TransitionKind::Transition { target, .. } => {
-                let label = format_transition_label(tr, guard_labels, reducer_labels);
+                let label = format_transition_label(tr, callables);
                 match target {
                     Some(target) => {
                         edges.push(format!(
@@ -736,26 +655,33 @@ fn emit_mermaid_node(
     }
 }
 
-fn format_invoke_id_label(inv: &InvokeDef) -> &str {
-    inv.id.as_deref().unwrap_or_else(|| inv.src.display_label())
+fn format_invoke_id_label(inv: &InvokeDef) -> String {
+    inv.id
+        .clone()
+        .unwrap_or_else(|| inv.service_ref().display_label().to_owned())
 }
 
 fn format_invoke_src_label(inv: &InvokeDef) -> String {
-    match &inv.src {
-        ServiceRef::Builtin(BuiltinService::Http) => {
-            if let Some(obj) = inv.input.as_object()
-                && !obj.contains_key(INVOKE_INPUT_SLOT_KEY)
-            {
-                let m = obj.get("method").and_then(Value::as_str).unwrap_or("GET");
-                let u = obj.get("url").and_then(Value::as_str).unwrap_or("");
-                return format!("http {m} {u}").trim().to_owned();
+    match &inv.effect {
+        EffectSpec::Http { request } => {
+            if request.as_literal().is_some_and(Value::is_object) || matches!(request, ValueExpr::Object(_)) {
+                let m = request
+                    .get_literal_field("method")
+                    .and_then(Value::as_str)
+                    .unwrap_or("GET");
+                let u = request
+                    .get_literal_field("url")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if !u.is_empty() || request.get_literal_field("method").is_some() {
+                    return format!("http {m} {u}").trim().to_owned();
+                }
             }
             "http".to_owned()
         }
-        ServiceRef::Builtin(BuiltinService::Exec) => {
-            if let Some(cmd) = inv
-                .input
-                .get("cmd")
+        EffectSpec::Exec { spec } => {
+            if let Some(cmd) = spec
+                .get_literal_field("cmd")
                 .and_then(Value::as_array)
                 .and_then(|a| a.first())
                 .and_then(Value::as_str)
@@ -764,35 +690,43 @@ fn format_invoke_src_label(inv: &InvokeDef) -> String {
             }
             "exec".to_owned()
         }
-        ServiceRef::Builtin(BuiltinService::Acp) => {
-            if let Some(agent) = inv.input.get("agent").and_then(Value::as_object) {
-                let id = agent.get("id").and_then(Value::as_str).unwrap_or("agent");
-                let cmd = agent.get("command").and_then(Value::as_str).unwrap_or("");
+        EffectSpec::Acp { agent, .. } => {
+            if agent.as_literal().is_some_and(Value::is_object) || matches!(agent, ValueExpr::Object(_)) {
+                let id = agent
+                    .get_literal_field("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("agent");
+                let cmd = agent
+                    .get_literal_field("command")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
                 return format!("acp {id} ({cmd})").trim().to_owned();
             }
             "acp".to_owned()
         }
-        ServiceRef::Builtin(BuiltinService::Mcp) => {
-            let sid = inv
-                .input
-                .get("server")
-                .and_then(|s| s.get("id"))
+        EffectSpec::Mcp { server, tool, .. } => {
+            let sid = server
+                .get_literal_field("id")
                 .and_then(Value::as_str)
                 .unwrap_or("mcp");
-            let tool = inv
-                .input
-                .get("tool")
+            let tool_name = tool
+                .as_literal()
                 .and_then(Value::as_str)
                 .unwrap_or("call");
-            format!("mcp {sid}.{tool}")
+            format!("mcp {sid}.{tool_name}")
         }
-        ServiceRef::Builtin(BuiltinService::Decide) => {
-            if let Some(prov) = inv.input.get("provider").and_then(Value::as_object) {
-                let p = prov
-                    .get("provider")
+        EffectSpec::Decide { provider, .. } => {
+            if provider.as_literal().is_some_and(Value::is_object)
+                || matches!(provider, ValueExpr::Object(_))
+            {
+                let p = provider
+                    .get_literal_field("provider")
                     .and_then(Value::as_str)
                     .unwrap_or("decide");
-                let m = prov.get("model").and_then(Value::as_str).unwrap_or("");
+                let m = provider
+                    .get_literal_field("model")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
                 if !m.is_empty() {
                     return format!("decide {p} ({m})");
                 }
@@ -800,41 +734,35 @@ fn format_invoke_src_label(inv: &InvokeDef) -> String {
             }
             "decide".to_owned()
         }
-        ServiceRef::Builtin(BuiltinService::Llm) => {
-            if let Some(m) = inv
-                .input
-                .get("model")
-                .and_then(|v| v.as_str().or_else(|| v.get("model").and_then(Value::as_str)))
+        EffectSpec::Llm { model, .. } => {
+            if let Some(m) = model
+                .as_literal()
+                .and_then(Value::as_str)
+                .or_else(|| model.get_literal_field("model").and_then(Value::as_str))
                 && !m.is_empty()
             {
                 return format!("llm {}", m.replace("::", "/"));
             }
             "llm".to_owned()
         }
-        ServiceRef::Builtin(BuiltinService::Batch) => "batch".to_owned(),
-        ServiceRef::Builtin(BuiltinService::Statechart) => {
-            if let Some(cid) = inv
-                .input
-                .get(INVOKE_STATECHART_REF_KEY)
-                .and_then(Value::as_str)
-                && !cid.is_empty()
-            {
-                return format!("statechart:{cid}");
+        EffectSpec::Batch { .. } => "batch".to_owned(),
+        EffectSpec::Statechart { chart_id, .. } => {
+            if !chart_id.is_empty() {
+                format!("statechart:{chart_id}")
+            } else {
+                "statechart".to_owned()
             }
-            "statechart".to_owned()
         }
-        ServiceRef::Custom(name) => name.clone(),
+        EffectSpec::Custom { service, .. } => service.clone(),
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn emit_outcome_mermaid(
     mid: &str,
     pad: &str,
     trigger_label: &str,
     outcome: &OutcomeDef,
-    guard_labels: &HashMap<String, String>,
-    reducer_labels: &HashMap<String, String>,
+    callables: &[CompiledCallable],
     lines: &mut Vec<String>,
     edges: &mut Vec<String>,
 ) {
@@ -850,7 +778,7 @@ fn emit_outcome_mermaid(
         description: outcome.description.clone(),
         span: outcome.span.clone(),
     };
-    let label = format_transition_label(&synthetic, guard_labels, reducer_labels);
+    let label = format_transition_label(&synthetic, callables);
     match &outcome.target {
         Some(target) => edges.push(format!(
             "    {mid} --> {} : {label}",
@@ -1012,8 +940,8 @@ fn configure_state_node(
         sb = sb.after(delay_key, branches);
     }
 
-    for inv in node.invoke() {
-        sb = sb.invoke(lower_invoke_to_builder(inv, state_id));
+    for (ordinal, inv) in node.invoke().iter().enumerate() {
+        sb = sb.invoke(lower_invoke_to_builder(inv, state_id, ordinal));
     }
 
     sb
@@ -1068,7 +996,7 @@ fn lower_action_to_builder(action: &ActionDef) -> BuilderAction {
                     ba = ba.param("payload", val.clone());
                 }
                 EmitPayload::DynamicSlot(slot) => {
-                    ba = ba.param("payload_fn", ActionDef::emit_slot_name(*slot));
+                    ba = ba.param("payload_fn", serde_json::json!(slot.0));
                 }
             }
             ba
@@ -1102,18 +1030,17 @@ fn lower_action_to_builder(action: &ActionDef) -> BuilderAction {
     }
 }
 
-fn lower_invoke_to_builder(inv: &InvokeDef, state_id: &StateId) -> BuilderInvoke {
-    let mut bi = BuilderInvoke::new(inv.src.as_service_name());
+fn lower_invoke_to_builder(inv: &InvokeDef, state_id: &StateId, ordinal: usize) -> BuilderInvoke {
+    let mut bi = BuilderInvoke::new(inv.service_ref().as_service_name());
     if let Some(id) = &inv.id {
         bi = bi.id(id);
     }
     // Wrap the input in a metadata envelope so service wrappers know which invoke
-    // (and owning state) they run for; `build_machine_logic` unwraps it before the
-    // service sees its input.
+    // (and owning state/ordinal) they run for.
     let trace_id = inv.id.clone().unwrap_or_else(|| state_id.as_str().to_owned());
     bi = bi.input(serde_json::json!({
-        (trace::INVOKE_ENVELOPE_KEY): { "id": trace_id, "state": state_id.as_str() },
-        "input": inv.input,
+        (trace::INVOKE_ENVELOPE_KEY): { "id": trace_id, "state": state_id.as_str(), "ordinal": ordinal },
+        "input": Value::Null,
     }));
     if !inv.on_done.is_empty() {
         bi = bi.on_done(
@@ -1229,6 +1156,105 @@ pub fn build_machine_logic_traced(
     build_machine_logic_traced_with_depth(chart, callbacks, trace, 0)
 }
 
+#[derive(Default)]
+struct IrCallableIndex {
+    guards: HashSet<CallableId>,
+    reducers: HashSet<CallableId>,
+    delays: HashSet<CallableId>,
+    effects: HashMap<(String, usize), EffectSpec>,
+}
+
+impl IrCallableIndex {
+    fn from_states(states: &IndexMap<StateId, StateNodeDef>) -> Self {
+        let mut idx = Self::default();
+        idx.walk(states);
+        idx
+    }
+
+    fn walk(&mut self, states: &IndexMap<StateId, StateNodeDef>) {
+        for (state_id, node) in states {
+            for act in node.entry().iter().chain(node.exit().iter()) {
+                self.record_action(act);
+            }
+            for tr in node.on() {
+                if let Some(g) = tr.guard() {
+                    self.record_guard(g);
+                }
+                if let Some(AssignRef::StarlarkSlot(id)) = tr.assign() {
+                    self.reducers.insert(*id);
+                }
+                for act in tr.actions() {
+                    self.record_action(act);
+                }
+            }
+            for outcome in node.always().iter().chain(node.on_done().iter()) {
+                self.record_outcome(outcome);
+            }
+            for after_def in node.after() {
+                if let DelayRef::StarlarkSlot(id) = after_def.delay {
+                    self.delays.insert(id);
+                }
+                for outcome in &after_def.outcomes {
+                    self.record_outcome(outcome);
+                }
+            }
+            for (ordinal, inv) in node.invoke().iter().enumerate() {
+                self.effects
+                    .insert((state_id.as_str().to_owned(), ordinal), inv.effect.clone());
+                for outcome in inv.on_done.iter().chain(inv.on_error.iter()) {
+                    self.record_outcome(outcome);
+                }
+            }
+            if let Some(children) = node.children() {
+                self.walk(children);
+            }
+        }
+    }
+
+    fn record_guard(&mut self, guard: &GuardRef) {
+        match guard {
+            GuardRef::StarlarkSlot(id) => {
+                self.guards.insert(*id);
+            }
+            GuardRef::AllOf(items) | GuardRef::AnyOf(items) => {
+                for item in items {
+                    self.record_guard(item);
+                }
+            }
+            GuardRef::Not(inner) => self.record_guard(inner),
+            GuardRef::Named(_) | GuardRef::StateIn(_) => {}
+        }
+    }
+
+    fn record_action(&mut self, action: &ActionDef) {
+        match action {
+            ActionDef::Raise {
+                delay: Some(DelayRef::StarlarkSlot(id)),
+                ..
+            }
+            | ActionDef::SendTo {
+                delay: Some(DelayRef::StarlarkSlot(id)),
+                ..
+            } => {
+                self.delays.insert(*id);
+            }
+            _ => {}
+        }
+    }
+
+    fn record_outcome(&mut self, outcome: &OutcomeDef) {
+        if let Some(g) = &outcome.guard {
+            self.record_guard(g);
+        }
+        if let Some(AssignRef::StarlarkSlot(id)) = outcome.assign {
+            self.reducers.insert(id);
+        }
+        for act in &outcome.actions {
+            self.record_action(act);
+        }
+    }
+}
+
 pub(crate) fn build_machine_logic_traced_with_depth(
     chart: &CompiledChart,
     callbacks: &HostCallbacks,
@@ -1238,24 +1264,33 @@ pub(crate) fn build_machine_logic_traced_with_depth(
     let mut logic = MachineLogic::dynamic();
     let record_ctor = chart.context_record_type.clone();
     let type_registry = Arc::new(chart.type_registry.clone());
+    let ir_idx = IrCallableIndex::from_states(&chart.ir.states);
 
-    for (guard_name, frozen_guard) in &chart.guards {
-        let guard_fn = frozen_guard.clone();
+    for guard_id in &ir_idx.guards {
+        let Some(entry) = chart.callable(*guard_id) else {
+            continue;
+        };
+        let guard_name = GuardRef::starlark_slot_name(*guard_id);
+        let guard_fn = entry.func.clone();
         let rec_ctor = record_ctor.clone();
         let reg = Arc::clone(&type_registry);
-        let gname = guard_name.clone();
-        logic = logic.guard(guard_name.clone(), move |ctx, event, _params| {
+        let gname = entry.name.clone();
+        logic = logic.guard(guard_name, move |ctx, event, _params| {
             eval_starlark_guard(&gname, &guard_fn, rec_ctor.as_ref(), &reg, ctx, event)
         });
     }
 
-    for (reducer_name, frozen_reducer) in &chart.reducers {
-        let reducer_fn = frozen_reducer.clone();
+    for reducer_id in &ir_idx.reducers {
+        let Some(entry) = chart.callable(*reducer_id) else {
+            continue;
+        };
+        let reducer_name = AssignRef::starlark_slot_name(*reducer_id);
+        let reducer_fn = entry.func.clone();
         let rec_ctor = record_ctor.clone();
         let reg = Arc::clone(&type_registry);
-        let rname = reducer_name.clone();
+        let rname = entry.name.clone();
         logic = logic.action(
-            reducer_name.clone(),
+            reducer_name,
             move |scope: &mut ActionScope<'_, DynContext>| {
                 let next_ctx = eval_starlark_reducer(
                     &rname,
@@ -1295,9 +1330,9 @@ pub(crate) fn build_machine_logic_traced_with_depth(
         );
     }
 
-    let emit_payloads = Arc::new(chart.emit_payloads.clone());
+    let callables = Arc::new(chart.callables.clone());
     {
-        let emit_payloads = Arc::clone(&emit_payloads);
+        let callables = Arc::clone(&callables);
         let rec_ctor = record_ctor.clone();
         let reg = Arc::clone(&type_registry);
         let hub = trace.clone();
@@ -1316,16 +1351,18 @@ pub(crate) fn build_machine_logic_traced_with_depth(
                     .get("payload")
                     .cloned()
                     .unwrap_or(Value::Null);
-                let resolved_payload = if let Some(slot) =
-                    scope.params.get("payload_fn").and_then(Value::as_str)
+                let resolved_payload = if let Some(slot_idx) = scope
+                    .params
+                    .get("payload_fn")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| usize::try_from(n).ok())
                 {
-                    let Some(callable) = emit_payloads.get(slot) else {
+                    let Some(callable) = callables.get(slot_idx) else {
                         return Err(XStateError::Logic(format!(
-                            "missing emit_event payload callback `{slot}`"
+                            "missing emit_event payload callback `{slot_idx}`"
                         )));
                     };
                     eval_starlark_emit_payload(
-                        slot,
                         callable,
                         rec_ctor.as_ref(),
                         &reg,
@@ -1354,12 +1391,16 @@ pub(crate) fn build_machine_logic_traced_with_depth(
         }
     }
 
-    for (delay_name, frozen_delay) in &chart.delays {
-        let delay_fn = frozen_delay.clone();
+    for delay_id in &ir_idx.delays {
+        let Some(entry) = chart.callable(*delay_id) else {
+            continue;
+        };
+        let delay_name = DelayRef::starlark_slot_name(*delay_id);
+        let delay_fn = entry.func.clone();
         let rec_ctor = record_ctor.clone();
         let reg = Arc::clone(&type_registry);
-        let dname = delay_name.clone();
-        logic = logic.delay_fn(delay_name.clone(), move |ctx, event| {
+        let dname = entry.name.clone();
+        logic = logic.delay_fn(delay_name, move |ctx, event| {
             eval_starlark_delay(&dname, &delay_fn, rec_ctor.as_ref(), &reg, ctx, event)
         });
     }
@@ -1377,32 +1418,39 @@ pub(crate) fn build_machine_logic_traced_with_depth(
         });
     }
 
-    let input_slots = Arc::new(chart.inputs.clone());
+    let effects = Arc::new(ir_idx.effects);
     let tool_slots = Arc::new(chart.tools.clone());
 
     for (service_name, service_fn) in &callbacks.sync_services {
         let service_fn = Arc::clone(service_fn);
         let sname = service_name.clone();
-        let input_slots = Arc::clone(&input_slots);
+        let callables = Arc::clone(&callables);
+        let effects = Arc::clone(&effects);
         let type_registry = Arc::clone(&type_registry);
         let rec_ctor = record_ctor.clone();
         let hub = trace.clone();
         logic = logic.service(service_name.clone(), move |ctx, raw_input| {
-            let (meta, user_input) = trace::split_invoke_envelope(raw_input, &sname);
+            let (meta, fallback_input) = trace::split_invoke_envelope(raw_input, &sname);
             let scope = hub
                 .as_ref()
-                .zip(meta)
+                .zip(meta.clone())
                 .map(|(hub, meta)| trace::ServiceScope::new(Arc::clone(hub), meta));
             let started = std::time::Instant::now();
             let run = || -> Result<Value, XStateError> {
-                let resolved_input = resolve_dynamic_service_input(
-                    &sname,
-                    &user_input,
-                    &input_slots,
-                    rec_ctor.as_ref(),
-                    &type_registry,
-                    ctx,
-                )?;
+                let resolved_input = match meta
+                    .as_ref()
+                    .and_then(|m| effects.get(&(m.state.clone(), m.ordinal)))
+                {
+                    Some(effect) => eval_value_expr(
+                        &sname,
+                        &effect.to_input_expr(),
+                        &callables,
+                        rec_ctor.as_ref(),
+                        &type_registry,
+                        ctx,
+                    )?,
+                    None => fallback_input.clone(),
+                };
                 if let Some(scope) = &scope {
                     scope.started(&resolved_input);
                 }
@@ -1421,27 +1469,36 @@ pub(crate) fn build_machine_logic_traced_with_depth(
     }
 
     let child_charts = Arc::new(chart.child_charts.clone());
+    let child_charts_by_id = Arc::new(chart.child_charts_by_id.clone());
     let callbacks_for_children = Arc::new(callbacks.clone());
     for (service_name, service_fn) in &callbacks.async_services {
         let service_fn = Arc::clone(service_fn);
         let sname = service_name.clone();
-        let input_slots = Arc::clone(&input_slots);
+        let callables = Arc::clone(&callables);
+        let effects = Arc::clone(&effects);
         let tool_slots = Arc::clone(&tool_slots);
         let child_charts = Arc::clone(&child_charts);
+        let child_charts_by_id = Arc::clone(&child_charts_by_id);
         let callbacks_for_children = Arc::clone(&callbacks_for_children);
         let type_registry = Arc::clone(&type_registry);
         let rec_ctor = record_ctor.clone();
         let hub = trace.clone();
         logic = logic.async_service(service_name.clone(), move |ctx, raw_input| {
-            let (meta, user_input) = trace::split_invoke_envelope(&raw_input, &sname);
-            let resolved = resolve_dynamic_service_input(
-                &sname,
-                &user_input,
-                &input_slots,
-                rec_ctor.as_ref(),
-                &type_registry,
-                &ctx,
-            );
+            let (meta, fallback_input) = trace::split_invoke_envelope(&raw_input, &sname);
+            let resolved = match meta
+                .as_ref()
+                .and_then(|m| effects.get(&(m.state.clone(), m.ordinal)))
+            {
+                Some(effect) => eval_value_expr(
+                    &sname,
+                    &effect.to_input_expr(),
+                    &callables,
+                    rec_ctor.as_ref(),
+                    &type_registry,
+                    &ctx,
+                ),
+                None => Ok(fallback_input),
+            };
             let scope = hub
                 .as_ref()
                 .zip(meta)
@@ -1452,13 +1509,13 @@ pub(crate) fn build_machine_logic_traced_with_depth(
                 context_record_type: rec_ctor.clone(),
                 ctx_snapshot: ctx.clone(),
             });
-            let statechart_scope = (!child_charts.is_empty()).then(|| {
-                builtins::statechart::StateChartRuntimeScope {
+            let statechart_scope = (!child_charts.is_empty() || !child_charts_by_id.is_empty())
+                .then(|| builtins::statechart::StateChartRuntimeScope {
                     child_charts: Arc::clone(&child_charts),
+                    child_charts_by_id: Arc::clone(&child_charts_by_id),
                     callbacks: Arc::clone(&callbacks_for_children),
                     nesting_depth,
-                }
-            });
+                });
             let service_fn = Arc::clone(&service_fn);
             let sname = sname.clone();
             Box::pin(async move {
@@ -1620,38 +1677,36 @@ fn eval_starlark_reducer(
 }
 
 fn eval_starlark_emit_payload(
-    slot_name: &str,
-    payload_fn: &OwnedFrozenValue,
+    callable: &CompiledCallable,
     record_ctor: Option<&OwnedFrozenValue>,
     type_registry: &starness_starlark::TypeRegistry,
     ctx: &Value,
     event: &Event,
 ) -> Result<Value, XStateError> {
+    let label = &callable.name;
     starness_starlark::with_active_type_registry(type_registry, || {
         Module::with_temp_heap(|module| {
             let ctx_val = alloc_context_on_heap(&module, record_ctor, Some(type_registry), ctx)
-                .map_err(|e| XStateError::Logic(format!("emit_event `{slot_name}`: {e}")))?;
+                .map_err(|e| XStateError::Logic(format!("emit_event `{label}`: {e}")))?;
             let event_json = event_to_starlark_json(event);
             let event_val = json_to_starlark_value(&event_json, module.heap());
 
-            // SAFETY: `module.frozen_heap()` retains a reference to `payload_fn.owner()` for `'v`.
+            // SAFETY: `module.frozen_heap()` retains a reference to `callable.func.owner()` for `'v`.
             let callable_val =
-                unsafe { payload_fn.owned_frozen_value(module.frozen_heap()) }.to_value();
+                unsafe { callable.func.owned_frozen_value(module.frozen_heap()) }.to_value();
 
             let mut eval = Evaluator::new(&module);
-            // Support both `(ctx, event) -> Any` and 1-arg `(ctx) -> Any` callbacks.
-            let result = match eval.eval_function(callable_val, &[ctx_val, event_val], &[]) {
-                Ok(v) => v,
-                Err(first_err) => eval
-                    .eval_function(callable_val, &[ctx_val], &[])
-                    .map_err(|_| {
-                        XStateError::Logic(format!("emit_event `{slot_name}`: {first_err:#}"))
-                    })?,
-            };
+            let result = match callable.arity {
+                CallableArity::One => eval.eval_function(callable_val, &[ctx_val], &[]),
+                CallableArity::Two | CallableArity::OneOrTwo => {
+                    eval.eval_function(callable_val, &[ctx_val, event_val], &[])
+                }
+            }
+            .map_err(|e| XStateError::Logic(format!("emit_event `{label}`: {e:#}")))?;
 
             result.to_json_value().map_err(|e| {
                 XStateError::Logic(format!(
-                    "emit_event `{slot_name}` payload must be JSON-serializable: {e:#}"
+                    "emit_event `{label}` payload must be JSON-serializable: {e:#}"
                 ))
             })
         })
@@ -1701,55 +1756,43 @@ fn eval_starlark_delay(
     })
 }
 
-fn resolve_dynamic_service_input(
+fn eval_value_expr(
     service_name: &str,
-    raw_input: &Value,
-    input_slots: &HashMap<String, OwnedFrozenValue>,
+    expr: &ValueExpr,
+    callables: &[CompiledCallable],
     record_ctor: Option<&OwnedFrozenValue>,
     type_registry: &starness_starlark::TypeRegistry,
     ctx: &Value,
 ) -> Result<Value, XStateError> {
-    match raw_input {
-        Value::Object(map) => {
-            if map.len() == 1
-                && let Some(slot_name) = map.get(INVOKE_INPUT_SLOT_KEY).and_then(Value::as_str)
-            {
-                let slot_fn = input_slots.get(slot_name).ok_or_else(|| {
-                    XStateError::Logic(format!(
-                        "service `{service_name}` missing input slot `{slot_name}`"
-                    ))
-                })?;
-                return eval_starlark_input_fn(
-                    service_name,
-                    slot_fn,
-                    record_ctor,
-                    type_registry,
-                    ctx,
-                );
-            }
+    match expr {
+        ValueExpr::Literal(val) => Ok(val.clone()),
+        ValueExpr::Callable(id) => {
+            let callable = callables.get(id.0).ok_or_else(|| {
+                XStateError::Logic(format!(
+                    "service `{service_name}` missing callable slot `{id}`"
+                ))
+            })?;
+            eval_starlark_input_fn(service_name, callable, record_ctor, type_registry, ctx)
+        }
+        ValueExpr::ToolRef(id) => Ok(Value::from(id.0 as u64)),
+        ValueExpr::ChildChartRef(id) => Ok(Value::from(id.0 as u64)),
+        ValueExpr::Object(map) => {
             let mut resolved_map = Map::with_capacity(map.len());
             for (k, v) in map {
                 resolved_map.insert(
                     k.clone(),
-                    resolve_dynamic_service_input(
-                        service_name,
-                        v,
-                        input_slots,
-                        record_ctor,
-                        type_registry,
-                        ctx,
-                    )?,
+                    eval_value_expr(service_name, v, callables, record_ctor, type_registry, ctx)?,
                 );
             }
             Ok(Value::Object(resolved_map))
         }
-        Value::Array(items) => {
+        ValueExpr::List(items) => {
             let mut resolved_arr = Vec::with_capacity(items.len());
             for item in items {
-                resolved_arr.push(resolve_dynamic_service_input(
+                resolved_arr.push(eval_value_expr(
                     service_name,
                     item,
-                    input_slots,
+                    callables,
                     record_ctor,
                     type_registry,
                     ctx,
@@ -1757,13 +1800,12 @@ fn resolve_dynamic_service_input(
             }
             Ok(Value::Array(resolved_arr))
         }
-        other => Ok(other.clone()),
     }
 }
 
 fn eval_starlark_input_fn(
     service_name: &str,
-    input_fn: &OwnedFrozenValue,
+    callable: &CompiledCallable,
     record_ctor: Option<&OwnedFrozenValue>,
     type_registry: &starness_starlark::TypeRegistry,
     ctx: &Value,
@@ -1773,26 +1815,21 @@ fn eval_starlark_input_fn(
             let ctx_val = alloc_context_on_heap(&module, record_ctor, Some(type_registry), ctx)
                 .map_err(|e| XStateError::Logic(format!("service `{service_name}` input: {e}")))?;
 
-            // SAFETY: `module.frozen_heap()` retains a reference to `input_fn.owner()` for `'v`.
+            // SAFETY: `module.frozen_heap()` retains a reference to `callable.func.owner()` for `'v`.
             let callable_val =
-                unsafe { input_fn.owned_frozen_value(module.frozen_heap()) }.to_value();
+                unsafe { callable.func.owned_frozen_value(module.frozen_heap()) }.to_value();
 
             let mut eval = Evaluator::new(&module);
-            let result = match eval.eval_function(callable_val, &[ctx_val], &[]) {
-                Ok(v) => v,
-                Err(first_err) if first_err.to_string().contains("Missing parameter") => {
+            let result = match callable.arity {
+                CallableArity::One | CallableArity::OneOrTwo => {
+                    eval.eval_function(callable_val, &[ctx_val], &[])
+                }
+                CallableArity::Two => {
                     let empty_ev = module.heap().alloc(AllocDict::EMPTY);
                     eval.eval_function(callable_val, &[ctx_val, empty_ev], &[])
-                        .map_err(|e| {
-                            XStateError::Logic(format!("service `{service_name}` input: {e:#}"))
-                        })?
                 }
-                Err(e) => {
-                    return Err(XStateError::Logic(format!(
-                        "service `{service_name}` input: {e:#}"
-                    )));
-                }
-            };
+            }
+            .map_err(|e| XStateError::Logic(format!("service `{service_name}` input: {e:#}")))?;
 
             result
                 .to_json_value()
@@ -1877,14 +1914,15 @@ fn state_matches_query(machine_id: &str, active_ids: &[String], query: &str) -> 
 
 /// Readable labels for internal action names (Starlark reducer slots -> `assign <fn>`).
 pub(crate) fn trace_action_labels(chart: &CompiledChart) -> HashMap<String, String> {
-    chart
-        .reducers
-        .iter()
-        .map(|(slot, val)| {
-            (
-                slot.clone(),
-                format!("assign {}", extract_starlark_fn_name(val, slot)),
-            )
+    let idx = IrCallableIndex::from_states(&chart.ir.states);
+    idx.reducers
+        .into_iter()
+        .filter_map(|id| {
+            let entry = chart.callable(id)?;
+            Some((
+                AssignRef::starlark_slot_name(id),
+                format!("assign {}", entry.name),
+            ))
         })
         .collect()
 }
@@ -2021,12 +2059,12 @@ pub fn eval_final_state_output(
     };
     match node.final_output() {
         Some(FinalOutput::DynamicSlot(slot)) => {
-            let slot_name = FinalOutput::slot_name(*slot);
-            let Some(frozen_fn) = chart.outputs.get(&slot_name) else {
+            let Some(entry) = chart.callable(*slot) else {
                 return Err(ChartRuntimeError::Execution(format!(
-                    "missing frozen output callable `{slot_name}` for final state `{state_id}`"
+                    "missing frozen output callable `{slot}` for final state `{state_id}`"
                 )));
             };
+            let frozen_fn = &entry.func;
             starness_starlark::with_active_type_registry(&chart.type_registry, || {
                 Module::with_temp_heap(|module| {
                     let ctx_val = alloc_context_on_heap(

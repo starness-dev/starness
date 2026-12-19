@@ -6,10 +6,10 @@ use allocative::Allocative;
 use indexmap::{IndexMap, IndexSet};
 use serde::ser::SerializeMap;
 use starness_ir::{
-    ActionDef, ActiveStateBody, AfterDef, AssignRef, DelayRef, EmitPayload, FinalOutput, GuardRef,
-    InvokeDef, IrDiagnostic, MachineDef, MachineSchema, OutcomeDef, SECRET_MARKER_KEY, SendTarget,
-    ServiceRef, SourceSpan, StateId, StateKind, StateNodeDef, TransitionDef, TransitionKind,
-    TypeShape,
+    ActionDef, ActiveStateBody, AfterDef, AssignRef, CallableId, ChildChartId, DelayRef,
+    EffectSpec, EmitPayload, FinalOutput, GuardRef, InvokeDef, IrDiagnostic, MachineDef,
+    MachineSchema, OutcomeDef, SECRET_MARKER_KEY, SendTarget, ServiceRef, SourceSpan, StateId,
+    StateKind, StateNodeDef, ToolId, TransitionDef, TransitionKind, TypeShape, ValueExpr,
 };
 use starlark::any::ProvidesStaticType;
 use starlark::coerce::Coerce;
@@ -1156,29 +1156,8 @@ impl<'v> UnpackValue<'v> for OneOrManyAfter<'v> {
     }
 }
 
-/// JSON object key used inside `InvokeDef.input` to reference a frozen `(ctx) -> value` Starlark callable slot.
-pub const INVOKE_INPUT_SLOT_KEY: &str = "__starness_input_slot__";
-
-pub fn starlark_input_slot_name(slot: usize) -> String {
-    format!("__starlark_input_{slot}")
-}
-
-/// JSON object key used inside `InvokeDef.input` to reference a compiled MCP `AgentTool` slot.
-pub const INVOKE_TOOL_SLOT_KEY: &str = "__starness_tool_slot__";
-
-pub fn starlark_tool_slot_name(slot: usize) -> String {
-    format!("__starlark_tool_{slot}")
-}
-
-/// JSON object key used inside `InvokeDef.input` to reference a compiled child `StateChart` slot.
-pub const INVOKE_STATECHART_SLOT_KEY: &str = "__starness_statechart_slot__";
-
 /// JSON object key used inside dynamic `statechart_spec(...)` dicts to reference a child `StateChart` by ID.
 pub const INVOKE_STATECHART_REF_KEY: &str = "__starness_statechart_ref__";
-
-pub fn starlark_statechart_slot_name(slot: usize) -> String {
-    format!("__starlark_statechart_{slot}")
-}
 
 /// Cardinality/overwrite behavior for an [`AgentToolDataGen::Artifact`] MCP tool within a single turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Allocative, serde::Serialize, serde::Deserialize)]
@@ -1646,12 +1625,7 @@ unsafe impl<'v> Coerce<FinalOutputMetaGen<Value<'v>>> for FinalOutputMetaGen<Fro
 pub struct StarlarkMachineGen<V: ValueLifetimeless> {
     #[trace(unsafe_ignore)]
     pub ir: IrHolder,
-    pub guard_slots: Vec<V>,
-    pub reducer_slots: Vec<V>,
-    pub delay_slots: Vec<V>,
-    pub input_slots: Vec<V>,
-    pub emit_slots: Vec<V>,
-    pub output_slots: Vec<V>,
+    pub callable_slots: Vec<V>,
     pub tool_slots: Vec<AgentToolDataGen<V>>,
     pub child_chart_slots: Vec<V>,
     pub final_output_meta: Vec<FinalOutputMetaGen<V>>,
@@ -1667,12 +1641,7 @@ impl<'v> Freeze for StarlarkMachineGen<Value<'v>> {
     fn freeze(self, freezer: &Freezer) -> FreezeResult<Self::Frozen> {
         Ok(StarlarkMachineGen {
             ir: self.ir,
-            guard_slots: self.guard_slots.freeze(freezer)?,
-            reducer_slots: self.reducer_slots.freeze(freezer)?,
-            delay_slots: self.delay_slots.freeze(freezer)?,
-            input_slots: self.input_slots.freeze(freezer)?,
-            emit_slots: self.emit_slots.freeze(freezer)?,
-            output_slots: self.output_slots.freeze(freezer)?,
+            callable_slots: self.callable_slots.freeze(freezer)?,
             tool_slots: self.tool_slots.freeze(freezer)?,
             child_chart_slots: self.child_chart_slots.freeze(freezer)?,
             final_output_meta: self.final_output_meta.freeze(freezer)?,
@@ -1723,12 +1692,7 @@ pub fn build_and_validate_machine<'v>(
     secret_spans: HashMap<String, SourceSpan>,
     entries: Vec<(StateId, StateNodeDataGen<Value<'v>>)>,
 ) -> Result<StarlarkMachine<'v>, IrValidationReport> {
-    let mut guard_slots: Vec<Value<'v>> = Vec::new();
-    let mut reducer_slots: Vec<Value<'v>> = Vec::new();
-    let mut delay_slots: Vec<Value<'v>> = Vec::new();
-    let mut input_slots: Vec<Value<'v>> = Vec::new();
-    let mut emit_slots: Vec<Value<'v>> = Vec::new();
-    let mut output_slots: Vec<Value<'v>> = Vec::new();
+    let mut callable_slots: Vec<Value<'v>> = Vec::new();
     let mut tool_slots: Vec<AgentToolDataGen<Value<'v>>> = Vec::new();
     let mut child_chart_slots: Vec<Value<'v>> = Vec::new();
     let mut final_output_meta: Vec<FinalOutputMetaGen<Value<'v>>> = Vec::new();
@@ -1743,12 +1707,7 @@ pub fn build_and_validate_machine<'v>(
         let ir_node = lower_node(
             &state_id,
             node_data,
-            &mut guard_slots,
-            &mut reducer_slots,
-            &mut delay_slots,
-            &mut input_slots,
-            &mut emit_slots,
-            &mut output_slots,
+            &mut callable_slots,
             &mut tool_slots,
             &mut child_chart_slots,
             &mut final_output_meta,
@@ -1780,12 +1739,7 @@ pub fn build_and_validate_machine<'v>(
 
     Ok(StarlarkMachine {
         ir: IrHolder(machine_def),
-        guard_slots,
-        reducer_slots,
-        delay_slots,
-        input_slots,
-        emit_slots,
-        output_slots,
+        callable_slots,
         tool_slots,
         child_chart_slots,
         final_output_meta,
@@ -1793,18 +1747,20 @@ pub fn build_and_validate_machine<'v>(
     })
 }
 
+fn push_callable<'v>(callable_slots: &mut Vec<Value<'v>>, val: Value<'v>) -> CallableId {
+    let id = CallableId(callable_slots.len());
+    callable_slots.push(val);
+    id
+}
+
 fn lower_guard<'v>(
     from_state: &StateId,
     expr: GuardExprGen<Value<'v>>,
-    guard_slots: &mut Vec<Value<'v>>,
+    callable_slots: &mut Vec<Value<'v>>,
     spans: &mut starness_ir::MachineSpans,
 ) -> GuardRef {
     match expr {
-        GuardExprGen::Callable(val) => {
-            let slot = guard_slots.len();
-            guard_slots.push(val);
-            GuardRef::StarlarkSlot(slot)
-        }
+        GuardExprGen::Callable(val) => GuardRef::StarlarkSlot(push_callable(callable_slots, val)),
         GuardExprGen::Named(name) => GuardRef::Named(name),
         GuardExprGen::StateIn { state_id, span } => {
             let target_id = StateId(state_id);
@@ -1816,40 +1772,38 @@ fn lower_guard<'v>(
         GuardExprGen::AllOf(items) => GuardRef::AllOf(
             items
                 .into_iter()
-                .map(|g| lower_guard(from_state, g, guard_slots, spans))
+                .map(|g| lower_guard(from_state, g, callable_slots, spans))
                 .collect(),
         ),
         GuardExprGen::AnyOf(items) => GuardRef::AnyOf(
             items
                 .into_iter()
-                .map(|g| lower_guard(from_state, g, guard_slots, spans))
+                .map(|g| lower_guard(from_state, g, callable_slots, spans))
                 .collect(),
         ),
         GuardExprGen::Not(inner) => GuardRef::Not(Box::new(lower_guard(
             from_state,
             *inner,
-            guard_slots,
+            callable_slots,
             spans,
         ))),
     }
 }
 
-fn lower_delay<'v>(expr: DelayExprGen<Value<'v>>, delay_slots: &mut Vec<Value<'v>>) -> DelayRef {
+fn lower_delay<'v>(
+    expr: DelayExprGen<Value<'v>>,
+    callable_slots: &mut Vec<Value<'v>>,
+) -> DelayRef {
     match expr {
         DelayExprGen::FixedMs(ms) => DelayRef::FixedMs(ms),
         DelayExprGen::Named(name) => DelayRef::Named(name),
-        DelayExprGen::Callable(val) => {
-            let slot = delay_slots.len();
-            delay_slots.push(val);
-            DelayRef::StarlarkSlot(slot)
-        }
+        DelayExprGen::Callable(val) => DelayRef::StarlarkSlot(push_callable(callable_slots, val)),
     }
 }
 
 fn lower_action<'v>(
     act: ActionDataGen<Value<'v>>,
-    delay_slots: &mut Vec<Value<'v>>,
-    emit_slots: &mut Vec<Value<'v>>,
+    callable_slots: &mut Vec<Value<'v>>,
 ) -> ActionDef {
     match act {
         ActionDataGen::Named(name) => ActionDef::Named(name),
@@ -1861,7 +1815,7 @@ fn lower_action<'v>(
         } => ActionDef::Raise {
             event,
             payload: payload.0,
-            delay: delay.map(|d| lower_delay(d, delay_slots)),
+            delay: delay.map(|d| lower_delay(d, callable_slots)),
             id,
         },
         ActionDataGen::Cancel { send_id } => ActionDef::Cancel { send_id },
@@ -1871,11 +1825,7 @@ fn lower_action<'v>(
             payload_fn,
         } => {
             let payload = match payload_fn {
-                Some(val) => {
-                    let slot = emit_slots.len();
-                    emit_slots.push(val);
-                    EmitPayload::DynamicSlot(slot)
-                }
+                Some(val) => EmitPayload::DynamicSlot(push_callable(callable_slots, val)),
                 None => EmitPayload::Static(payload.0),
             };
             ActionDef::Emit { event, payload }
@@ -1890,7 +1840,7 @@ fn lower_action<'v>(
             target: target.0,
             event,
             payload: payload.0,
-            delay: delay.map(|d| lower_delay(d, delay_slots)),
+            delay: delay.map(|d| lower_delay(d, callable_slots)),
             id,
         },
         ActionDataGen::Log { expr } => ActionDef::Log { expr: expr.0 },
@@ -1900,10 +1850,7 @@ fn lower_action<'v>(
 fn lower_transition<'v>(
     from_state: &StateId,
     tr: TransitionDataGen<Value<'v>>,
-    guard_slots: &mut Vec<Value<'v>>,
-    reducer_slots: &mut Vec<Value<'v>>,
-    delay_slots: &mut Vec<Value<'v>>,
-    emit_slots: &mut Vec<Value<'v>>,
+    callable_slots: &mut Vec<Value<'v>>,
     spans: &mut starness_ir::MachineSpans,
 ) -> TransitionDef {
     let kind = match tr.kind {
@@ -1914,18 +1861,14 @@ fn lower_transition<'v>(
             assign,
             reenter,
         } => {
-            let guard = guard.map(|g| lower_guard(from_state, g, guard_slots, spans));
-            let assign = assign.map(|val| {
-                let slot = reducer_slots.len();
-                reducer_slots.push(val);
-                AssignRef::StarlarkSlot(slot)
-            });
+            let guard = guard.map(|g| lower_guard(from_state, g, callable_slots, spans));
+            let assign = assign.map(|val| AssignRef::StarlarkSlot(push_callable(callable_slots, val)));
             TransitionKind::Transition {
                 target: target.map(StateId),
                 guard,
                 actions: actions
                     .into_iter()
-                    .map(|a| lower_action(a, delay_slots, emit_slots))
+                    .map(|a| lower_action(a, callable_slots))
                     .collect(),
                 assign,
                 reenter,
@@ -1944,27 +1887,22 @@ fn lower_transition<'v>(
 fn lower_outcome<'v>(
     from_state: &StateId,
     out: OutcomeDataGen<Value<'v>>,
-    guard_slots: &mut Vec<Value<'v>>,
-    reducer_slots: &mut Vec<Value<'v>>,
-    delay_slots: &mut Vec<Value<'v>>,
-    emit_slots: &mut Vec<Value<'v>>,
+    callable_slots: &mut Vec<Value<'v>>,
     spans: &mut starness_ir::MachineSpans,
 ) -> OutcomeDef {
     let guard = out
         .guard
-        .map(|g| lower_guard(from_state, g, guard_slots, spans));
-    let assign = out.assign.map(|val| {
-        let slot = reducer_slots.len();
-        reducer_slots.push(val);
-        AssignRef::StarlarkSlot(slot)
-    });
+        .map(|g| lower_guard(from_state, g, callable_slots, spans));
+    let assign = out
+        .assign
+        .map(|val| AssignRef::StarlarkSlot(push_callable(callable_slots, val)));
     OutcomeDef {
         target: out.target.map(StateId),
         guard,
         actions: out
             .actions
             .into_iter()
-            .map(|a| lower_action(a, delay_slots, emit_slots))
+            .map(|a| lower_action(a, callable_slots))
             .collect(),
         assign,
         reenter: out.reenter,
@@ -1975,78 +1913,64 @@ fn lower_outcome<'v>(
 
 fn lower_invoke_input<'v>(
     inp: InvokeInputGen<Value<'v>>,
-    input_slots: &mut Vec<Value<'v>>,
+    callable_slots: &mut Vec<Value<'v>>,
     tool_slots: &mut Vec<AgentToolDataGen<Value<'v>>>,
     child_chart_slots: &mut Vec<Value<'v>>,
-) -> serde_json::Value {
+) -> ValueExpr {
     match inp {
-        InvokeInputGen::Json(j) => j.0,
-        InvokeInputGen::Callable(val) => {
-            let slot = input_slots.len();
-            input_slots.push(val);
-            serde_json::json!({
-                INVOKE_INPUT_SLOT_KEY: starlark_input_slot_name(slot),
-            })
-        }
-        InvokeInputGen::Array(items) => serde_json::Value::Array(
+        InvokeInputGen::Json(j) => ValueExpr::Literal(j.0),
+        InvokeInputGen::Callable(val) => ValueExpr::Callable(push_callable(callable_slots, val)),
+        InvokeInputGen::Array(items) => ValueExpr::from_list_if_dynamic(
             items
                 .into_iter()
-                .map(|i| lower_invoke_input(i, input_slots, tool_slots, child_chart_slots))
+                .map(|i| lower_invoke_input(i, callable_slots, tool_slots, child_chart_slots))
                 .collect(),
         ),
         InvokeInputGen::Object(entries) => {
-            let mut map = serde_json::Map::with_capacity(entries.len());
+            let mut map = IndexMap::with_capacity(entries.len());
             for (k, v) in entries {
                 map.insert(
                     k,
-                    lower_invoke_input(v, input_slots, tool_slots, child_chart_slots),
+                    lower_invoke_input(v, callable_slots, tool_slots, child_chart_slots),
                 );
             }
-            serde_json::Value::Object(map)
+            ValueExpr::from_object_if_dynamic(map)
         }
         InvokeInputGen::AgentTool(tool) => {
-            let slot = tool_slots.len();
+            let id = ToolId(tool_slots.len());
             tool_slots.push(tool);
-            serde_json::json!({
-                INVOKE_TOOL_SLOT_KEY: starlark_tool_slot_name(slot),
-            })
+            ValueExpr::ToolRef(id)
         }
         InvokeInputGen::StateChart(chart_val) => {
-            let slot = child_chart_slots.len();
+            let id = ChildChartId(child_chart_slots.len());
             child_chart_slots.push(chart_val);
-            serde_json::json!({
-                INVOKE_STATECHART_SLOT_KEY: starlark_statechart_slot_name(slot),
-            })
+            ValueExpr::ChildChartRef(id)
         }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn lower_invoke<'v>(
     from_state: &StateId,
     inv: InvokeDataGen<Value<'v>>,
-    guard_slots: &mut Vec<Value<'v>>,
-    reducer_slots: &mut Vec<Value<'v>>,
-    delay_slots: &mut Vec<Value<'v>>,
-    input_slots: &mut Vec<Value<'v>>,
-    emit_slots: &mut Vec<Value<'v>>,
+    callable_slots: &mut Vec<Value<'v>>,
     tool_slots: &mut Vec<AgentToolDataGen<Value<'v>>>,
     child_chart_slots: &mut Vec<Value<'v>>,
     spans: &mut starness_ir::MachineSpans,
 ) -> InvokeDef {
+    let input_expr = lower_invoke_input(inv.input, callable_slots, tool_slots, child_chart_slots);
+    let effect = EffectSpec::from_service_and_expr(ServiceRef::from(inv.src), input_expr);
     InvokeDef {
         id: inv.id,
-        src: ServiceRef::from(inv.src),
-        input: lower_invoke_input(inv.input, input_slots, tool_slots, child_chart_slots),
+        effect,
         on_done: inv
             .on_done
             .into_iter()
-            .map(|o| lower_outcome(from_state, o, guard_slots, reducer_slots, delay_slots, emit_slots, spans))
+            .map(|o| lower_outcome(from_state, o, callable_slots, spans))
             .collect(),
         on_error: inv
             .on_error
             .into_iter()
-            .map(|o| lower_outcome(from_state, o, guard_slots, reducer_slots, delay_slots, emit_slots, spans))
+            .map(|o| lower_outcome(from_state, o, callable_slots, spans))
             .collect(),
         span: inv.span.0,
     }
@@ -2055,17 +1979,14 @@ fn lower_invoke<'v>(
 fn lower_after<'v>(
     from_state: &StateId,
     after: AfterDataGen<Value<'v>>,
-    guard_slots: &mut Vec<Value<'v>>,
-    reducer_slots: &mut Vec<Value<'v>>,
-    delay_slots: &mut Vec<Value<'v>>,
-    emit_slots: &mut Vec<Value<'v>>,
+    callable_slots: &mut Vec<Value<'v>>,
     spans: &mut starness_ir::MachineSpans,
 ) -> AfterDef {
-    let delay = lower_delay(after.delay, delay_slots);
+    let delay = lower_delay(after.delay, callable_slots);
     let outcomes = after
         .outcomes
         .into_iter()
-        .map(|o| lower_outcome(from_state, o, guard_slots, reducer_slots, delay_slots, emit_slots, spans))
+        .map(|o| lower_outcome(from_state, o, callable_slots, spans))
         .collect();
     AfterDef {
         delay,
@@ -2074,16 +1995,10 @@ fn lower_after<'v>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn lower_node<'v>(
     state_id: &StateId,
     node: StateNodeDataGen<Value<'v>>,
-    guard_slots: &mut Vec<Value<'v>>,
-    reducer_slots: &mut Vec<Value<'v>>,
-    delay_slots: &mut Vec<Value<'v>>,
-    input_slots: &mut Vec<Value<'v>>,
-    emit_slots: &mut Vec<Value<'v>>,
-    output_slots: &mut Vec<Value<'v>>,
+    callable_slots: &mut Vec<Value<'v>>,
     tool_slots: &mut Vec<AgentToolDataGen<Value<'v>>>,
     child_chart_slots: &mut Vec<Value<'v>>,
     final_output_meta: &mut Vec<FinalOutputMetaGen<Value<'v>>>,
@@ -2092,12 +2007,12 @@ fn lower_node<'v>(
     let entry: Vec<ActionDef> = node
         .entry
         .into_iter()
-        .map(|a| lower_action(a, delay_slots, emit_slots))
+        .map(|a| lower_action(a, callable_slots))
         .collect();
     let exit: Vec<ActionDef> = node
         .exit
         .into_iter()
-        .map(|a| lower_action(a, delay_slots, emit_slots))
+        .map(|a| lower_action(a, callable_slots))
         .collect();
 
     let mut lower_body = |entry, exit, on: Vec<TransitionDataGen<Value<'v>>>, always: Vec<OutcomeDataGen<Value<'v>>>, after: Vec<AfterDataGen<Value<'v>>>, invoke: Vec<InvokeDataGen<Value<'v>>>| ActiveStateBody {
@@ -2105,62 +2020,19 @@ fn lower_node<'v>(
         exit,
         on: on
             .into_iter()
-            .map(|tr| {
-                lower_transition(
-                    state_id,
-                    tr,
-                    guard_slots,
-                    reducer_slots,
-                    delay_slots,
-                    emit_slots,
-                    spans,
-                )
-            })
+            .map(|tr| lower_transition(state_id, tr, callable_slots, spans))
             .collect(),
         always: always
             .into_iter()
-            .map(|o| {
-                lower_outcome(
-                    state_id,
-                    o,
-                    guard_slots,
-                    reducer_slots,
-                    delay_slots,
-                    emit_slots,
-                    spans,
-                )
-            })
+            .map(|o| lower_outcome(state_id, o, callable_slots, spans))
             .collect(),
         after: after
             .into_iter()
-            .map(|a| {
-                lower_after(
-                    state_id,
-                    a,
-                    guard_slots,
-                    reducer_slots,
-                    delay_slots,
-                    emit_slots,
-                    spans,
-                )
-            })
+            .map(|a| lower_after(state_id, a, callable_slots, spans))
             .collect(),
         invoke: invoke
             .into_iter()
-            .map(|inv| {
-                lower_invoke(
-                    state_id,
-                    inv,
-                    guard_slots,
-                    reducer_slots,
-                    delay_slots,
-                    input_slots,
-                    emit_slots,
-                    tool_slots,
-                    child_chart_slots,
-                    spans,
-                )
-            })
+            .map(|inv| lower_invoke(state_id, inv, callable_slots, tool_slots, child_chart_slots, spans))
             .collect(),
     };
 
@@ -2178,17 +2050,7 @@ fn lower_node<'v>(
             let on_done = node
                 .on_done
                 .into_iter()
-                .map(|o| {
-                    lower_outcome(
-                        state_id,
-                        o,
-                        guard_slots,
-                        reducer_slots,
-                        delay_slots,
-                        emit_slots,
-                        spans,
-                    )
-                })
+                .map(|o| lower_outcome(state_id, o, callable_slots, spans))
                 .collect();
             let mut map = IndexMap::new();
             for (child_id, child_node) in children {
@@ -2196,12 +2058,7 @@ fn lower_node<'v>(
                 let lowered = lower_node(
                     &child_state_id,
                     child_node,
-                    guard_slots,
-                    reducer_slots,
-                    delay_slots,
-                    input_slots,
-                    emit_slots,
-                    output_slots,
+                    callable_slots,
                     tool_slots,
                     child_chart_slots,
                     final_output_meta,
@@ -2221,17 +2078,7 @@ fn lower_node<'v>(
             let on_done = node
                 .on_done
                 .into_iter()
-                .map(|o| {
-                    lower_outcome(
-                        state_id,
-                        o,
-                        guard_slots,
-                        reducer_slots,
-                        delay_slots,
-                        emit_slots,
-                        spans,
-                    )
-                })
+                .map(|o| lower_outcome(state_id, o, callable_slots, spans))
                 .collect();
             let mut map = IndexMap::new();
             for (child_id, child_node) in children {
@@ -2239,12 +2086,7 @@ fn lower_node<'v>(
                 let lowered = lower_node(
                     &child_state_id,
                     child_node,
-                    guard_slots,
-                    reducer_slots,
-                    delay_slots,
-                    input_slots,
-                    emit_slots,
-                    output_slots,
+                    callable_slots,
                     tool_slots,
                     child_chart_slots,
                     final_output_meta,
@@ -2261,9 +2103,7 @@ fn lower_node<'v>(
         NodeKindDataGen::Final => {
             let output_callable = node.output_fn;
             let output = if let Some(callable) = output_callable {
-                let slot = output_slots.len();
-                output_slots.push(callable);
-                Some(FinalOutput::DynamicSlot(slot))
+                Some(FinalOutput::DynamicSlot(push_callable(callable_slots, callable)))
             } else {
                 node.output.map(|j| FinalOutput::Static(j.0))
             };

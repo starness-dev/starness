@@ -13,9 +13,7 @@ use std::sync::Arc;
 use anyhow::{Context as _, bail};
 use serde_json::{Map, Value, json};
 use starness_ir::{BudgetDef, find_secret_marker_path};
-use starness_starlark::{
-    CompiledChart, INVOKE_STATECHART_REF_KEY, INVOKE_STATECHART_SLOT_KEY,
-};
+use starness_starlark::{CompiledChart, INVOKE_STATECHART_REF_KEY};
 
 use crate::trace::{self, ProgressKind, TraceHub};
 use crate::{HostCallbacks, StarnessActor, eval_final_state_output, merge_context_patch};
@@ -27,7 +25,8 @@ pub const MAX_STATECHART_NESTING_DEPTH: u32 = 32;
 /// `builtins/statechart.rs` and `builtins/batch.rs` (`invoke_all` with `statechart_spec`).
 #[derive(Clone)]
 pub(crate) struct StateChartRuntimeScope {
-    pub child_charts: Arc<HashMap<String, Arc<CompiledChart>>>,
+    pub child_charts: Arc<Vec<Option<Arc<CompiledChart>>>>,
+    pub child_charts_by_id: Arc<HashMap<String, Arc<CompiledChart>>>,
     pub callbacks: Arc<HostCallbacks>,
     pub nesting_depth: u32,
 }
@@ -92,20 +91,21 @@ pub async fn execute_statechart(_ctx: Value, input: Value) -> anyhow::Result<Val
         .as_object()
         .ok_or_else(|| anyhow::anyhow!("invoke_statechart input must be a JSON object"))?;
 
-    let slot_key = obj
+    let chart_slot = obj
         .get("chart")
-        .and_then(|c| c.get(INVOKE_STATECHART_SLOT_KEY))
-        .and_then(Value::as_str);
+        .and_then(Value::as_u64)
+        .and_then(|n| usize::try_from(n).ok());
     let ref_id = obj
         .get(INVOKE_STATECHART_REF_KEY)
         .and_then(Value::as_str);
 
-    let child_chart = slot_key
-        .and_then(|k| scope.child_charts.get(k))
-        .or_else(|| ref_id.and_then(|k| scope.child_charts.get(k)))
+    let child_chart = chart_slot
+        .and_then(|idx| scope.child_charts.get(idx).and_then(Option::as_ref))
+        .or_else(|| ref_id.and_then(|k| scope.child_charts_by_id.get(k)))
         .cloned()
         .ok_or_else(|| {
-            let label = ref_id.or(slot_key).unwrap_or("<unknown>");
+            let slot_label = chart_slot.map(|i| format!("#{i}"));
+            let label = ref_id.or(slot_label.as_deref()).unwrap_or("<unknown>");
             anyhow::anyhow!(
                 "child statechart `{label}` not found in parent's compiled child_charts registry"
             )

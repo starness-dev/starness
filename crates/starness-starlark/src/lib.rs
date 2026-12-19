@@ -20,12 +20,12 @@ pub use inspect::{
     inspect_compiled_chart, scan_ast_module,
 };
 pub use loader::{
-    ChartCompileError, CompiledAgentTool, CompiledArtifact, CompiledChart, FsResolver,
-    InMemoryResolver, SourceResolver, compile_eval_suite_file, compile_eval_suite_str,
-    compile_eval_suite_with_resolver, compile_starlark_artifact_file,
+    CallableArity, ChartCompileError, CompiledAgentTool, CompiledArtifact, CompiledCallable,
+    CompiledChart, FsResolver, InMemoryResolver, SourceResolver, compile_eval_suite_file,
+    compile_eval_suite_str, compile_eval_suite_with_resolver, compile_starlark_artifact_file,
     compile_starlark_artifact_file_with_source, compile_starlark_file, compile_starlark_str,
     compile_test_suite_file, compile_test_suite_str, compile_test_suite_with_resolver,
-    compile_with_resolver,
+    compile_with_resolver, extract_callable_name,
 };
 pub use schema::{
     TypeRegistry, alloc_plain_json, instantiate_record_with_registry, parse_type_expr,
@@ -47,12 +47,10 @@ pub use testing::{
     StubPayload, StubPlan, StubResult, StubSpec, StubUsage, TestSuiteSpecData, ToolCallVal,
 };
 pub use types::{
-    ArtifactMode, FrozenStarlarkMachine, INVOKE_INPUT_SLOT_KEY, INVOKE_STATECHART_REF_KEY,
-    INVOKE_STATECHART_SLOT_KEY, INVOKE_TOOL_SLOT_KEY, IrValidationReport, StarlarkAction,
-    StarlarkAfter, StarlarkAgentTool, StarlarkGuard, StarlarkInvoke, StarlarkMachine,
-    StarlarkOutcome, StarlarkSecret, StarlarkStateId, StarlarkStateNode, StarlarkStateSpace,
-    StarlarkTransition, SymbolOrEnum, starlark_input_slot_name, starlark_statechart_slot_name,
-    starlark_tool_slot_name,
+    ArtifactMode, FrozenStarlarkMachine, INVOKE_STATECHART_REF_KEY, IrValidationReport,
+    StarlarkAction, StarlarkAfter, StarlarkAgentTool, StarlarkGuard, StarlarkInvoke,
+    StarlarkMachine, StarlarkOutcome, StarlarkSecret, StarlarkStateId, StarlarkStateNode,
+    StarlarkStateSpace, StarlarkTransition, SymbolOrEnum,
 };
 
 #[cfg(test)]
@@ -77,8 +75,7 @@ mod tests {
 
         assert_eq!(compiled.ir.id, "order_workflow");
         assert_eq!(compiled.ir.initial.as_str(), "validating");
-        assert_eq!(compiled.guards.len(), 1);
-        assert_eq!(compiled.reducers.len(), 1);
+        assert_eq!(compiled.callables.len(), 2);
         assert_eq!(compiled.ir.validate(), Ok(()));
     }
 
@@ -254,7 +251,7 @@ chart = machine(
             &GuardRef::AllOf(vec![
                 GuardRef::Not(Box::new(GuardRef::Named("IS_TAMPERED".into()))),
                 GuardRef::AnyOf(vec![
-                    GuardRef::StarlarkSlot(0),
+                    GuardRef::StarlarkSlot(starness_ir::CallableId(0)),
                     GuardRef::Named("HAS_MASTER_KEY".into()),
                 ]),
             ])
@@ -300,17 +297,23 @@ chart = machine(
 "#;
         let compiled = compile_starlark_str("builtin_mods.star", src, None)
             .expect("built-in @starness/* modules should typecheck and compile");
-        assert_eq!(compiled.inputs.len(), 2);
+        assert_eq!(compiled.callables.len(), 2);
         assert_eq!(
-            compiled.ir.states[&starness_ir::StateId::from("fetching")].invoke()[0].src.as_service_name(),
+            compiled.ir.states[&starness_ir::StateId::from("fetching")].invoke()[0]
+                .service_ref()
+                .as_service_name(),
             BUILTIN_HTTP_SERVICE
         );
         assert_eq!(
-            compiled.ir.states[&starness_ir::StateId::from("coding")].invoke()[0].src.as_service_name(),
+            compiled.ir.states[&starness_ir::StateId::from("coding")].invoke()[0]
+                .service_ref()
+                .as_service_name(),
             BUILTIN_ACP_SERVICE
         );
         assert_eq!(
-            compiled.ir.states[&starness_ir::StateId::from("testing")].invoke()[0].src.as_service_name(),
+            compiled.ir.states[&starness_ir::StateId::from("testing")].invoke()[0]
+                .service_ref()
+                .as_service_name(),
             BUILTIN_EXEC_SERVICE
         );
     }
@@ -402,7 +405,7 @@ chart = machine(
         assert_eq!(compiled.tools.len(), 3);
         let submit = compiled
             .tools
-            .values()
+            .iter()
             .find(|t| t.name() == "submit_plan")
             .expect("submit_plan tool");
         assert_eq!(
@@ -491,9 +494,11 @@ chart = machine(
 "#;
         let compiled = compile_starlark_str("mcp_client_check.star", src, None)
             .expect("@starness/mcp should typecheck and compile");
-        assert_eq!(compiled.inputs.len(), 2);
+        assert_eq!(compiled.callables.len(), 3);
         assert_eq!(
-            compiled.ir.states[&starness_ir::StateId::from("opening_pr")].invoke()[0].src.as_service_name(),
+            compiled.ir.states[&starness_ir::StateId::from("opening_pr")].invoke()[0]
+                .service_ref()
+                .as_service_name(),
             BUILTIN_MCP_SERVICE
         );
         assert_eq!(
@@ -557,7 +562,12 @@ chart = machine(
 "#;
         let compiled = compile_starlark_str("secrets_compile_ok.star", valid_src, None)
             .expect("@starness/secrets should compile without resolving env/keychain");
-        let http_input = &compiled.ir.states[&starness_ir::StateId::from("calling_http")].invoke()[0].input;
+        let starness_ir::EffectSpec::Http { request } =
+            &compiled.ir.states[&starness_ir::StateId::from("calling_http")].invoke()[0].effect
+        else {
+            panic!("expected Http effect");
+        };
+        let http_input = request.as_literal().expect("static http request");
         assert_eq!(
             http_input["headers"]["Authorization"]["$starness_secret"]["source"],
             "keychain"
@@ -694,21 +704,24 @@ chart = machine(
         let compiled = compile_starlark_str("decide_check.star", src, None)
             .expect("@starness/decide should statically typecheck and compile");
         let inv = &compiled.ir.states[&starness_ir::StateId::from("triaging")].invoke()[0];
-        assert_eq!(inv.src.as_service_name(), BUILTIN_DECIDE_SERVICE);
+        assert_eq!(inv.service_ref().as_service_name(), BUILTIN_DECIDE_SERVICE);
         assert_eq!(inv.id.as_deref(), Some("typesafe_decision"));
+        let starness_ir::EffectSpec::Decide {
+            provider,
+            questions,
+            ..
+        } = &inv.effect
+        else {
+            panic!("expected Decide effect");
+        };
         assert_eq!(
-            inv.input["provider"]["api_key"]["$starness_secret"]["name"],
+            provider.as_literal().unwrap()["api_key"]["$starness_secret"]["name"],
             "TYPESAFE_API_KEY"
         );
-        assert_eq!(inv.input["questions"]["refund"]["kind"], "noul");
-        assert_eq!(
-            inv.input["questions"]["team"]["options"][0][0],
-            "BILLING"
-        );
-        assert_eq!(
-            inv.input["questions"]["urgency"]["levels"][3][0],
-            "critical"
-        );
+        let q = questions.as_literal().unwrap();
+        assert_eq!(q["refund"]["kind"], "noul");
+        assert_eq!(q["team"]["options"][0][0], "BILLING");
+        assert_eq!(q["urgency"]["levels"][3][0], "critical");
     }
 
     #[test]
@@ -803,27 +816,41 @@ chart = machine(
         let compiled = compile_starlark_str("llm_compile_check.star", src, None)
             .expect("@starness/llm should statically typecheck and compile");
         let inv = &compiled.ir.states[&starness_ir::StateId::from("drafting")].invoke()[0];
-        assert_eq!(inv.src.as_service_name(), BUILTIN_LLM_SERVICE);
-        assert_eq!(inv.input["model"]["model"], "openai::gpt-4o-mini");
-        assert_eq!(inv.input["model"]["reasoning_effort"], "low");
+        assert_eq!(inv.service_ref().as_service_name(), BUILTIN_LLM_SERVICE);
+        let starness_ir::EffectSpec::Llm { model, schema, .. } = &inv.effect else {
+            panic!("expected Llm effect");
+        };
+        let model_json = model.as_literal().unwrap();
+        assert_eq!(model_json["model"], "openai::gpt-4o-mini");
+        assert_eq!(model_json["reasoning_effort"], "low");
         assert_eq!(
-            inv.input["model"]["api_key"]["$starness_secret"]["name"],
+            model_json["api_key"]["$starness_secret"]["name"],
             "OPENAI_API_KEY"
         );
-        assert_eq!(inv.input["schema"]["name"], "ReleaseSummary");
+        let schema_json = schema.as_literal().unwrap();
+        assert_eq!(schema_json["name"], "ReleaseSummary");
         assert_eq!(
-            inv.input["schema"]["schema"]["properties"]["changes"]["items"]["properties"]["risk"]["enum"],
+            schema_json["schema"]["properties"]["changes"]["items"]["properties"]["risk"]["enum"],
             serde_json::json!(["LOW", "MEDIUM", "HIGH"])
         );
         assert_eq!(
-            inv.input["schema"]["schema"]["additionalProperties"],
+            schema_json["schema"]["additionalProperties"],
             serde_json::json!(false)
         );
 
         let inv2 = &compiled.ir.states[&starness_ir::StateId::from("summarizing")].invoke()[0];
-        assert_eq!(inv2.input["model"]["model"], "gemini-2.5-flash");
-        assert_eq!(inv2.input["schema"]["name"], "TweetBox");
-        assert_eq!(inv2.input["stream"], false);
+        let starness_ir::EffectSpec::Llm {
+            model: model2,
+            schema: schema2,
+            stream: stream2,
+            ..
+        } = &inv2.effect
+        else {
+            panic!("expected Llm effect");
+        };
+        assert_eq!(model2.as_literal().unwrap()["model"], "gemini-2.5-flash");
+        assert_eq!(schema2.as_literal().unwrap()["name"], "TweetBox");
+        assert!(!*stream2);
     }
 
     #[test]
@@ -924,14 +951,24 @@ chart = machine(
         let compiled = compile_starlark_str("llm_multiturn_check.star", src, None)
             .expect("@starness/llm multi-turn messages, tools, attachments, and cache should compile");
         let inv = &compiled.ir.states[&starness_ir::StateId::from("thinking")].invoke()[0];
-        assert_eq!(inv.src.as_service_name(), BUILTIN_LLM_SERVICE);
-        assert_eq!(inv.input["system_cache"], "ephemeral");
-        assert_eq!(inv.input["tool_choice"], "auto");
-        assert_eq!(inv.input["tools"][0]["name"], "bash");
-        assert_eq!(inv.input["tools"][0]["strict"], true);
-        assert_eq!(inv.input["tools"][0]["cache"], "5m");
+        assert_eq!(inv.service_ref().as_service_name(), BUILTIN_LLM_SERVICE);
+        let starness_ir::EffectSpec::Llm {
+            system_cache,
+            tool_choice,
+            tools,
+            ..
+        } = &inv.effect
+        else {
+            panic!("expected Llm effect");
+        };
+        assert_eq!(system_cache.as_literal().unwrap(), "ephemeral");
+        assert_eq!(tool_choice.as_literal().unwrap(), "auto");
+        let tools_json = tools.as_literal().unwrap();
+        assert_eq!(tools_json[0]["name"], "bash");
+        assert_eq!(tools_json[0]["strict"], true);
+        assert_eq!(tools_json[0]["cache"], "5m");
         assert_eq!(
-            inv.input["tools"][0]["schema"]["schema"]["properties"]["command"]["type"],
+            tools_json[0]["schema"]["schema"]["properties"]["command"]["type"],
             "string"
         );
     }
@@ -1173,7 +1210,7 @@ chart: StateChart = statechart(
         let encoded_val: serde_json::Value =
             serde_json::from_str(compiled.ir.context["encoded"].as_str().unwrap()).unwrap();
         assert_eq!(encoded_val, serde_json::json!({"ok": true, "n": 3}));
-        assert_eq!(compiled.reducers.len(), 1);
+        assert_eq!(compiled.callables.len(), 1);
     }
 
     #[test]
@@ -1231,7 +1268,7 @@ chart: StateChart = statechart(
             .expect("dynamic agent_spec and provider-neutral decide should typecheck and compile");
         assert_eq!(compiled.ir.id, "dynamic_agents_and_decide");
         // Both invoke_agent and invoke_decision should have registered dynamic input callables.
-        assert!(compiled.inputs.len() >= 2);
+        assert!(compiled.callables.len() >= 2);
     }
 
     #[test]
@@ -1310,8 +1347,8 @@ chart = statechart(
 
         let compiled = compile_with_resolver("main.star", parent_src, "chart", &resolver)
             .expect("valid parent+child statecharts should compile");
-        assert!(compiled.child_charts.contains_key("verify_flow"));
-        let child = &compiled.child_charts["verify_flow"];
+        assert!(compiled.child_charts_by_id.contains_key("verify_flow"));
+        let child = &compiled.child_charts_by_id["verify_flow"];
         assert!(
             child
                 .ir
@@ -1589,19 +1626,15 @@ chart = statechart(
             entry[1],
             starness_ir::ActionDef::Emit {
                 event: "DYNAMIC".to_owned(),
-                payload: starness_ir::EmitPayload::DynamicSlot(0),
+                payload: starness_ir::EmitPayload::DynamicSlot(starness_ir::CallableId(0)),
             }
         );
-        assert!(compiled
-            .emit_payloads
-            .contains_key(&starness_ir::ActionDef::emit_slot_name(0)));
+        assert!(compiled.callable(starness_ir::CallableId(0)).is_some());
         assert_eq!(
             compiled.ir.states[&starness_ir::StateId::from("done")].final_output(),
-            Some(&starness_ir::FinalOutput::DynamicSlot(0))
+            Some(&starness_ir::FinalOutput::DynamicSlot(starness_ir::CallableId(1)))
         );
-        assert!(compiled
-            .outputs
-            .contains_key(&starness_ir::FinalOutput::slot_name(0)));
+        assert!(compiled.callable(starness_ir::CallableId(1)).is_some());
     }
 
     #[test]
@@ -1754,5 +1787,48 @@ chart = statechart(
             .state_in_all(&starness_ir::StateId::from("b_wait"), &starness_ir::StateId::from("a_done"));
         assert_eq!(spans.len(), 2, "expected both state_in spans to be preserved: {spans:?}");
         assert_ne!(spans[0].line, spans[1].line);
+    }
+
+    #[test]
+    fn callable_arity_and_name_captured_at_compile_time() {
+        let src = r#"
+S = state_space("working", "done")
+
+def one_arg(ctx):
+    return {"n": ctx["n"]}
+
+def two_arg(ctx, ev):
+    return {"n": ctx["n"] + 1}
+
+def one_or_two(ctx, ev = None):
+    return {"n": ctx["n"]}
+
+chart = machine(
+    id = "arity_demo",
+    initial = S.working,
+    context = {"n": 0},
+    states = {
+        S.working: state(
+            entry = [
+                emit_event(event = "ONE_OR_TWO", payload = one_or_two),
+                emit_event(event = "TWO", payload = two_arg),
+            ],
+            on = [transition(event = "GO", target = S.done, assign = two_arg)],
+        ),
+        S.done: final_state(output = one_arg),
+    },
+)
+"#;
+        let compiled = compile_starlark_str("arity_demo.star", src, None)
+            .expect("arity_demo.star should compile");
+        let by_name: HashMap<&str, CallableArity> = compiled
+            .callables
+            .iter()
+            .map(|c| (c.name.as_str(), c.arity))
+            .collect();
+        assert_eq!(by_name.get("one_arg"), Some(&CallableArity::One));
+        assert_eq!(by_name.get("two_arg"), Some(&CallableArity::Two));
+        assert_eq!(by_name.get("one_or_two"), Some(&CallableArity::OneOrTwo));
+        assert!(compiled.callables.iter().all(|c| !c.name.contains("<function")));
     }
 }
