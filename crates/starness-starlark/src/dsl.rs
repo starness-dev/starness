@@ -659,46 +659,8 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
         )
     }
 
-    /// Internal alias used by `@starness/statechart` to re-export `invoke_statechart`.
-    fn __starness_invoke_statechart__<'v>(
-        #[starlark(require = named)] chart: Value<'v>,
-        #[starlark(require = named, default = NoneOr::None)] id: NoneOr<&str>,
-        #[starlark(require = named)] input: Option<Value<'v>>,
-        #[starlark(require = named, default = NoneOr::None)] budget: NoneOr<&StarlarkBudget>,
-        #[starlark(require = named, default = NoneOr::None)] max_depth: NoneOr<i32>,
-        #[starlark(require = named, default = NoneOr::None)] on_done: NoneOr<
-            InvokeOutcomesInput<'v>,
-        >,
-        #[starlark(require = named, default = NoneOr::None)] on_error: NoneOr<
-            InvokeOutcomesInput<'v>,
-        >,
-        eval: &mut Evaluator<'v, '_, '_>,
-    ) -> anyhow::Result<StarlarkInvoke<'v>> {
-        build_invoke_statechart(
-            chart,
-            id.into_option(),
-            input,
-            budget.into_option(),
-            max_depth.into_option(),
-            on_done.into_option(),
-            on_error.into_option(),
-            capture_user_span(eval),
-        )
-    }
-
     /// Builds a child `StateChart` specification dict for dynamic fan-out via `invoke_all` / `batch_item`.
     fn statechart_spec<'v>(
-        #[starlark(require = named)] chart: Value<'v>,
-        #[starlark(require = named)] input: Option<Value<'v>>,
-        #[starlark(require = named, default = NoneOr::None)] budget: NoneOr<&StarlarkBudget>,
-        #[starlark(require = named, default = NoneOr::None)] max_depth: NoneOr<i32>,
-        heap: starlark::values::Heap<'v>,
-    ) -> anyhow::Result<Value<'v>> {
-        build_statechart_spec(chart, input, budget.into_option(), max_depth.into_option(), heap)
-    }
-
-    /// Internal alias used by `@starness/statechart` to re-export `statechart_spec`.
-    fn __starness_statechart_spec__<'v>(
         #[starlark(require = named)] chart: Value<'v>,
         #[starlark(require = named)] input: Option<Value<'v>>,
         #[starlark(require = named, default = NoneOr::None)] budget: NoneOr<&StarlarkBudget>,
@@ -718,24 +680,8 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
         extract_statechart_output(event, record_type.into_option(), eval)
     }
 
-    /// Internal alias used by `@starness/statechart` to re-export `statechart_output`.
-    fn __starness_statechart_output__<'v>(
-        #[starlark(require = pos)] event: Value<'v>,
-        #[starlark(require = pos, default = NoneOr::None)] record_type: NoneOr<Value<'v>>,
-        eval: &mut Evaluator<'v, '_, '_>,
-    ) -> anyhow::Result<Value<'v>> {
-        extract_statechart_output(event, record_type.into_option(), eval)
-    }
-
     /// Extracts the terminal `StateId` string reached by an invoked child `StateChart`.
     fn statechart_final_state<'v>(
-        #[starlark(require = pos)] event: Value<'v>,
-    ) -> anyhow::Result<String> {
-        extract_statechart_final_state(event)
-    }
-
-    /// Internal alias used by `@starness/statechart` to re-export `statechart_final_state`.
-    fn __starness_statechart_final_state__<'v>(
         #[starlark(require = pos)] event: Value<'v>,
     ) -> anyhow::Result<String> {
         extract_statechart_final_state(event)
@@ -1368,38 +1314,8 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
         build_artifact_tool(name, schema, description, mode, required, validate, eval)
     }
 
-    /// Internal alias used by `@starness/acp` to re-export `artifact_tool` without local shadowing.
-    fn __starness_artifact_tool__<'v>(
-        name: &str,
-        #[starlark(require = named)] schema: Value<'v>,
-        #[starlark(require = named, default = "")] description: &str,
-        #[starlark(require = named)] mode: Option<SymbolOrEnum>,
-        #[starlark(require = named, default = true)] required: bool,
-        #[starlark(require = named, default = NoneOr::None)] validate: NoneOr<
-            StarlarkCallable<'v, (FrozenValue, FrozenValue), NoneOr<String>>,
-        >,
-        eval: &mut Evaluator<'v, '_, '_>,
-    ) -> anyhow::Result<StarlarkAgentTool<'v>> {
-        build_artifact_tool(name, schema, description, mode, required, validate, eval)
-    }
-
     /// Declares a turn-scoped MCP read-only query tool backed by a pure Starlark function.
     fn read_tool<'v>(
-        name: &str,
-        #[starlark(require = named)] handler: StarlarkCallable<
-            'v,
-            StarlarkCallableParamAny,
-            FrozenValue,
-        >,
-        #[starlark(require = named, default = "")] description: &str,
-        #[starlark(require = named, default = NoneOr::None)] schema: NoneOr<Value<'v>>,
-        eval: &mut Evaluator<'v, '_, '_>,
-    ) -> anyhow::Result<StarlarkAgentTool<'v>> {
-        build_read_tool(name, handler, description, schema, eval)
-    }
-
-    /// Internal alias used by `@starness/acp` to re-export `read_tool` without local shadowing.
-    fn __starness_read_tool__<'v>(
         name: &str,
         #[starlark(require = named)] handler: StarlarkCallable<
             'v,
@@ -1434,16 +1350,6 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
         extract_single_artifact(event, name, schema, eval)
     }
 
-    /// Internal alias used by `@starness/acp` to re-export `artifact`.
-    fn __starness_artifact__<'v>(
-        event: Value<'v>,
-        name: &str,
-        schema: Value<'v>,
-        eval: &mut Evaluator<'v, '_, '_>,
-    ) -> anyhow::Result<Value<'v>> {
-        extract_single_artifact(event, name, schema, eval)
-    }
-
     /// Extracts an `append`-mode list of turn artifacts (`event["output"]["artifacts"][name]`)
     /// and instantiates each item as `schema` (`record(...)`).
     fn artifact_list<'v>(
@@ -1454,8 +1360,97 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
     ) -> anyhow::Result<Value<'v>> {
         extract_artifact_list(event, name, schema, eval)
     }
+}
 
-    /// Internal alias used by `@starness/acp` to re-export `artifact_list`.
+#[starlark_module]
+fn register_builtin_hooks(builder: &mut GlobalsBuilder) {
+    fn __starness_invoke_statechart__<'v>(
+        #[starlark(require = named)] chart: Value<'v>,
+        #[starlark(require = named, default = NoneOr::None)] id: NoneOr<&str>,
+        #[starlark(require = named)] input: Option<Value<'v>>,
+        #[starlark(require = named, default = NoneOr::None)] budget: NoneOr<&StarlarkBudget>,
+        #[starlark(require = named, default = NoneOr::None)] max_depth: NoneOr<i32>,
+        #[starlark(require = named, default = NoneOr::None)] on_done: NoneOr<
+            InvokeOutcomesInput<'v>,
+        >,
+        #[starlark(require = named, default = NoneOr::None)] on_error: NoneOr<
+            InvokeOutcomesInput<'v>,
+        >,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> anyhow::Result<StarlarkInvoke<'v>> {
+        build_invoke_statechart(
+            chart,
+            id.into_option(),
+            input,
+            budget.into_option(),
+            max_depth.into_option(),
+            on_done.into_option(),
+            on_error.into_option(),
+            capture_user_span(eval),
+        )
+    }
+
+    fn __starness_statechart_spec__<'v>(
+        #[starlark(require = named)] chart: Value<'v>,
+        #[starlark(require = named)] input: Option<Value<'v>>,
+        #[starlark(require = named, default = NoneOr::None)] budget: NoneOr<&StarlarkBudget>,
+        #[starlark(require = named, default = NoneOr::None)] max_depth: NoneOr<i32>,
+        heap: starlark::values::Heap<'v>,
+    ) -> anyhow::Result<Value<'v>> {
+        build_statechart_spec(chart, input, budget.into_option(), max_depth.into_option(), heap)
+    }
+
+    fn __starness_statechart_output__<'v>(
+        #[starlark(require = pos)] event: Value<'v>,
+        #[starlark(require = pos, default = NoneOr::None)] record_type: NoneOr<Value<'v>>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> anyhow::Result<Value<'v>> {
+        extract_statechart_output(event, record_type.into_option(), eval)
+    }
+
+    fn __starness_statechart_final_state__<'v>(
+        #[starlark(require = pos)] event: Value<'v>,
+    ) -> anyhow::Result<String> {
+        extract_statechart_final_state(event)
+    }
+
+    fn __starness_artifact_tool__<'v>(
+        name: &str,
+        #[starlark(require = named)] schema: Value<'v>,
+        #[starlark(require = named, default = "")] description: &str,
+        #[starlark(require = named)] mode: Option<SymbolOrEnum>,
+        #[starlark(require = named, default = true)] required: bool,
+        #[starlark(require = named, default = NoneOr::None)] validate: NoneOr<
+            StarlarkCallable<'v, (FrozenValue, FrozenValue), NoneOr<String>>,
+        >,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> anyhow::Result<StarlarkAgentTool<'v>> {
+        build_artifact_tool(name, schema, description, mode, required, validate, eval)
+    }
+
+    fn __starness_read_tool__<'v>(
+        name: &str,
+        #[starlark(require = named)] handler: StarlarkCallable<
+            'v,
+            StarlarkCallableParamAny,
+            FrozenValue,
+        >,
+        #[starlark(require = named, default = "")] description: &str,
+        #[starlark(require = named, default = NoneOr::None)] schema: NoneOr<Value<'v>>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> anyhow::Result<StarlarkAgentTool<'v>> {
+        build_read_tool(name, handler, description, schema, eval)
+    }
+
+    fn __starness_artifact__<'v>(
+        event: Value<'v>,
+        name: &str,
+        schema: Value<'v>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> anyhow::Result<Value<'v>> {
+        extract_single_artifact(event, name, schema, eval)
+    }
+
     fn __starness_artifact_list__<'v>(
         event: Value<'v>,
         name: &str,
@@ -1465,7 +1460,6 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
         extract_artifact_list(event, name, schema, eval)
     }
 
-    /// Internal constructor exposed by `@starness/secrets` (`secret(name, *, source = "env", service = "starness", prefix = "", optional = False)`).
     fn __starness_secret__(
         #[starlark(require = pos)] name: &str,
         #[starlark(require = named)] source: Option<SymbolOrEnum>,
@@ -1506,7 +1500,6 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
         })
     }
 
-    /// Internal constructor exposed by `@starness/test` (`suite(machine, stubs = [], scenarios = [])`).
     fn __starness_test_suite__<'v>(
         #[starlark(require = named)] machine: Value<'v>,
         #[starlark(require = named)] stubs: Value<'v>,
@@ -1515,7 +1508,6 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
         crate::testing::build_and_validate_test_suite(machine, stubs, scenarios)
     }
 
-    /// Internal constructor exposed by `@starness/eval` (`eval_suite(...)`).
     #[allow(clippy::too_many_arguments)]
     fn __starness_eval_suite__<'v>(
         #[starlark(require = named)] machine: Value<'v>,
@@ -1541,8 +1533,6 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
         })
     }
 
-    /// Internal helper used by `@starness/llm` to derive a `{"name": str, "schema": dict}` descriptor
-    /// from an optional Starlark `record(...)` type constructor or JSON Schema `dict`.
     fn __starness_derive_llm_schema__<'v>(
         #[starlark(require = pos)] schema: Value<'v>,
         eval: &mut Evaluator<'v, '_, '_>,
@@ -1550,8 +1540,6 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
         derive_llm_schema_in_eval(schema, eval)
     }
 
-    /// Extracts `event["output"]["structured"]` from an `@starness/llm` `on_done` event,
-    /// optionally instantiating it as a validated Starlark `record(...)` when `schema` is provided.
     fn __starness_llm_structured__<'v>(
         #[starlark(require = pos)] event: Value<'v>,
         #[starlark(require = pos, default = NoneOr::None)] schema: NoneOr<Value<'v>>,
@@ -1784,8 +1772,7 @@ fn extract_artifact_list<'v>(
     Ok(eval.heap().alloc(AllocList(items)))
 }
 
-/// Builds the pure Starlark globals with `EnumType`, `RecordType`, `Typing`, `Json`, and the Starness DSL.
-pub fn chart_globals() -> Globals {
+fn base_globals_builder() -> GlobalsBuilder {
     GlobalsBuilder::extended_by(&[
         LibraryExtension::EnumType,
         LibraryExtension::RecordType,
@@ -1794,8 +1781,19 @@ pub fn chart_globals() -> Globals {
         LibraryExtension::NamespaceType,
         LibraryExtension::Json,
     ])
-    .with(register_dsl)
-    .build()
+}
+
+/// Builds the public Starlark globals for user `.star` modules (excludes internal `__starness_*__` hooks).
+pub fn chart_globals() -> Globals {
+    base_globals_builder().with(register_dsl).build()
+}
+
+/// Builds Starlark globals for internal `@starness/*` virtual modules, including `__starness_*__` hooks.
+pub fn builtin_module_globals() -> Globals {
+    base_globals_builder()
+        .with(register_dsl)
+        .with(register_builtin_hooks)
+        .build()
 }
 
 /// Returns the Starlark dialect with static typechecking enabled.

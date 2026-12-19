@@ -1,5 +1,6 @@
 //! Spanned IR diagnostics, fuzzy suggestions, and Rust-style source snippet formatting.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 
@@ -492,26 +493,57 @@ fn lookup_source_line<'a>(
     content.lines().nth(idx)
 }
 
+fn normalize_lookup_path(raw: &str) -> Cow<'_, str> {
+    if !raw.contains('\\') && !raw.starts_with("./") {
+        return Cow::Borrowed(raw);
+    }
+    let replaced = raw.replace('\\', "/");
+    let mut trimmed = replaced.as_str();
+    while let Some(rest) = trimmed.strip_prefix("./") {
+        trimmed = rest;
+    }
+    Cow::Owned(trimmed.to_owned())
+}
+
 fn lookup_source_text<'a>(sources: &'a HashMap<String, String>, file: &str) -> Option<&'a str> {
     if let Some(exact) = sources.get(file) {
         return Some(exact.as_str());
     }
-    let normalized = file.strip_prefix("./").unwrap_or(file);
-    if let Some(found) = sources.get(normalized) {
-        return Some(found.as_str());
+    let normalized = normalize_lookup_path(file);
+    if normalized.is_empty() {
+        return None;
     }
-    // Fallback when one side is canonicalized/relative to the other, only if unambiguous.
-    let mut matched: Option<&str> = None;
+    let file_suffix = format!("/{normalized}");
+    let mut exact_norm: Option<&str> = None;
+    let mut suffix_match: Option<&str> = None;
+    let mut suffix_ambiguous = false;
+
     for (k, v) in sources {
-        let kn = k.strip_prefix("./").unwrap_or(k.as_str());
-        if kn == normalized || kn.ends_with(&format!("/{normalized}")) || normalized.ends_with(&format!("/{kn}")) {
-            if matched.is_some() {
+        let kn = normalize_lookup_path(k);
+        if kn.is_empty() {
+            continue;
+        }
+        if kn == normalized {
+            if exact_norm.is_some() {
                 return None;
             }
-            matched = Some(v.as_str());
+            exact_norm = Some(v.as_str());
+        } else if kn.ends_with(&file_suffix) || normalized.ends_with(&format!("/{kn}")) {
+            if suffix_match.is_some() {
+                suffix_ambiguous = true;
+            } else {
+                suffix_match = Some(v.as_str());
+            }
         }
     }
-    matched
+
+    if let Some(hit) = exact_norm {
+        Some(hit)
+    } else if !suffix_ambiguous {
+        suffix_match
+    } else {
+        None
+    }
 }
 
 fn expand_tabs(line: &str) -> String {
@@ -575,5 +607,28 @@ impl AnsiPalette {
             note_bold: "\x1b[1;36m",
             reset: "\x1b[0m",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lookup_source_text_normalizes_paths_and_rejects_ambiguous_suffixes() {
+        let mut sources = HashMap::new();
+        sources.insert("/repo/a/workflow.star".to_owned(), "from_a".to_owned());
+        sources.insert("/repo/b/workflow.star".to_owned(), "from_b".to_owned());
+
+        assert_eq!(lookup_source_text(&sources, "/repo/a/workflow.star"), Some("from_a"));
+        assert_eq!(lookup_source_text(&sources, "a/workflow.star"), Some("from_a"));
+        assert_eq!(lookup_source_text(&sources, "././b\\workflow.star"), Some("from_b"));
+        assert_eq!(lookup_source_text(&sources, "workflow.star"), None);
+        assert_eq!(lookup_source_text(&sources, "./workflow.star"), None);
+
+        let mut single = HashMap::new();
+        single.insert("sub/chart.star".to_owned(), "only".to_owned());
+        assert_eq!(lookup_source_text(&single, "./sub\\chart.star"), Some("only"));
+        assert_eq!(lookup_source_text(&single, "chart.star"), Some("only"));
     }
 }

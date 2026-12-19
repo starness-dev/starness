@@ -1732,7 +1732,11 @@ pub fn build_and_validate_machine<'v>(
     let mut tool_slots: Vec<AgentToolDataGen<Value<'v>>> = Vec::new();
     let mut child_chart_slots: Vec<Value<'v>> = Vec::new();
     let mut final_output_meta: Vec<FinalOutputMetaGen<Value<'v>>> = Vec::new();
-    let mut state_in_spans: HashMap<(StateId, StateId), SourceSpan> = HashMap::new();
+    let mut spans = starness_ir::MachineSpans {
+        budget: budget_span,
+        secrets: secret_spans,
+        state_in: HashMap::new(),
+    };
 
     let mut states = IndexMap::new();
     for (state_id, node_data) in entries {
@@ -1748,7 +1752,7 @@ pub fn build_and_validate_machine<'v>(
             &mut tool_slots,
             &mut child_chart_slots,
             &mut final_output_meta,
-            &mut state_in_spans,
+            &mut spans,
         );
         states.insert(state_id, ir_node);
     }
@@ -1763,9 +1767,7 @@ pub fn build_and_validate_machine<'v>(
         budget,
         schema: MachineSchema::default(),
         span: machine_span.clone(),
-        budget_span,
-        secret_spans,
-        state_in_spans,
+        spans,
     };
 
     if let Err(diagnostics) = machine_def.validate_spanned() {
@@ -1795,7 +1797,7 @@ fn lower_guard<'v>(
     from_state: &StateId,
     expr: GuardExprGen<Value<'v>>,
     guard_slots: &mut Vec<Value<'v>>,
-    state_in_spans: &mut HashMap<(StateId, StateId), SourceSpan>,
+    spans: &mut starness_ir::MachineSpans,
 ) -> GuardRef {
     match expr {
         GuardExprGen::Callable(val) => {
@@ -1807,29 +1809,27 @@ fn lower_guard<'v>(
         GuardExprGen::StateIn { state_id, span } => {
             let target_id = StateId(state_id);
             if let Some(sp) = span.0 {
-                state_in_spans
-                    .entry((from_state.clone(), target_id.clone()))
-                    .or_insert(sp);
+                spans.record_state_in(from_state.clone(), target_id.clone(), sp);
             }
             GuardRef::StateIn(target_id)
         }
         GuardExprGen::AllOf(items) => GuardRef::AllOf(
             items
                 .into_iter()
-                .map(|g| lower_guard(from_state, g, guard_slots, state_in_spans))
+                .map(|g| lower_guard(from_state, g, guard_slots, spans))
                 .collect(),
         ),
         GuardExprGen::AnyOf(items) => GuardRef::AnyOf(
             items
                 .into_iter()
-                .map(|g| lower_guard(from_state, g, guard_slots, state_in_spans))
+                .map(|g| lower_guard(from_state, g, guard_slots, spans))
                 .collect(),
         ),
         GuardExprGen::Not(inner) => GuardRef::Not(Box::new(lower_guard(
             from_state,
             *inner,
             guard_slots,
-            state_in_spans,
+            spans,
         ))),
     }
 }
@@ -1904,7 +1904,7 @@ fn lower_transition<'v>(
     reducer_slots: &mut Vec<Value<'v>>,
     delay_slots: &mut Vec<Value<'v>>,
     emit_slots: &mut Vec<Value<'v>>,
-    state_in_spans: &mut HashMap<(StateId, StateId), SourceSpan>,
+    spans: &mut starness_ir::MachineSpans,
 ) -> TransitionDef {
     let kind = match tr.kind {
         TransitionKindDataGen::Transition {
@@ -1914,7 +1914,7 @@ fn lower_transition<'v>(
             assign,
             reenter,
         } => {
-            let guard = guard.map(|g| lower_guard(from_state, g, guard_slots, state_in_spans));
+            let guard = guard.map(|g| lower_guard(from_state, g, guard_slots, spans));
             let assign = assign.map(|val| {
                 let slot = reducer_slots.len();
                 reducer_slots.push(val);
@@ -1948,11 +1948,11 @@ fn lower_outcome<'v>(
     reducer_slots: &mut Vec<Value<'v>>,
     delay_slots: &mut Vec<Value<'v>>,
     emit_slots: &mut Vec<Value<'v>>,
-    state_in_spans: &mut HashMap<(StateId, StateId), SourceSpan>,
+    spans: &mut starness_ir::MachineSpans,
 ) -> OutcomeDef {
     let guard = out
         .guard
-        .map(|g| lower_guard(from_state, g, guard_slots, state_in_spans));
+        .map(|g| lower_guard(from_state, g, guard_slots, spans));
     let assign = out.assign.map(|val| {
         let slot = reducer_slots.len();
         reducer_slots.push(val);
@@ -2032,7 +2032,7 @@ fn lower_invoke<'v>(
     emit_slots: &mut Vec<Value<'v>>,
     tool_slots: &mut Vec<AgentToolDataGen<Value<'v>>>,
     child_chart_slots: &mut Vec<Value<'v>>,
-    state_in_spans: &mut HashMap<(StateId, StateId), SourceSpan>,
+    spans: &mut starness_ir::MachineSpans,
 ) -> InvokeDef {
     InvokeDef {
         id: inv.id,
@@ -2041,12 +2041,12 @@ fn lower_invoke<'v>(
         on_done: inv
             .on_done
             .into_iter()
-            .map(|o| lower_outcome(from_state, o, guard_slots, reducer_slots, delay_slots, emit_slots, state_in_spans))
+            .map(|o| lower_outcome(from_state, o, guard_slots, reducer_slots, delay_slots, emit_slots, spans))
             .collect(),
         on_error: inv
             .on_error
             .into_iter()
-            .map(|o| lower_outcome(from_state, o, guard_slots, reducer_slots, delay_slots, emit_slots, state_in_spans))
+            .map(|o| lower_outcome(from_state, o, guard_slots, reducer_slots, delay_slots, emit_slots, spans))
             .collect(),
         span: inv.span.0,
     }
@@ -2059,13 +2059,13 @@ fn lower_after<'v>(
     reducer_slots: &mut Vec<Value<'v>>,
     delay_slots: &mut Vec<Value<'v>>,
     emit_slots: &mut Vec<Value<'v>>,
-    state_in_spans: &mut HashMap<(StateId, StateId), SourceSpan>,
+    spans: &mut starness_ir::MachineSpans,
 ) -> AfterDef {
     let delay = lower_delay(after.delay, delay_slots);
     let outcomes = after
         .outcomes
         .into_iter()
-        .map(|o| lower_outcome(from_state, o, guard_slots, reducer_slots, delay_slots, emit_slots, state_in_spans))
+        .map(|o| lower_outcome(from_state, o, guard_slots, reducer_slots, delay_slots, emit_slots, spans))
         .collect();
     AfterDef {
         delay,
@@ -2087,7 +2087,7 @@ fn lower_node<'v>(
     tool_slots: &mut Vec<AgentToolDataGen<Value<'v>>>,
     child_chart_slots: &mut Vec<Value<'v>>,
     final_output_meta: &mut Vec<FinalOutputMetaGen<Value<'v>>>,
-    state_in_spans: &mut HashMap<(StateId, StateId), SourceSpan>,
+    spans: &mut starness_ir::MachineSpans,
 ) -> StateNodeDef {
     let entry: Vec<ActionDef> = node
         .entry
@@ -2113,7 +2113,7 @@ fn lower_node<'v>(
                     reducer_slots,
                     delay_slots,
                     emit_slots,
-                    state_in_spans,
+                    spans,
                 )
             })
             .collect(),
@@ -2127,7 +2127,7 @@ fn lower_node<'v>(
                     reducer_slots,
                     delay_slots,
                     emit_slots,
-                    state_in_spans,
+                    spans,
                 )
             })
             .collect(),
@@ -2141,7 +2141,7 @@ fn lower_node<'v>(
                     reducer_slots,
                     delay_slots,
                     emit_slots,
-                    state_in_spans,
+                    spans,
                 )
             })
             .collect(),
@@ -2158,7 +2158,7 @@ fn lower_node<'v>(
                     emit_slots,
                     tool_slots,
                     child_chart_slots,
-                    state_in_spans,
+                    spans,
                 )
             })
             .collect(),
@@ -2186,7 +2186,7 @@ fn lower_node<'v>(
                         reducer_slots,
                         delay_slots,
                         emit_slots,
-                        state_in_spans,
+                        spans,
                     )
                 })
                 .collect();
@@ -2205,7 +2205,7 @@ fn lower_node<'v>(
                     tool_slots,
                     child_chart_slots,
                     final_output_meta,
-                    state_in_spans,
+                    spans,
                 );
                 map.insert(child_state_id, lowered);
             }
@@ -2229,7 +2229,7 @@ fn lower_node<'v>(
                         reducer_slots,
                         delay_slots,
                         emit_slots,
-                        state_in_spans,
+                        spans,
                     )
                 })
                 .collect();
@@ -2248,7 +2248,7 @@ fn lower_node<'v>(
                     tool_slots,
                     child_chart_slots,
                     final_output_meta,
-                    state_in_spans,
+                    spans,
                 );
                 map.insert(child_state_id, lowered);
             }

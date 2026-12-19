@@ -9,7 +9,7 @@ pub mod stdlib;
 pub mod testing;
 pub mod types;
 
-pub use dsl::{chart_dialect, chart_globals, register_dsl};
+pub use dsl::{builtin_module_globals, chart_dialect, chart_globals, register_dsl};
 pub use eval::{
     CompiledEvalSuite, EvalCaseSpec, EvalDatasetSpec, EvalEventStep, EvalGraderSpec,
     EvalSuiteSpecData, FrozenStarlarkEvalSuite, StarlarkEvalSuite,
@@ -35,9 +35,10 @@ pub use starness_ir::{RecordFieldShape, TypeShape};
 pub use stdlib::{
     ACP_MODULE_ID, BUILTIN_ACP_SERVICE, BUILTIN_BATCH_SERVICE, BUILTIN_DECIDE_SERVICE,
     BUILTIN_EXEC_SERVICE, BUILTIN_HTTP_SERVICE, BUILTIN_LLM_SERVICE, BUILTIN_MCP_SERVICE,
-    BUILTIN_STATECHART_SERVICE, DECIDE_MODULE_ID, EVAL_MODULE_ID, EXEC_MODULE_ID, HTTP_MODULE_ID,
-    LLM_MODULE_ID, MCP_MODULE_ID, PRICING_MODULE_ID, SECRETS_MODULE_ID, STATECHART_MODULE_ID,
-    TEST_MODULE_ID, is_builtin_service, resolve_builtin_module,
+    BUILTIN_MODULES, BUILTIN_STATECHART_SERVICE, BuiltinModuleSpec, DECIDE_MODULE_ID,
+    EVAL_MODULE_ID, EXEC_MODULE_ID, HTTP_MODULE_ID, LLM_MODULE_ID, MCP_MODULE_ID,
+    PRICING_MODULE_ID, SECRETS_MODULE_ID, STATECHART_MODULE_ID, TEST_MODULE_ID,
+    is_builtin_service, resolve_builtin_module,
 };
 pub use testing::{
     AcpStubOutput, CompiledTestSuite, DecideStubOutput, DecisionAnswerVal, ExecStubOutput,
@@ -1601,5 +1602,157 @@ chart = statechart(
         assert!(compiled
             .outputs
             .contains_key(&starness_ir::FinalOutput::slot_name(0)));
+    }
+
+    #[test]
+    fn user_modules_cannot_call_internal_starness_hooks_directly() {
+        let user_globals = chart_globals();
+        for name in user_globals.names() {
+            assert!(
+                !name.as_str().starts_with("__starness_"),
+                "internal hook `{}` leaked into chart_globals()",
+                name.as_str()
+            );
+        }
+
+        let secret_src = r#"tok = __starness_secret__("MY_SECRET")"#;
+        let err = compile_starlark_str("direct_secret.star", secret_src, None)
+            .expect_err("user code must not access __starness_secret__");
+        assert!(
+            matches!(err, ChartCompileError::Typecheck(_)),
+            "expected Typecheck error for __starness_secret__, got: {err}"
+        );
+
+        let suite_src = r#"s = __starness_test_suite__(machine = None, stubs = [], scenarios = [])"#;
+        let err = compile_starlark_str("direct_suite.star", suite_src, None)
+            .expect_err("user code must not access __starness_test_suite__");
+        assert!(
+            matches!(err, ChartCompileError::Typecheck(_)),
+            "expected Typecheck error for __starness_test_suite__, got: {err}"
+        );
+
+        let ok_src = r#"
+load("@starness/secrets", "secret")
+load("@starness/test", "assert_terminal", "scenario", "suite")
+S = state_space("idle", "done")
+chart = statechart(
+    id = "hook_isolation_ok",
+    initial = S.idle,
+    states = {
+        S.idle: state(on = [transition(event = "GO", target = S.done)]),
+        S.done: final_state(),
+    },
+)
+_tok = secret("MY_OPT_SECRET", optional = True)
+tests = suite(
+    machine = chart,
+    scenarios = [scenario(name = "ok", expect = [assert_terminal(S.done)])],
+)
+"#;
+        compile_test_suite_str("hook_isolation_ok_test.star", ok_src, None)
+            .expect("loading @starness/secrets and @starness/test must continue to work");
+    }
+
+    #[test]
+    fn every_builtin_module_entry_resolves_and_freezes_under_builtin_globals() {
+        use starlark::environment::Module;
+        use starlark::eval::{Evaluator, FileLoader};
+        use starlark::syntax::AstModule;
+
+        struct RegistryLoader {
+            globals: starlark::environment::Globals,
+            dialect: starlark::syntax::Dialect,
+        }
+        impl FileLoader for RegistryLoader {
+            fn load(&self, path: &str) -> starlark::Result<starlark::environment::FrozenModule> {
+                let (canon_id, src) = resolve_builtin_module(path)
+                    .ok_or_else(|| anyhow::anyhow!("unknown builtin module `{path}`"))?;
+                let ast = AstModule::parse(canon_id, src.to_owned(), &self.dialect)
+                    .map_err(|e| starlark::Error::new_other(anyhow::anyhow!("{e:#}")))?;
+                Module::with_temp_heap(|m| {
+                    {
+                        let mut eval = Evaluator::new(&m);
+                        eval.set_loader(self);
+                        eval.eval_module(ast, &self.globals)?;
+                    }
+                    m.freeze()
+                        .map_err(|e| starlark::Error::new_other(anyhow::anyhow!("{e:?}")))
+                })
+            }
+        }
+
+        let loader = RegistryLoader {
+            globals: builtin_module_globals(),
+            dialect: chart_dialect(),
+        };
+        assert!(!BUILTIN_MODULES.is_empty());
+        for spec in BUILTIN_MODULES {
+            assert!(!spec.aliases.is_empty(), "{} must declare at least one alias", spec.id);
+            for alias in spec.aliases {
+                for variant in [
+                    (*alias).to_owned(),
+                    format!("{alias}.star"),
+                    format!("/{alias}"),
+                    format!("/{alias}.star"),
+                ] {
+                    let (resolved_id, resolved_src) = resolve_builtin_module(&variant)
+                        .unwrap_or_else(|| panic!("variant `{variant}` failed to resolve"));
+                    assert_eq!(resolved_id, spec.id);
+                    assert_eq!(resolved_src, spec.source);
+                }
+            }
+            let frozen = loader
+                .load(spec.id)
+                .unwrap_or_else(|e| panic!("builtin module `{}` failed to freeze: {e:#}", spec.id));
+            assert!(
+                frozen.names().next().is_some(),
+                "builtin module `{}` exported no symbols",
+                spec.id
+            );
+        }
+        assert_eq!(resolve_builtin_module("@starness/does_not_exist"), None);
+    }
+
+    #[test]
+    fn duplicate_state_in_guards_preserve_both_spans() {
+        let src = r#"
+S = state_space("p", "a", "a_done", "b", "b_wait", "b_done")
+chart = statechart(
+    id = "dup_state_in",
+    initial = S.p,
+    states = {
+        S.p: parallel_state(
+            states = {
+                S.a: compound_state(
+                    initial = S.a_done,
+                    states = {
+                        S.a_done: final_state(),
+                    },
+                ),
+                S.b: compound_state(
+                    initial = S.b_wait,
+                    states = {
+                        S.b_wait: state(
+                            on = [
+                                transition(event = "E1", target = S.b_done, guard = state_in(S.a_done)),
+                                transition(event = "E2", target = S.b_done, guard = state_in(S.a_done)),
+                            ],
+                        ),
+                        S.b_done: final_state(),
+                    },
+                ),
+            },
+        ),
+    },
+)
+"#;
+        let compiled = compile_starlark_str("dup_state_in.star", src, None)
+            .expect("parallel chart with duplicate state_in guards should compile");
+        let spans = compiled
+            .ir
+            .spans
+            .state_in_all(&starness_ir::StateId::from("b_wait"), &starness_ir::StateId::from("a_done"));
+        assert_eq!(spans.len(), 2, "expected both state_in spans to be preserved: {spans:?}");
+        assert_ne!(spans[0].line, spans[1].line);
     }
 }

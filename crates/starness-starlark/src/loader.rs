@@ -17,7 +17,7 @@ use starlark::values::typing::TypeCompiled;
 use starlark::values::{FrozenValue, OwnedFrozenValue, ValueLike};
 use thiserror::Error;
 
-use crate::dsl::{chart_dialect, chart_globals};
+use crate::dsl::{builtin_module_globals, chart_dialect, chart_globals};
 use crate::eval::{CompiledEvalSuite, FrozenStarlarkEvalSuite};
 use crate::inspect::{AstScan, scan_ast_module};
 use crate::schema::{TypeRegistry, parse_type_expr, with_active_type_registry};
@@ -634,7 +634,11 @@ fn compile_module_recursive(
             .insert(module_id.to_owned(), source.to_owned());
     }
 
-    let globals = chart_globals();
+    let globals = if is_builtin_mod {
+        builtin_module_globals()
+    } else {
+        chart_globals()
+    };
     let dialect = chart_dialect();
 
     let ast = AstModule::parse(module_id, source.to_owned(), &dialect)

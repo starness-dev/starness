@@ -227,7 +227,7 @@ pub struct ChartInspection {
 /// best-effort capability details. Built-in `@starness/*` modules should be skipped by callers.
 pub fn scan_ast_module(ast: &AstModule) -> AstScan {
     let mut scan = AstScan::default();
-    let mut secret_fns: HashSet<String> = HashSet::from(["__starness_secret__".to_owned()]);
+    let mut secret_fns: HashSet<String> = HashSet::new();
     let mut exec_fns: HashSet<String> = HashSet::new();
     let mut llm_fns: HashSet<String> = HashSet::new();
     let mut acp_fns: HashSet<String> = HashSet::new();
@@ -495,10 +495,7 @@ fn is_statechart_final_state_call(expr: &AstExpr) -> bool {
     if let ExprP::Call(callee, _) = &expr.node
         && let ExprP::Identifier(ident) = &callee.node
     {
-        matches!(
-            ident.node.ident.as_str(),
-            "statechart_final_state" | "__starness_statechart_final_state__"
-        )
+        ident.node.ident.as_str() == "statechart_final_state"
     } else {
         false
     }
@@ -521,10 +518,7 @@ fn collect_statechart_ev_checks_in_expr(
     match &expr.node {
         ExprP::Call(callee, args) => {
             if let ExprP::Identifier(ident) = &callee.node
-                && matches!(
-                    ident.node.ident.as_str(),
-                    "statechart_output" | "__starness_statechart_output__"
-                )
+                && ident.node.ident.as_str() == "statechart_output"
                 && let Some(rec_arg) = find_named_arg(&args.args, "record_type")
                     .or_else(|| find_positional_arg(&args.args, 1))
                 && let ExprP::Identifier(rec_ident) = &rec_arg.node
@@ -642,10 +636,7 @@ fn walk_expr(expr: &AstExpr, ctx: &CallScanCtx, scan: &mut AstScan) {
                         match &e.node {
                             ExprP::Call(c, a) => {
                                 if let ExprP::Identifier(id) = &c.node
-                                    && matches!(
-                                        id.node.ident.as_str(),
-                                        "invoke_statechart" | "__starness_invoke_statechart__"
-                                    )
+                                    && id.node.ident.as_str() == "invoke_statechart"
                                 {
                                     scan.statechart_invoke_sites.push(
                                         extract_invoke_statechart_hint(
@@ -673,10 +664,8 @@ fn walk_expr(expr: &AstExpr, ctx: &CallScanCtx, scan: &mut AstScan) {
         && let ExprP::Identifier(ident) = &callee.node
     {
         let fn_name = ident.node.ident.as_str();
-        if matches!(
-            fn_name,
-            "invoke_statechart" | "__starness_invoke_statechart__"
-        ) && let Some(chart_expr) = find_named_arg(&call_args.args, "chart")
+        if fn_name == "invoke_statechart"
+            && let Some(chart_expr) = find_named_arg(&call_args.args, "chart")
             && let ExprP::Identifier(cid) = &chart_expr.node
         {
             scan.capability_details
