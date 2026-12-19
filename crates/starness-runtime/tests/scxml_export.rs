@@ -1,7 +1,82 @@
 //! Golden and structural tests for W3C SCXML 1.0 XML export (`starness_runtime::to_scxml`).
 
+use std::collections::BTreeMap;
+
+use quick_xml::Reader;
+use quick_xml::events::Event;
 use starness_runtime::to_scxml;
 use starness_starlark::compile_starlark_str;
+
+#[derive(Debug, Clone)]
+struct ParsedElement {
+    name: String,
+    attrs: BTreeMap<String, String>,
+    text: String,
+}
+
+/// Parses an exported SCXML document with `quick_xml::Reader`, verifying balanced tags,
+/// valid XML attributes/entities, and returning every element in document order.
+fn parse_well_formed_scxml(xml: &str) -> Vec<ParsedElement> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+    let mut stack: Vec<String> = Vec::new();
+    let mut elements: Vec<ParsedElement> = Vec::new();
+    let mut saw_decl = false;
+
+    loop {
+        match reader.read_event().expect("SCXML must be well-formed XML") {
+            Event::Decl(_) => saw_decl = true,
+            Event::Start(e) => {
+                let name = String::from_utf8(e.name().as_ref().to_vec()).expect("utf8 tag");
+                let mut attrs = BTreeMap::new();
+                for attr in e.attributes() {
+                    let attr = attr.expect("valid XML attribute");
+                    let k = String::from_utf8(attr.key.as_ref().to_vec()).expect("utf8 attr key");
+                    let v = attr.unescape_value().expect("valid XML attr escape").into_owned();
+                    attrs.insert(k, v);
+                }
+                stack.push(name.clone());
+                elements.push(ParsedElement {
+                    name,
+                    attrs,
+                    text: String::new(),
+                });
+            }
+            Event::Empty(e) => {
+                let name = String::from_utf8(e.name().as_ref().to_vec()).expect("utf8 tag");
+                let mut attrs = BTreeMap::new();
+                for attr in e.attributes() {
+                    let attr = attr.expect("valid XML attribute");
+                    let k = String::from_utf8(attr.key.as_ref().to_vec()).expect("utf8 attr key");
+                    let v = attr.unescape_value().expect("valid XML attr escape").into_owned();
+                    attrs.insert(k, v);
+                }
+                elements.push(ParsedElement {
+                    name,
+                    attrs,
+                    text: String::new(),
+                });
+            }
+            Event::Text(t) => {
+                let text = t.unescape().expect("valid XML text escape").into_owned();
+                if let Some(last) = elements.last_mut() {
+                    last.text.push_str(&text);
+                }
+            }
+            Event::End(e) => {
+                let name = String::from_utf8(e.name().as_ref().to_vec()).expect("utf8 tag");
+                let expected = stack.pop().expect("balanced closing tag");
+                assert_eq!(expected, name, "mismatched XML closing tag");
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+
+    assert!(saw_decl, "SCXML must begin with an XML declaration");
+    assert!(stack.is_empty(), "unclosed XML tags remain: {stack:?}");
+    elements
+}
 
 #[test]
 fn scxml_export_flat_with_escaping_and_actions() {
@@ -36,26 +111,73 @@ chart = statechart(
 "#;
     let compiled = compile_starlark_str("flat_demo.star", src, None).expect("compile");
     let xml = to_scxml(&compiled.ir);
+    let elems = parse_well_formed_scxml(&xml);
 
-    assert!(xml.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"));
-    assert!(xml.contains(
-        "<scxml xmlns=\"http://www.w3.org/2005/07/scxml\" version=\"1.0\" name=\"flat_demo\" initial=\"idle\">"
-    ));
+    assert!(xml.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>"));
+    assert!(xml.ends_with("</scxml>\n"));
     assert!(xml.contains("&lt;"));
     assert!(xml.contains("&amp;"));
     assert!(xml.contains("&quot;"));
-    assert!(xml.contains("<raise event=\"BOOT\"/>"));
-    assert!(xml.contains("<send target=\"#_internal\" event=\"DELAYED\" id=\"d1\" delay=\"500ms\"/>"));
-    assert!(xml.contains("<cancel sendid=\"d1\"/>"));
-    assert!(xml.contains("<send target=\"#_parent\" event=\"READY\"/>"));
-    assert!(xml.contains("<send target=\"#_external\" event=\"STARTED\">"));
-    assert!(xml.contains("<assign location=\"context\" expr=\"__starlark_assign_"));
-    assert!(xml.contains("<transition event=\"net.*\" target=\"done\"/>"));
-    assert!(xml.contains("<transition event=\"*\" target=\"done\"/>"));
-    assert!(xml.contains("<final id=\"done\">"));
-    assert!(xml.contains("<donedata>"));
-    assert!(xml.contains("<content>{&quot;result&quot;:&quot;ok&quot;}</content>"));
-    assert!(xml.ends_with("</scxml>\n"));
+
+    let root = &elems[0];
+    assert_eq!(root.name, "scxml");
+    assert_eq!(root.attrs.get("xmlns").map(String::as_str), Some("http://www.w3.org/2005/07/scxml"));
+    assert_eq!(root.attrs.get("version").map(String::as_str), Some("1.0"));
+    assert_eq!(root.attrs.get("name").map(String::as_str), Some("flat_demo"));
+    assert_eq!(root.attrs.get("initial").map(String::as_str), Some("idle"));
+
+    assert!(elems.iter().any(|e| {
+        e.name == "data"
+            && e.attrs.get("id").map(String::as_str) == Some("label")
+            && e.attrs.get("expr").map(String::as_str) == Some("\"a < b & \\\"c\\\"\"")
+    }));
+    assert!(elems.iter().any(|e| {
+        e.name == "raise" && e.attrs.get("event").map(String::as_str) == Some("BOOT")
+    }));
+    assert!(elems.iter().any(|e| {
+        e.name == "send"
+            && e.attrs.get("target").map(String::as_str) == Some("#_internal")
+            && e.attrs.get("event").map(String::as_str) == Some("DELAYED")
+            && e.attrs.get("id").map(String::as_str) == Some("d1")
+            && e.attrs.get("delay").map(String::as_str) == Some("500ms")
+    }));
+    assert!(elems.iter().any(|e| {
+        e.name == "cancel" && e.attrs.get("sendid").map(String::as_str) == Some("d1")
+    }));
+    assert!(elems.iter().any(|e| {
+        e.name == "send"
+            && e.attrs.get("target").map(String::as_str) == Some("#_parent")
+            && e.attrs.get("event").map(String::as_str) == Some("READY")
+    }));
+    assert!(elems.iter().any(|e| {
+        e.name == "send"
+            && e.attrs.get("target").map(String::as_str) == Some("#_external")
+            && e.attrs.get("event").map(String::as_str) == Some("STARTED")
+    }));
+    assert!(elems.iter().any(|e| {
+        e.name == "assign"
+            && e.attrs.get("location").map(String::as_str) == Some("context")
+            && e.attrs
+                .get("expr")
+                .is_some_and(|v| v.starts_with("__starlark_assign_"))
+    }));
+    assert!(elems.iter().any(|e| {
+        e.name == "transition"
+            && e.attrs.get("event").map(String::as_str) == Some("net.*")
+            && e.attrs.get("target").map(String::as_str) == Some("done")
+    }));
+    assert!(elems.iter().any(|e| {
+        e.name == "transition"
+            && e.attrs.get("event").map(String::as_str) == Some("*")
+            && e.attrs.get("target").map(String::as_str) == Some("done")
+    }));
+    assert!(elems.iter().any(|e| {
+        e.name == "final" && e.attrs.get("id").map(String::as_str) == Some("done")
+    }));
+    assert!(elems.iter().any(|e| e.name == "donedata"));
+    assert!(elems.iter().any(|e| {
+        e.name == "content" && e.text == "{\"result\":\"ok\"}"
+    }));
 }
 
 #[test]
@@ -111,15 +233,58 @@ chart = statechart(
     // Deterministic output across repeated calls.
     assert_eq!(xml, to_scxml(&compiled.ir));
 
-    assert!(xml.contains("<parallel id=\"work\">"));
-    assert!(xml.contains("<state id=\"r1\" initial=\"a1\">"));
-    assert!(xml.contains("<history id=\"h1\" type=\"deep\">"));
-    assert!(xml.contains("<transition event=\"JUMP\" target=\"a2 b2\"/>"));
-    assert!(xml.contains("<invoke id=\"fetcher\" src=\"fetch_data\" autoforward=\"true\"/>"));
-    assert!(xml.contains("<transition event=\"done.invoke.fetcher\" target=\"done\"/>"));
-    assert!(xml.contains("<transition event=\"error.execution.fetcher\" target=\"done\"/>"));
-    assert!(xml.contains("<send id=\"after_boot_0\" target=\"#_internal\" event=\"after.1000ms.boot.0\" delay=\"1000ms\"/>"));
-    assert!(xml.contains("<cancel sendid=\"after_boot_0\"/>"));
-    assert!(xml.contains("<transition event=\"after.1000ms.boot.0\" target=\"done\"/>"));
-    assert!(xml.contains("<final id=\"done\"/>"));
+    let elems = parse_well_formed_scxml(&xml);
+
+    assert!(elems.iter().any(|e| {
+        e.name == "parallel" && e.attrs.get("id").map(String::as_str) == Some("work")
+    }));
+    assert!(elems.iter().any(|e| {
+        e.name == "state"
+            && e.attrs.get("id").map(String::as_str) == Some("r1")
+            && e.attrs.get("initial").map(String::as_str) == Some("a1")
+    }));
+    assert!(elems.iter().any(|e| {
+        e.name == "history"
+            && e.attrs.get("id").map(String::as_str) == Some("h1")
+            && e.attrs.get("type").map(String::as_str) == Some("deep")
+    }));
+    assert!(elems.iter().any(|e| {
+        e.name == "transition"
+            && e.attrs.get("event").map(String::as_str) == Some("JUMP")
+            && e.attrs.get("target").map(String::as_str) == Some("a2 b2")
+    }));
+    assert!(elems.iter().any(|e| {
+        e.name == "invoke"
+            && e.attrs.get("id").map(String::as_str) == Some("fetcher")
+            && e.attrs.get("src").map(String::as_str) == Some("fetch_data")
+            && e.attrs.get("autoforward").map(String::as_str) == Some("true")
+    }));
+    assert!(elems.iter().any(|e| {
+        e.name == "transition"
+            && e.attrs.get("event").map(String::as_str) == Some("done.invoke.fetcher")
+            && e.attrs.get("target").map(String::as_str) == Some("done")
+    }));
+    assert!(elems.iter().any(|e| {
+        e.name == "transition"
+            && e.attrs.get("event").map(String::as_str) == Some("error.execution.fetcher")
+            && e.attrs.get("target").map(String::as_str) == Some("done")
+    }));
+    assert!(elems.iter().any(|e| {
+        e.name == "send"
+            && e.attrs.get("id").map(String::as_str) == Some("after_boot_0")
+            && e.attrs.get("target").map(String::as_str) == Some("#_internal")
+            && e.attrs.get("event").map(String::as_str) == Some("after.1000ms.boot.0")
+            && e.attrs.get("delay").map(String::as_str) == Some("1000ms")
+    }));
+    assert!(elems.iter().any(|e| {
+        e.name == "cancel" && e.attrs.get("sendid").map(String::as_str) == Some("after_boot_0")
+    }));
+    assert!(elems.iter().any(|e| {
+        e.name == "transition"
+            && e.attrs.get("event").map(String::as_str) == Some("after.1000ms.boot.0")
+            && e.attrs.get("target").map(String::as_str) == Some("done")
+    }));
+    assert!(elems.iter().any(|e| {
+        e.name == "final" && e.attrs.get("id").map(String::as_str) == Some("done")
+    }));
 }

@@ -7,62 +7,75 @@
 //! `<send>`, `<cancel>`, `<log>`, `<assign>`, and `<invoke>`.
 
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
 
 use indexmap::IndexMap;
+use quick_xml::Writer;
+use quick_xml::events::{BytesDecl, BytesEnd, BytesStart, BytesText, Event};
 use serde_json::Value;
 use starness_ir::{
     ActionDef, DelayRef, EmitPayload, FinalOutput, GuardRef, InvokeDef, MachineDef, OutcomeDef,
     SendTarget, StateId, StateKind, StateNodeDef, TransitionDef, TransitionKind,
 };
 
+type XmlWriter = Writer<Vec<u8>>;
+
 /// Exports a [`MachineDef`] into a deterministic W3C SCXML 1.0 XML document.
 pub fn to_scxml(ir: &MachineDef) -> String {
-    let mut out = String::new();
-    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
-    let _ = writeln!(
-        out,
-        "<scxml xmlns=\"http://www.w3.org/2005/07/scxml\" version=\"1.0\" name=\"{}\" initial=\"{}\">",
-        xml_escape(&ir.id),
-        xml_escape(ir.initial.as_str()),
-    );
+    let mut writer = Writer::new_with_indent(Vec::new(), b' ', 2);
+    writer
+        .write_event(Event::Decl(BytesDecl::new("1.0", Some("UTF-8"), None)))
+        .expect("in-memory XML write");
+
+    let mut root = BytesStart::new("scxml");
+    root.push_attribute(("xmlns", "http://www.w3.org/2005/07/scxml"));
+    root.push_attribute(("version", "1.0"));
+    root.push_attribute(("name", ir.id.as_str()));
+    root.push_attribute(("initial", ir.initial.as_str()));
+    writer
+        .write_event(Event::Start(root))
+        .expect("in-memory XML write");
 
     if let Value::Object(map) = &ir.context
         && !map.is_empty()
     {
-        out.push_str("  <datamodel>\n");
+        writer
+            .write_event(Event::Start(BytesStart::new("datamodel")))
+            .expect("in-memory XML write");
         let sorted: BTreeMap<&str, &Value> =
             map.iter().map(|(k, v)| (k.as_str(), v)).collect();
         for (k, v) in sorted {
             let expr = serde_json::to_string(v).unwrap_or_else(|_| "null".to_owned());
-            let _ = writeln!(
-                out,
-                "    <data id=\"{}\" expr=\"{}\"/>",
-                xml_escape(k),
-                xml_escape(&expr),
-            );
+            let mut data = BytesStart::new("data");
+            data.push_attribute(("id", k));
+            data.push_attribute(("expr", expr.as_str()));
+            writer
+                .write_event(Event::Empty(data))
+                .expect("in-memory XML write");
         }
-        out.push_str("  </datamodel>\n");
+        writer
+            .write_event(Event::End(BytesEnd::new("datamodel")))
+            .expect("in-memory XML write");
     }
 
-    write_states(&ir.states, 1, &mut out);
-    out.push_str("</scxml>\n");
+    write_states(&ir.states, &mut writer);
+    writer
+        .write_event(Event::End(BytesEnd::new("scxml")))
+        .expect("in-memory XML write");
+
+    let mut out = String::from_utf8(writer.into_inner()).expect("valid UTF-8 XML");
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
     out
 }
 
-fn write_indent(out: &mut String, depth: usize) {
-    for _ in 0..depth {
-        out.push_str("  ");
-    }
-}
-
-fn write_states(states: &IndexMap<StateId, StateNodeDef>, depth: usize, out: &mut String) {
+fn write_states(states: &IndexMap<StateId, StateNodeDef>, writer: &mut XmlWriter) {
     for (id, node) in states {
-        write_state(id, node, depth, out);
+        write_state(id, node, writer);
     }
 }
 
-fn write_state(id: &StateId, node: &StateNodeDef, depth: usize, out: &mut String) {
+fn write_state(id: &StateId, node: &StateNodeDef, writer: &mut XmlWriter) {
     match &node.kind {
         StateKind::Atomic(body) => {
             let has_body = !body.entry.is_empty()
@@ -71,15 +84,21 @@ fn write_state(id: &StateId, node: &StateNodeDef, depth: usize, out: &mut String
                 || !body.always.is_empty()
                 || !body.after.is_empty()
                 || !body.invoke.is_empty();
-            write_indent(out, depth);
+            let mut elem = BytesStart::new("state");
+            elem.push_attribute(("id", id.as_str()));
             if !has_body {
-                let _ = writeln!(out, "<state id=\"{}\"/>", xml_escape(id.as_str()));
+                writer
+                    .write_event(Event::Empty(elem))
+                    .expect("in-memory XML write");
                 return;
             }
-            let _ = writeln!(out, "<state id=\"{}\">", xml_escape(id.as_str()));
-            write_active_body(id, body, &[], depth + 1, out);
-            write_indent(out, depth);
-            out.push_str("</state>\n");
+            writer
+                .write_event(Event::Start(elem))
+                .expect("in-memory XML write");
+            write_active_body(id, body, &[], writer);
+            writer
+                .write_event(Event::End(BytesEnd::new("state")))
+                .expect("in-memory XML write");
         }
         StateKind::Compound {
             initial,
@@ -87,29 +106,33 @@ fn write_state(id: &StateId, node: &StateNodeDef, depth: usize, out: &mut String
             body,
             on_done,
         } => {
-            write_indent(out, depth);
-            let _ = writeln!(
-                out,
-                "<state id=\"{}\" initial=\"{}\">",
-                xml_escape(id.as_str()),
-                xml_escape(initial.as_str()),
-            );
-            write_active_body(id, body, on_done, depth + 1, out);
-            write_states(states, depth + 1, out);
-            write_indent(out, depth);
-            out.push_str("</state>\n");
+            let mut elem = BytesStart::new("state");
+            elem.push_attribute(("id", id.as_str()));
+            elem.push_attribute(("initial", initial.as_str()));
+            writer
+                .write_event(Event::Start(elem))
+                .expect("in-memory XML write");
+            write_active_body(id, body, on_done, writer);
+            write_states(states, writer);
+            writer
+                .write_event(Event::End(BytesEnd::new("state")))
+                .expect("in-memory XML write");
         }
         StateKind::Parallel {
             states,
             body,
             on_done,
         } => {
-            write_indent(out, depth);
-            let _ = writeln!(out, "<parallel id=\"{}\">", xml_escape(id.as_str()));
-            write_active_body(id, body, on_done, depth + 1, out);
-            write_states(states, depth + 1, out);
-            write_indent(out, depth);
-            out.push_str("</parallel>\n");
+            let mut elem = BytesStart::new("parallel");
+            elem.push_attribute(("id", id.as_str()));
+            writer
+                .write_event(Event::Start(elem))
+                .expect("in-memory XML write");
+            write_active_body(id, body, on_done, writer);
+            write_states(states, writer);
+            writer
+                .write_event(Event::End(BytesEnd::new("parallel")))
+                .expect("in-memory XML write");
         }
         StateKind::Final {
             entry,
@@ -117,52 +140,56 @@ fn write_state(id: &StateId, node: &StateNodeDef, depth: usize, out: &mut String
             output,
         } => {
             let has_inner = !entry.is_empty() || !exit.is_empty() || output.is_some();
-            write_indent(out, depth);
+            let mut elem = BytesStart::new("final");
+            elem.push_attribute(("id", id.as_str()));
             if !has_inner {
-                let _ = writeln!(out, "<final id=\"{}\"/>", xml_escape(id.as_str()));
+                writer
+                    .write_event(Event::Empty(elem))
+                    .expect("in-memory XML write");
                 return;
             }
-            let _ = writeln!(out, "<final id=\"{}\">", xml_escape(id.as_str()));
+            writer
+                .write_event(Event::Start(elem))
+                .expect("in-memory XML write");
             if !entry.is_empty() {
-                write_onentry(entry, &[], id, depth + 1, out);
+                write_onentry(entry, &[], id, writer);
             }
             if !exit.is_empty() {
-                write_onexit(exit, &[], id, depth + 1, out);
+                write_onexit(exit, &[], id, writer);
             }
             if let Some(final_out) = output {
-                write_donedata(final_out, depth + 1, out);
+                write_donedata(final_out, writer);
             }
-            write_indent(out, depth);
-            out.push_str("</final>\n");
+            writer
+                .write_event(Event::End(BytesEnd::new("final")))
+                .expect("in-memory XML write");
         }
         StateKind::History {
             deep,
             default_target,
         } => {
             let kind = if *deep { "deep" } else { "shallow" };
-            write_indent(out, depth);
+            let mut elem = BytesStart::new("history");
+            elem.push_attribute(("id", id.as_str()));
+            elem.push_attribute(("type", kind));
             match default_target {
                 Some(target) => {
-                    let _ = writeln!(
-                        out,
-                        "<history id=\"{}\" type=\"{kind}\">",
-                        xml_escape(id.as_str()),
-                    );
-                    write_indent(out, depth + 1);
-                    let _ = writeln!(
-                        out,
-                        "<transition target=\"{}\"/>",
-                        xml_escape(target.as_str()),
-                    );
-                    write_indent(out, depth);
-                    out.push_str("</history>\n");
+                    writer
+                        .write_event(Event::Start(elem))
+                        .expect("in-memory XML write");
+                    let mut tr = BytesStart::new("transition");
+                    tr.push_attribute(("target", target.as_str()));
+                    writer
+                        .write_event(Event::Empty(tr))
+                        .expect("in-memory XML write");
+                    writer
+                        .write_event(Event::End(BytesEnd::new("history")))
+                        .expect("in-memory XML write");
                 }
                 None => {
-                    let _ = writeln!(
-                        out,
-                        "<history id=\"{}\" type=\"{kind}\"/>",
-                        xml_escape(id.as_str()),
-                    );
+                    writer
+                        .write_event(Event::Empty(elem))
+                        .expect("in-memory XML write");
                 }
             }
         }
@@ -173,33 +200,32 @@ fn write_active_body(
     state_id: &StateId,
     body: &starness_ir::ActiveStateBody,
     on_done: &[OutcomeDef],
-    depth: usize,
-    out: &mut String,
+    writer: &mut XmlWriter,
 ) {
     if !body.entry.is_empty() || !body.after.is_empty() {
-        write_onentry(&body.entry, &body.after, state_id, depth, out);
+        write_onentry(&body.entry, &body.after, state_id, writer);
     }
     if !body.exit.is_empty() || !body.after.is_empty() {
-        write_onexit(&body.exit, &body.after, state_id, depth, out);
+        write_onexit(&body.exit, &body.after, state_id, writer);
     }
     for inv in &body.invoke {
-        write_invoke(state_id, inv, depth, out);
+        write_invoke(state_id, inv, writer);
     }
     for outcome in &body.always {
-        write_outcome_transition(None, outcome, depth, out);
+        write_outcome_transition(None, outcome, writer);
     }
     for tr in &body.on {
-        write_transition(tr, depth, out);
+        write_transition(tr, writer);
     }
     for (idx, after_def) in body.after.iter().enumerate() {
         let ev = after_event_name(state_id, idx, &after_def.delay);
         for outcome in &after_def.outcomes {
-            write_outcome_transition(Some(&ev), outcome, depth, out);
+            write_outcome_transition(Some(&ev), outcome, writer);
         }
     }
     let done_ev = format!("done.state.{}", state_id.as_str());
     for outcome in on_done {
-        write_outcome_transition(Some(&done_ev), outcome, depth, out);
+        write_outcome_transition(Some(&done_ev), outcome, writer);
     }
     for inv in &body.invoke {
         let inv_id = inv
@@ -208,11 +234,11 @@ fn write_active_body(
             .unwrap_or_else(|| state_id.as_str());
         let inv_done = format!("done.invoke.{inv_id}");
         for outcome in &inv.on_done {
-            write_outcome_transition(Some(&inv_done), outcome, depth, out);
+            write_outcome_transition(Some(&inv_done), outcome, writer);
         }
         let inv_err = format!("error.execution.{inv_id}");
         for outcome in &inv.on_error {
-            write_outcome_transition(Some(&inv_err), outcome, depth, out);
+            write_outcome_transition(Some(&inv_err), outcome, writer);
         }
     }
 }
@@ -221,98 +247,117 @@ fn write_onentry(
     actions: &[ActionDef],
     afters: &[starness_ir::AfterDef],
     state_id: &StateId,
-    depth: usize,
-    out: &mut String,
+    writer: &mut XmlWriter,
 ) {
-    write_indent(out, depth);
-    out.push_str("<onentry>\n");
+    writer
+        .write_event(Event::Start(BytesStart::new("onentry")))
+        .expect("in-memory XML write");
     for act in actions {
-        write_action(act, depth + 1, out);
+        write_action(act, writer);
     }
     for (idx, after_def) in afters.iter().enumerate() {
         let send_id = after_send_id(state_id, idx);
         let ev = after_event_name(state_id, idx, &after_def.delay);
         let delay = format_delay(&after_def.delay);
-        write_indent(out, depth + 1);
-        let _ = writeln!(
-            out,
-            "<send id=\"{}\" target=\"#_internal\" event=\"{}\" delay=\"{}\"/>",
-            xml_escape(&send_id),
-            xml_escape(&ev),
-            xml_escape(&delay),
-        );
+        let mut send = BytesStart::new("send");
+        send.push_attribute(("id", send_id.as_str()));
+        send.push_attribute(("target", "#_internal"));
+        send.push_attribute(("event", ev.as_str()));
+        send.push_attribute(("delay", delay.as_str()));
+        writer
+            .write_event(Event::Empty(send))
+            .expect("in-memory XML write");
     }
-    write_indent(out, depth);
-    out.push_str("</onentry>\n");
+    writer
+        .write_event(Event::End(BytesEnd::new("onentry")))
+        .expect("in-memory XML write");
 }
 
 fn write_onexit(
     actions: &[ActionDef],
     afters: &[starness_ir::AfterDef],
     state_id: &StateId,
-    depth: usize,
-    out: &mut String,
+    writer: &mut XmlWriter,
 ) {
-    write_indent(out, depth);
-    out.push_str("<onexit>\n");
+    writer
+        .write_event(Event::Start(BytesStart::new("onexit")))
+        .expect("in-memory XML write");
     for act in actions {
-        write_action(act, depth + 1, out);
+        write_action(act, writer);
     }
     for (idx, _) in afters.iter().enumerate() {
         let send_id = after_send_id(state_id, idx);
-        write_indent(out, depth + 1);
-        let _ = writeln!(out, "<cancel sendid=\"{}\"/>", xml_escape(&send_id));
+        let mut cancel = BytesStart::new("cancel");
+        cancel.push_attribute(("sendid", send_id.as_str()));
+        writer
+            .write_event(Event::Empty(cancel))
+            .expect("in-memory XML write");
     }
-    write_indent(out, depth);
-    out.push_str("</onexit>\n");
+    writer
+        .write_event(Event::End(BytesEnd::new("onexit")))
+        .expect("in-memory XML write");
 }
 
-fn write_invoke(state_id: &StateId, inv: &InvokeDef, depth: usize, out: &mut String) {
+fn write_invoke(state_id: &StateId, inv: &InvokeDef, writer: &mut XmlWriter) {
     let inv_id = inv.id.as_deref().unwrap_or_else(|| state_id.as_str());
     let service = inv.service_ref();
     let src = service.as_service_name();
-    write_indent(out, depth);
-    let mut attrs = format!(
-        "id=\"{}\" src=\"{}\"",
-        xml_escape(inv_id),
-        xml_escape(src),
-    );
+    let mut elem = BytesStart::new("invoke");
+    elem.push_attribute(("id", inv_id));
+    elem.push_attribute(("src", src));
     if inv.auto_forward {
-        attrs.push_str(" autoforward=\"true\"");
+        elem.push_attribute(("autoforward", "true"));
     }
-    let _ = writeln!(out, "<invoke {attrs}/>");
+    writer
+        .write_event(Event::Empty(elem))
+        .expect("in-memory XML write");
 }
 
-fn write_donedata(output: &FinalOutput, depth: usize, out: &mut String) {
-    write_indent(out, depth);
-    out.push_str("<donedata>\n");
-    write_indent(out, depth + 1);
+fn write_content(val: &Value, writer: &mut XmlWriter) {
+    let json = serde_json::to_string(val).unwrap_or_else(|_| "null".to_owned());
+    writer
+        .write_event(Event::Start(BytesStart::new("content")))
+        .expect("in-memory XML write");
+    writer
+        .write_event(Event::Text(BytesText::new(&json)))
+        .expect("in-memory XML write");
+    writer
+        .write_event(Event::End(BytesEnd::new("content")))
+        .expect("in-memory XML write");
+}
+
+fn write_donedata(output: &FinalOutput, writer: &mut XmlWriter) {
+    writer
+        .write_event(Event::Start(BytesStart::new("donedata")))
+        .expect("in-memory XML write");
     match output {
         FinalOutput::Static(val) => {
-            let json = serde_json::to_string(val).unwrap_or_else(|_| "null".to_owned());
-            let _ = writeln!(out, "<content>{}</content>", xml_escape(&json));
+            write_content(val, writer);
         }
         FinalOutput::DynamicSlot(slot) => {
-            let _ = writeln!(
-                out,
-                "<param name=\"output\" expr=\"{}\"/>",
-                xml_escape(&FinalOutput::slot_name(*slot)),
-            );
+            let expr = FinalOutput::slot_name(*slot);
+            let mut param = BytesStart::new("param");
+            param.push_attribute(("name", "output"));
+            param.push_attribute(("expr", expr.as_str()));
+            writer
+                .write_event(Event::Empty(param))
+                .expect("in-memory XML write");
         }
     }
-    write_indent(out, depth);
-    out.push_str("</donedata>\n");
+    writer
+        .write_event(Event::End(BytesEnd::new("donedata")))
+        .expect("in-memory XML write");
 }
 
-fn write_transition(tr: &TransitionDef, depth: usize, out: &mut String) {
+fn write_transition(tr: &TransitionDef, writer: &mut XmlWriter) {
     match &tr.kind {
         TransitionKind::Forbid => {
-            write_indent(out, depth);
-            let _ = writeln!(
-                out,
-                "<transition event=\"{}\" type=\"internal\"/>",
-                xml_escape(&tr.event),
-            );
+            let mut elem = BytesStart::new("transition");
+            elem.push_attribute(("event", tr.event.as_str()));
+            elem.push_attribute(("type", "internal"));
+            writer
+                .write_event(Event::Empty(elem))
+                .expect("in-memory XML write");
         }
         TransitionKind::Transition {
             guard,
@@ -329,8 +374,7 @@ fn write_transition(tr: &TransitionDef, depth: usize, out: &mut String) {
                 assign.as_ref(),
                 actions,
                 *reenter,
-                depth,
-                out,
+                writer,
             );
         }
     }
@@ -339,8 +383,7 @@ fn write_transition(tr: &TransitionDef, depth: usize, out: &mut String) {
 fn write_outcome_transition(
     event: Option<&str>,
     outcome: &OutcomeDef,
-    depth: usize,
-    out: &mut String,
+    writer: &mut XmlWriter,
 ) {
     let targets = outcome.all_targets();
     write_transition_raw(
@@ -350,8 +393,7 @@ fn write_outcome_transition(
         outcome.assign.as_ref(),
         &outcome.actions,
         outcome.reenter,
-        depth,
-        out,
+        writer,
     );
 }
 
@@ -363,58 +405,79 @@ fn write_transition_raw(
     assign: Option<&starness_ir::AssignRef>,
     actions: &[ActionDef],
     reenter: bool,
-    depth: usize,
-    out: &mut String,
+    writer: &mut XmlWriter,
 ) {
-    let mut attrs = String::new();
+    let mut elem = BytesStart::new("transition");
     if let Some(ev) = event {
-        let _ = write!(attrs, " event=\"{}\"", xml_escape(ev));
+        elem.push_attribute(("event", ev));
     }
-    if let Some(g) = guard {
-        let _ = write!(attrs, " cond=\"{}\"", xml_escape(&format_guard(g)));
+    let cond = guard.map(format_guard);
+    if let Some(ref c) = cond {
+        elem.push_attribute(("cond", c.as_str()));
     }
-    if !targets.is_empty() {
-        let joined: Vec<&str> = targets.iter().map(|t| t.as_str()).collect();
-        let _ = write!(attrs, " target=\"{}\"", xml_escape(&joined.join(" ")));
+    let joined_targets = if !targets.is_empty() {
+        Some(
+            targets
+                .iter()
+                .map(|t| t.as_str())
+                .collect::<Vec<_>>()
+                .join(" "),
+        )
+    } else {
+        None
+    };
+    if let Some(ref t) = joined_targets {
+        elem.push_attribute(("target", t.as_str()));
     }
     if reenter {
-        attrs.push_str(" type=\"external\"");
+        elem.push_attribute(("type", "external"));
     }
 
     let has_body = assign.is_some() || !actions.is_empty();
-    write_indent(out, depth);
     if !has_body {
-        let _ = writeln!(out, "<transition{attrs}/>");
+        writer
+            .write_event(Event::Empty(elem))
+            .expect("in-memory XML write");
         return;
     }
-    let _ = writeln!(out, "<transition{attrs}>");
+    writer
+        .write_event(Event::Start(elem))
+        .expect("in-memory XML write");
     if let Some(a) = assign {
-        write_indent(out, depth + 1);
-        let _ = writeln!(
-            out,
-            "<assign location=\"context\" expr=\"{}\"/>",
-            xml_escape(&a.runtime_name()),
-        );
+        let expr = a.runtime_name();
+        let mut assign_el = BytesStart::new("assign");
+        assign_el.push_attribute(("location", "context"));
+        assign_el.push_attribute(("expr", expr.as_str()));
+        writer
+            .write_event(Event::Empty(assign_el))
+            .expect("in-memory XML write");
     }
     for act in actions {
-        write_action(act, depth + 1, out);
+        write_action(act, writer);
     }
-    write_indent(out, depth);
-    out.push_str("</transition>\n");
+    writer
+        .write_event(Event::End(BytesEnd::new("transition")))
+        .expect("in-memory XML write");
 }
 
-fn write_action(act: &ActionDef, depth: usize, out: &mut String) {
-    write_indent(out, depth);
+fn write_action(act: &ActionDef, writer: &mut XmlWriter) {
     match act {
         ActionDef::Named(name) => {
-            let _ = writeln!(out, "<log label=\"action\" expr=\"{}\"/>", xml_escape(name));
+            let mut log = BytesStart::new("log");
+            log.push_attribute(("label", "action"));
+            log.push_attribute(("expr", name.as_str()));
+            writer
+                .write_event(Event::Empty(log))
+                .expect("in-memory XML write");
         }
         ActionDef::Assign(a) => {
-            let _ = writeln!(
-                out,
-                "<assign location=\"context\" expr=\"{}\"/>",
-                xml_escape(&a.runtime_name()),
-            );
+            let expr = a.runtime_name();
+            let mut assign_el = BytesStart::new("assign");
+            assign_el.push_attribute(("location", "context"));
+            assign_el.push_attribute(("expr", expr.as_str()));
+            writer
+                .write_event(Event::Empty(assign_el))
+                .expect("in-memory XML write");
         }
         ActionDef::Raise {
             event,
@@ -423,52 +486,68 @@ fn write_action(act: &ActionDef, depth: usize, out: &mut String) {
             id,
         } => {
             if delay.is_none() && payload.is_null() && id.is_none() {
-                let _ = writeln!(out, "<raise event=\"{}\"/>", xml_escape(event));
+                let mut raise = BytesStart::new("raise");
+                raise.push_attribute(("event", event.as_str()));
+                writer
+                    .write_event(Event::Empty(raise))
+                    .expect("in-memory XML write");
             } else {
-                let mut attrs = format!("target=\"#_internal\" event=\"{}\"", xml_escape(event));
+                let mut send = BytesStart::new("send");
+                send.push_attribute(("target", "#_internal"));
+                send.push_attribute(("event", event.as_str()));
                 if let Some(sid) = id {
-                    let _ = write!(attrs, " id=\"{}\"", xml_escape(sid));
+                    send.push_attribute(("id", sid.as_str()));
                 }
-                if let Some(d) = delay {
-                    let _ = write!(attrs, " delay=\"{}\"", xml_escape(&format_delay(d)));
+                let delay_str = delay.as_ref().map(format_delay);
+                if let Some(ref d) = delay_str {
+                    send.push_attribute(("delay", d.as_str()));
                 }
                 if payload.is_null() {
-                    let _ = writeln!(out, "<send {attrs}/>");
+                    writer
+                        .write_event(Event::Empty(send))
+                        .expect("in-memory XML write");
                 } else {
-                    let json = serde_json::to_string(payload).unwrap_or_else(|_| "null".to_owned());
-                    let _ = writeln!(out, "<send {attrs}>");
-                    write_indent(out, depth + 1);
-                    let _ = writeln!(out, "<content>{}</content>", xml_escape(&json));
-                    write_indent(out, depth);
-                    out.push_str("</send>\n");
+                    writer
+                        .write_event(Event::Start(send))
+                        .expect("in-memory XML write");
+                    write_content(payload, writer);
+                    writer
+                        .write_event(Event::End(BytesEnd::new("send")))
+                        .expect("in-memory XML write");
                 }
             }
         }
         ActionDef::Cancel { send_id } => {
-            let _ = writeln!(out, "<cancel sendid=\"{}\"/>", xml_escape(send_id));
+            let mut cancel = BytesStart::new("cancel");
+            cancel.push_attribute(("sendid", send_id.as_str()));
+            writer
+                .write_event(Event::Empty(cancel))
+                .expect("in-memory XML write");
         }
         ActionDef::Emit { event, payload } => {
-            let _ = writeln!(
-                out,
-                "<send target=\"#_external\" event=\"{}\">",
-                xml_escape(event),
-            );
-            write_indent(out, depth + 1);
+            let mut send = BytesStart::new("send");
+            send.push_attribute(("target", "#_external"));
+            send.push_attribute(("event", event.as_str()));
+            writer
+                .write_event(Event::Start(send))
+                .expect("in-memory XML write");
             match payload {
                 EmitPayload::Static(val) => {
-                    let json = serde_json::to_string(val).unwrap_or_else(|_| "null".to_owned());
-                    let _ = writeln!(out, "<content>{}</content>", xml_escape(&json));
+                    write_content(val, writer);
                 }
                 EmitPayload::DynamicSlot(slot) => {
-                    let _ = writeln!(
-                        out,
-                        "<param name=\"payload\" expr=\"{}\"/>",
-                        xml_escape(&ActionDef::emit_slot_name(*slot)),
-                    );
+                    let expr = ActionDef::emit_slot_name(*slot);
+                    let mut param = BytesStart::new("param");
+                    param.push_attribute(("name", "payload"));
+                    param.push_attribute(("expr", expr.as_str()));
+                    writer
+                        .write_event(Event::Empty(param))
+                        .expect("in-memory XML write");
                 }
             }
-            write_indent(out, depth);
-            out.push_str("</send>\n");
+            writer
+                .write_event(Event::End(BytesEnd::new("send")))
+                .expect("in-memory XML write");
         }
         ActionDef::SendTo {
             target,
@@ -482,31 +561,37 @@ fn write_action(act: &ActionDef, depth: usize, out: &mut String) {
                 SendTarget::SelfActor => "#_internal".to_owned(),
                 SendTarget::Child(cid) => format!("#{cid}"),
             };
-            let mut attrs = format!(
-                "target=\"{}\" event=\"{}\"",
-                xml_escape(&target_attr),
-                xml_escape(event),
-            );
+            let mut send = BytesStart::new("send");
+            send.push_attribute(("target", target_attr.as_str()));
+            send.push_attribute(("event", event.as_str()));
             if let Some(sid) = id {
-                let _ = write!(attrs, " id=\"{}\"", xml_escape(sid));
+                send.push_attribute(("id", sid.as_str()));
             }
-            if let Some(d) = delay {
-                let _ = write!(attrs, " delay=\"{}\"", xml_escape(&format_delay(d)));
+            let delay_str = delay.as_ref().map(format_delay);
+            if let Some(ref d) = delay_str {
+                send.push_attribute(("delay", d.as_str()));
             }
             if payload.is_null() {
-                let _ = writeln!(out, "<send {attrs}/>");
+                writer
+                    .write_event(Event::Empty(send))
+                    .expect("in-memory XML write");
             } else {
-                let json = serde_json::to_string(payload).unwrap_or_else(|_| "null".to_owned());
-                let _ = writeln!(out, "<send {attrs}>");
-                write_indent(out, depth + 1);
-                let _ = writeln!(out, "<content>{}</content>", xml_escape(&json));
-                write_indent(out, depth);
-                out.push_str("</send>\n");
+                writer
+                    .write_event(Event::Start(send))
+                    .expect("in-memory XML write");
+                write_content(payload, writer);
+                writer
+                    .write_event(Event::End(BytesEnd::new("send")))
+                    .expect("in-memory XML write");
             }
         }
         ActionDef::Log { expr } => {
             let json = serde_json::to_string(expr).unwrap_or_else(|_| "null".to_owned());
-            let _ = writeln!(out, "<log expr=\"{}\"/>", xml_escape(&json));
+            let mut log = BytesStart::new("log");
+            log.push_attribute(("expr", json.as_str()));
+            writer
+                .write_event(Event::Empty(log))
+                .expect("in-memory XML write");
         }
         ActionDef::SpawnChild {
             id,
@@ -514,18 +599,22 @@ fn write_action(act: &ActionDef, depth: usize, out: &mut String) {
             auto_forward,
             ..
         } => {
-            let mut attrs = format!(
-                "id=\"{}\" src=\"{}\"",
-                xml_escape(id),
-                xml_escape(src.as_service_name()),
-            );
+            let mut elem = BytesStart::new("invoke");
+            elem.push_attribute(("id", id.as_str()));
+            elem.push_attribute(("src", src.as_service_name()));
             if *auto_forward {
-                attrs.push_str(" autoforward=\"true\"");
+                elem.push_attribute(("autoforward", "true"));
             }
-            let _ = writeln!(out, "<invoke {attrs}/>");
+            writer
+                .write_event(Event::Empty(elem))
+                .expect("in-memory XML write");
         }
         ActionDef::StopChild { id } => {
-            let _ = writeln!(out, "<cancel sendid=\"{}\"/>", xml_escape(id));
+            let mut cancel = BytesStart::new("cancel");
+            cancel.push_attribute(("sendid", id.as_str()));
+            writer
+                .write_event(Event::Empty(cancel))
+                .expect("in-memory XML write");
         }
     }
 }
@@ -563,19 +652,4 @@ fn after_send_id(state_id: &StateId, idx: usize) -> String {
 
 fn after_event_name(state_id: &StateId, idx: usize, delay: &DelayRef) -> String {
     format!("after.{}.{}.{}", format_delay(delay), state_id.as_str(), idx)
-}
-
-fn xml_escape(s: &str) -> String {
-    let mut escaped = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '&' => escaped.push_str("&amp;"),
-            '<' => escaped.push_str("&lt;"),
-            '>' => escaped.push_str("&gt;"),
-            '"' => escaped.push_str("&quot;"),
-            '\'' => escaped.push_str("&apos;"),
-            other => escaped.push(other),
-        }
-    }
-    escaped
 }

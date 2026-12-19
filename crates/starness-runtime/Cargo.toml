@@ -20,6 +20,7 @@ http.workspace = true
 http-body-util.workspace = true
 indexmap.workspace = true
 keyring.workspace = true
+quick-xml.workspace = true
 reqwest.workspace = true
 rmcp.workspace = true
 rusqlite.workspace = true
