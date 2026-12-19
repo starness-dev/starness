@@ -65,6 +65,8 @@ pub struct InstanceSnapshot {
     pub active_states: Vec<String>,
     #[serde(default)]
     pub history: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub deep_history: HashMap<String, Vec<String>>,
     pub context: Value,
     #[serde(default)]
     pub output: Value,
@@ -132,6 +134,7 @@ impl SqliteStore {
                  done           INTEGER NOT NULL,
                  active_states  TEXT NOT NULL,
                  history        TEXT NOT NULL,
+                 deep_history   TEXT NOT NULL DEFAULT '{}',
                  context        TEXT NOT NULL,
                  output         TEXT NOT NULL,
                  error          TEXT,
@@ -158,6 +161,27 @@ impl SqliteStore {
         )
         .context("failed initializing SQLite schema")?;
 
+        // Backwards-compatible migration for existing SQLite databases created before `deep_history`.
+        let has_deep_history = {
+            let mut stmt = conn.prepare("PRAGMA table_info(instances)")?;
+            let cols = stmt.query_map([], |row| row.get::<_, String>(1))?;
+            let mut found = false;
+            for col in cols {
+                if col? == "deep_history" {
+                    found = true;
+                    break;
+                }
+            }
+            found
+        };
+        if !has_deep_history {
+            conn.execute(
+                "ALTER TABLE instances ADD COLUMN deep_history TEXT NOT NULL DEFAULT '{}'",
+                [],
+            )
+            .context("failed adding deep_history column to instances table")?;
+        }
+
         Ok(Self {
             target: normalized_target,
             conn: Mutex::new(conn),
@@ -179,14 +203,15 @@ impl SqliteStore {
     pub fn insert_new_instance(&self, snap: &InstanceSnapshot) -> anyhow::Result<bool> {
         let active_states = serde_json::to_string(&snap.active_states)?;
         let history = serde_json::to_string(&snap.history)?;
+        let deep_history = serde_json::to_string(&snap.deep_history)?;
         let context = serde_json::to_string(&snap.context)?;
         let output = serde_json::to_string(&snap.output)?;
         let conn = self.lock();
         let inserted = conn.execute(
             "INSERT OR IGNORE INTO instances (
-                machine_id, instance_id, status, done, active_states, history,
+                machine_id, instance_id, status, done, active_states, history, deep_history,
                 context, output, error, created_at_ms, updated_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 snap.machine,
                 snap.id,
@@ -194,6 +219,7 @@ impl SqliteStore {
                 i32::from(snap.done),
                 active_states,
                 history,
+                deep_history,
                 context,
                 output,
                 snap.error,
@@ -208,19 +234,21 @@ impl SqliteStore {
     pub fn upsert_instance(&self, snap: &InstanceSnapshot) -> anyhow::Result<()> {
         let active_states = serde_json::to_string(&snap.active_states)?;
         let history = serde_json::to_string(&snap.history)?;
+        let deep_history = serde_json::to_string(&snap.deep_history)?;
         let context = serde_json::to_string(&snap.context)?;
         let output = serde_json::to_string(&snap.output)?;
         let conn = self.lock();
         conn.execute(
             "INSERT INTO instances (
-                machine_id, instance_id, status, done, active_states, history,
+                machine_id, instance_id, status, done, active_states, history, deep_history,
                 context, output, error, created_at_ms, updated_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
              ON CONFLICT(machine_id, instance_id) DO UPDATE SET
                 status = excluded.status,
                 done = excluded.done,
                 active_states = excluded.active_states,
                 history = excluded.history,
+                deep_history = excluded.deep_history,
                 context = excluded.context,
                 output = excluded.output,
                 error = excluded.error,
@@ -232,6 +260,7 @@ impl SqliteStore {
                 i32::from(snap.done),
                 active_states,
                 history,
+                deep_history,
                 context,
                 output,
                 snap.error,
@@ -251,7 +280,7 @@ impl SqliteStore {
         let conn = self.lock();
         let mut stmt = conn.prepare_cached(
             "SELECT machine_id, instance_id, status, done, active_states, history,
-                    context, output, error, created_at_ms, updated_at_ms
+                    COALESCE(deep_history, '{}'), context, output, error, created_at_ms, updated_at_ms
                FROM instances
               WHERE machine_id = ?1 AND instance_id = ?2",
         )?;
@@ -273,7 +302,7 @@ impl SqliteStore {
         if let Some(st) = status_filter {
             let mut stmt = conn.prepare_cached(
                 "SELECT machine_id, instance_id, status, done, active_states, history,
-                        context, output, error, created_at_ms, updated_at_ms
+                        COALESCE(deep_history, '{}'), context, output, error, created_at_ms, updated_at_ms
                    FROM instances
                   WHERE machine_id = ?1 AND status = ?2
                   ORDER BY updated_at_ms DESC, instance_id ASC
@@ -286,7 +315,7 @@ impl SqliteStore {
         } else {
             let mut stmt = conn.prepare_cached(
                 "SELECT machine_id, instance_id, status, done, active_states, history,
-                        context, output, error, created_at_ms, updated_at_ms
+                        COALESCE(deep_history, '{}'), context, output, error, created_at_ms, updated_at_ms
                    FROM instances
                   WHERE machine_id = ?1
                   ORDER BY updated_at_ms DESC, instance_id ASC
@@ -327,7 +356,7 @@ impl SqliteStore {
         let conn = self.lock();
         let mut stmt = conn.prepare(
             "SELECT machine_id, instance_id, status, done, active_states, history,
-                    context, output, error, created_at_ms, updated_at_ms
+                    COALESCE(deep_history, '{}'), context, output, error, created_at_ms, updated_at_ms
                FROM instances
               WHERE status IN ('active', 'waiting')
               ORDER BY created_at_ms ASC, instance_id ASC",
@@ -562,15 +591,18 @@ fn row_to_snapshot(row: &rusqlite::Row<'_>) -> rusqlite::Result<InstanceSnapshot
     let done_int: i32 = row.get(3)?;
     let active_states_str: String = row.get(4)?;
     let history_str: String = row.get(5)?;
-    let context_str: String = row.get(6)?;
-    let output_str: String = row.get(7)?;
-    let error: Option<String> = row.get(8)?;
-    let created_i64: i64 = row.get(9)?;
-    let updated_i64: i64 = row.get(10)?;
+    let deep_history_str: String = row.get(6)?;
+    let context_str: String = row.get(7)?;
+    let output_str: String = row.get(8)?;
+    let error: Option<String> = row.get(9)?;
+    let created_i64: i64 = row.get(10)?;
+    let updated_i64: i64 = row.get(11)?;
 
     let status = InstanceStatus::parse_str(&status_str).unwrap_or(InstanceStatus::Waiting);
     let active_states: Vec<String> = serde_json::from_str(&active_states_str).unwrap_or_default();
     let history: HashMap<String, String> = serde_json::from_str(&history_str).unwrap_or_default();
+    let deep_history: HashMap<String, Vec<String>> =
+        serde_json::from_str(&deep_history_str).unwrap_or_default();
     let context: Value = serde_json::from_str(&context_str).unwrap_or(Value::Null);
     let output: Value = serde_json::from_str(&output_str).unwrap_or(Value::Null);
 
@@ -581,6 +613,7 @@ fn row_to_snapshot(row: &rusqlite::Row<'_>) -> rusqlite::Result<InstanceSnapshot
         done: done_int != 0,
         active_states,
         history,
+        deep_history,
         context,
         output,
         error,
@@ -608,6 +641,7 @@ mod tests {
             done: false,
             active_states: vec!["awaiting_approval".into()],
             history: HashMap::new(),
+            deep_history: HashMap::new(),
             context: json!({"approvals": 1}),
             output: Value::Null,
             error: None,

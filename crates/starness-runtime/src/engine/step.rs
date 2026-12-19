@@ -393,6 +393,7 @@ impl Engine {
             invoke_token: None,
             after_source: None,
             timer_id: None,
+            done_source: None,
         };
         let mut actions = Vec::new();
         let mut effects = StepEffects::default();
@@ -615,7 +616,9 @@ impl Engine {
                     }
                 } else if node.is_parallel {
                     for &region in &node.children {
-                        if !self.subtree_intersects(region, &restored_nodes) {
+                        if !self.graph.node(region).is_history
+                            && !self.subtree_intersects(region, &restored_nodes)
+                        {
                             self.add_descendants_to_enter(region, &mut restored_nodes);
                         }
                     }
@@ -637,6 +640,7 @@ impl Engine {
             invoke_token: None,
             after_source: None,
             timer_id: None,
+            done_source: None,
         };
         let mut actions = Vec::new();
         let mut effects = StepEffects::default();
@@ -659,6 +663,13 @@ impl Engine {
 
         if self.status == MachineStatus::Running {
             let prev_leaves = self.active_leaf_nodes();
+            let mut queued_done = HashSet::new();
+            for &node_id in &ordered {
+                let node = self.graph.node(node_id);
+                if node.is_final && node.parent.is_some() {
+                    self.enqueue_done_events_for_final(node_id, host, Some(&mut queued_done))?;
+                }
+            }
             self.settle_microsteps(host, &mut actions, &mut effects)?;
             if self.status == MachineStatus::Running {
                 for node_id in ordered {
@@ -829,11 +840,6 @@ impl Engine {
             }
             steps += 1;
 
-            if let Some(internal_ev) = self.internal_queue.pop_front() {
-                let _ = self.handle_single_event(&internal_ev, host, actions, effects)?;
-                continue;
-            }
-
             let always_ev = EngineEvent::always();
             let always_selected = self.select_always_transitions(&always_ev, host)?;
             if !always_selected.is_empty() {
@@ -841,8 +847,8 @@ impl Engine {
                 continue;
             }
 
-            if let Some((done_ev, selected)) = self.find_pending_done_transition(host)? {
-                self.execute_transitions(&selected, &done_ev, host, actions, effects)?;
+            if let Some(internal_ev) = self.internal_queue.pop_front() {
+                let _ = self.handle_single_event(&internal_ev, host, actions, effects)?;
                 continue;
             }
 
@@ -972,9 +978,13 @@ impl Engine {
                 let mut found = Vec::new();
                 for node_id in self.active_configuration() {
                     let node = self.graph.node(node_id);
-                    if !node.on_done.is_empty()
+                    let matches_source = match event.done_source {
+                        Some(src) => src == node_id,
+                        None => format!("xstate.done.state.{}", node.key) == event.event_type,
+                    };
+                    if matches_source
+                        && !node.on_done.is_empty()
                         && self.is_node_done(node_id)
-                        && format!("xstate.done.state.{}", node.key) == event.event_type
                         && let Some(outcome) = self.pick_outcome(&node.on_done, event, host)?
                     {
                         found.push(SelectedTransition {
@@ -1147,10 +1157,14 @@ impl Engine {
             let mut preempted_indices = Vec::new();
             let mut rejected = false;
             for (idx, (prev, prev_exit)) in filtered.iter().enumerate() {
-                let intersects = if cand_exit.is_empty() || prev_exit.is_empty() {
-                    cand.source == prev.source && cand.target == prev.target
-                } else {
+                let intersects = if !cand_exit.is_empty() && !prev_exit.is_empty() {
                     cand_exit.iter().any(|n| prev_exit.contains(n))
+                } else if cand_exit.is_empty() && !prev_exit.is_empty() {
+                    prev_exit.contains(&cand.source)
+                } else if !cand_exit.is_empty() && prev_exit.is_empty() {
+                    cand_exit.contains(&prev.source)
+                } else {
+                    cand.source == prev.source
                 };
                 if !intersects {
                     continue;
@@ -1173,39 +1187,60 @@ impl Engine {
         filtered.into_iter().map(|(tr, _)| tr).collect()
     }
 
-    fn find_pending_done_transition(
-        &self,
+    fn enqueue_done_events_for_final(
+        &mut self,
+        final_node_id: NodeId,
         host: &dyn EngineHost,
-    ) -> Result<Option<(EngineEvent, Vec<SelectedTransition>)>, ChartRuntimeError> {
-        // Check deepest done compound/parallel states first; skip ones whose guards all fail.
-        let mut nodes: Vec<NodeId> = self
-            .active
-            .iter()
-            .copied()
-            .filter(|id| {
-                let n = self.graph.node(*id);
-                !n.on_done.is_empty() && self.is_node_done(*id)
-            })
-            .collect();
-        nodes.sort_by_key(|id| (std::cmp::Reverse(self.graph.node(*id).depth), *id));
-        for done_node in nodes {
-            let node = self.graph.node(done_node);
-            let done_ev = EngineEvent::done_state(node.key.as_str());
-            if let Some(outcome) = self.pick_outcome(&node.on_done, &done_ev, host)? {
-                let selected = vec![SelectedTransition {
-                    source: done_node,
-                    target: outcome
-                        .target
-                        .as_ref()
-                        .and_then(|t| self.graph.resolve_target(done_node, t)),
-                    reenter: outcome.reenter,
-                    assign: outcome.assign.clone(),
-                    actions: outcome.actions.clone(),
-                }];
-                return Ok(Some((done_ev, selected)));
+        mut dedup: Option<&mut HashSet<NodeId>>,
+    ) -> Result<(), ChartRuntimeError> {
+        let Some(parent_id) = self.graph.node(final_node_id).parent else {
+            return Ok(());
+        };
+        let parent = self.graph.node(parent_id);
+        let done_output = self.eval_node_final_output(final_node_id, host)?;
+
+        let parent_done = if parent.is_compound {
+            true
+        } else if parent.is_parallel {
+            self.is_node_done(parent_id)
+        } else {
+            false
+        };
+        if !parent_done {
+            return Ok(());
+        }
+
+        let should_queue_parent = dedup
+            .as_deref_mut()
+            .is_none_or(|seen| seen.insert(parent_id));
+        if should_queue_parent {
+            self.internal_queue.push_back(EngineEvent::done_state_with_output(
+                parent_id,
+                parent.key.as_str(),
+                done_output,
+            ));
+        }
+
+        let mut anc = parent.parent;
+        while let Some(anc_id) = anc {
+            let anc_node = self.graph.node(anc_id);
+            if anc_node.is_parallel && self.is_node_done(anc_id) {
+                let should_queue_anc = dedup
+                    .as_deref_mut()
+                    .is_none_or(|seen| seen.insert(anc_id));
+                if should_queue_anc {
+                    self.internal_queue.push_back(EngineEvent::done_state_with_output(
+                        anc_id,
+                        anc_node.key.as_str(),
+                        Value::Null,
+                    ));
+                }
+                anc = anc_node.parent;
+            } else {
+                break;
             }
         }
-        Ok(None)
+        Ok(())
     }
 
     fn is_node_done(&self, node_id: NodeId) -> bool {
@@ -1215,11 +1250,17 @@ impl Engine {
                 .iter()
                 .any(|cid| self.active.contains(cid) && self.graph.node(*cid).is_final)
         } else if node.is_parallel {
-            !node.children.is_empty()
-                && node
-                    .children
-                    .iter()
-                    .all(|region| self.active.contains(region) && self.is_node_done(*region))
+            let mut has_region = false;
+            for &region in &node.children {
+                if self.graph.node(region).is_history {
+                    continue;
+                }
+                has_region = true;
+                if !self.active.contains(&region) || !self.is_node_done(region) {
+                    return false;
+                }
+            }
+            has_region
         } else {
             node.is_final
         }
@@ -1282,16 +1323,21 @@ impl Engine {
             target
         };
 
-        if !tr.reenter
-            && !self.graph.node(tr.source).is_history
-            && (target_anchor == tr.source || self.graph.is_descendant(target_anchor, tr.source))
-        {
-            // Self-transition without reenter when source == target: keep source active (internal).
-            // Descendant transition without reenter: domain is source (exit/enter only inside source).
-            return Some(Some(tr.source));
+        let src_node = self.graph.node(tr.source);
+        if !tr.reenter && !src_node.is_history {
+            if target == tr.source {
+                // Internal self-transition: keep source active (exits descendants if compound/parallel, nothing if atomic).
+                return Some(Some(tr.source));
+            }
+            if src_node.is_compound
+                && (target_anchor == tr.source || self.graph.is_descendant(target_anchor, tr.source))
+            {
+                // Internal transition from a Compound state to a descendant: domain is source.
+                return Some(Some(tr.source));
+            }
         }
 
-        Some(self.graph.proper_lca(tr.source, target_anchor))
+        Some(self.graph.find_lcca(tr.source, target_anchor))
     }
 
     fn compute_exit_set(&self, tr: &SelectedTransition) -> HashSet<NodeId> {
@@ -1308,10 +1354,6 @@ impl Engine {
                 exits.insert(active_id);
             }
         }
-        // Special case: internal self-transition (`target == source && !reenter`) exits nothing.
-        if !tr.reenter && tr.target == Some(tr.source) {
-            exits.clear();
-        }
         exits
     }
 
@@ -1327,17 +1369,29 @@ impl Engine {
         let mut enter_set = HashSet::new();
 
         for tr in transitions {
-            if tr.target.is_none() {
+            let Some(target) = tr.target else {
                 continue;
-            }
-            if !tr.reenter && tr.target == Some(tr.source) {
+            };
+            if !tr.reenter && target == tr.source {
+                let src_node = self.graph.node(tr.source);
+                if src_node.is_compound {
+                    exit_set.extend(self.compute_exit_set(tr));
+                    if let Some(init) = src_node.initial_child {
+                        self.add_descendants_to_enter(init, &mut enter_set);
+                    }
+                } else if src_node.is_parallel {
+                    exit_set.extend(self.compute_exit_set(tr));
+                    for &region in &src_node.children {
+                        if !self.graph.node(region).is_history {
+                            self.add_descendants_to_enter(region, &mut enter_set);
+                        }
+                    }
+                }
                 continue;
             }
             exit_set.extend(self.compute_exit_set(tr));
-            if let Some(target) = tr.target {
-                let domain = self.compute_transition_domain(tr).flatten();
-                self.add_target_and_ancestors_to_enter(target, domain, &mut enter_set);
-            }
+            let domain = self.compute_transition_domain(tr).flatten();
+            self.add_target_and_ancestors_to_enter(target, domain, &mut enter_set);
         }
 
         // 1. Exit states (deepest-first, reverse declaration order).
@@ -1443,15 +1497,19 @@ impl Engine {
             self.exec_actions(&entry_actions, event, host, actions)?;
 
             let node = self.graph.node(node_id);
-            if node.is_final && node.parent.is_none() {
-                let out = self.eval_node_final_output(node_id, host)?;
-                self.status = MachineStatus::Done;
-                self.stop_reason = Some(StopReason::Completed);
-                self.output = if !out.is_null() {
-                    out
+            if node.is_final {
+                if node.parent.is_none() {
+                    let out = self.eval_node_final_output(node_id, host)?;
+                    self.status = MachineStatus::Done;
+                    self.stop_reason = Some(StopReason::Completed);
+                    self.output = if !out.is_null() {
+                        out
+                    } else {
+                        self.graph.root_output.clone().unwrap_or(Value::Null)
+                    };
                 } else {
-                    self.graph.root_output.clone().unwrap_or(Value::Null)
-                };
+                    self.enqueue_done_events_for_final(node_id, host, None)?;
+                }
             }
 
             self.schedule_node_after_timers(node_id, event, host)?;
@@ -1476,6 +1534,7 @@ impl Engine {
                     self.shallow_history.get(&p)
                 };
                 if let Some(restored) = saved {
+                    let mut parallel_ancestors = Vec::new();
                     for &rid in restored {
                         self.add_descendants_to_enter(rid, enter_set);
                         let mut cur = self.graph.node(rid).parent;
@@ -1484,14 +1543,21 @@ impl Engine {
                                 break;
                             }
                             enter_set.insert(anc);
-                            if self.graph.node(anc).is_parallel {
-                                for &region in &self.graph.node(anc).children {
-                                    if !self.subtree_intersects(region, enter_set) {
-                                        self.add_descendants_to_enter(region, enter_set);
-                                    }
-                                }
+                            if self.graph.node(anc).is_parallel
+                                && !parallel_ancestors.contains(&anc)
+                            {
+                                parallel_ancestors.push(anc);
                             }
                             cur = self.graph.node(anc).parent;
+                        }
+                    }
+                    for anc in parallel_ancestors {
+                        for &region in &self.graph.node(anc).children {
+                            if !self.graph.node(region).is_history
+                                && !self.subtree_intersects(region, enter_set)
+                            {
+                                self.add_descendants_to_enter(region, enter_set);
+                            }
                         }
                     }
                     return;
@@ -1502,7 +1568,7 @@ impl Engine {
                     self.add_target_and_ancestors_to_enter(default_node, domain, enter_set);
                     return;
                 }
-                self.add_descendants_to_enter(p, enter_set);
+                self.add_target_and_ancestors_to_enter(p, domain, enter_set);
             }
             return;
         }
@@ -1516,7 +1582,9 @@ impl Engine {
             enter_set.insert(anc);
             if self.graph.node(anc).is_parallel {
                 for &region in &self.graph.node(anc).children {
-                    if !self.subtree_intersects(region, enter_set) {
+                    if !self.graph.node(region).is_history
+                        && !self.subtree_intersects(region, enter_set)
+                    {
                         self.add_descendants_to_enter(region, enter_set);
                     }
                 }
@@ -1540,7 +1608,9 @@ impl Engine {
             }
         } else if node.is_parallel {
             for &region in &node.children {
-                if !self.subtree_intersects(region, enter_set) {
+                if !self.graph.node(region).is_history
+                    && !self.subtree_intersects(region, enter_set)
+                {
                     self.add_descendants_to_enter(region, enter_set);
                 }
             }

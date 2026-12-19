@@ -882,7 +882,7 @@ fn lca_exit_entry_order_reenter_vs_internal_self_transition() {
 
     e.step(&EngineEvent::external("INTERNAL", Value::Null), &host)
         .unwrap();
-    assert_eq!(host.take_log(), vec!["act_internal"]);
+    assert_eq!(host.take_log(), vec!["exit_a1", "act_internal", "enter_a1"]);
 
     e.step(&EngineEvent::external("TARGETLESS", Value::Null), &host)
         .unwrap();

@@ -131,6 +131,7 @@ struct LiveInstance {
     actor: StarnessActor,
     created_at_ms: u64,
     history: Mutex<HashMap<String, String>>,
+    deep_history: Mutex<HashMap<String, Vec<String>>>,
     persist_lock: AsyncMutex<()>,
     event_lock: AsyncMutex<()>,
     trace_closed: AtomicBool,
@@ -161,15 +162,36 @@ impl LiveInstance {
     async fn capture_snapshot(&self, forced_status: Option<InstanceStatus>) -> InstanceSnapshot {
         let view = self.actor.subscribe().borrow().clone();
         let active_states = self.actor.active_states();
+        let eng_snap = self.actor.snapshot().await.ok();
         let history = {
             let mut h = self
                 .history
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(ref es) = eng_snap {
+                for (k, v) in &es.history {
+                    h.insert(k.clone(), v.clone());
+                }
+            }
             record_compound_history(&active_states, &mut h);
             h.clone()
         };
-        let context = self.actor.context().await.unwrap_or(Value::Null);
+        let deep_history = {
+            let mut dh = self
+                .deep_history
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(ref es) = eng_snap {
+                for (k, v) in &es.deep_history {
+                    dh.insert(k.clone(), v.clone());
+                }
+            }
+            dh.clone()
+        };
+        let context = match eng_snap {
+            Some(es) => es.context,
+            None => self.actor.context().await.unwrap_or(Value::Null),
+        };
         let computed_status = if let Some(forced) = forced_status {
             forced
         } else if view.error.is_some() {
@@ -191,6 +213,7 @@ impl LiveInstance {
             done: computed_status == InstanceStatus::Completed,
             active_states,
             history,
+            deep_history,
             context,
             output: self.actor.output(),
             error: view.error,
@@ -429,13 +452,15 @@ async fn spawn_or_rehydrate_instance(
 ) -> anyhow::Result<InstanceSnapshot> {
     let mut chart = reg.chart.clone();
     let mut initial_history = HashMap::new();
+    let mut initial_deep_history = HashMap::new();
     let (created_at_ms, engine_snapshot) = match rehydrated {
         Some(saved) => {
             initial_history = saved.history.clone();
+            initial_deep_history = saved.deep_history.clone();
             let snap = EngineSnapshot {
                 active_states: saved.active_states.clone(),
                 history: saved.history.clone(),
-                deep_history: HashMap::new(),
+                deep_history: saved.deep_history.clone(),
                 context: saved.context.clone(),
                 status: Status::Running,
                 output: saved.output.clone(),
@@ -482,6 +507,7 @@ async fn spawn_or_rehydrate_instance(
         actor,
         created_at_ms,
         history: Mutex::new(initial_history),
+        deep_history: Mutex::new(initial_deep_history),
         persist_lock: AsyncMutex::new(()),
         event_lock: AsyncMutex::new(()),
         trace_closed: AtomicBool::new(false),

@@ -80,6 +80,8 @@ pub struct EngineEvent {
     pub after_source: Option<(NodeId, usize)>,
     /// Optional timer instance identifier checked by `Engine::step` to drop stale timers.
     pub timer_id: Option<u64>,
+    /// When produced by a child `Final` or completed `Parallel`, identifies the exact owner node.
+    pub done_source: Option<NodeId>,
 }
 
 impl EngineEvent {
@@ -92,6 +94,7 @@ impl EngineEvent {
             invoke_token: None,
             after_source: None,
             timer_id: None,
+            done_source: None,
         }
     }
 
@@ -104,6 +107,7 @@ impl EngineEvent {
             invoke_token: None,
             after_source: None,
             timer_id: None,
+            done_source: None,
         }
     }
 
@@ -116,6 +120,7 @@ impl EngineEvent {
             invoke_token: None,
             after_source: None,
             timer_id: None,
+            done_source: None,
         }
     }
 
@@ -133,6 +138,7 @@ impl EngineEvent {
             invoke_token: None,
             after_source: Some((owner, after_index)),
             timer_id: None,
+            done_source: None,
         }
     }
 
@@ -145,6 +151,22 @@ impl EngineEvent {
             invoke_token: None,
             after_source: None,
             timer_id: None,
+            done_source: None,
+        }
+    }
+
+    pub fn done_state_with_output(owner: NodeId, state_id: &str, output: Value) -> Self {
+        let mut map = serde_json::Map::new();
+        map.insert("output".to_owned(), output);
+        Self {
+            event_type: format!("xstate.done.state.{state_id}"),
+            payload: Value::Object(map),
+            origin: EventOrigin::DoneState,
+            invoke_source: None,
+            invoke_token: None,
+            after_source: None,
+            timer_id: None,
+            done_source: Some(owner),
         }
     }
 
@@ -159,6 +181,7 @@ impl EngineEvent {
             invoke_token: None,
             after_source: None,
             timer_id: None,
+            done_source: None,
         }
     }
 
@@ -173,6 +196,7 @@ impl EngineEvent {
             invoke_token: None,
             after_source: None,
             timer_id: None,
+            done_source: None,
         }
     }
 
@@ -446,6 +470,28 @@ impl IrGraph {
             cursor = self.nodes[p.0].parent;
         }
         false
+    }
+
+    /// Lowest common compound ancestor (LCCA) of `a` and `b` (`None` represents machine root).
+    /// Per W3C SCXML Appendix D, a `Parallel` state is never a transition domain for cross-region
+    /// transitions so all orthogonal regions are exited and re-entered together.
+    pub fn find_lcca(&self, a: NodeId, b: NodeId) -> Option<NodeId> {
+        let mut ancestors_a = Vec::new();
+        let mut cur = self.nodes[a.0].parent;
+        while let Some(p) = cur {
+            if self.nodes[p.0].is_compound {
+                ancestors_a.push(p);
+            }
+            cur = self.nodes[p.0].parent;
+        }
+        let mut cur_b = self.nodes[b.0].parent;
+        while let Some(p) = cur_b {
+            if self.nodes[p.0].is_compound && ancestors_a.contains(&p) {
+                return Some(p);
+            }
+            cur_b = self.nodes[p.0].parent;
+        }
+        None
     }
 
     /// Proper lowest common ancestor of `a` and `b` (`None` represents machine root).
