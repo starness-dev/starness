@@ -1338,4 +1338,135 @@ proptest! {
             Ok(())
         }).unwrap();
     }
+
+    #[test]
+    fn completeness_features_fuzz_invariants_and_rehydrate_roundtrip(
+        ops in prop::collection::vec(0usize..9, 1..40),
+        rehydrate_at in 0usize..40,
+    ) {
+        let src = r#"
+Ctx = record(steps = field(int, 0))
+S = state_space("boot", "work", "r1", "r2", "idle", "active", "done", "hist", "paused", "finished")
+
+def inc(ctx, _ev):
+    return update(ctx, steps = ctx.steps + 1)
+
+chart = statechart(
+    id = "completeness_fuzz",
+    initial = S.boot,
+    context = Ctx(),
+    states = {
+        S.boot: state(
+            entry = [assign(inc)],
+            exit = [assign(inc)],
+            on = [
+                transition(event = "JUMP_BOTH", target = [state_id("work.r1.active"), state_id("work.r2.active")]),
+                transition(event = "net.*", target = S.work),
+                transition(event = "*", target = S.work),
+            ],
+        ),
+        S.work: parallel_state(
+            entry = [assign(inc)],
+            exit = [assign(inc)],
+            on_done = S.finished,
+            on = [
+                transition(event = "PAUSE", target = S.paused),
+                transition(event = "net.http.*", assign = inc),
+            ],
+            states = {
+                S.r1: compound_state(
+                    initial = S.idle,
+                    states = {
+                        S.idle: state(
+                            entry = [assign(inc)],
+                            on = [
+                                transition(event = "R1_ACT", target = S.active),
+                                forbid(event = "net.blocked.*"),
+                            ],
+                        ),
+                        S.active: state(
+                            exit = [assign(inc)],
+                            on = [transition(event = "R1_DONE", target = S.done)],
+                        ),
+                        S.done: final_state(),
+                        S.hist: deep_history(target = S.idle),
+                    },
+                ),
+                S.r2: compound_state(
+                    initial = S.idle,
+                    states = {
+                        S.idle: state(
+                            entry = [assign(inc)],
+                            on = [transition(event = "R2_ACT", target = S.active)],
+                        ),
+                        S.active: state(
+                            exit = [assign(inc)],
+                            on = [transition(event = "R2_DONE", target = S.done)],
+                        ),
+                        S.done: final_state(),
+                    },
+                ),
+            },
+        ),
+        S.paused: state(
+            on = [
+                transition(event = "RESUME_HIST", target = state_id("work.r1.hist")),
+                transition(event = "JUMP_BOTH", target = [state_id("work.r1.active"), state_id("work.r2.active")]),
+            ],
+        ),
+        S.finished: final_state(entry = [assign(inc)]),
+    },
+)
+"#;
+        let chart = compile_starlark_str("completeness_fuzz.star", src, None).expect("compile");
+        let xml1 = starness_runtime::to_scxml(&chart.ir);
+        let xml2 = starness_runtime::to_scxml(&chart.ir);
+        prop_assert_eq!(xml1, xml2);
+
+        let graph = Arc::new(IrGraph::from_ir(&chart.ir));
+        let host = starness_runtime::engine::ChartEngineHost::new(
+            Arc::new(chart.clone()),
+            HostCallbacks::new(),
+            None,
+            0,
+        );
+        let mut engine = Engine::new(Arc::clone(&graph), Arc::new(SimulatedClock::new()));
+        engine.start(&host).expect("start");
+        assert_valid_configuration(&engine);
+
+        const EVENTS: &[&str] = &[
+            "JUMP_BOTH",
+            "net.tcp.open",
+            "net.http.get",
+            "net.blocked.drop",
+            "R1_ACT",
+            "R1_DONE",
+            "R2_ACT",
+            "R2_DONE",
+            "PAUSE",
+        ];
+
+        for (step_idx, op) in ops.into_iter().enumerate() {
+            let ev_name = if step_idx % 5 == 4 {
+                "RESUME_HIST"
+            } else {
+                EVENTS[op % EVENTS.len()]
+            };
+            let prev_steps = engine.context()["steps"].as_i64().unwrap_or(0);
+            let _ = engine.step(&EngineEvent::external(ev_name, json!({})), &host);
+            assert_valid_configuration(&engine);
+            let cur_steps = engine.context()["steps"].as_i64().unwrap_or(0);
+            prop_assert!(cur_steps >= prev_steps, "assign step counter must be monotonic");
+
+            if step_idx == rehydrate_at % 20 {
+                let snap = engine.snapshot();
+                let mut rehydrated =
+                    Engine::new(Arc::clone(&graph), Arc::new(SimulatedClock::new()));
+                rehydrated.rehydrate(&snap, &host).expect("rehydrate");
+                assert_valid_configuration(&rehydrated);
+                prop_assert_eq!(rehydrated.active_leaf_rel_ids(), engine.active_leaf_rel_ids());
+                engine = rehydrated;
+            }
+        }
+    }
 }
