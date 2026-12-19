@@ -133,8 +133,149 @@ S.verify: state(
 
 - **`statechart_output(ev, OutputRecord)`** — Extracts the child's evaluated terminal output from `ev` (or an `invoke_all` item) and instantiates/validates it as `OutputRecord`. Omit the second argument to return raw JSON/`dict`.
 - **`statechart_final_state(ev) -> str`** — Returns the terminal `StateId` string reached by the child (e.g. `"submitted"`, `"needs_rework"`).
-- **`statechart_usage(ev) -> StateChartUsage`** — Returns the child's isolated, statically typed `StateChartUsage` record (`totals: UsageTotals`, `by_state: dict[str, UsageTotals]`, `by_model: dict[str, UsageTotals]`, `budget_exceeded: bool`, `budget_exceeded_reason: str | None`, `calls: list[dict]`) for that invocation (while its spend also continues to roll up into the parent's `UsageTracker`). Access fields directly with static typechecking (e.g. `u.totals.tokens.total_tokens`, `u.totals.metered_cost_usd`, `u.totals.calls`). Works identically for `invoke_statechart`, `invoke_all` items, and `@starness/test` `stub_statechart(..., usage = ...)` / `real_statechart = True`.
+- **`statechart_usage(ev) -> StateChartUsage`** — Extracts the child's isolated, statically typed usage and cost report (see below).
 - **`statechart_duration_ms(ev) -> int`** — Returns the wall-clock duration in milliseconds of the child statechart invocation.
+
+---
+
+## Child Usage & Timing (`statechart_usage` / `statechart_duration_ms`)
+
+Every `invoke_statechart` completion (and every `statechart_spec` item in `invoke_all`) attaches the child's scoped `UsageReport` and wall-clock `duration_ms` to `on_done`.
+
+### How Rollup Works (Recursive, Isolated From Siblings)
+
+Each child statechart runs with its own `UsageTracker` chained to its parent:
+
+- **Recursive across descendants:** If `parent` invokes `child`, and `child` invokes `grandchild` (or fans out via `invoke_all`), `statechart_usage(ev)` in `parent` includes **both `child`'s own calls and all of `child`'s descendants**—rolled up into `totals`, `by_model`, `by_state`, and `calls`.
+- **Isolated from siblings:** Calling `child_a` and `child_b` from `parent` produces two independent reports—`child_a`'s `StateChartUsage` never includes `child_b`'s spend, making head-to-head benchmarking and per-branch cost attribution straightforward.
+- **Full parent rollup preserved:** Every child and descendant call still rolls up automatically into `parent`'s run-level `UsageTracker`, CLI summary, TUI ticker, and parent `budget(...)` enforcement.
+- **Works in offline tests:** Both `stub_statechart(..., real_statechart = True)` and `stub_statechart(..., usage = ...)` populate the same `StateChartUsage` structure.
+
+### Typed Record Schemas
+
+`statechart_usage(ev)` returns a statically typed `StateChartUsage` record:
+
+| Record | Field | Type | Description |
+| :--- | :--- | :--- | :--- |
+| **`StateChartUsage`** | `totals` | `UsageTotals` | Aggregate tokens, metered USD, subscription-equivalent USD, and call count for the child subtree. |
+| | `by_state` | `dict[str, UsageTotals]` | Breakdown keyed by state ID (e.g. `"draft"`, `"verify"`). |
+| | `by_model` | `dict[str, UsageTotals]` | Per-model breakdown keyed by `"<provider>:<model>"` (e.g. `"anthropic:claude-haiku-5-5"`, `"openai:gpt-6-luna"`). |
+| | `budget_exceeded` | `bool` | Whether the child hit a configured budget limit. |
+| | `budget_exceeded_reason` | `str \| None` | Human-readable reason if `budget_exceeded` is `True`. |
+| | `calls` | `list[dict]` | Ordered per-call ledger (`invoke_id`, `state`, `src`, `provider`, `model`, `billing`, `tokens`, `metered_cost_usd`, `equivalent_cost_usd`, `cost_source`). |
+| **`UsageTotals`** | `tokens` | `TokenUsage` | Aggregate token counts. |
+| | `metered_cost_usd` | `float` | Metered API spend in USD (counts against `max_cost_usd`). |
+| | `equivalent_cost_usd` | `float` | Informational API-equivalent USD for `subscription`-billed ACP calls. |
+| | `calls` | `int` | Total LLM / decide / ACP calls recorded. |
+| | `unpriced_calls` | `int` | Metered calls with nonzero tokens whose model had no known pricing. |
+| **`TokenUsage`** | `input_tokens` | `int` | Total input tokens (including cache reads/writes). |
+| | `output_tokens` | `int` | Total output tokens. |
+| | `cache_read_tokens` | `int \| None` | Prompt-cache read tokens, when reported by the provider. |
+| | `cache_write_tokens` | `int \| None` | Prompt-cache write tokens, when reported by the provider. |
+| | `reasoning_tokens` | `int \| None` | Reasoning/thinking tokens, when reported by the provider. |
+| | `total_tokens` | `int` | Total tokens (`>= input_tokens + output_tokens`). |
+
+### Example: Reading Per-Model Spend & Duration
+
+```python
+load(
+    "@starness/statechart",
+    "StateChartUsage",
+    "invoke_statechart",
+    "statechart_duration_ms",
+    "statechart_usage",
+)
+
+def record_child_metrics(ctx: Ctx, ev: dict) -> Ctx:
+    u: StateChartUsage = statechart_usage(ev)
+    haiku = u.by_model.get("anthropic:claude-haiku-5-5")
+    return update(
+        ctx,
+        total_tokens = u.totals.tokens.total_tokens,
+        metered_cost_usd = u.totals.metered_cost_usd,
+        haiku_tokens = haiku.tokens.total_tokens if haiku != None else 0,
+        duration_ms = statechart_duration_ms(ev),
+    )
+```
+
+### Sample `StateChartUsage` Payload
+
+Below is a representative report returned for a child statechart that routed with `openai:gpt-6-luna` (via `@starness/decide`), drafted with `anthropic:claude-haiku-5-5`, and invoked a grandchild subchart:
+
+```json
+{
+  "totals": {
+    "tokens": {
+      "input_tokens": 11800,
+      "output_tokens": 2400,
+      "cache_read_tokens": 6000,
+      "total_tokens": 14200
+    },
+    "metered_cost_usd": 0.0184,
+    "equivalent_cost_usd": 0.0,
+    "calls": 3,
+    "unpriced_calls": 0
+  },
+  "by_model": {
+    "openai:gpt-6-luna": {
+      "tokens": { "input_tokens": 900, "output_tokens": 120, "total_tokens": 1020 },
+      "metered_cost_usd": 0.0009,
+      "equivalent_cost_usd": 0.0,
+      "calls": 1,
+      "unpriced_calls": 0
+    },
+    "anthropic:claude-haiku-5-5": {
+      "tokens": {
+        "input_tokens": 10900,
+        "output_tokens": 2280,
+        "cache_read_tokens": 6000,
+        "total_tokens": 13180
+      },
+      "metered_cost_usd": 0.0175,
+      "equivalent_cost_usd": 0.0,
+      "calls": 2,
+      "unpriced_calls": 0
+    }
+  },
+  "by_state": {
+    "triage": {
+      "tokens": { "input_tokens": 900, "output_tokens": 120, "total_tokens": 1020 },
+      "metered_cost_usd": 0.0009,
+      "equivalent_cost_usd": 0.0,
+      "calls": 1,
+      "unpriced_calls": 0
+    },
+    "draft": {
+      "tokens": {
+        "input_tokens": 10900,
+        "output_tokens": 2280,
+        "cache_read_tokens": 6000,
+        "total_tokens": 13180
+      },
+      "metered_cost_usd": 0.0175,
+      "equivalent_cost_usd": 0.0,
+      "calls": 2,
+      "unpriced_calls": 0
+    }
+  },
+  "budget_exceeded": false,
+  "calls": [
+    {
+      "invoke_id": "triage_decision",
+      "state": "triage",
+      "src": "__starness_builtin_decide__",
+      "provider": "openai",
+      "model": "gpt-6-luna",
+      "billing": "api",
+      "tokens": { "input_tokens": 900, "output_tokens": 120, "total_tokens": 1020 },
+      "metered_cost_usd": 0.0009,
+      "cost_source": "models_dev"
+    }
+  ]
+}
+```
+
+See [Costs, Usage & Budgeting](/operations/costs-and-budgeting/) for pricing resolution, `models.dev` catalog caching, and subscription vs. metered billing.
 
 ---
 
