@@ -30,8 +30,8 @@ use starness_runtime::{
     serve_chart_as_mcp_stdio, serve_charts_http, trace_records_to_atif,
 };
 use starness_starlark::{
-    ChartCompileError, CompiledArtifact, CompiledChart, chart_dialect, chart_globals,
-    compile_eval_suite_file, compile_starlark_artifact_file,
+    BUILTIN_MODULES, ChartCompileError, CompiledArtifact, CompiledChart, builtin_module_globals,
+    chart_dialect, chart_globals, compile_eval_suite_file, compile_starlark_artifact_file,
     compile_starlark_artifact_file_with_source, compile_starlark_file, compile_test_suite_file,
     infer_decision_provider, inspect_compiled_chart, is_builtin_service, resolve_builtin_module,
 };
@@ -3441,7 +3441,7 @@ impl StarnessLspContext {
     fn new() -> Self {
         let globals = chart_globals();
         let doc_module = globals.documentation();
-        let builtin_interfaces = build_builtin_lsp_interfaces(&globals);
+        let builtin_interfaces = build_builtin_lsp_interfaces();
         Self {
             globals,
             doc_module,
@@ -3450,9 +3450,7 @@ impl StarnessLspContext {
     }
 }
 
-fn build_builtin_lsp_interfaces(
-    globals: &starlark::environment::Globals,
-) -> HashMap<String, Interface> {
+fn build_builtin_lsp_interfaces() -> HashMap<String, Interface> {
     struct BuiltinModuleLoader<'a> {
         globals: &'a starlark::environment::Globals,
         dialect: &'a starlark::syntax::Dialect,
@@ -3476,45 +3474,20 @@ fn build_builtin_lsp_interfaces(
         }
     }
 
+    let builtin_globals = builtin_module_globals();
     let dialect = chart_dialect();
     let loader = BuiltinModuleLoader {
-        globals,
+        globals: &builtin_globals,
         dialect: &dialect,
     };
     let mut map = HashMap::new();
-    for alias in [
-        "@starness/pricing",
-        "@starness/pricing.star",
-        "@starness/http",
-        "@starness/http.star",
-        "@starness/exec",
-        "@starness/exec.star",
-        "@starness/acp",
-        "@starness/acp.star",
-        "@starness/agents",
-        "@starness/agents.star",
-        "@starness/mcp",
-        "@starness/mcp.star",
-        "@starness/secrets",
-        "@starness/secrets.star",
-        "@starness/decide",
-        "@starness/decide.star",
-        "@starness/llm",
-        "@starness/llm.star",
-        "@starness/statechart",
-        "@starness/statechart.star",
-        "@starness/test",
-        "@starness/test.star",
-        "@starness/eval",
-        "@starness/eval.star",
-    ] {
-        if let Some((canon_id, src)) = resolve_builtin_module(alias)
-            && let Ok(ast) = AstModule::parse(canon_id, src.to_owned(), &dialect)
+    for spec in BUILTIN_MODULES {
+        if let Ok(ast) = AstModule::parse(spec.id, spec.source.to_owned(), &dialect)
             && let Ok(frozen) = Module::with_temp_heap(|m| {
                 {
                     let mut eval = Evaluator::new(&m);
                     eval.set_loader(&loader);
-                    let _ = eval.eval_module(ast, globals);
+                    let _ = eval.eval_module(ast, &builtin_globals);
                 }
                 m.freeze()
             })
@@ -3525,7 +3498,11 @@ fn build_builtin_lsp_interfaces(
                     bindings.insert(name.as_str().to_owned(), Ty::of_value(owned.value()));
                 }
             }
-            map.insert(alias.to_owned(), Interface::new(bindings));
+            let iface = Interface::new(bindings);
+            for alias in spec.aliases {
+                map.insert((*alias).to_owned(), iface.clone());
+                map.insert(format!("{alias}.star"), iface.clone());
+            }
         }
     }
     map

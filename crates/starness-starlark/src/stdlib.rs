@@ -1728,47 +1728,81 @@ def assert_invoked(
     }
 "#;
 
+/// Declarative specification for a built-in `@starness/*` virtual module.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BuiltinModuleSpec {
+    pub id: &'static str,
+    pub aliases: &'static [&'static str],
+    pub source: &'static str,
+}
+
+/// Single authoritative registry of built-in `@starness/*` virtual modules shared by compiler and LSP.
+pub const BUILTIN_MODULES: &[BuiltinModuleSpec] = &[
+    BuiltinModuleSpec {
+        id: PRICING_MODULE_ID,
+        aliases: &["@starness/pricing"],
+        source: PRICING_MODULE_SOURCE,
+    },
+    BuiltinModuleSpec {
+        id: HTTP_MODULE_ID,
+        aliases: &["@starness/http"],
+        source: HTTP_MODULE_SOURCE,
+    },
+    BuiltinModuleSpec {
+        id: EXEC_MODULE_ID,
+        aliases: &["@starness/exec"],
+        source: EXEC_MODULE_SOURCE,
+    },
+    BuiltinModuleSpec {
+        id: ACP_MODULE_ID,
+        aliases: &["@starness/acp", "@starness/agents"],
+        source: ACP_MODULE_SOURCE,
+    },
+    BuiltinModuleSpec {
+        id: MCP_MODULE_ID,
+        aliases: &["@starness/mcp"],
+        source: MCP_MODULE_SOURCE,
+    },
+    BuiltinModuleSpec {
+        id: SECRETS_MODULE_ID,
+        aliases: &["@starness/secrets"],
+        source: SECRETS_MODULE_SOURCE,
+    },
+    BuiltinModuleSpec {
+        id: DECIDE_MODULE_ID,
+        aliases: &["@starness/decide"],
+        source: DECIDE_MODULE_SOURCE,
+    },
+    BuiltinModuleSpec {
+        id: LLM_MODULE_ID,
+        aliases: &["@starness/llm"],
+        source: LLM_MODULE_SOURCE,
+    },
+    BuiltinModuleSpec {
+        id: STATECHART_MODULE_ID,
+        aliases: &["@starness/statechart"],
+        source: STATECHART_MODULE_SOURCE,
+    },
+    BuiltinModuleSpec {
+        id: TEST_MODULE_ID,
+        aliases: &["@starness/test"],
+        source: TEST_MODULE_SOURCE,
+    },
+    BuiltinModuleSpec {
+        id: EVAL_MODULE_ID,
+        aliases: &["@starness/eval"],
+        source: EVAL_MODULE_SOURCE,
+    },
+];
+
 /// Resolves a `@starness/*` virtual module path to `(canonical_module_id, source_code)`.
 pub fn resolve_builtin_module(load_path: &str) -> Option<(&'static str, &'static str)> {
-    match load_path {
-        "@starness/pricing" | "@starness/pricing.star" | "/@starness/pricing.star" => {
-            Some((PRICING_MODULE_ID, PRICING_MODULE_SOURCE))
-        }
-        "@starness/http" | "@starness/http.star" | "/@starness/http.star" => {
-            Some((HTTP_MODULE_ID, HTTP_MODULE_SOURCE))
-        }
-        "@starness/exec" | "@starness/exec.star" | "/@starness/exec.star" => {
-            Some((EXEC_MODULE_ID, EXEC_MODULE_SOURCE))
-        }
-        "@starness/acp"
-        | "@starness/acp.star"
-        | "/@starness/acp.star"
-        | "@starness/agents"
-        | "@starness/agents.star"
-        | "/@starness/agents.star" => Some((ACP_MODULE_ID, ACP_MODULE_SOURCE)),
-        "@starness/mcp" | "@starness/mcp.star" | "/@starness/mcp.star" => {
-            Some((MCP_MODULE_ID, MCP_MODULE_SOURCE))
-        }
-        "@starness/secrets" | "@starness/secrets.star" | "/@starness/secrets.star" => {
-            Some((SECRETS_MODULE_ID, SECRETS_MODULE_SOURCE))
-        }
-        "@starness/decide" | "@starness/decide.star" | "/@starness/decide.star" => {
-            Some((DECIDE_MODULE_ID, DECIDE_MODULE_SOURCE))
-        }
-        "@starness/llm" | "@starness/llm.star" | "/@starness/llm.star" => {
-            Some((LLM_MODULE_ID, LLM_MODULE_SOURCE))
-        }
-        "@starness/statechart" | "@starness/statechart.star" | "/@starness/statechart.star" => {
-            Some((STATECHART_MODULE_ID, STATECHART_MODULE_SOURCE))
-        }
-        "@starness/test" | "@starness/test.star" | "/@starness/test.star" => {
-            Some((TEST_MODULE_ID, TEST_MODULE_SOURCE))
-        }
-        "@starness/eval" | "@starness/eval.star" | "/@starness/eval.star" => {
-            Some((EVAL_MODULE_ID, EVAL_MODULE_SOURCE))
-        }
-        _ => None,
-    }
+    let trimmed = load_path.strip_prefix('/').unwrap_or(load_path);
+    let stem = trimmed.strip_suffix(".star").unwrap_or(trimmed);
+    BUILTIN_MODULES
+        .iter()
+        .find(|spec| spec.aliases.contains(&stem))
+        .map(|spec| (spec.id, spec.source))
 }
 
 /// Virtual Starlark module source for `@starness/eval`.
