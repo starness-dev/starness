@@ -687,6 +687,23 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
         extract_statechart_final_state(event)
     }
 
+    /// Extracts the child `StateChart`'s isolated `UsageReport` dict (`totals`, `by_state`,
+    /// `by_model`, `budget_exceeded`, `calls`) from a `done.invoke.<id>` event (or `invoke_all` item).
+    fn statechart_usage<'v>(
+        #[starlark(require = pos)] event: Value<'v>,
+        heap: starlark::values::Heap<'v>,
+    ) -> anyhow::Result<Value<'v>> {
+        extract_statechart_usage(event, heap)
+    }
+
+    /// Extracts the wall-clock duration in milliseconds of an invoked child `StateChart`.
+    fn statechart_duration_ms<'v>(
+        #[starlark(require = pos)] event: Value<'v>,
+        heap: starlark::values::Heap<'v>,
+    ) -> anyhow::Result<Value<'v>> {
+        extract_statechart_duration_ms(event, heap)
+    }
+
     /// Declares a bounded-concurrency fan-out/fan-in invocation over `exec`, `http`, `mcp`, or `statechart` items.
     fn invoke_all<'v>(
         #[starlark(require = named)] items: BatchItemsInput<'v>,
@@ -1414,6 +1431,20 @@ fn register_builtin_hooks(builder: &mut GlobalsBuilder) {
         extract_statechart_final_state(event)
     }
 
+    fn __starness_statechart_usage__<'v>(
+        #[starlark(require = pos)] event: Value<'v>,
+        heap: starlark::values::Heap<'v>,
+    ) -> anyhow::Result<Value<'v>> {
+        extract_statechart_usage(event, heap)
+    }
+
+    fn __starness_statechart_duration_ms__<'v>(
+        #[starlark(require = pos)] event: Value<'v>,
+        heap: starlark::values::Heap<'v>,
+    ) -> anyhow::Result<Value<'v>> {
+        extract_statechart_duration_ms(event, heap)
+    }
+
     fn __starness_artifact_tool__<'v>(
         name: &str,
         #[starlark(require = named)] schema: Value<'v>,
@@ -1704,6 +1735,31 @@ fn extract_statechart_final_state<'v>(event: Value<'v>) -> anyhow::Result<String
         .and_then(serde_json::Value::as_str)
         .map(str::to_owned)
         .ok_or_else(|| anyhow::anyhow!("missing `final_state` in child statechart event"))
+}
+
+fn extract_statechart_usage<'v>(
+    event: Value<'v>,
+    heap: starlark::values::Heap<'v>,
+) -> anyhow::Result<Value<'v>> {
+    let ev_json = event.to_json_value()?;
+    let payload = unwrap_statechart_payload(&ev_json);
+    match payload.get("usage") {
+        Some(raw) if !raw.is_null() => Ok(alloc_plain_json(raw, heap)),
+        _ => Ok(alloc_plain_json(&serde_json::json!({}), heap)),
+    }
+}
+
+fn extract_statechart_duration_ms<'v>(
+    event: Value<'v>,
+    heap: starlark::values::Heap<'v>,
+) -> anyhow::Result<Value<'v>> {
+    let ev_json = event.to_json_value()?;
+    let payload = unwrap_statechart_payload(&ev_json);
+    let ms = payload
+        .get("duration_ms")
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(0);
+    Ok(heap.alloc(ms))
 }
 
 fn extract_llm_structured<'v>(

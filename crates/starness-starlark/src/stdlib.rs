@@ -33,6 +33,8 @@ invoke_statechart = __starness_invoke_statechart__
 statechart_spec = __starness_statechart_spec__
 statechart_output = __starness_statechart_output__
 statechart_final_state = __starness_statechart_final_state__
+statechart_usage = __starness_statechart_usage__
+statechart_duration_ms = __starness_statechart_duration_ms__
 "#;
 
 /// Virtual Starlark module source for `@starness/secrets`.
