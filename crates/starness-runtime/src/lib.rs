@@ -65,14 +65,11 @@ use std::sync::Arc;
 use indexmap::IndexMap;
 use serde_json::{Map, Value};
 use starness_ir::{
-    ActionDef, DelayRef, FinalOutput, GuardRef, InvokeDef, MachineDef, OutcomeDef, SendTarget,
-    StateId, StateKind, StateNodeDef, StatePath, TransitionDef, TransitionKind,
+    ActionDef, BuiltinService, DelayRef, EmitPayload, FinalOutput, GuardRef, InvokeDef, MachineDef,
+    OutcomeDef, SendTarget, ServiceRef, StateId, StateKind, StateNodeDef, StatePath, TransitionDef,
+    TransitionKind,
 };
-use starness_starlark::{
-    BUILTIN_ACP_SERVICE, BUILTIN_DECIDE_SERVICE, BUILTIN_EXEC_SERVICE, BUILTIN_HTTP_SERVICE,
-    BUILTIN_LLM_SERVICE, BUILTIN_MCP_SERVICE, BUILTIN_STATECHART_SERVICE, CompiledChart,
-    INVOKE_INPUT_SLOT_KEY, INVOKE_STATECHART_REF_KEY,
-};
+use starness_starlark::{CompiledChart, INVOKE_INPUT_SLOT_KEY, INVOKE_STATECHART_REF_KEY};
 use starlark::environment::Module;
 use starlark::eval::Evaluator;
 use starlark::values::dict::AllocDict;
@@ -740,24 +737,12 @@ fn emit_mermaid_node(
 }
 
 fn format_invoke_id_label(inv: &InvokeDef) -> &str {
-    if let Some(id) = &inv.id {
-        return id.as_str();
-    }
-    match inv.src.as_str() {
-        BUILTIN_HTTP_SERVICE => "http",
-        BUILTIN_EXEC_SERVICE => "exec",
-        BUILTIN_ACP_SERVICE => "acp",
-        BUILTIN_MCP_SERVICE => "mcp",
-        BUILTIN_DECIDE_SERVICE => "decide",
-        BUILTIN_LLM_SERVICE => "llm",
-        BUILTIN_STATECHART_SERVICE => "statechart",
-        other => other,
-    }
+    inv.id.as_deref().unwrap_or_else(|| inv.src.display_label())
 }
 
 fn format_invoke_src_label(inv: &InvokeDef) -> String {
-    match inv.src.as_str() {
-        BUILTIN_HTTP_SERVICE => {
+    match &inv.src {
+        ServiceRef::Builtin(BuiltinService::Http) => {
             if let Some(obj) = inv.input.as_object()
                 && !obj.contains_key(INVOKE_INPUT_SLOT_KEY)
             {
@@ -767,7 +752,7 @@ fn format_invoke_src_label(inv: &InvokeDef) -> String {
             }
             "http".to_owned()
         }
-        BUILTIN_EXEC_SERVICE => {
+        ServiceRef::Builtin(BuiltinService::Exec) => {
             if let Some(cmd) = inv
                 .input
                 .get("cmd")
@@ -779,7 +764,7 @@ fn format_invoke_src_label(inv: &InvokeDef) -> String {
             }
             "exec".to_owned()
         }
-        BUILTIN_ACP_SERVICE => {
+        ServiceRef::Builtin(BuiltinService::Acp) => {
             if let Some(agent) = inv.input.get("agent").and_then(Value::as_object) {
                 let id = agent.get("id").and_then(Value::as_str).unwrap_or("agent");
                 let cmd = agent.get("command").and_then(Value::as_str).unwrap_or("");
@@ -787,7 +772,7 @@ fn format_invoke_src_label(inv: &InvokeDef) -> String {
             }
             "acp".to_owned()
         }
-        BUILTIN_MCP_SERVICE => {
+        ServiceRef::Builtin(BuiltinService::Mcp) => {
             let sid = inv
                 .input
                 .get("server")
@@ -801,7 +786,7 @@ fn format_invoke_src_label(inv: &InvokeDef) -> String {
                 .unwrap_or("call");
             format!("mcp {sid}.{tool}")
         }
-        BUILTIN_DECIDE_SERVICE => {
+        ServiceRef::Builtin(BuiltinService::Decide) => {
             if let Some(prov) = inv.input.get("provider").and_then(Value::as_object) {
                 let p = prov
                     .get("provider")
@@ -815,7 +800,7 @@ fn format_invoke_src_label(inv: &InvokeDef) -> String {
             }
             "decide".to_owned()
         }
-        BUILTIN_LLM_SERVICE => {
+        ServiceRef::Builtin(BuiltinService::Llm) => {
             if let Some(m) = inv
                 .input
                 .get("model")
@@ -826,7 +811,8 @@ fn format_invoke_src_label(inv: &InvokeDef) -> String {
             }
             "llm".to_owned()
         }
-        BUILTIN_STATECHART_SERVICE => {
+        ServiceRef::Builtin(BuiltinService::Batch) => "batch".to_owned(),
+        ServiceRef::Builtin(BuiltinService::Statechart) => {
             if let Some(cid) = inv
                 .input
                 .get(INVOKE_STATECHART_REF_KEY)
@@ -837,7 +823,7 @@ fn format_invoke_src_label(inv: &InvokeDef) -> String {
             }
             "statechart".to_owned()
         }
-        other => other.to_owned(),
+        ServiceRef::Custom(name) => name.clone(),
     }
 }
 
@@ -1074,16 +1060,16 @@ fn lower_action_to_builder(action: &ActionDef) -> BuilderAction {
             ba
         }
         ActionDef::Cancel { send_id } => BuilderAction::cancel(send_id),
-        ActionDef::Emit {
-            event,
-            payload,
-            payload_fn,
-        } => {
-            let mut ba = BuilderAction::named("__starness_emit_event")
-                .param("event", event.as_str())
-                .param("payload", payload.clone());
-            if let Some(slot) = payload_fn {
-                ba = ba.param("payload_fn", slot.as_str());
+        ActionDef::Emit { event, payload } => {
+            let mut ba =
+                BuilderAction::named("__starness_emit_event").param("event", event.as_str());
+            match payload {
+                EmitPayload::Static(val) => {
+                    ba = ba.param("payload", val.clone());
+                }
+                EmitPayload::DynamicSlot(slot) => {
+                    ba = ba.param("payload_fn", ActionDef::emit_slot_name(*slot));
+                }
             }
             ba
         }
@@ -1117,7 +1103,7 @@ fn lower_action_to_builder(action: &ActionDef) -> BuilderAction {
 }
 
 fn lower_invoke_to_builder(inv: &InvokeDef, state_id: &StateId) -> BuilderInvoke {
-    let mut bi = BuilderInvoke::new(&inv.src);
+    let mut bi = BuilderInvoke::new(inv.src.as_service_name());
     if let Some(id) = &inv.id {
         bi = bi.id(id);
     }
@@ -2034,8 +2020,9 @@ pub fn eval_final_state_output(
         return Ok(Value::Null);
     };
     match node.final_output() {
-        Some(FinalOutput::DynamicSlot(slot_name)) => {
-            let Some(frozen_fn) = chart.outputs.get(slot_name) else {
+        Some(FinalOutput::DynamicSlot(slot)) => {
+            let slot_name = FinalOutput::slot_name(*slot);
+            let Some(frozen_fn) = chart.outputs.get(&slot_name) else {
                 return Err(ChartRuntimeError::Execution(format!(
                     "missing frozen output callable `{slot_name}` for final state `{state_id}`"
                 )));

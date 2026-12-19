@@ -50,8 +50,8 @@ pub use types::{
     INVOKE_STATECHART_SLOT_KEY, INVOKE_TOOL_SLOT_KEY, IrValidationReport, StarlarkAction,
     StarlarkAfter, StarlarkAgentTool, StarlarkGuard, StarlarkInvoke, StarlarkMachine,
     StarlarkOutcome, StarlarkSecret, StarlarkStateId, StarlarkStateNode, StarlarkStateSpace,
-    StarlarkTransition, SymbolOrEnum, starlark_input_slot_name, starlark_output_slot_name,
-    starlark_statechart_slot_name, starlark_tool_slot_name,
+    StarlarkTransition, SymbolOrEnum, starlark_input_slot_name, starlark_statechart_slot_name,
+    starlark_tool_slot_name,
 };
 
 #[cfg(test)]
@@ -301,15 +301,15 @@ chart = machine(
             .expect("built-in @starness/* modules should typecheck and compile");
         assert_eq!(compiled.inputs.len(), 2);
         assert_eq!(
-            compiled.ir.states[&starness_ir::StateId::from("fetching")].invoke()[0].src,
+            compiled.ir.states[&starness_ir::StateId::from("fetching")].invoke()[0].src.as_service_name(),
             BUILTIN_HTTP_SERVICE
         );
         assert_eq!(
-            compiled.ir.states[&starness_ir::StateId::from("coding")].invoke()[0].src,
+            compiled.ir.states[&starness_ir::StateId::from("coding")].invoke()[0].src.as_service_name(),
             BUILTIN_ACP_SERVICE
         );
         assert_eq!(
-            compiled.ir.states[&starness_ir::StateId::from("testing")].invoke()[0].src,
+            compiled.ir.states[&starness_ir::StateId::from("testing")].invoke()[0].src.as_service_name(),
             BUILTIN_EXEC_SERVICE
         );
     }
@@ -492,7 +492,7 @@ chart = machine(
             .expect("@starness/mcp should typecheck and compile");
         assert_eq!(compiled.inputs.len(), 2);
         assert_eq!(
-            compiled.ir.states[&starness_ir::StateId::from("opening_pr")].invoke()[0].src,
+            compiled.ir.states[&starness_ir::StateId::from("opening_pr")].invoke()[0].src.as_service_name(),
             BUILTIN_MCP_SERVICE
         );
         assert_eq!(
@@ -693,7 +693,7 @@ chart = machine(
         let compiled = compile_starlark_str("decide_check.star", src, None)
             .expect("@starness/decide should statically typecheck and compile");
         let inv = &compiled.ir.states[&starness_ir::StateId::from("triaging")].invoke()[0];
-        assert_eq!(inv.src, BUILTIN_DECIDE_SERVICE);
+        assert_eq!(inv.src.as_service_name(), BUILTIN_DECIDE_SERVICE);
         assert_eq!(inv.id.as_deref(), Some("typesafe_decision"));
         assert_eq!(
             inv.input["provider"]["api_key"]["$starness_secret"]["name"],
@@ -802,7 +802,7 @@ chart = machine(
         let compiled = compile_starlark_str("llm_compile_check.star", src, None)
             .expect("@starness/llm should statically typecheck and compile");
         let inv = &compiled.ir.states[&starness_ir::StateId::from("drafting")].invoke()[0];
-        assert_eq!(inv.src, BUILTIN_LLM_SERVICE);
+        assert_eq!(inv.src.as_service_name(), BUILTIN_LLM_SERVICE);
         assert_eq!(inv.input["model"]["model"], "openai::gpt-4o-mini");
         assert_eq!(inv.input["model"]["reasoning_effort"], "low");
         assert_eq!(
@@ -923,7 +923,7 @@ chart = machine(
         let compiled = compile_starlark_str("llm_multiturn_check.star", src, None)
             .expect("@starness/llm multi-turn messages, tools, attachments, and cache should compile");
         let inv = &compiled.ir.states[&starness_ir::StateId::from("thinking")].invoke()[0];
-        assert_eq!(inv.src, BUILTIN_LLM_SERVICE);
+        assert_eq!(inv.src.as_service_name(), BUILTIN_LLM_SERVICE);
         assert_eq!(inv.input["system_cache"], "ephemeral");
         assert_eq!(inv.input["tool_choice"], "auto");
         assert_eq!(inv.input["tools"][0]["name"], "bash");
@@ -1552,5 +1552,54 @@ chart = statechart(id = "pricing_shared", initial = S.done, states = {S.done: fi
         let compiled = compile_starlark_str("pricing_shared.star", src, None)
             .expect("shared pricing module types should unify across llm/decide/acp");
         assert_eq!(compiled.ir.id, "pricing_shared");
+    }
+
+    #[test]
+    fn lowers_emit_payload_and_final_output_to_typed_usize_slots() {
+        let src = r#"
+S = state_space("working", "done")
+chart = statechart(
+    id = "typed_slots",
+    initial = S.working,
+    context = {"n": 7},
+    states = {
+        S.working: state(
+            entry = [
+                emit_event(event = "STATIC", payload = {"ok": True}),
+                emit_event(event = "DYNAMIC", payload = lambda ctx: {"n": ctx["n"]}),
+            ],
+            on = [transition(event = "FINISH", target = S.done)],
+        ),
+        S.done: final_state(output = lambda ctx: {"final": ctx["n"]}),
+    },
+)
+"#;
+        let compiled = compile_starlark_str("typed_slots.star", src, None)
+            .expect("typed slot lowering test should compile");
+        let entry = compiled.ir.states[&starness_ir::StateId::from("working")].entry();
+        assert_eq!(
+            entry[0],
+            starness_ir::ActionDef::Emit {
+                event: "STATIC".to_owned(),
+                payload: starness_ir::EmitPayload::Static(serde_json::json!({"ok": true})),
+            }
+        );
+        assert_eq!(
+            entry[1],
+            starness_ir::ActionDef::Emit {
+                event: "DYNAMIC".to_owned(),
+                payload: starness_ir::EmitPayload::DynamicSlot(0),
+            }
+        );
+        assert!(compiled
+            .emit_payloads
+            .contains_key(&starness_ir::ActionDef::emit_slot_name(0)));
+        assert_eq!(
+            compiled.ir.states[&starness_ir::StateId::from("done")].final_output(),
+            Some(&starness_ir::FinalOutput::DynamicSlot(0))
+        );
+        assert!(compiled
+            .outputs
+            .contains_key(&starness_ir::FinalOutput::slot_name(0)));
     }
 }

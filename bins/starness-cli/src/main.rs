@@ -30,8 +30,6 @@ use starness_runtime::{
     serve_chart_as_mcp_stdio, serve_charts_http, trace_records_to_atif,
 };
 use starness_starlark::{
-    BUILTIN_ACP_SERVICE, BUILTIN_BATCH_SERVICE, BUILTIN_DECIDE_SERVICE, BUILTIN_EXEC_SERVICE,
-    BUILTIN_HTTP_SERVICE, BUILTIN_LLM_SERVICE, BUILTIN_MCP_SERVICE, BUILTIN_STATECHART_SERVICE,
     ChartCompileError, CompiledArtifact, CompiledChart, chart_dialect, chart_globals,
     compile_eval_suite_file, compile_starlark_artifact_file,
     compile_starlark_artifact_file_with_source, compile_starlark_file, compile_test_suite_file,
@@ -2625,20 +2623,6 @@ fn format_duration_ms(ms: u64) -> String {
     }
 }
 
-fn service_display_kind(src: &str) -> &str {
-    match src {
-        BUILTIN_LLM_SERVICE => "llm",
-        BUILTIN_DECIDE_SERVICE => "decide",
-        BUILTIN_ACP_SERVICE => "acp",
-        BUILTIN_EXEC_SERVICE => "exec",
-        BUILTIN_HTTP_SERVICE => "http",
-        BUILTIN_MCP_SERVICE => "mcp",
-        BUILTIN_BATCH_SERVICE => "batch",
-        BUILTIN_STATECHART_SERVICE => "statechart",
-        other => other,
-    }
-}
-
 fn summarize_service_output(kind: &str, output: &Value) -> String {
     let Some(obj) = output.as_object() else {
         return truncate_preview(&output.to_string(), 200);
@@ -2784,7 +2768,9 @@ fn print_service_finished_record(rec: &TraceRecord) {
         ..
     } = &rec.event
     {
-        let kind = service_display_kind(src);
+        let kind = starness_ir::BuiltinService::from_service_name(src)
+            .map(starness_ir::BuiltinService::display_kind)
+            .unwrap_or(src.as_str());
         let dur = format_duration_ms(*duration_ms);
         if *ok {
             let summary = output
@@ -3412,7 +3398,7 @@ fn collect_actions_and_services(
             }
         }
         for inv in node.invoke() {
-            services.insert(inv.src.clone());
+            services.insert(inv.src.as_service_name().to_owned());
             for outcome in inv.on_done.iter().chain(inv.on_error.iter()) {
                 push_named(&outcome.actions, actions);
             }

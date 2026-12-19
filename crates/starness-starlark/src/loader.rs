@@ -4,9 +4,9 @@ use std::sync::{Arc, Mutex};
 
 use indexmap::IndexMap;
 use starness_ir::{
-    AssignRef, DelayRef, DiagnosticRenderOptions, GuardRef, IrDiagnostic, IrValidationError,
-    MachineDef, NamedTypeSchema, SourceSpan, StateId, StateNodeDef, TypeShape,
-    format_ir_diagnostics,
+    AssignRef, BuiltinService, DelayRef, DiagnosticRenderOptions, FinalOutput, GuardRef,
+    IrDiagnostic, IrValidationError, MachineDef, NamedTypeSchema, SourceSpan, StateId,
+    StateNodeDef, TypeShape, format_ir_diagnostics,
 };
 use dupe::{Dupe, OptionDupedExt};
 use starlark::environment::{FrozenModule, Module};
@@ -21,13 +21,12 @@ use crate::dsl::{chart_dialect, chart_globals};
 use crate::eval::{CompiledEvalSuite, FrozenStarlarkEvalSuite};
 use crate::inspect::{AstScan, scan_ast_module};
 use crate::schema::{TypeRegistry, parse_type_expr, with_active_type_registry};
-use crate::stdlib::{BUILTIN_STATECHART_SERVICE, resolve_builtin_module};
+use crate::stdlib::resolve_builtin_module;
 use crate::testing::{CompiledTestSuite, FrozenStarlarkTestSuite, validate_json_against_shape};
 use crate::types::{
     AgentToolDataGen, ArtifactMode, FrozenStarlarkMachine, INVOKE_INPUT_SLOT_KEY,
     INVOKE_STATECHART_REF_KEY, INVOKE_STATECHART_SLOT_KEY, IrValidationReport,
-    starlark_input_slot_name, starlark_output_slot_name, starlark_statechart_slot_name,
-    starlark_tool_slot_name,
+    starlark_input_slot_name, starlark_statechart_slot_name, starlark_tool_slot_name,
 };
 
 /// Frozen, pre-validated MCP tool definition extracted from a `.star` statechart.
@@ -1108,7 +1107,7 @@ fn compile_frozen_machine_inner(
 
     let mut outputs = HashMap::with_capacity(machine.output_slots.len());
     for (slot, frozen_fn) in machine.output_slots.iter().copied().enumerate() {
-        let name = starlark_output_slot_name(slot);
+        let name = FinalOutput::slot_name(slot);
         let owned = unsafe { OwnedFrozenValue::new(heap.dupe(), frozen_fn) };
         outputs.insert(name, owned);
     }
@@ -1293,7 +1292,7 @@ fn collect_max_depth_bounded_slots(states: &IndexMap<StateId, StateNodeDef>) -> 
     fn walk(states: &IndexMap<StateId, StateNodeDef>, bounded: &mut HashSet<String>) {
         for node in states.values() {
             for inv in node.invoke() {
-                if inv.src == BUILTIN_STATECHART_SERVICE
+                if inv.src.builtin() == Some(BuiltinService::Statechart)
                     && inv.input.get("max_depth").is_some_and(|v| v.is_u64())
                     && let Some(slot) = inv
                         .input
@@ -1417,7 +1416,7 @@ fn find_statechart_slot_span(
 ) -> Option<SourceSpan> {
     for node in states.values() {
         for inv in node.invoke() {
-            if inv.src == BUILTIN_STATECHART_SERVICE
+            if inv.src.builtin() == Some(BuiltinService::Statechart)
                 && inv
                     .input
                     .get("chart")
@@ -1465,7 +1464,7 @@ fn validate_statechart_invokes(compiled: &CompiledChart) -> Result<(), ChartComp
     ) {
         for (state_id, node) in states {
             for inv in node.invoke() {
-                if inv.src != BUILTIN_STATECHART_SERVICE {
+                if inv.src.builtin() != Some(BuiltinService::Statechart) {
                     continue;
                 }
                 let inv_span = inv.span.clone().or_else(|| node.span.clone());
