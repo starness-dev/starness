@@ -498,16 +498,15 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
         #[starlark(require = named)] description: Option<&str>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> anyhow::Result<StarlarkTransition<'v>> {
-        let (primary_target, extra_targets) = match target {
-            Some(t) => t.split()?,
-            None => (None, Vec::new()),
+        let targets = match target {
+            Some(t) => t.into_targets()?,
+            None => Vec::new(),
         };
         Ok(StarlarkTransition {
             data: TransitionDataGen {
                 event: event.0,
                 kind: TransitionKindDataGen::Transition {
-                    target: primary_target,
-                    extra_targets,
+                    targets,
                     guard: guard.map(|g| g.0),
                     actions: actions.items.into_iter().map(|a| a.0).collect(),
                     assign: assign.map(|c| c.0),
@@ -534,8 +533,7 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
             data: TransitionDataGen {
                 event: event.0,
                 kind: TransitionKindDataGen::Transition {
-                    target: None,
-                    extra_targets: Vec::new(),
+                    targets: Vec::new(),
                     guard: guard.map(|g| g.0),
                     actions: actions.items.into_iter().map(|a| a.0).collect(),
                     assign: assign.map(|c| c.0),
@@ -575,14 +573,13 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
         #[starlark(require = named)] description: Option<&str>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> anyhow::Result<StarlarkOutcome<'v>> {
-        let (primary_target, extra_targets) = match target {
-            Some(t) => t.split()?,
-            None => (None, Vec::new()),
+        let targets = match target {
+            Some(t) => t.into_targets()?,
+            None => Vec::new(),
         };
         Ok(StarlarkOutcome {
             data: OutcomeDataGen {
-                target: primary_target,
-                extra_targets,
+                targets,
                 guard: guard.map(|g| g.0),
                 actions: actions.items.into_iter().map(|a| a.0).collect(),
                 assign: assign.map(|c| c.0),
@@ -627,13 +624,12 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
                 branches.0
             }
             (None, _) => {
-                let (primary_target, extra_targets) = match target {
-                    Some(t) => t.split()?,
-                    None => (None, Vec::new()),
+                let targets = match target {
+                    Some(t) => t.into_targets()?,
+                    None => Vec::new(),
                 };
                 vec![OutcomeDataGen {
-                    target: primary_target,
-                    extra_targets,
+                    targets,
                     guard: guard.map(|g| g.0),
                     actions: actions.items.into_iter().map(|a| a.0).collect(),
                     assign: assign.map(|c| c.0),
@@ -1023,8 +1019,7 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
                 let inv_span = cloned_inv.span.clone();
                 if cloned_inv.on_done.is_empty() {
                     cloned_inv.on_done.push(OutcomeDataGen {
-                        target: Some(done_id.clone()),
-                        extra_targets: Vec::new(),
+                        targets: vec![done_id.clone()],
                         guard: None,
                         actions: Vec::new(),
                         assign: None,
@@ -1034,15 +1029,14 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
                     });
                 } else {
                     for out in &mut cloned_inv.on_done {
-                        if out.target.is_none() {
-                            out.target = Some(done_id.clone());
+                        if out.targets.is_empty() {
+                            out.targets.push(done_id.clone());
                         }
                     }
                 }
                 if cloned_inv.on_error.is_empty() {
                     cloned_inv.on_error.push(OutcomeDataGen {
-                        target: Some(done_id.clone()),
-                        extra_targets: Vec::new(),
+                        targets: vec![done_id.clone()],
                         guard: None,
                         actions: Vec::new(),
                         assign: None,
@@ -1052,8 +1046,8 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
                     });
                 } else {
                     for out in &mut cloned_inv.on_error {
-                        if out.target.is_none() {
-                            out.target = Some(done_id.clone());
+                        if out.targets.is_empty() {
+                            out.targets.push(done_id.clone());
                         }
                     }
                 }

@@ -803,7 +803,7 @@ mod tests {
                 50,
                 TraceEvent::Transition {
                     event: TraceEventInfo {
-                        event_type: "xstate.done.actor.inv_exec_1".to_owned(),
+                        event_type: "starness.done.actor.inv_exec_1".to_owned(),
                         payload: json!({}),
                         origin: json!("done_actor"),
                     },

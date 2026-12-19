@@ -131,7 +131,7 @@ impl EngineEvent {
             format!("{delay_ms}")
         };
         Self {
-            event_type: format!("xstate.after.{ms_label}.{state_id}"),
+            event_type: format!("starness.after.{ms_label}.{state_id}"),
             payload: Value::Null,
             origin: EventOrigin::After,
             invoke_source: None,
@@ -144,7 +144,7 @@ impl EngineEvent {
 
     pub fn done_state(state_id: &str) -> Self {
         Self {
-            event_type: format!("xstate.done.state.{state_id}"),
+            event_type: format!("starness.done.state.{state_id}"),
             payload: Value::Null,
             origin: EventOrigin::DoneState,
             invoke_source: None,
@@ -159,7 +159,7 @@ impl EngineEvent {
         let mut map = serde_json::Map::new();
         map.insert("output".to_owned(), output);
         Self {
-            event_type: format!("xstate.done.state.{state_id}"),
+            event_type: format!("starness.done.state.{state_id}"),
             payload: Value::Object(map),
             origin: EventOrigin::DoneState,
             invoke_source: None,
@@ -174,7 +174,7 @@ impl EngineEvent {
         let mut map = serde_json::Map::new();
         map.insert("output".to_owned(), output);
         Self {
-            event_type: format!("xstate.done.actor.{invoke_id}"),
+            event_type: format!("starness.done.actor.{invoke_id}"),
             payload: Value::Object(map),
             origin: EventOrigin::DoneActor,
             invoke_source: Some((owner, ordinal)),
@@ -189,7 +189,7 @@ impl EngineEvent {
         let mut map = serde_json::Map::new();
         map.insert("error".to_owned(), Value::String(error));
         Self {
-            event_type: format!("xstate.error.actor.{invoke_id}"),
+            event_type: format!("starness.error.actor.{invoke_id}"),
             payload: Value::Object(map),
             origin: EventOrigin::ErrorActor,
             invoke_source: Some((owner, ordinal)),

@@ -70,7 +70,7 @@ pub enum ProgressKind {
 /// Snapshot of an event as seen by the trace.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct TraceEventInfo {
-    /// Event type, e.g. `"APPROVED"` or `"xstate.done.actor.planner"`.
+    /// Event type, e.g. `"APPROVED"` or `"starness.done.actor.planner"`.
     #[serde(rename = "type")]
     pub event_type: String,
     /// Event payload (`null` when absent).

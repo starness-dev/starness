@@ -483,7 +483,7 @@ impl Engine {
             )));
         };
         let init_event = EngineEvent {
-            event_type: "xstate.init".to_owned(),
+            event_type: "starness.init".to_owned(),
             payload: Value::Null,
             origin: EventOrigin::Init,
             invoke_source: None,
@@ -731,7 +731,7 @@ impl Engine {
         ordered.sort_by_key(|id| (self.graph.node(*id).depth, *id));
 
         let init_event = EngineEvent {
-            event_type: "xstate.init".to_owned(),
+            event_type: "starness.init".to_owned(),
             payload: Value::Null,
             origin: EventOrigin::Init,
             invoke_source: None,
@@ -1038,7 +1038,7 @@ impl Engine {
                 match self.pick_outcome(owner, &outcomes, event, host)? {
                     Some(outcome) => vec![SelectedTransition {
                         source: owner,
-                        targets: self.resolve_targets(owner, &outcome.all_targets()),
+                        targets: self.resolve_targets(owner, outcome.all_targets()),
                         reenter: outcome.reenter,
                         assign: outcome.assign.clone(),
                         actions: outcome.actions.clone(),
@@ -1068,7 +1068,7 @@ impl Engine {
                 match self.pick_outcome(owner, &outcomes, event, host)? {
                     Some(outcome) => vec![SelectedTransition {
                         source: owner,
-                        targets: self.resolve_targets(owner, &outcome.all_targets()),
+                        targets: self.resolve_targets(owner, outcome.all_targets()),
                         reenter: outcome.reenter,
                         assign: outcome.assign.clone(),
                         actions: outcome.actions.clone(),
@@ -1109,7 +1109,7 @@ impl Engine {
                 match self.pick_outcome(owner, &outcomes, event, host)? {
                     Some(outcome) => vec![SelectedTransition {
                         source: owner,
-                        targets: self.resolve_targets(owner, &outcome.all_targets()),
+                        targets: self.resolve_targets(owner, outcome.all_targets()),
                         reenter: outcome.reenter,
                         assign: outcome.assign.clone(),
                         actions: outcome.actions.clone(),
@@ -1123,7 +1123,7 @@ impl Engine {
                     let node = self.graph.node(node_id);
                     let matches_source = match event.done_source {
                         Some(src) => src == node_id,
-                        None => format!("xstate.done.state.{}", node.key) == event.event_type,
+                        None => format!("starness.done.state.{}", node.key) == event.event_type,
                     };
                     if matches_source
                         && !node.on_done.is_empty()
@@ -1132,7 +1132,7 @@ impl Engine {
                     {
                         found.push(SelectedTransition {
                             source: node_id,
-                            targets: self.resolve_targets(node_id, &outcome.all_targets()),
+                            targets: self.resolve_targets(node_id, outcome.all_targets()),
                             reenter: outcome.reenter,
                             assign: outcome.assign.clone(),
                             actions: outcome.actions.clone(),
@@ -1164,7 +1164,7 @@ impl Engine {
         Ok(true)
     }
 
-    fn resolve_targets(&self, scope: NodeId, raw: &[&StateId]) -> Vec<NodeId> {
+    fn resolve_targets(&self, scope: NodeId, raw: &[StateId]) -> Vec<NodeId> {
         raw.iter()
             .filter_map(|t| self.graph.resolve_target(scope, t))
             .collect()
@@ -1225,7 +1225,7 @@ impl Engine {
                                 None => true,
                             };
                             if ok {
-                                let resolved = self.resolve_targets(node_id, &tr.all_targets());
+                                let resolved = self.resolve_targets(node_id, tr.all_targets());
                                 // Avoid duplicating an ancestor transition already selected via a sibling leaf.
                                 let duplicate = selected.iter().any(|existing| {
                                     existing.source == node_id
@@ -1274,7 +1274,7 @@ impl Engine {
                 if !node.always.is_empty()
                     && let Some(outcome) = self.pick_outcome(node_id, &node.always, event, host)?
                 {
-                    let resolved = self.resolve_targets(node_id, &outcome.all_targets());
+                    let resolved = self.resolve_targets(node_id, outcome.all_targets());
                     let duplicate = selected.iter().any(|existing| {
                         existing.source == node_id
                             && existing.targets == resolved

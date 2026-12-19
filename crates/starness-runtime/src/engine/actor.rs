@@ -344,7 +344,7 @@ impl ActorTask {
                             let mut payload = serde_json::Map::new();
                             payload.insert("output".to_owned(), output);
                             let ev = EngineEvent::internal(
-                                format!("xstate.done.actor.{}", comp.id),
+                                format!("starness.done.actor.{}", comp.id),
                                 serde_json::Value::Object(payload),
                             );
                             let _ = self.process_event(&ev);
@@ -359,7 +359,7 @@ impl ActorTask {
                                 let mut payload = serde_json::Map::new();
                                 payload.insert("error".to_owned(), serde_json::Value::String(format!("{err:#}")));
                                 let ev = EngineEvent::internal(
-                                    format!("xstate.error.actor.{}", comp.id),
+                                    format!("starness.error.actor.{}", comp.id),
                                     serde_json::Value::Object(payload),
                                 );
                                 let _ = self.process_event(&ev);

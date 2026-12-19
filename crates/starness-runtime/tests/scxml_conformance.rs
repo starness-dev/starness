@@ -377,8 +377,7 @@ fn tr(
     TransitionDef {
         event: event.to_owned(),
         kind: TransitionKind::Transition {
-            target: target.map(StateId::new),
-            extra_targets: Vec::new(),
+            targets: target.map(StateId::new).into_iter().collect(),
             guard,
             actions,
             assign,
@@ -396,8 +395,7 @@ fn outcome(
     actions: Vec<ActionDef>,
 ) -> OutcomeDef {
     OutcomeDef {
-        target: target.map(StateId::new),
-        extra_targets: Vec::new(),
+        targets: target.map(StateId::new).into_iter().collect(),
         guard,
         actions,
         assign,

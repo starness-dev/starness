@@ -343,8 +343,7 @@ fn tr(event: &str, target: Option<&str>, reenter: bool) -> TransitionDef {
     TransitionDef {
         event: event.to_owned(),
         kind: TransitionKind::Transition {
-            target: target.map(StateId::new),
-            extra_targets: Vec::new(),
+            targets: target.map(StateId::new).into_iter().collect(),
             guard: None,
             actions: Vec::new(),
             assign: None,
@@ -366,8 +365,7 @@ fn tr_with(
     TransitionDef {
         event: event.to_owned(),
         kind: TransitionKind::Transition {
-            target: target.map(StateId::new),
-            extra_targets: Vec::new(),
+            targets: target.map(StateId::new).into_iter().collect(),
             guard,
             actions,
             assign,
@@ -389,8 +387,7 @@ fn forbid_ev(event: &str) -> TransitionDef {
 
 fn outcome(target: &str, guard: Option<GuardRef>, actions: Vec<ActionDef>) -> OutcomeDef {
     OutcomeDef {
-        target: Some(StateId::new(target)),
-        extra_targets: Vec::new(),
+        targets: vec![StateId::new(target)],
         guard,
         actions,
         assign: None,
@@ -1970,7 +1967,7 @@ chart = statechart(
                     actions = [send_to(to = "bg", event = "COMPLETE")],
                 ),
                 transition(
-                    event = "xstate.done.actor.bg",
+                    event = "starness.done.actor.bg",
                     target = S.done,
                     assign = lambda ctx, _ev: update(ctx, done_seen = True),
                 ),
@@ -1989,7 +1986,7 @@ chart = statechart(
         starness_starlark::compile_with_resolver("parent.star", parent_src, "chart", &resolver)
             .expect("compile");
 
-    // Run 1: spawn in `boot`, transition to `working` (child survives state exit!), poke, finish -> xstate.done.actor.bg.
+    // Run 1: spawn in `boot`, transition to `working` (child survives state exit!), poke, finish -> starness.done.actor.bg.
     let actor = StarnessActor::spawn_with_builtins(&compiled).expect("spawn");
     tokio::time::sleep(Duration::from_millis(30)).await;
     actor.send("ENTER_WORKING").await.expect("ENTER_WORKING");
@@ -2008,7 +2005,7 @@ chart = statechart(
     actor.send("FINISH_BG").await.expect("FINISH_BG");
     tokio::time::timeout(Duration::from_secs(2), actor.wait_done())
         .await
-        .expect("parent should receive xstate.done.actor.bg")
+        .expect("parent should receive starness.done.actor.bg")
         .expect("wait_done");
     assert!(actor.is_in("done"));
     assert_eq!(actor.context().await.unwrap()["done_seen"], json!(true));

@@ -168,38 +168,6 @@ impl SqliteStore {
         )
         .context("failed initializing SQLite schema")?;
 
-        // Backwards-compatible migrations for existing SQLite databases.
-        let existing_cols: std::collections::HashSet<String> = {
-            let mut stmt = conn.prepare("PRAGMA table_info(instances)")?;
-            let cols = stmt.query_map([], |row| row.get::<_, String>(1))?;
-            let mut set = std::collections::HashSet::new();
-            for col in cols {
-                set.insert(col?);
-            }
-            set
-        };
-        if !existing_cols.contains("deep_history") {
-            conn.execute(
-                "ALTER TABLE instances ADD COLUMN deep_history TEXT NOT NULL DEFAULT '{}'",
-                [],
-            )
-            .context("failed adding deep_history column to instances table")?;
-        }
-        if !existing_cols.contains("pending_timers") {
-            conn.execute(
-                "ALTER TABLE instances ADD COLUMN pending_timers TEXT NOT NULL DEFAULT '[]'",
-                [],
-            )
-            .context("failed adding pending_timers column to instances table")?;
-        }
-        if !existing_cols.contains("pending_raises") {
-            conn.execute(
-                "ALTER TABLE instances ADD COLUMN pending_raises TEXT NOT NULL DEFAULT '[]'",
-                [],
-            )
-            .context("failed adding pending_raises column to instances table")?;
-        }
-
         Ok(Self {
             target: normalized_target,
             conn: Mutex::new(conn),

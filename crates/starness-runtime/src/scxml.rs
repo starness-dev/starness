@@ -366,10 +366,9 @@ fn write_transition(tr: &TransitionDef, writer: &mut XmlWriter) {
             reenter,
             ..
         } => {
-            let targets = tr.all_targets();
             write_transition_raw(
                 Some(&tr.event),
-                &targets,
+                tr.all_targets(),
                 guard.as_ref(),
                 assign.as_ref(),
                 actions,
@@ -385,10 +384,9 @@ fn write_outcome_transition(
     outcome: &OutcomeDef,
     writer: &mut XmlWriter,
 ) {
-    let targets = outcome.all_targets();
     write_transition_raw(
         event,
-        &targets,
+        outcome.all_targets(),
         outcome.guard.as_ref(),
         outcome.assign.as_ref(),
         &outcome.actions,
@@ -400,7 +398,7 @@ fn write_outcome_transition(
 #[allow(clippy::too_many_arguments)]
 fn write_transition_raw(
     event: Option<&str>,
-    targets: &[&StateId],
+    targets: &[StateId],
     guard: Option<&GuardRef>,
     assign: Option<&starness_ir::AssignRef>,
     actions: &[ActionDef],

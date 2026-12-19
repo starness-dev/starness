@@ -3550,11 +3550,13 @@ fn render_ir_tree(
             style,
         ));
         for tr in node.on() {
-            if let starness_ir::TransitionKind::Transition { target, .. } = &tr.kind {
-                let target = target
-                    .as_ref()
-                    .map(|t| format!(" -> {}", t.as_str()))
-                    .unwrap_or_else(|| " (internal)".to_owned());
+            if let starness_ir::TransitionKind::Transition { targets, .. } = &tr.kind {
+                let target = if targets.is_empty() {
+                    " (internal)".to_owned()
+                } else {
+                    let joined: Vec<&str> = targets.iter().map(starness_ir::StateId::as_str).collect();
+                    format!(" -> {}", joined.join(", "))
+                };
                 out.push(Line::styled(
                     format!("{pad}    on {}{target}", tr.event),
                     Style::default().fg(TEXT_MUTED),

@@ -901,12 +901,11 @@ impl<'v> UnpackValue<'v> for ActionInput<'v> {
 pub struct TargetInput(pub Vec<String>);
 
 impl TargetInput {
-    pub fn split(self) -> anyhow::Result<(Option<String>, Vec<String>)> {
-        let mut iter = self.0.into_iter();
-        let Some(first) = iter.next() else {
+    pub fn into_targets(self) -> anyhow::Result<Vec<String>> {
+        if self.0.is_empty() {
             anyhow::bail!("transition `target` list must not be empty");
-        };
-        Ok((Some(first), iter.collect()))
+        }
+        Ok(self.0)
     }
 }
 
@@ -940,8 +939,7 @@ impl<'v> UnpackValue<'v> for TargetInput {
 #[derive(Debug, Clone, Trace, Freeze, Allocative)]
 pub enum TransitionKindDataGen<V: ValueLifetimeless> {
     Transition {
-        target: Option<String>,
-        extra_targets: Vec<String>,
+        targets: Vec<String>,
         guard: Option<GuardExprGen<V>>,
         actions: Vec<ActionDataGen<V>>,
         assign: Option<V>,
@@ -976,15 +974,17 @@ impl<V: ValueLifetimeless> Display for StarlarkTransitionGen<V> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.data.kind {
             TransitionKindDataGen::Forbid => write!(f, "forbid(event={:?})", self.data.event),
-            TransitionKindDataGen::Transition {
-                target: Some(target),
-                ..
-            } => write!(
+            TransitionKindDataGen::Transition { targets, .. } if targets.len() == 1 => write!(
                 f,
                 "transition(event={:?}, target={:?})",
-                self.data.event, target
+                self.data.event, targets[0]
             ),
-            TransitionKindDataGen::Transition { target: None, .. } => {
+            TransitionKindDataGen::Transition { targets, .. } if !targets.is_empty() => write!(
+                f,
+                "transition(event={:?}, target={:?})",
+                self.data.event, targets
+            ),
+            TransitionKindDataGen::Transition { .. } => {
                 write!(f, "internal_transition(event={:?})", self.data.event)
             }
         }
@@ -1002,15 +1002,13 @@ pub fn clone_transition_to_value<'v, V: ValueLike<'v>>(
 ) -> TransitionDataGen<Value<'v>> {
     let kind = match &tr.kind {
         TransitionKindDataGen::Transition {
-            target,
-            extra_targets,
+            targets,
             guard,
             actions,
             assign,
             reenter,
         } => TransitionKindDataGen::Transition {
-            target: target.clone(),
-            extra_targets: extra_targets.clone(),
+            targets: targets.clone(),
             guard: guard.as_ref().map(clone_guard_expr_to_value),
             actions: actions.iter().map(clone_action_to_value).collect(),
             assign: assign.map(|v| v.to_value()),
@@ -1028,8 +1026,7 @@ pub fn clone_transition_to_value<'v, V: ValueLike<'v>>(
 
 #[derive(Debug, Clone, Trace, Freeze, Allocative)]
 pub struct OutcomeDataGen<V: ValueLifetimeless> {
-    pub target: Option<String>,
-    pub extra_targets: Vec<String>,
+    pub targets: Vec<String>,
     pub guard: Option<GuardExprGen<V>>,
     pub actions: Vec<ActionDataGen<V>>,
     pub assign: Option<V>,
@@ -1045,8 +1042,7 @@ pub fn clone_outcome_to_value<'v, V: ValueLike<'v>>(
     out: &OutcomeDataGen<V>,
 ) -> OutcomeDataGen<Value<'v>> {
     OutcomeDataGen {
-        target: out.target.clone(),
-        extra_targets: out.extra_targets.clone(),
+        targets: out.targets.clone(),
         guard: out.guard.as_ref().map(clone_guard_expr_to_value),
         actions: out.actions.iter().map(clone_action_to_value).collect(),
         assign: out.assign.map(|v| v.to_value()),
@@ -1067,9 +1063,10 @@ starlark_complex_value!(pub StarlarkOutcome);
 
 impl<V: ValueLifetimeless> Display for StarlarkOutcomeGen<V> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match &self.data.target {
-            Some(target) => write!(f, "outcome(target={target:?})"),
-            None => f.write_str("outcome()"),
+        match self.data.targets.as_slice() {
+            [target] => write!(f, "outcome(target={target:?})"),
+            [] => f.write_str("outcome()"),
+            many => write!(f, "outcome(target={many:?})"),
         }
     }
 }
@@ -1100,8 +1097,7 @@ impl<'v> UnpackValue<'v> for OutcomeBranchInput<'v> {
     fn unpack_value_impl(value: Value<'v>) -> Result<Option<Self>, Self::Error> {
         if let Some(sid) = StarlarkStateId::from_value(value) {
             return Ok(Some(Self(OutcomeDataGen {
-                target: Some(sid.0.0.clone()),
-                extra_targets: Vec::new(),
+                targets: vec![sid.0.0.clone()],
                 guard: None,
                 actions: Vec::new(),
                 assign: None,
@@ -1949,8 +1945,7 @@ fn lower_transition<'v>(
 ) -> TransitionDef {
     let kind = match tr.kind {
         TransitionKindDataGen::Transition {
-            target,
-            extra_targets,
+            targets,
             guard,
             actions,
             assign,
@@ -1959,8 +1954,7 @@ fn lower_transition<'v>(
             let guard = guard.map(|g| lower_guard(from_state, g, callable_slots, spans));
             let assign = assign.map(|val| AssignRef::StarlarkSlot(push_callable(callable_slots, val)));
             TransitionKind::Transition {
-                target: target.map(StateId),
-                extra_targets: extra_targets.into_iter().map(StateId).collect(),
+                targets: targets.into_iter().map(StateId).collect(),
                 guard,
                 actions: actions
                     .into_iter()
@@ -1995,8 +1989,7 @@ fn lower_outcome<'v>(
         .assign
         .map(|val| AssignRef::StarlarkSlot(push_callable(callable_slots, val)));
     OutcomeDef {
-        target: out.target.map(StateId),
-        extra_targets: out.extra_targets.into_iter().map(StateId).collect(),
+        targets: out.targets.into_iter().map(StateId).collect(),
         guard,
         actions: out
             .actions

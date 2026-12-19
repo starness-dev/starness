@@ -268,11 +268,10 @@ impl From<String> for ActionDef {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum TransitionKind {
     Transition {
-        /// `None` indicates an internal self-transition without exiting/re-entering the state.
-        target: Option<StateId>,
-        /// Additional targets for atomic multi-target transitions across parallel regions.
+        /// Target states for this transition: empty = targetless internal transition,
+        /// 1 = single target, 2+ = atomic multi-target transition across parallel regions.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        extra_targets: Vec<StateId>,
+        targets: Vec<StateId>,
         guard: Option<GuardRef>,
         actions: Vec<ActionDef>,
         assign: Option<AssignRef>,
@@ -303,19 +302,15 @@ impl TransitionDef {
 
     pub fn target(&self) -> Option<&StateId> {
         match &self.kind {
-            TransitionKind::Transition { target, .. } => target.as_ref(),
+            TransitionKind::Transition { targets, .. } => targets.first(),
             TransitionKind::Forbid => None,
         }
     }
 
-    pub fn all_targets(&self) -> Vec<&StateId> {
+    pub fn all_targets(&self) -> &[StateId] {
         match &self.kind {
-            TransitionKind::Transition {
-                target,
-                extra_targets,
-                ..
-            } => target.iter().chain(extra_targets.iter()).collect(),
-            TransitionKind::Forbid => Vec::new(),
+            TransitionKind::Transition { targets, .. } => targets.as_slice(),
+            TransitionKind::Forbid => &[],
         }
     }
 
@@ -377,11 +372,9 @@ impl fmt::Display for TransitionOrigin {
 /// Transition branch used by `always`, `after`, `on_done`, and `invoke` (`on_done` / `on_error`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OutcomeDef {
-    /// `None` executes actions/reducers without exiting the state.
-    pub target: Option<StateId>,
-    /// Additional targets for atomic multi-target transitions across parallel regions.
+    /// Target states: empty = targetless internal transition, 1 = single target, 2+ = multi-target.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub extra_targets: Vec<StateId>,
+    pub targets: Vec<StateId>,
     pub guard: Option<GuardRef>,
     pub actions: Vec<ActionDef>,
     pub assign: Option<AssignRef>,
@@ -395,8 +388,12 @@ pub struct OutcomeDef {
 }
 
 impl OutcomeDef {
-    pub fn all_targets(&self) -> Vec<&StateId> {
-        self.target.iter().chain(self.extra_targets.iter()).collect()
+    pub fn target(&self) -> Option<&StateId> {
+        self.targets.first()
+    }
+
+    pub fn all_targets(&self) -> &[StateId] {
+        self.targets.as_slice()
     }
 }
 
@@ -1242,7 +1239,7 @@ impl MachineDef {
                             vnode.idx,
                             &from_id,
                             &TransitionOrigin::HistoryDefault,
-                            &[target],
+                            std::slice::from_ref(target),
                             node_span(),
                             &mut raw_errors,
                         );
@@ -1450,12 +1447,12 @@ impl MachineDef {
         scope_idx: usize,
         from_id: &StateId,
         origin: &TransitionOrigin,
-        targets: &[&StateId],
+        targets: &[StateId],
         span: Option<SourceSpan>,
         errors: &mut Vec<RawValidationIssue>,
     ) {
         let mut resolved = Vec::with_capacity(targets.len());
-        for &target in targets {
+        for target in targets {
             match graph.resolve_target(scope_idx, target) {
                 Ok(idx) => resolved.push(idx),
                 Err(TargetResolveErr::Unknown) => {
@@ -2025,8 +2022,7 @@ mod tests {
         TransitionDef {
             event: event.to_owned(),
             kind: TransitionKind::Transition {
-                target: target.map(StateId::from),
-                extra_targets: Vec::new(),
+                targets: target.map(StateId::from).into_iter().collect(),
                 guard,
                 actions,
                 assign,
@@ -2313,8 +2309,7 @@ mod tests {
                 on: vec![TransitionDef {
                     event: "BOTH".into(),
                     kind: TransitionKind::Transition {
-                        target: Some(StateId::from("b")),
-                        extra_targets: vec![StateId::from("c")],
+                        targets: vec![StateId::from("b"), StateId::from("c")],
                         guard: None,
                         actions: vec![],
                         assign: None,
@@ -2425,8 +2420,7 @@ mod tests {
                         input: ValueExpr::Literal(json!({"id": 42})),
                     },
                     on_done: vec![OutcomeDef {
-                        target: Some(StateId::from("ready")),
-                        extra_targets: vec![],
+                        targets: vec![StateId::from("ready")],
                         guard: None,
                         actions: vec![],
                         assign: None,
@@ -2435,8 +2429,7 @@ mod tests {
                         span: None,
                     }],
                     on_error: vec![OutcomeDef {
-                        target: Some(StateId::from("errored")),
-                        extra_targets: vec![],
+                        targets: vec![StateId::from("errored")],
                         guard: None,
                         actions: vec![],
                         assign: None,
@@ -2475,7 +2468,7 @@ mod tests {
             .unwrap()
             .invoke[0]
             .on_done[0]
-            .target = Some(StateId::from("missing_state"));
+            .targets = vec![StateId::from("missing_state")];
 
         let err = machine.validate().expect_err("expected unknown target");
         assert!(err.contains(&IrValidationError::UnknownTargetState {
@@ -2521,8 +2514,7 @@ mod tests {
                         ..ActiveStateBody::default()
                     },
                     on_done: vec![OutcomeDef {
-                        target: Some(StateId::from("done")),
-                        extra_targets: vec![],
+                        targets: vec![StateId::from("done")],
                         guard: None,
                         actions: vec![],
                         assign: None,
@@ -2839,8 +2831,8 @@ mod tests {
             .body_mut()
             .unwrap()
             .on[0];
-        if let TransitionKind::Transition { target, .. } = &mut first_tr.kind {
-            *target = Some(StateId::from("processng"));
+        if let TransitionKind::Transition { targets, .. } = &mut first_tr.kind {
+            *targets = vec![StateId::from("processng")];
         }
         first_tr.span = Some(SourceSpan::new("order.star", 10, 17, 10, 58));
 

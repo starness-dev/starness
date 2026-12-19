@@ -4,7 +4,6 @@
 //! across simulated process restarts:
 //! - Active `Parallel` regions restored without re-firing `entry` actions
 //! - `deep_history` persisted to SQLite, re-opened from disk, and restored via deep history
-//! - Backwards-compatible migration when opening a legacy SQLite DB without the `deep_history` column
 //! - State with `always` transition settling cleanly on rehydrate
 //! - Pending `after` timer armed on rehydrated state firing after restart
 
@@ -286,59 +285,6 @@ chart = statechart(
         actor.wait_done().await.unwrap();
         assert!(actor.is_done());
     }
-
-    let _ = std::fs::remove_dir_all(db_path.parent().unwrap());
-}
-
-#[test]
-fn sqlite_store_migrates_legacy_db_without_deep_history_column() {
-    let db_path = temp_db_path("legacy_migration");
-    {
-        let conn = rusqlite::Connection::open(&db_path).unwrap();
-        conn.execute_batch(
-            "CREATE TABLE instances (
-                 machine_id     TEXT NOT NULL,
-                 instance_id    TEXT NOT NULL,
-                 status         TEXT NOT NULL,
-                 done           INTEGER NOT NULL,
-                 active_states  TEXT NOT NULL,
-                 history        TEXT NOT NULL,
-                 context        TEXT NOT NULL,
-                 output         TEXT NOT NULL,
-                 error          TEXT,
-                 created_at_ms  INTEGER NOT NULL,
-                 updated_at_ms  INTEGER NOT NULL,
-                 PRIMARY KEY (machine_id, instance_id)
-             );
-             INSERT INTO instances VALUES (
-                 'legacy_m', 'inst-legacy', 'waiting', 0, '[\"idle\"]', '{}', '{}', 'null', NULL, 10, 20
-             );",
-        )
-        .unwrap();
-    }
-
-    let store = SqliteStore::open(db_path.to_str().unwrap()).unwrap();
-    let fetched = store
-        .get_instance("legacy_m", "inst-legacy")
-        .unwrap()
-        .expect("legacy row readable");
-    assert_eq!(fetched.active_states, vec!["idle"]);
-    assert!(fetched.deep_history.is_empty());
-
-    let mut updated = fetched.clone();
-    updated
-        .deep_history
-        .insert("work".into(), vec!["work.inner.b".into()]);
-    store.upsert_instance(&updated).unwrap();
-
-    let refetched = store
-        .get_instance("legacy_m", "inst-legacy")
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        refetched.deep_history.get("work"),
-        Some(&vec!["work.inner.b".to_owned()])
-    );
 
     let _ = std::fs::remove_dir_all(db_path.parent().unwrap());
 }
