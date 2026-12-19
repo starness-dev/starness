@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as JsonValue, json};
@@ -30,15 +30,42 @@ pub struct RecordFieldShape {
 
 impl TypeShape {
     pub fn allows_null(&self, defs: &BTreeMap<String, TypeShape>) -> bool {
+        let mut visited = HashSet::new();
+        self.allows_null_inner(defs, &mut visited)
+    }
+
+    fn allows_null_inner<'a>(
+        &'a self,
+        defs: &'a BTreeMap<String, TypeShape>,
+        visited: &mut HashSet<&'a str>,
+    ) -> bool {
         match self {
             Self::Null | Self::Any => true,
-            Self::Union(items) => items.iter().any(|i| i.allows_null(defs)),
-            Self::Named(name) => defs.get(name).is_some_and(|d| d.allows_null(defs)),
+            Self::Union(items) => items.iter().any(|i| i.allows_null_inner(defs, visited)),
+            Self::Named(name) => {
+                if !visited.insert(name.as_str()) {
+                    return false;
+                }
+                let result = defs
+                    .get(name)
+                    .is_some_and(|d| d.allows_null_inner(defs, visited));
+                visited.remove(name.as_str());
+                result
+            }
             _ => false,
         }
     }
 
     pub fn to_json_schema(&self, defs: &BTreeMap<String, TypeShape>) -> JsonValue {
+        let mut visited = HashSet::new();
+        self.to_json_schema_inner(defs, &mut visited)
+    }
+
+    fn to_json_schema_inner<'a>(
+        &'a self,
+        defs: &'a BTreeMap<String, TypeShape>,
+        visited: &mut HashSet<&'a str>,
+    ) -> JsonValue {
         match self {
             Self::Null => json!({ "type": "null" }),
             Self::Bool => json!({ "type": "boolean" }),
@@ -48,11 +75,11 @@ impl TypeShape {
             Self::Any => json!({}),
             Self::List(item) => json!({
                 "type": "array",
-                "items": item.to_json_schema(defs),
+                "items": item.to_json_schema_inner(defs, visited),
             }),
             Self::Dict(val) => json!({
                 "type": "object",
-                "additionalProperties": val.to_json_schema(defs),
+                "additionalProperties": val.to_json_schema_inner(defs, visited),
             }),
             Self::Enum(variants) => json!({
                 "type": "string",
@@ -65,7 +92,7 @@ impl TypeShape {
                     if matches!(item, Self::Null) {
                         has_null = true;
                     } else {
-                        non_null.push(item.to_json_schema(defs));
+                        non_null.push(item.to_json_schema_inner(defs, visited));
                     }
                 }
                 if has_null && non_null.len() == 1 {
@@ -89,8 +116,8 @@ impl TypeShape {
                 let mut props = Map::new();
                 let mut required = Vec::new();
                 for f in fields {
-                    props.insert(f.name.clone(), f.shape.to_json_schema(defs));
-                    if !f.has_default && !f.shape.allows_null(defs) {
+                    props.insert(f.name.clone(), f.shape.to_json_schema_inner(defs, visited));
+                    if !f.has_default && !f.shape.allows_null_inner(defs, visited) {
                         required.push(JsonValue::String(f.name.clone()));
                     }
                 }
@@ -101,10 +128,17 @@ impl TypeShape {
                     "additionalProperties": false,
                 })
             }
-            Self::Named(name) => match defs.get(name) {
-                Some(resolved) => resolved.to_json_schema(defs),
-                None => json!({ "type": "string" }),
-            },
+            Self::Named(name) => {
+                if !visited.insert(name.as_str()) {
+                    return json!({});
+                }
+                let schema = match defs.get(name) {
+                    Some(resolved) => resolved.to_json_schema_inner(defs, visited),
+                    None => json!({}),
+                };
+                visited.remove(name.as_str());
+                schema
+            }
         }
     }
 }
@@ -195,5 +229,59 @@ mod tests {
         let decoded: MachineSchema =
             serde_json::from_str(&encoded).expect("deserialize MachineSchema");
         assert_eq!(decoded, schema);
+    }
+
+    #[test]
+    fn type_shape_guards_cycles_reuses_dag_nodes_and_leaves_unresolved_named_open() {
+        let mut defs = BTreeMap::new();
+        let self_node = TypeShape::Record(vec![RecordFieldShape {
+            name: "next".to_owned(),
+            shape: TypeShape::Union(vec![TypeShape::Named("Node".to_owned()), TypeShape::Null]),
+            has_default: false,
+        }]);
+        defs.insert("Node".to_owned(), self_node);
+        let node_ref = TypeShape::Named("Node".to_owned());
+        assert!(!node_ref.allows_null(&defs));
+        let node_schema = node_ref.to_json_schema(&defs);
+        assert_eq!(
+            node_schema["properties"]["next"],
+            json!({ "anyOf": [{}, { "type": "null" }] })
+        );
+
+        defs.insert("A".to_owned(), TypeShape::Named("B".to_owned()));
+        defs.insert("B".to_owned(), TypeShape::Named("A".to_owned()));
+        assert!(!TypeShape::Named("A".to_owned()).allows_null(&defs));
+        assert_eq!(TypeShape::Named("A".to_owned()).to_json_schema(&defs), json!({}));
+
+        defs.insert(
+            "Severity".to_owned(),
+            TypeShape::Enum(vec!["LOW".to_owned(), "HIGH".to_owned()]),
+        );
+        let pair = TypeShape::Record(vec![
+            RecordFieldShape {
+                name: "a".to_owned(),
+                shape: TypeShape::Named("Severity".to_owned()),
+                has_default: false,
+            },
+            RecordFieldShape {
+                name: "b".to_owned(),
+                shape: TypeShape::Named("Severity".to_owned()),
+                has_default: false,
+            },
+        ]);
+        let pair_schema = pair.to_json_schema(&defs);
+        assert_eq!(
+            pair_schema["properties"]["a"],
+            json!({ "type": "string", "enum": ["LOW", "HIGH"] })
+        );
+        assert_eq!(
+            pair_schema["properties"]["b"],
+            json!({ "type": "string", "enum": ["LOW", "HIGH"] })
+        );
+
+        assert_eq!(
+            TypeShape::Named("Missing".to_owned()).to_json_schema(&defs),
+            json!({})
+        );
     }
 }
