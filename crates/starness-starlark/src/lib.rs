@@ -48,9 +48,10 @@ pub use testing::{
 };
 pub use types::{
     ArtifactMode, FrozenStarlarkMachine, INVOKE_STATECHART_REF_KEY, IrValidationReport,
-    StarlarkAction, StarlarkAfter, StarlarkAgentTool, StarlarkGuard, StarlarkInvoke,
-    StarlarkMachine, StarlarkOutcome, StarlarkSecret, StarlarkStateId, StarlarkStateNode,
-    StarlarkStateSpace, StarlarkTransition, SymbolOrEnum,
+    SecretInPlainJson, StarlarkAction, StarlarkAfter, StarlarkAgentTool, StarlarkGuard,
+    StarlarkInvoke, StarlarkMachine, StarlarkOutcome, StarlarkSecret, StarlarkStateId,
+    StarlarkStateNode, StarlarkStateSpace, StarlarkTransition, SymbolOrEnum, value_to_driver_json,
+    value_to_plain_json, value_to_plain_json_with_secrets,
 };
 
 #[cfg(test)]

@@ -161,6 +161,13 @@ pub(crate) struct HintCandidates<'a> {
 }
 
 impl IrValidationError {
+    /// Default remediation help message for [`Self::SecretInContext`].
+    pub fn secret_in_context_help(path: &str) -> String {
+        format!(
+            "remove `secret(...)` from `{path}` in `context`; pass `secret(...)` only in outbound `invoke(...)` inputs or headers"
+        )
+    }
+
     /// Returns a stable kebab-case diagnostic code for each validation variant.
     pub fn code(&self) -> &'static str {
         match self {
@@ -254,9 +261,7 @@ impl IrValidationError {
             Self::UnreachableState { state, .. } => Some(format!(
                 "add a transition, `always`, `after`, `on_done`, or `invoke` outcome leading to `{state}`, set `initial = {state}`, or remove the unused state"
             )),
-            Self::SecretInContext { path } => Some(format!(
-                "remove `secret(...)` from `{path}` in `context`; pass `secret(...)` only in outbound `invoke(...)` inputs or headers"
-            )),
+            Self::SecretInContext { path } => Some(Self::secret_in_context_help(path)),
             Self::UnknownUiState { state, .. } => {
                 if let Some(suggestion) = did_you_mean(
                     state.as_str(),

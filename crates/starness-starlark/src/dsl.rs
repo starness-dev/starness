@@ -1,21 +1,19 @@
 #![allow(clippy::too_many_arguments)]
 
-use std::collections::HashMap;
-
 use anyhow::bail;
 use indexmap::IndexSet;
-use starness_ir::{SendTarget, SourceSpan, StateId};
+use starness_ir::{SecretSource, SendTarget, SourceSpan, StateId};
 use starlark::codemap::FileSpan;
 use starlark::environment::{Globals, GlobalsBuilder, LibraryExtension};
 use starlark::eval::Evaluator;
 use starlark::starlark_module;
 use starlark::syntax::{Dialect, DialectTypes};
-use starlark::values::dict::{DictRef, UnpackDictEntries};
+use starlark::values::dict::UnpackDictEntries;
 use starlark::values::enumeration::EnumValue;
-use starlark::values::list::{AllocList, ListRef, UnpackList};
+use starlark::values::list::{AllocList, UnpackList};
 use starlark::values::none::NoneOr;
 use starlark::values::record::Record;
-use starlark::values::tuple::{TupleRef, UnpackTuple};
+use starlark::values::tuple::UnpackTuple;
 use starlark::values::typing::{StarlarkCallable, StarlarkCallableParamAny};
 use starlark::values::{FrozenValue, UnpackValue, Value, ValueLike};
 
@@ -35,6 +33,7 @@ use crate::types::{
     TargetInput, TransitionDataGen, TransitionKindDataGen, TypeShapeHolder,
     build_and_validate_machine, clone_invoke_to_value,
     clone_node_to_value, clone_transition_to_value, unpack_invoke_input_value,
+    value_to_plain_json, value_to_plain_json_with_secrets,
 };
 
 fn file_span_to_source_span(fs: &FileSpan) -> SourceSpan {
@@ -69,43 +68,6 @@ fn stamp_outcome_spans<'v>(outcomes: &mut [OutcomeDataGen<Value<'v>>], fallback:
             out.span = fallback.clone();
         }
     }
-}
-
-fn collect_secret_spans_in_context<'v>(val: Value<'v>, out: &mut HashMap<String, SourceSpan>) {
-    fn walk<'v>(val: Value<'v>, path: String, out: &mut HashMap<String, SourceSpan>) {
-        if let Some(sec) = val.downcast_ref::<StarlarkSecret>() {
-            if let Some(span) = &sec.span {
-                out.insert(path, span.clone());
-            }
-            return;
-        }
-        if let Some(dict) = DictRef::from_value(val) {
-            for (k, v) in dict.iter() {
-                if let Some(ks) = k.unpack_str() {
-                    walk(v, format!("{path}.{ks}"), out);
-                }
-            }
-            return;
-        }
-        if let Some(rec) = Record::from_value(val) {
-            for (k, v) in rec.iter() {
-                walk(v, format!("{path}.{k}"), out);
-            }
-            return;
-        }
-        if let Some(list) = ListRef::from_value(val) {
-            for (idx, item) in list.iter().enumerate() {
-                walk(item, format!("{path}[{idx}]"), out);
-            }
-            return;
-        }
-        if let Some(tuple) = TupleRef::from_value(val) {
-            for (idx, item) in tuple.iter().enumerate() {
-                walk(item, format!("{path}[{idx}]"), out);
-            }
-        }
-    }
-    walk(val, "context".to_owned(), out);
 }
 
 fn validate_mcp_tool_name(name: &str, fn_label: &str) -> anyhow::Result<String> {
@@ -180,7 +142,7 @@ fn build_read_tool<'v>(
 
 fn unpack_optional_json(val: Option<Value<'_>>) -> anyhow::Result<Option<JsonHolder>> {
     match val {
-        Some(v) if !v.is_none() => Ok(Some(JsonHolder(v.to_json_value()?))),
+        Some(v) if !v.is_none() => Ok(Some(JsonHolder(value_to_plain_json(v, "output")?))),
         _ => Ok(None),
     }
 }
@@ -188,7 +150,7 @@ fn unpack_optional_json(val: Option<Value<'_>>) -> anyhow::Result<Option<JsonHol
 fn unpack_optional_meta(val: Option<Value<'_>>) -> anyhow::Result<Option<JsonHolder>> {
     match val {
         Some(v) if !v.is_none() => {
-            let json = v.to_json_value()?;
+            let json = value_to_plain_json(v, "meta")?;
             if !json.is_object() {
                 bail!("`meta` must be a dict or record, got `{}`", v.get_type());
             }
@@ -302,7 +264,7 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
         #[starlark(require = named)] id: Option<&str>,
     ) -> anyhow::Result<StarlarkAction<'v>> {
         let payload_json = match payload {
-            Some(v) if !v.is_none() => v.to_json_value()?,
+            Some(v) if !v.is_none() => value_to_plain_json(v, "raise_event.payload")?,
             _ => serde_json::Value::Null,
         };
         Ok(StarlarkAction {
@@ -347,7 +309,7 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
                 {
                     (serde_json::Value::Null, Some(v))
                 } else {
-                    (v.to_json_value()?, None)
+                    (value_to_plain_json(v, "emit_event.payload")?, None)
                 }
             }
             _ => (serde_json::Value::Null, None),
@@ -370,7 +332,7 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
         #[starlark(require = named)] id: Option<&str>,
     ) -> anyhow::Result<StarlarkAction<'v>> {
         let payload_json = match payload {
-            Some(v) if !v.is_none() => v.to_json_value()?,
+            Some(v) if !v.is_none() => value_to_plain_json(v, "send_to.payload")?,
             _ => serde_json::Value::Null,
         };
         Ok(StarlarkAction {
@@ -390,7 +352,7 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
         #[starlark(require = named)] payload: Option<Value<'v>>,
     ) -> anyhow::Result<StarlarkAction<'v>> {
         let payload_json = match payload {
-            Some(v) if !v.is_none() => v.to_json_value()?,
+            Some(v) if !v.is_none() => value_to_plain_json(v, "send_parent.payload")?,
             _ => serde_json::Value::Null,
         };
         Ok(StarlarkAction {
@@ -408,7 +370,7 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
     fn log_action<'v>(expr: Value<'v>) -> anyhow::Result<StarlarkAction<'v>> {
         Ok(StarlarkAction {
             data: ActionDataGen::Log {
-                expr: JsonHolder(expr.to_json_value()?),
+                expr: JsonHolder(value_to_plain_json(expr, "log_action")?),
             },
         })
     }
@@ -1185,7 +1147,7 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
             && !val.is_none()
         {
             if Record::from_value(val).is_some() {
-                static_output = Some(JsonHolder(val.to_json_value()?));
+                static_output = Some(JsonHolder(value_to_plain_json(val, "final_state.output")?));
                 output_record_value = Some(val);
             } else if EnumValue::from_value(val).is_none()
                 && StarlarkCallable::<StarlarkCallableParamAny, FrozenValue>::unpack_value_impl(val)
@@ -1195,7 +1157,7 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
             {
                 output_fn = Some(val);
             } else {
-                static_output = Some(JsonHolder(val.to_json_value()?));
+                static_output = Some(JsonHolder(value_to_plain_json(val, "final_state.output")?));
             }
         }
 
@@ -1570,22 +1532,12 @@ fn register_builtin_hooks(builder: &mut GlobalsBuilder) {
         if trimmed_service.is_empty() {
             bail!("secret `service` must not be empty");
         }
-        let raw_source = source
-            .as_ref()
-            .map(|s| s.0.trim().to_ascii_lowercase())
-            .unwrap_or_else(|| "env".to_owned());
-        let normalized_source = match raw_source.as_str() {
-            "env" => "env",
-            "file" => "file",
-            "keychain" | "keyring" => "keychain",
-            _ => {
-                bail!(
-                    "secret `source` must be `\"env\"`, `\"file\"`, or `\"keychain\"`, got `{raw_source}`"
-                );
-            }
+        let normalized_source = match source.as_ref() {
+            Some(s) => SecretSource::parse(&s.0).map_err(|e| anyhow::anyhow!("{e}"))?,
+            None => SecretSource::Env,
         };
         Ok(StarlarkSecret {
-            source: normalized_source.to_owned(),
+            source: normalized_source,
             name: trimmed_name.to_owned(),
             service: trimmed_service.to_owned(),
             prefix: prefix.to_owned(),
@@ -1911,21 +1863,19 @@ fn build_statechart_dsl<'v>(
     budget_span: Option<SourceSpan>,
     machine_span: Option<SourceSpan>,
 ) -> anyhow::Result<StarlarkMachine<'v>> {
-    let mut secret_spans = HashMap::new();
-    let (context_json, initial_record_context) = match context {
+    let (context_json, secret_errors, initial_record_context) = match context {
         Some(val) if !val.is_none() => {
             let is_record = Record::from_value(val).is_some();
-            let json = val.to_json_value()?;
+            let (json, secrets) = value_to_plain_json_with_secrets(val, "context")?;
             if !json.is_object() {
                 bail!(
                     "statechart `context` must be a dict or record, got `{}`",
                     val.get_type()
                 );
             }
-            collect_secret_spans_in_context(val, &mut secret_spans);
-            (json, is_record.then_some(val))
+            (json, secrets, is_record.then_some(val))
         }
-        _ => (serde_json::json!({}), None),
+        _ => (serde_json::json!({}), Vec::new(), None),
     };
 
     let entries = states
@@ -1944,7 +1894,7 @@ fn build_statechart_dsl<'v>(
         budget,
         machine_span,
         budget_span,
-        secret_spans,
+        secret_errors,
         entries,
     ) {
         Ok(machine) => Ok(machine),

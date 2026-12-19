@@ -136,20 +136,22 @@ HttpMethod = enum("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD")
 
 HttpRequest = record(
     method = str,
-    url = str,
+    url = str | list[str | Secret],
     headers = field(dict[str, str | Secret], {}),
+    query = field(dict[str, str | Secret], {}),
     json = field(typing.Any, None),
-    body = field(str | None, None),
+    body = field(str | Secret | list[str | Secret] | None, None),
     timeout_ms = field(int, 30000),
 )
 
 def http_request(
     *,
-    url: str,
+    url: str | list[str | Secret],
     method: HttpMethod | str = "GET",
     headers: dict[str, str | Secret] = {},
+    query: dict[str, str | Secret] = {},
     json = None,
-    body: str | None = None,
+    body: str | Secret | list[str | Secret] | None = None,
     timeout_ms: int = 30000,
 ) -> HttpRequest:
     method_str = method.value if type(method) == "enum" else str(method)
@@ -159,6 +161,7 @@ def http_request(
         method = method_str,
         url = url,
         headers = headers,
+        query = query,
         json = json,
         body = body,
         timeout_ms = timeout_ms,
