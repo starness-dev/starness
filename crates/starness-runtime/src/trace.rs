@@ -17,16 +17,16 @@
 //! [`HostCallbacks`](crate::HostCallbacks) services can call it too. It is a cheap no-op when the
 //! current service is not being traced.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 use serde::Serialize;
 use serde_json::Value;
-use starness_ir::{BillingMode, BudgetDef, CostSource, TokenUsage, UsageTotals};
+use starness_ir::{BudgetDef, BudgetOverride, CostSource, ResolvedBilling, TokenUsage, UsageTotals};
 use tokio::sync::mpsc;
 
-use crate::usage::{UsageReport, UsageTracker};
+use crate::usage::{UsageReport, UsageSnapshot, UsageTracker};
 
 /// Callback invoked by [`TraceHub`] to raise built-in budget events into the running statechart.
 pub type BudgetEventSink = Arc<dyn Fn(String, Value) + Send + Sync>;
@@ -141,7 +141,7 @@ pub enum TraceEvent {
         src: String,
         provider: String,
         model: String,
-        billing: BillingMode,
+        billing: ResolvedBilling,
         tokens: TokenUsage,
         #[serde(skip_serializing_if = "Option::is_none")]
         metered_cost_usd: Option<f64>,
@@ -193,6 +193,8 @@ struct HubInner {
     history: VecDeque<TraceRecord>,
     history_cap: usize,
     subscribers: Vec<mpsc::UnboundedSender<TraceRecord>>,
+    service_error_counts: BTreeMap<String, usize>,
+    service_error_samples: BTreeMap<String, String>,
     closed: bool,
 }
 
@@ -206,7 +208,6 @@ pub struct TraceHub {
     started: Instant,
     action_labels: HashMap<String, String>,
     usage_tracker: Arc<UsageTracker>,
-    budget_event_sink: Option<BudgetEventSink>,
     inner: Arc<Mutex<HubInner>>,
 }
 
@@ -261,6 +262,38 @@ impl TraceHub {
         history_cap: usize,
         budget_event_sink: Option<BudgetEventSink>,
     ) -> Arc<Self> {
+        Self::with_options(
+            machine_id,
+            instance_id,
+            base_seq,
+            action_labels,
+            history_cap,
+            budget_event_sink,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn with_options(
+        machine_id: impl Into<String>,
+        instance_id: Option<String>,
+        base_seq: u64,
+        action_labels: HashMap<String, String>,
+        history_cap: usize,
+        budget_event_sink: Option<BudgetEventSink>,
+        parent_usage: Option<Arc<UsageTracker>>,
+        usage_snapshot: Option<UsageSnapshot>,
+    ) -> Arc<Self> {
+        let usage_tracker = Arc::new(UsageTracker::with_parent_and_scope(
+            None,
+            parent_usage,
+            None,
+            budget_event_sink.clone(),
+        ));
+        if let Some(snap) = usage_snapshot {
+            usage_tracker.hydrate_from_snapshot(snap);
+        }
         Arc::new(Self {
             machine_id: machine_id.into(),
             instance_id,
@@ -269,13 +302,14 @@ impl TraceHub {
             parent_hub: None,
             started: Instant::now(),
             action_labels,
-            usage_tracker: Arc::new(UsageTracker::with_parent(None, None)),
-            budget_event_sink,
+            usage_tracker,
             inner: Arc::new(Mutex::new(HubInner {
                 seq: base_seq,
                 history: VecDeque::new(),
                 history_cap,
                 subscribers: Vec::new(),
+                service_error_counts: BTreeMap::new(),
+                service_error_samples: BTreeMap::new(),
                 closed: false,
             })),
         })
@@ -307,18 +341,19 @@ impl TraceHub {
             .unwrap_or_else(|| vec![parent.machine_id.clone()]);
         path.push(child_id.clone());
         Arc::new(Self {
-            machine_id: child_id,
+            machine_id: child_id.clone(),
             instance_id: parent.instance_id.clone(),
             parent_invoke_id: Some(parent_invoke_id.into()),
             machine_path: Some(path),
             parent_hub: Some(Arc::clone(parent)),
             started: parent.started,
             action_labels,
-            usage_tracker: Arc::new(UsageTracker::with_parent(
+            usage_tracker: Arc::new(UsageTracker::with_parent_and_scope(
                 None,
                 Some(Arc::clone(&parent.usage_tracker)),
+                Some(child_id),
+                budget_event_sink,
             )),
-            budget_event_sink,
             inner: Arc::clone(&parent.inner),
         })
     }
@@ -345,19 +380,30 @@ impl TraceHub {
         self.usage_tracker.report()
     }
 
-    /// Applies (or merges stricter) budget limits onto this run's [`UsageTracker`].
+    /// Returns a persistable snapshot of this run's usage tracker state.
+    pub fn usage_snapshot(&self) -> UsageSnapshot {
+        self.usage_tracker.snapshot()
+    }
+
+    /// Sets (or merges strictly) a chart-level [`BudgetDef`] onto this run's [`UsageTracker`].
     pub fn apply_budget(&self, budget: &BudgetDef) {
-        self.usage_tracker.apply_budget_override(budget);
+        self.usage_tracker.apply_budget(budget);
     }
 
-    pub(crate) fn parent_hub(&self) -> Option<&Arc<TraceHub>> {
-        self.parent_hub.as_ref()
+    /// Applies a partial host/CLI [`BudgetOverride`] onto this run's [`UsageTracker`].
+    pub fn apply_budget_override(&self, ov: &BudgetOverride) {
+        self.usage_tracker.apply_budget_override(ov);
     }
 
-    pub(crate) fn raise_budget_event(&self, event_type: &str, payload: Value) {
-        if let Some(cb) = &self.budget_event_sink {
-            cb(event_type.to_owned(), payload);
-        }
+    /// Returns unbounded counts of failed service invocations (`ServiceFinished { ok: false }`)
+    /// keyed by service `src`, unaffected by `history_cap` eviction.
+    pub fn service_error_counts(&self) -> BTreeMap<String, usize> {
+        self.lock().service_error_counts.clone()
+    }
+
+    /// Returns the first non-empty error message observed per failed service `src`.
+    pub fn service_error_samples(&self) -> BTreeMap<String, String> {
+        self.lock().service_error_samples.clone()
     }
 
     /// Machine id this hub traces.
@@ -379,6 +425,21 @@ impl TraceHub {
         let mut inner = self.lock();
         if inner.closed {
             return;
+        }
+        if let TraceEvent::ServiceFinished {
+            src,
+            ok: false,
+            error,
+            ..
+        } = &event
+        {
+            *inner.service_error_counts.entry(src.clone()).or_insert(0) += 1;
+            if let Some(err_msg) = error.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                inner
+                    .service_error_samples
+                    .entry(src.clone())
+                    .or_insert_with(|| err_msg.to_owned());
+            }
         }
         inner.seq += 1;
         let record = TraceRecord {
@@ -485,5 +546,32 @@ impl TraceReceiver {
             out.push(r);
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn service_error_counts_are_unbounded_across_history_eviction() {
+        let hub = TraceHub::with_history_capacity("m", HashMap::new(), 2);
+        for i in 0..5 {
+            hub.emit(TraceEvent::ServiceFinished {
+                invoke_id: format!("inv_{i}"),
+                state: "work".to_owned(),
+                src: "flaky_svc".to_owned(),
+                ok: false,
+                output: None,
+                error: Some(format!("boom {i}")),
+                duration_ms: 1,
+            });
+        }
+        assert_eq!(hub.history().len(), 2);
+        assert_eq!(hub.service_error_counts().get("flaky_svc"), Some(&5));
+        assert_eq!(
+            hub.service_error_samples().get("flaky_svc").map(String::as_str),
+            Some("boom 0")
+        );
     }
 }

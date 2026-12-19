@@ -60,8 +60,8 @@ pub use driver::{BuiltinEffectDriver, EffectDriver, EffectFuture};
 pub use exec_ctx::{ExecCtx, InvokeMeta, StateChartRuntimeScope, ToolRuntimeScope};
 pub use trace::{ProgressKind, TraceEvent, TraceEventInfo, TraceHub, TraceReceiver, TraceRecord};
 pub use usage::{
-    BudgetCheckOutcome, BudgetViolation, UsageRecord, UsageReport, UsageSample, UsageTracker,
-    format_count, format_usage_summary, format_usd,
+    BudgetCheckOutcome, BudgetViolation, BudgetViolationKind, UsageRecord, UsageReport,
+    UsageSample, UsageSnapshot, UsageTracker, format_count, format_usage_summary, format_usd,
 };
 
 use std::collections::{HashMap, HashSet};
@@ -128,7 +128,7 @@ pub struct HostCallbacks {
     effect_driver: Option<Arc<dyn EffectDriver>>,
     child_machines: HashMap<String, Arc<CompiledChart>>,
     strict_actions: bool,
-    budget_override: Option<starness_ir::BudgetDef>,
+    budget_override: Option<starness_ir::BudgetOverride>,
 }
 
 impl std::fmt::Debug for HostCallbacks {
@@ -167,13 +167,13 @@ impl HostCallbacks {
         Self::default()
     }
 
-    /// Attaches a host/CLI [`BudgetDef`](starness_ir::BudgetDef) override that merges strictly
-    /// with any `budget(...)` declared on the statechart.
-    pub fn with_budget(mut self, budget: starness_ir::BudgetDef) -> Self {
-        if budget.is_active() {
+    /// Attaches a partial host/CLI [`BudgetOverride`](starness_ir::BudgetOverride) that merges
+    /// strictly with any `budget(...)` declared on the statechart.
+    pub fn with_budget_override(mut self, ov: starness_ir::BudgetOverride) -> Self {
+        if !ov.is_empty() {
             self.budget_override = Some(match &self.budget_override {
-                Some(existing) => existing.merge_stricter(&budget),
-                None => budget,
+                Some(existing) => existing.merge_stricter(&ov),
+                None => ov,
             });
         }
         self
@@ -1424,7 +1424,7 @@ impl StarnessSyncRunner {
             hub.apply_budget(budget);
         }
         if let Some(override_b) = &callbacks.budget_override {
-            hub.apply_budget(override_b);
+            hub.apply_budget_override(override_b);
         }
 
         let chart_arc = Arc::new(chart.clone());
@@ -1570,6 +1570,11 @@ impl StarnessSyncRunner {
     /// Returns the cumulative token and cost usage report for this run.
     pub fn usage_report(&self) -> UsageReport {
         self.trace.usage_report()
+    }
+
+    /// Returns a persistable snapshot of this run's usage tracker state.
+    pub fn usage_snapshot(&self) -> UsageSnapshot {
+        self.trace.usage_snapshot()
     }
 
     /// Subscribes to this run's lossless trace (history replayed first, then live records).
@@ -1765,23 +1770,49 @@ impl StarnessActor {
         Self::spawn_with_channel(chart, callbacks, hub, 0, None, None, sender, receiver)
     }
 
-    /// Spawns a multi-instance actor resuming directly from a persisted [`EngineSnapshot`].
+    /// Spawns a multi-instance actor resuming directly from a persisted [`EngineSnapshot`]
+    /// and optional persisted [`UsageSnapshot`].
     pub fn spawn_instance_from_snapshot(
         chart: &CompiledChart,
         callbacks: HostCallbacks,
         instance_id: impl Into<String>,
         base_seq: u64,
         snapshot: EngineSnapshot,
+        usage_snapshot: Option<UsageSnapshot>,
     ) -> Result<Self, ChartRuntimeError> {
         let (sender, receiver) = engine::actor_channel();
-        let hub = new_instance_trace_hub_with_sink(
-            chart,
-            instance_id.into(),
+        let hub = TraceHub::with_options(
+            chart.ir.id.clone(),
+            Some(instance_id.into()),
             base_seq,
+            trace_action_labels(chart),
             256,
             Some(sender.budget_event_sink()),
+            None,
+            usage_snapshot,
         );
         Self::spawn_with_channel(chart, callbacks, hub, 0, Some(snapshot), None, sender, receiver)
+    }
+
+    /// Spawns a root actor whose usage rolls up into a shared parent [`UsageTracker`]
+    /// (for example, a suite-wide budget tracker across concurrent eval trials).
+    pub(crate) fn spawn_with_parent_usage(
+        chart: &CompiledChart,
+        callbacks: HostCallbacks,
+        parent_usage: Option<Arc<UsageTracker>>,
+    ) -> Result<Self, ChartRuntimeError> {
+        let (sender, receiver) = engine::actor_channel();
+        let hub = TraceHub::with_options(
+            chart.ir.id.clone(),
+            None,
+            0,
+            trace_action_labels(chart),
+            trace::DEFAULT_HISTORY_CAPACITY,
+            Some(sender.budget_event_sink()),
+            parent_usage,
+            None,
+        );
+        Self::spawn_with_channel(chart, callbacks, hub, 0, None, sender, receiver)
     }
 
     pub(crate) fn spawn_with_parent_and_depth(
@@ -1831,7 +1862,7 @@ impl StarnessActor {
             hub.apply_budget(budget);
         }
         if let Some(override_b) = &callbacks.budget_override {
-            hub.apply_budget(override_b);
+            hub.apply_budget_override(override_b);
         }
         let chart_arc = Arc::new(chart.clone());
         let graph = Arc::new(engine::IrGraph::from_ir(&chart_arc.ir));
@@ -1865,6 +1896,11 @@ impl StarnessActor {
     /// Returns the cumulative token and cost usage report for this run.
     pub fn usage_report(&self) -> UsageReport {
         self.trace.usage_report()
+    }
+
+    /// Returns a persistable snapshot of this run's usage tracker state.
+    pub fn usage_snapshot(&self) -> UsageSnapshot {
+        self.trace.usage_snapshot()
     }
 
     /// Subscribes to this run's lossless trace (history replayed first, then live records).

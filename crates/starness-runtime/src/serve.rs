@@ -101,8 +101,8 @@ pub struct ServeOptions {
     pub db: String,
     /// Optional shutdown notifier enabling callers/tests to stop the HTTP loop cleanly.
     pub shutdown: Option<Arc<Notify>>,
-    /// Optional server-wide default budget merged strictly with each machine's declared `budget(...)`.
-    pub default_budget: Option<starness_ir::BudgetDef>,
+    /// Optional server-wide default budget override merged strictly with each machine's declared `budget(...)`.
+    pub default_budget: Option<starness_ir::BudgetOverride>,
 }
 
 impl Default for ServeOptions {
@@ -317,7 +317,7 @@ pub async fn serve_charts_http(
             .with_context(|| format!("failed rendering Mermaid diagram for `{id}`"))?;
         let completable = machine_is_completable(&def.chart.ir);
         let callbacks = match &options.default_budget {
-            Some(b) => def.callbacks.with_budget(b.clone()),
+            Some(b) => def.callbacks.with_budget_override(b.clone()),
             None => def.callbacks,
         };
         machines.insert(
@@ -490,13 +490,19 @@ async fn spawn_or_rehydrate_instance(
     let base_seq = server.store.max_trace_seq(&machine_id, &instance_id)?;
     let instance_ir = chart.ir.clone();
     let actor = match engine_snapshot {
-        Some(snap) => StarnessActor::spawn_instance_from_snapshot(
-            &chart,
-            reg.callbacks.clone(),
-            instance_id.clone(),
-            base_seq,
-            snap,
-        )?,
+        Some(snap) => {
+            let usage_snapshot = server
+                .store
+                .load_instance_usage_snapshot(&machine_id, &instance_id)?;
+            StarnessActor::spawn_instance_from_snapshot(
+                &chart,
+                reg.callbacks.clone(),
+                instance_id.clone(),
+                base_seq,
+                snap,
+                usage_snapshot,
+            )?
+        }
         None => StarnessActor::spawn_instance(
             &chart,
             reg.callbacks.clone(),
@@ -521,11 +527,20 @@ async fn spawn_or_rehydrate_instance(
         finalized: AtomicBool::new(false),
     });
 
-    // Persist the `instances` row BEFORE inserting `trace_events` (foreign key constraint).
+    // Persist the `instances` row BEFORE inserting `trace_events` / `instance_usage` (foreign key constraint).
     let initial_snap = {
         let _p_guard = live.persist_lock.lock().await;
         let snap = live.capture_snapshot(None).await;
         server.store.upsert_instance(&snap)?;
+        let usage_snap = live.actor.usage_snapshot();
+        if usage_snap.report.totals.calls > 0 || usage_snap.exceeded.is_some() {
+            let _ = server.store.upsert_instance_usage(
+                &machine_id,
+                &instance_id,
+                &usage_snap,
+                snap.updated_at_ms,
+            );
+        }
         snap
     };
 
@@ -563,18 +578,31 @@ async fn spawn_or_rehydrate_instance(
         map.insert((machine_id.clone(), instance_id.clone()), Arc::clone(&live));
     }
 
-    // Background task 1: stream `TraceRecord`s into SQLite `trace_events` and wake SSE followers.
+    // Background task 1: stream `TraceRecord`s into SQLite `trace_events` and persist
+    // `instance_usage` whenever a `UsageRecorded` record is observed.
     let trace_server = Arc::clone(server);
     let trace_live = Arc::clone(&live);
     tokio::spawn(async move {
         while let Some(first) = trace_rx.recv().await {
             let mut batch = vec![first];
             batch.extend(trace_rx.drain());
+            let saw_usage = batch
+                .iter()
+                .any(|r| matches!(r.event, crate::TraceEvent::UsageRecorded { .. }));
             let _ = trace_server.store.insert_trace_records(
                 &trace_live.machine_id,
                 &trace_live.instance_id,
                 &batch,
             );
+            if saw_usage {
+                let usage_snap = trace_live.actor.usage_snapshot();
+                let _ = trace_server.store.upsert_instance_usage(
+                    &trace_live.machine_id,
+                    &trace_live.instance_id,
+                    &usage_snap,
+                    now_epoch_ms(),
+                );
+            }
             trace_live.trace_notify.notify_waiters();
             trace_server.global_trace_notify.notify_waiters();
         }
@@ -612,6 +640,15 @@ async fn sync_and_maybe_finalize(
         let _p_guard = live.persist_lock.lock().await;
         let snap = live.capture_snapshot(forced_status).await;
         server.store.upsert_instance(&snap)?;
+        let usage_snap = live.actor.usage_snapshot();
+        if usage_snap.report.totals.calls > 0 || usage_snap.exceeded.is_some() {
+            let _ = server.store.upsert_instance_usage(
+                &live.machine_id,
+                &live.instance_id,
+                &usage_snap,
+                snap.updated_at_ms,
+            );
+        }
         snap
     };
 
@@ -2295,5 +2332,75 @@ chart = statechart(
         };
         let untyped_json = machine_summary_json(&untyped_reg, &HashMap::new());
         assert!(untyped_json.get("context_schema").is_none());
+    }
+
+    #[tokio::test]
+    async fn rehydrated_instance_preserves_exceeded_usage_snapshot() {
+        use starness_ir::{
+            BudgetExceededAction, BuiltinService, CostSource, ResolvedBilling, TokenUsage,
+        };
+
+        let src = r#"
+S = state_space("idle", "done")
+chart = statechart(
+    id = "rehydrate_budget",
+    initial = S.idle,
+    budget = budget(max_cost_usd = 0.05, on_exceeded = "fail"),
+    states = {
+        S.idle: state(on = [transition(event = "FINISH", target = S.done)]),
+        S.done: final_state(),
+    },
+)
+"#;
+        let chart = starness_starlark::compile_starlark_str("rb.star", src, Some("chart"))
+            .expect("compile chart");
+        let tracker = crate::UsageTracker::new(chart.ir.budget.clone());
+        let _ = tracker.record(
+            "prev_call",
+            "idle",
+            BuiltinService::Llm.service_name(),
+            crate::UsageSample {
+                provider: "openai".into(),
+                model: "gpt-5".into(),
+                billing: ResolvedBilling::Api,
+                tokens: TokenUsage {
+                    input_tokens: 100,
+                    output_tokens: 50,
+                    total_tokens: 150,
+                    ..TokenUsage::default()
+                },
+                metered_cost_usd: Some(0.10),
+                equivalent_cost_usd: None,
+                cost_source: CostSource::ProviderReported,
+            },
+        );
+        let usage_snap = tracker.snapshot();
+        assert!(usage_snap.exceeded.is_some());
+        assert_eq!(
+            chart.ir.budget.as_ref().unwrap().on_exceeded,
+            BudgetExceededAction::Fail
+        );
+
+        let engine_snap = EngineSnapshot {
+            active_states: vec!["rehydrate_budget.idle".into()],
+            history: HashMap::new(),
+            context: json!({}),
+            status: Status::Running,
+            output: Value::Null,
+            error: None,
+        };
+        let actor = StarnessActor::spawn_instance_from_snapshot(
+            &chart,
+            HostCallbacks::default(),
+            "inst-rehydrated",
+            0,
+            engine_snap,
+            Some(usage_snap),
+        )
+        .expect("spawn from snapshot");
+        assert!(actor.usage_report().budget_exceeded);
+        assert_eq!(actor.usage_report().totals.calls, 1);
+        assert!(actor.trace_hub().usage_tracker().check_before_invoke().is_err());
+        actor.stop().await;
     }
 }

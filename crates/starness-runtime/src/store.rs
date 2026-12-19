@@ -164,6 +164,17 @@ impl SqliteStore {
                  FOREIGN KEY (machine_id, instance_id)
                      REFERENCES instances (machine_id, instance_id)
                      ON DELETE CASCADE
+             );
+
+             CREATE TABLE IF NOT EXISTS instance_usage (
+                 machine_id     TEXT NOT NULL,
+                 instance_id    TEXT NOT NULL,
+                 usage_json     TEXT NOT NULL,
+                 updated_at_ms  INTEGER NOT NULL,
+                 PRIMARY KEY (machine_id, instance_id),
+                 FOREIGN KEY (machine_id, instance_id)
+                     REFERENCES instances (machine_id, instance_id)
+                     ON DELETE CASCADE
              );",
         )
         .context("failed initializing SQLite schema")?;
@@ -489,83 +500,64 @@ impl SqliteStore {
         Ok(out)
     }
 
-    /// Reconstructs an instance's [`UsageReport`](crate::UsageReport) from persisted
-    /// `usage_recorded` trace events (works across restarts and for completed instances).
+    /// Inserts or updates the persisted [`UsageSnapshot`](crate::UsageSnapshot) for an instance.
+    pub fn upsert_instance_usage(
+        &self,
+        machine_id: &str,
+        instance_id: &str,
+        snapshot: &crate::UsageSnapshot,
+        updated_at_ms: u64,
+    ) -> anyhow::Result<()> {
+        let usage_json = serde_json::to_string(snapshot)?;
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO instance_usage (machine_id, instance_id, usage_json, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(machine_id, instance_id) DO UPDATE SET
+                usage_json = excluded.usage_json,
+                updated_at_ms = excluded.updated_at_ms",
+            params![
+                machine_id,
+                instance_id,
+                usage_json,
+                i64::try_from(updated_at_ms).unwrap_or(i64::MAX),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Loads the persisted [`UsageSnapshot`](crate::UsageSnapshot) for `(machine_id, instance_id)`.
+    pub fn load_instance_usage_snapshot(
+        &self,
+        machine_id: &str,
+        instance_id: &str,
+    ) -> anyhow::Result<Option<crate::UsageSnapshot>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare_cached(
+            "SELECT usage_json FROM instance_usage WHERE machine_id = ?1 AND instance_id = ?2",
+        )?;
+        let raw: Option<String> = stmt
+            .query_row(params![machine_id, instance_id], |row| row.get(0))
+            .optional()?;
+        match raw {
+            Some(json) => Ok(Some(serde_json::from_str(&json).with_context(|| {
+                format!("corrupt instance_usage JSON for `{machine_id}/{instance_id}`")
+            })?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Loads an instance's persisted [`UsageReport`](crate::UsageReport) from `instance_usage`
+    /// (works across restarts and for completed/inactive instances).
     pub fn load_instance_usage(
         &self,
         machine: &str,
         instance_id: &str,
     ) -> anyhow::Result<crate::UsageReport> {
-        let conn = self.lock();
-        let mut stmt = conn.prepare(
-            "SELECT payload_json FROM trace_events
-             WHERE machine = ?1 AND instance_id = ?2 AND kind = 'usage_recorded'
-             ORDER BY seq ASC",
-        )?;
-        let rows = stmt.query_map(params![machine, instance_id], |row| {
-            row.get::<_, String>(0)
-        })?;
-        let tracker = crate::UsageTracker::new(None);
-        for row in rows {
-            let json_str = row?;
-            let Ok(val) = serde_json::from_str::<Value>(&json_str) else {
-                continue;
-            };
-            let invoke_id = val
-                .get("invoke_id")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-            let state = val
-                .get("state")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-            let src = val
-                .get("src")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-            let provider = val
-                .get("provider")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-            let model = val
-                .get("model")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-            let billing = val
-                .get("billing")
-                .and_then(|v| serde_json::from_value(v.clone()).ok())
-                .unwrap_or(starness_ir::BillingMode::Api);
-            let tokens = val
-                .get("tokens")
-                .and_then(|v| serde_json::from_value(v.clone()).ok())
-                .unwrap_or_default();
-            let metered_cost_usd = val.get("metered_cost_usd").and_then(Value::as_f64);
-            let equivalent_cost_usd = val.get("equivalent_cost_usd").and_then(Value::as_f64);
-            let cost_source = val
-                .get("cost_source")
-                .and_then(|v| serde_json::from_value(v.clone()).ok())
-                .unwrap_or(starness_ir::CostSource::Unpriced);
-            let _ = tracker.record(
-                &invoke_id,
-                &state,
-                &src,
-                crate::UsageSample {
-                    provider,
-                    model,
-                    billing,
-                    tokens,
-                    metered_cost_usd,
-                    equivalent_cost_usd,
-                    cost_source,
-                },
-            );
-        }
-        Ok(tracker.report())
+        Ok(self
+            .load_instance_usage_snapshot(machine, instance_id)?
+            .map(|snap| snap.report)
+            .unwrap_or_default())
     }
 }
 
@@ -706,5 +698,83 @@ mod tests {
 
         assert!(store.delete_instance("deployment_pipeline", "deploy-42").unwrap());
         assert_eq!(store.max_trace_seq("deployment_pipeline", "deploy-42").unwrap(), 0);
+    }
+
+    #[test]
+    fn sqlite_store_persists_usage_snapshot_and_loads_completed_instance_usage() {
+        use starness_ir::{
+            BudgetDef, BudgetExceededAction, BuiltinService, CostSource, ResolvedBilling,
+            TokenUsage,
+        };
+
+        let store = SqliteStore::open(":memory:").expect("open :memory:");
+        let snap = InstanceSnapshot {
+            machine: "billing_demo".into(),
+            id: "inst-1".into(),
+            status: InstanceStatus::Completed,
+            done: true,
+            active_states: vec!["done".into()],
+            history: HashMap::new(),
+            context: json!({}),
+            output: Value::Null,
+            error: None,
+            created_at_ms: 100,
+            updated_at_ms: 200,
+        };
+        store.insert_new_instance(&snap).unwrap();
+
+        let empty_report = store.load_instance_usage("billing_demo", "inst-1").unwrap();
+        assert_eq!(empty_report.totals.calls, 0);
+
+        let tracker = crate::UsageTracker::new(Some(BudgetDef {
+            max_cost_usd: Some(0.05),
+            warn_at_ratio: Some(0.5),
+            on_exceeded: BudgetExceededAction::Fail,
+            ..BudgetDef::default()
+        }));
+        let _ = tracker.record(
+            "inv_1",
+            "work",
+            BuiltinService::Llm.service_name(),
+            crate::UsageSample {
+                provider: "openai".into(),
+                model: "gpt-5".into(),
+                billing: ResolvedBilling::Api,
+                tokens: TokenUsage {
+                    input_tokens: 120,
+                    output_tokens: 30,
+                    total_tokens: 150,
+                    ..TokenUsage::default()
+                },
+                metered_cost_usd: Some(0.08),
+                equivalent_cost_usd: None,
+                cost_source: CostSource::ProviderReported,
+            },
+        );
+        let usage_snap = tracker.snapshot();
+        store
+            .upsert_instance_usage("billing_demo", "inst-1", &usage_snap, 200)
+            .unwrap();
+
+        let loaded_report = store.load_instance_usage("billing_demo", "inst-1").unwrap();
+        assert_eq!(loaded_report.totals.calls, 1);
+        assert_eq!(loaded_report.totals.tokens.total_tokens, 150);
+        assert!(loaded_report.budget_exceeded);
+
+        let loaded_snap = store
+            .load_instance_usage_snapshot("billing_demo", "inst-1")
+            .unwrap()
+            .expect("snapshot exists");
+        assert!(loaded_snap.exceeded.is_some());
+        let restored = crate::UsageTracker::from_snapshot(loaded_snap);
+        assert!(restored.check_before_invoke().is_err());
+
+        assert!(store.delete_instance("billing_demo", "inst-1").unwrap());
+        assert!(
+            store
+                .load_instance_usage_snapshot("billing_demo", "inst-1")
+                .unwrap()
+                .is_none()
+        );
     }
 }

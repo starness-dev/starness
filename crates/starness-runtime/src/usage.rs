@@ -8,16 +8,18 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use starness_ir::{
-    BillingMode, BudgetDef, BudgetExceededAction, BuiltinService, CostSource, TokenUsage,
-    UsageTotals,
+    BUDGET_EXCEEDED_EVENT, BUDGET_WARNING_EVENT, BudgetDef, BudgetExceededAction, BudgetOverride,
+    BuiltinService, CostSource, ResolvedBilling, TokenUsage, UsageTotals,
 };
+
+use crate::trace::BudgetEventSink;
 
 /// One normalized usage sample reported by a driver (`@starness/llm`, `@starness/decide`, `@starness/acp`, or custom).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UsageSample {
     pub provider: String,
     pub model: String,
-    pub billing: BillingMode,
+    pub billing: ResolvedBilling,
     pub tokens: TokenUsage,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metered_cost_usd: Option<f64>,
@@ -34,7 +36,7 @@ pub struct UsageRecord {
     pub src: String,
     pub provider: String,
     pub model: String,
-    pub billing: BillingMode,
+    pub billing: ResolvedBilling,
     pub tokens: TokenUsage,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metered_cost_usd: Option<f64>,
@@ -59,14 +61,149 @@ pub struct UsageReport {
     pub calls: Vec<UsageRecord>,
 }
 
+/// Persisted snapshot of a [`UsageTracker`], stored in SQLite without `#[serde(flatten)]`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct UsageSnapshot {
+    pub report: UsageReport,
+    #[serde(default)]
+    pub warned: bool,
+    #[serde(default)]
+    pub exceeded_event_emitted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exceeded: Option<BudgetViolation>,
+}
+
+/// Typed budget threshold or pricing violation preserving exact `u64` token precision.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BudgetViolationKind {
+    MaxTokens { used: u64, limit: u64 },
+    MaxInputTokens { used: u64, limit: u64 },
+    MaxOutputTokens { used: u64, limit: u64 },
+    MaxCostUsd { used: f64, limit: f64 },
+    UnpricedModel { model: String },
+}
+
+impl BudgetViolationKind {
+    pub fn metric(&self) -> &'static str {
+        match self {
+            Self::MaxTokens { .. } => "max_tokens",
+            Self::MaxInputTokens { .. } => "max_input_tokens",
+            Self::MaxOutputTokens { .. } => "max_output_tokens",
+            Self::MaxCostUsd { .. } => "max_cost_usd",
+            Self::UnpricedModel { .. } => "require_pricing",
+        }
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    pub fn limit_f64(&self) -> Option<f64> {
+        match self {
+            Self::MaxTokens { limit, .. }
+            | Self::MaxInputTokens { limit, .. }
+            | Self::MaxOutputTokens { limit, .. } => Some(*limit as f64),
+            Self::MaxCostUsd { limit, .. } => Some(*limit),
+            Self::UnpricedModel { .. } => None,
+        }
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    pub fn actual_f64(&self, unpriced_calls: u64) -> f64 {
+        match self {
+            Self::MaxTokens { used, .. }
+            | Self::MaxInputTokens { used, .. }
+            | Self::MaxOutputTokens { used, .. } => *used as f64,
+            Self::MaxCostUsd { used, .. } => *used,
+            Self::UnpricedModel { .. } => unpriced_calls as f64,
+        }
+    }
+
+    pub fn is_unpriced(&self) -> bool {
+        matches!(self, Self::UnpricedModel { .. })
+    }
+}
+
 /// Details of a budget threshold warning or violation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BudgetViolation {
     pub metric: String,
+    pub kind: BudgetViolationKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<f64>,
     pub actual: f64,
     pub message: String,
+}
+
+impl BudgetViolation {
+    pub fn exceeded(kind: BudgetViolationKind, unpriced_calls: u64) -> Self {
+        let message = match &kind {
+            BudgetViolationKind::MaxTokens { used, limit } => {
+                format!("budget exceeded: total tokens ({used}) exceeded max_tokens ({limit})")
+            }
+            BudgetViolationKind::MaxInputTokens { used, limit } => {
+                format!(
+                    "budget exceeded: input tokens ({used}) exceeded max_input_tokens ({limit})"
+                )
+            }
+            BudgetViolationKind::MaxOutputTokens { used, limit } => {
+                format!(
+                    "budget exceeded: output tokens ({used}) exceeded max_output_tokens ({limit})"
+                )
+            }
+            BudgetViolationKind::MaxCostUsd { used, limit } => {
+                format!(
+                    "budget exceeded: metered cost (${used:.4}) exceeded max_cost_usd (${limit:.4})"
+                )
+            }
+            BudgetViolationKind::UnpricedModel { model } => {
+                format!(
+                    "pricing required: no pricing data for metered model `{model}` (pass `pricing = model_pricing(...)`, set `billing = \"local\"`, or add it to pricing.json)"
+                )
+            }
+        };
+        Self {
+            metric: kind.metric().to_owned(),
+            limit: kind.limit_f64(),
+            actual: kind.actual_f64(unpriced_calls),
+            kind,
+            message,
+        }
+    }
+
+    pub fn warning(kind: BudgetViolationKind, ratio: f64) -> Self {
+        let pct = ratio * 100.0;
+        let message = match &kind {
+            BudgetViolationKind::MaxCostUsd { used, limit } => {
+                format!(
+                    "budget warning: metered cost (${used:.4}) reached {pct:.0}% of max_cost_usd (${limit:.4})"
+                )
+            }
+            BudgetViolationKind::MaxTokens { used, limit } => {
+                format!(
+                    "budget warning: total tokens ({used}) reached {pct:.0}% of max_tokens ({limit})"
+                )
+            }
+            BudgetViolationKind::MaxInputTokens { used, limit } => {
+                format!(
+                    "budget warning: input tokens ({used}) reached {pct:.0}% of max_input_tokens ({limit})"
+                )
+            }
+            BudgetViolationKind::MaxOutputTokens { used, limit } => {
+                format!(
+                    "budget warning: output tokens ({used}) reached {pct:.0}% of max_output_tokens ({limit})"
+                )
+            }
+            BudgetViolationKind::UnpricedModel { model } => {
+                format!("pricing warning: no pricing data for metered model `{model}`")
+            }
+        };
+        Self {
+            metric: kind.metric().to_owned(),
+            limit: kind.limit_f64(),
+            actual: kind.actual_f64(0),
+            kind,
+            message,
+        }
+    }
 }
 
 /// Enforcement decision returned after recording one usage sample.
@@ -76,6 +213,13 @@ pub enum BudgetCheckOutcome {
     Warning(BudgetViolation),
     ExceededEvent(BudgetViolation),
     ExceededFail(BudgetViolation),
+}
+
+struct PendingBudgetNotice {
+    sink: Option<BudgetEventSink>,
+    event_type: &'static str,
+    payload: serde_json::Value,
+    message: String,
 }
 
 struct TrackerInner {
@@ -94,12 +238,15 @@ struct TrackerInner {
 pub struct UsageTracker {
     inner: Mutex<TrackerInner>,
     parent: Option<Arc<UsageTracker>>,
+    scope_prefix: Option<String>,
+    budget_event_sink: Option<BudgetEventSink>,
 }
 
 impl std::fmt::Debug for UsageTracker {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("UsageTracker")
             .field("totals", &self.totals())
+            .field("scope_prefix", &self.scope_prefix)
             .finish_non_exhaustive()
     }
 }
@@ -107,11 +254,22 @@ impl std::fmt::Debug for UsageTracker {
 impl UsageTracker {
     /// Creates a new tracker with an optional effective [`BudgetDef`].
     pub fn new(budget: Option<BudgetDef>) -> Self {
-        Self::with_parent(budget, None)
+        Self::with_parent_and_scope(budget, None, None, None)
     }
 
     /// Creates a child tracker that also rolls up every recorded sample into `parent`.
     pub fn with_parent(budget: Option<BudgetDef>, parent: Option<Arc<UsageTracker>>) -> Self {
+        Self::with_parent_and_scope(budget, parent, None, None)
+    }
+
+    /// Creates a tracker wired with an optional `parent`, qualified `scope_prefix` for parent
+    /// `by_state` attribution, and `budget_event_sink` for raising chart budget events.
+    pub fn with_parent_and_scope(
+        budget: Option<BudgetDef>,
+        parent: Option<Arc<UsageTracker>>,
+        scope_prefix: Option<String>,
+        budget_event_sink: Option<BudgetEventSink>,
+    ) -> Self {
         Self {
             inner: Mutex::new(TrackerInner {
                 budget,
@@ -125,12 +283,49 @@ impl UsageTracker {
                 warned_unpriced_models: HashSet::new(),
             }),
             parent,
+            scope_prefix,
+            budget_event_sink,
         }
     }
 
-    /// Merges a stricter host/CLI budget override into this tracker.
-    pub fn apply_budget_override(&self, override_budget: &BudgetDef) {
-        if !override_budget.is_active() {
+    /// Reconstructs a tracker from a persisted [`UsageSnapshot`].
+    pub fn from_snapshot(snapshot: UsageSnapshot) -> Self {
+        let tracker = Self::new(None);
+        tracker.hydrate_from_snapshot(snapshot);
+        tracker
+    }
+
+    /// Restores cumulative totals, breakdowns, calls, warning flag, and exceeded state.
+    pub fn hydrate_from_snapshot(&self, snapshot: UsageSnapshot) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.warned_unpriced_models.clear();
+        for call in &snapshot.report.calls {
+            if call.billing == ResolvedBilling::Api
+                && call.cost_source == CostSource::Unpriced
+                && !call.tokens.is_zero()
+            {
+                let key = format_model_key(&call.provider, &call.model);
+                guard.warned_unpriced_models.insert(key);
+            }
+        }
+        guard.totals = snapshot.report.totals;
+        guard.by_state = snapshot.report.by_state;
+        guard.by_model = snapshot.report.by_model;
+        if guard.budget.is_none() {
+            guard.budget = snapshot.report.budget;
+        }
+        guard.calls = snapshot.report.calls;
+        guard.warning_emitted = snapshot.warned;
+        guard.exceeded_event_emitted = snapshot.exceeded_event_emitted;
+        guard.exceeded = snapshot.exceeded;
+    }
+
+    /// Sets this tracker's base [`BudgetDef`] (or merges strictly if one is already set).
+    pub fn apply_budget(&self, budget: &BudgetDef) {
+        if !budget.is_active() {
             return;
         }
         let mut guard = self
@@ -138,8 +333,42 @@ impl UsageTracker {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.budget = Some(match &guard.budget {
-            Some(existing) => existing.merge_stricter(override_budget),
-            None => override_budget.clone(),
+            Some(existing) => {
+                let ov = BudgetOverride {
+                    max_tokens: budget.max_tokens,
+                    max_input_tokens: budget.max_input_tokens,
+                    max_output_tokens: budget.max_output_tokens,
+                    max_cost_usd: budget.max_cost_usd,
+                    warn_at_ratio: budget.warn_at_ratio,
+                    on_exceeded: if budget.on_exceeded == BudgetExceededAction::Fail {
+                        Some(BudgetExceededAction::Fail)
+                    } else {
+                        None
+                    },
+                    require_pricing: if budget.require_pricing {
+                        Some(true)
+                    } else {
+                        None
+                    },
+                };
+                existing.apply_override(&ov)
+            }
+            None => budget.clone(),
+        });
+    }
+
+    /// Applies a partial host/CLI [`BudgetOverride`] onto this tracker.
+    pub fn apply_budget_override(&self, ov: &BudgetOverride) {
+        if ov.is_empty() {
+            return;
+        }
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.budget = Some(match &guard.budget {
+            Some(existing) => existing.apply_override(ov),
+            None => ov.to_budget_def(),
         });
     }
 
@@ -178,10 +407,32 @@ impl UsageTracker {
         }
     }
 
+    /// Captures a persistable [`UsageSnapshot`] (report plus warning/exceeded state).
+    pub fn snapshot(&self) -> UsageSnapshot {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        UsageSnapshot {
+            report: UsageReport {
+                totals: guard.totals.clone(),
+                by_state: guard.by_state.clone(),
+                by_model: guard.by_model.clone(),
+                budget: guard.budget.clone(),
+                budget_exceeded: guard.exceeded.is_some(),
+                budget_exceeded_reason: guard.exceeded.as_ref().map(|v| v.message.clone()),
+                calls: guard.calls.clone(),
+            },
+            warned: guard.warning_emitted,
+            exceeded_event_emitted: guard.exceeded_event_emitted,
+            exceeded: guard.exceeded.clone(),
+        }
+    }
+
     /// Pre-call gate called before executing an `llm`, `decide`, or `acp` service.
     ///
-    /// Only blocks when a hard (`on_exceeded == Fail`) budget has already been exceeded.
-    /// When no budget is set (reporting-only mode) or `on_exceeded == Event`, always returns `Ok(())`.
+    /// Blocks when a hard (`on_exceeded == Fail`) cap has been exceeded, and always blocks
+    /// after a [`BudgetViolationKind::UnpricedModel`] violation even if `on_exceeded == Event`.
     pub fn check_before_invoke(&self) -> anyhow::Result<()> {
         if let Some(parent) = &self.parent {
             parent.check_before_invoke()?;
@@ -191,10 +442,11 @@ impl UsageTracker {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(violation) = &guard.exceeded
-            && guard
-                .budget
-                .as_ref()
-                .is_none_or(|b| b.on_exceeded == BudgetExceededAction::Fail)
+            && (violation.kind.is_unpriced()
+                || guard
+                    .budget
+                    .as_ref()
+                    .is_none_or(|b| b.on_exceeded == BudgetExceededAction::Fail))
         {
             anyhow::bail!("{}", violation.message);
         }
@@ -222,39 +474,39 @@ impl UsageTracker {
         if budget.on_exceeded != BudgetExceededAction::Fail {
             return None;
         }
-        let projected_tokens = guard.totals.tokens.total_tokens.saturating_add(incremental_tokens);
+        let projected_tokens = guard
+            .totals
+            .tokens
+            .total_tokens
+            .saturating_add(incremental_tokens);
         let projected_cost = guard.totals.metered_cost_usd + incremental_metered_usd;
         if let Some(max_tok) = budget.max_tokens
             && projected_tokens > max_tok
         {
-            #[allow(clippy::cast_precision_loss)]
-            return Some(BudgetViolation {
-                metric: "max_tokens".to_owned(),
-                limit: Some(max_tok as f64),
-                actual: projected_tokens as f64,
-                message: format!(
-                    "budget exceeded: total tokens ({projected_tokens}) exceeded max_tokens ({max_tok})"
-                ),
-            });
+            return Some(BudgetViolation::exceeded(
+                BudgetViolationKind::MaxTokens {
+                    used: projected_tokens,
+                    limit: max_tok,
+                },
+                guard.totals.unpriced_calls,
+            ));
         }
         if let Some(max_usd) = budget.max_cost_usd
             && projected_cost > max_usd
         {
-            return Some(BudgetViolation {
-                metric: "max_cost_usd".to_owned(),
-                limit: Some(max_usd),
-                actual: projected_cost,
-                message: format!(
-                    "budget exceeded: metered cost (${projected_cost:.4}) exceeded max_cost_usd (${max_usd:.4})"
-                ),
-            });
+            return Some(BudgetViolation::exceeded(
+                BudgetViolationKind::MaxCostUsd {
+                    used: projected_cost,
+                    limit: max_usd,
+                },
+                guard.totals.unpriced_calls,
+            ));
         }
         None
     }
 
-    /// Records a completed service call's usage, rolls it up to any parent tracker,
-    /// Records one completed call's usage on this tracker and its ancestors (if any),
-    /// and returns `(updated_totals, outcome, should_warn_unpriced)`.
+    /// Records one completed call's usage on this tracker and its ancestors via a single rollup path.
+    /// Returns `(local_totals, effective_outcome, unpriced_warning)`.
     pub fn record(
         &self,
         invoke_id: &str,
@@ -262,94 +514,168 @@ impl UsageTracker {
         src: &str,
         sample: UsageSample,
     ) -> (UsageTotals, BudgetCheckOutcome, Option<String>) {
-        let parent_fail = self.parent.as_ref().and_then(|parent| {
-            let (_, parent_outcome, _) = parent.record(invoke_id, state, src, sample.clone());
-            match parent_outcome {
-                BudgetCheckOutcome::ExceededFail(v) => Some(BudgetCheckOutcome::ExceededFail(v)),
-                _ => None,
+        let mut notices = Vec::new();
+        let (totals, outcome, unpriced_warn) =
+            self.record_inner(invoke_id, state, src, sample, &mut notices);
+        for notice in notices {
+            if let Some(sink) = notice.sink {
+                sink(notice.event_type.to_owned(), notice.payload);
             }
-        });
-        let (totals, local_outcome, unpriced_warning) =
-            self.record_local(invoke_id, state, src, sample);
-        let effective_outcome = match (local_outcome, parent_fail) {
-            (BudgetCheckOutcome::ExceededFail(v), _) => BudgetCheckOutcome::ExceededFail(v),
-            (_, Some(fail)) => fail,
-            (other, None) => other,
-        };
-        (totals, effective_outcome, unpriced_warning)
+        }
+        (totals, outcome, unpriced_warn)
     }
 
-    /// Records one completed call's usage on this tracker only (without recursing to `parent`).
-    /// Used by `TraceHub` when walking the hub ancestor chain so each level fires its own
-    /// budget warning/exceeded event sink.
-    pub fn record_local(
+    /// Records one completed call's usage, fires each ancestor's `budget_event_sink`, and returns
+    /// `(local_totals, unpriced_warning, log_messages, hard_fail_message)`.
+    pub(crate) fn record_and_dispatch(
         &self,
         invoke_id: &str,
         state: &str,
         src: &str,
         sample: UsageSample,
+    ) -> (UsageTotals, Option<String>, Vec<String>, Option<String>) {
+        let mut notices = Vec::new();
+        let (totals, outcome, unpriced_warn) =
+            self.record_inner(invoke_id, state, src, sample, &mut notices);
+        let mut log_messages = Vec::with_capacity(notices.len());
+        for notice in notices {
+            log_messages.push(notice.message);
+            if let Some(sink) = notice.sink {
+                sink(notice.event_type.to_owned(), notice.payload);
+            }
+        }
+        let hard_fail = match outcome {
+            BudgetCheckOutcome::ExceededFail(v) => Some(v.message),
+            _ => None,
+        };
+        (totals, unpriced_warn, log_messages, hard_fail)
+    }
+
+    fn record_inner(
+        &self,
+        invoke_id: &str,
+        state: &str,
+        src: &str,
+        sample: UsageSample,
+        notices: &mut Vec<PendingBudgetNotice>,
     ) -> (UsageTotals, BudgetCheckOutcome, Option<String>) {
+        let (local_totals, local_outcome, unpriced_warning) = {
+            let unpriced = sample.billing == ResolvedBilling::Api
+                && sample.cost_source == CostSource::Unpriced
+                && !sample.tokens.is_zero();
 
-        let unpriced = sample.billing == BillingMode::Api
-            && sample.cost_source == CostSource::Unpriced
-            && !sample.tokens.is_zero();
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-        let mut guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-        guard.totals.add_sample(
-            &sample.tokens,
-            sample.metered_cost_usd,
-            sample.equivalent_cost_usd,
-            unpriced,
-        );
-        guard
-            .by_state
-            .entry(state.to_owned())
-            .or_default()
-            .add_sample(
+            guard.totals.add_sample(
                 &sample.tokens,
                 sample.metered_cost_usd,
                 sample.equivalent_cost_usd,
                 unpriced,
             );
-        let model_key = if sample.provider.is_empty() {
-            sample.model.clone()
-        } else {
-            format!("{}:{}", sample.provider, sample.model)
+            guard
+                .by_state
+                .entry(state.to_owned())
+                .or_default()
+                .add_sample(
+                    &sample.tokens,
+                    sample.metered_cost_usd,
+                    sample.equivalent_cost_usd,
+                    unpriced,
+                );
+            let model_key = format_model_key(&sample.provider, &sample.model);
+            guard
+                .by_model
+                .entry(model_key.clone())
+                .or_default()
+                .add_sample(
+                    &sample.tokens,
+                    sample.metered_cost_usd,
+                    sample.equivalent_cost_usd,
+                    unpriced,
+                );
+
+            guard.calls.push(UsageRecord {
+                invoke_id: invoke_id.to_owned(),
+                state: state.to_owned(),
+                src: src.to_owned(),
+                provider: sample.provider.clone(),
+                model: sample.model.clone(),
+                billing: sample.billing,
+                tokens: sample.tokens,
+                metered_cost_usd: sample.metered_cost_usd,
+                equivalent_cost_usd: sample.equivalent_cost_usd,
+                cost_source: sample.cost_source,
+            });
+
+            let mut warn_msg = None;
+            if unpriced && guard.warned_unpriced_models.insert(model_key.clone()) {
+                warn_msg = Some(format!(
+                    "no pricing found for `{model_key}` (tokens counted; set `billing = \"local\"` or `pricing = model_pricing(...)` to silence)"
+                ));
+            }
+
+            let outcome = evaluate_budget(&mut guard, &model_key, unpriced);
+            (guard.totals.clone(), outcome, warn_msg)
         };
-        guard.by_model.entry(model_key.clone()).or_default().add_sample(
-            &sample.tokens,
-            sample.metered_cost_usd,
-            sample.equivalent_cost_usd,
-            unpriced,
-        );
 
-        guard.calls.push(UsageRecord {
-            invoke_id: invoke_id.to_owned(),
-            state: state.to_owned(),
-            src: src.to_owned(),
-            provider: sample.provider.clone(),
-            model: sample.model.clone(),
-            billing: sample.billing,
-            tokens: sample.tokens,
-            metered_cost_usd: sample.metered_cost_usd,
-            equivalent_cost_usd: sample.equivalent_cost_usd,
-            cost_source: sample.cost_source,
-        });
-
-        let mut unpriced_warning: Option<String> = None;
-        if unpriced && guard.warned_unpriced_models.insert(model_key.clone()) {
-            unpriced_warning = Some(format!(
-                "no pricing found for `{model_key}` (tokens counted; set `billing = \"local\"` or `pricing = model_pricing(...)` to silence)"
-            ));
+        match &local_outcome {
+            BudgetCheckOutcome::Warning(v) => notices.push(PendingBudgetNotice {
+                sink: self.budget_event_sink.clone(),
+                event_type: BUDGET_WARNING_EVENT,
+                payload: violation_payload(v, &local_totals),
+                message: v.message.clone(),
+            }),
+            BudgetCheckOutcome::ExceededEvent(v) => notices.push(PendingBudgetNotice {
+                sink: self.budget_event_sink.clone(),
+                event_type: BUDGET_EXCEEDED_EVENT,
+                payload: violation_payload(v, &local_totals),
+                message: v.message.clone(),
+            }),
+            BudgetCheckOutcome::Ok | BudgetCheckOutcome::ExceededFail(_) => {}
         }
 
-        let outcome = evaluate_budget(&mut guard, &model_key, unpriced);
-        (guard.totals.clone(), outcome, unpriced_warning)
+        let parent_fail = self.parent.as_ref().and_then(|parent| {
+            let parent_state = match self.scope_prefix.as_deref() {
+                Some(prefix) if !prefix.is_empty() => format!("{prefix}.{state}"),
+                _ => state.to_owned(),
+            };
+            let (_, parent_outcome, _) =
+                parent.record_inner(invoke_id, &parent_state, src, sample, notices);
+            match parent_outcome {
+                BudgetCheckOutcome::ExceededFail(v) => Some(BudgetCheckOutcome::ExceededFail(v)),
+                _ => None,
+            }
+        });
+
+        let effective_outcome = match (local_outcome, parent_fail) {
+            (BudgetCheckOutcome::ExceededFail(v), _) => BudgetCheckOutcome::ExceededFail(v),
+            (_, Some(fail)) => fail,
+            (other, None) => other,
+        };
+        (local_totals, effective_outcome, unpriced_warning)
     }
+}
+
+fn format_model_key(provider: &str, model: &str) -> String {
+    if provider.is_empty() {
+        model.to_owned()
+    } else {
+        format!("{provider}:{model}")
+    }
+}
+
+fn violation_payload(v: &BudgetViolation, totals: &UsageTotals) -> serde_json::Value {
+    serde_json::json!({
+        "metric": v.metric,
+        "kind": v.kind,
+        "limit": v.limit,
+        "actual": v.actual,
+        "message": v.message,
+        "totals": totals,
+    })
 }
 
 fn evaluate_budget(
@@ -364,23 +690,25 @@ fn evaluate_budget(
         return BudgetCheckOutcome::Ok;
     }
 
-    // 1. `--require-pricing` / `require_pricing = True` check.
     if just_hit_unpriced && budget.require_pricing {
-        let violation = BudgetViolation {
-            metric: "require_pricing".to_owned(),
-            limit: None,
-            actual: inner.totals.unpriced_calls as f64,
-            message: format!(
-                "pricing required: no pricing data for metered model `{model_key}` (pass `pricing = model_pricing(...)`, set `billing = \"local\"`, or add it to pricing.json)"
-            ),
-        };
+        let violation = BudgetViolation::exceeded(
+            BudgetViolationKind::UnpricedModel {
+                model: model_key.to_owned(),
+            },
+            inner.totals.unpriced_calls,
+        );
         inner.exceeded = Some(violation.clone());
         return BudgetCheckOutcome::ExceededFail(violation);
     }
 
-    // 2. Hard/event cap checks.
     if let Some(violation) = check_cap_violation(&budget, &inner.totals) {
-        inner.exceeded = Some(violation.clone());
+        if !inner
+            .exceeded
+            .as_ref()
+            .is_some_and(|v| v.kind.is_unpriced())
+        {
+            inner.exceeded = Some(violation.clone());
+        }
         return match budget.on_exceeded {
             BudgetExceededAction::Fail => BudgetCheckOutcome::ExceededFail(violation),
             BudgetExceededAction::Event => {
@@ -394,7 +722,6 @@ fn evaluate_budget(
         };
     }
 
-    // 3. Soft warning ratio check (emitted at most once).
     if !inner.warning_emitted
         && let Some(ratio) = budget.warn_at_ratio
         && let Some(warn) = check_warning_ratio(&budget, &inner.totals, ratio)
@@ -410,57 +737,46 @@ fn check_cap_violation(budget: &BudgetDef, totals: &UsageTotals) -> Option<Budge
     if let Some(max_tok) = budget.max_tokens
         && totals.tokens.total_tokens > max_tok
     {
-        #[allow(clippy::cast_precision_loss)]
-        return Some(BudgetViolation {
-            metric: "max_tokens".to_owned(),
-            limit: Some(max_tok as f64),
-            actual: totals.tokens.total_tokens as f64,
-            message: format!(
-                "budget exceeded: total tokens ({}) exceeded max_tokens ({max_tok})",
-                totals.tokens.total_tokens
-            ),
-        });
+        return Some(BudgetViolation::exceeded(
+            BudgetViolationKind::MaxTokens {
+                used: totals.tokens.total_tokens,
+                limit: max_tok,
+            },
+            totals.unpriced_calls,
+        ));
     }
     if let Some(max_in) = budget.max_input_tokens
         && totals.tokens.input_tokens > max_in
     {
-        #[allow(clippy::cast_precision_loss)]
-        return Some(BudgetViolation {
-            metric: "max_input_tokens".to_owned(),
-            limit: Some(max_in as f64),
-            actual: totals.tokens.input_tokens as f64,
-            message: format!(
-                "budget exceeded: input tokens ({}) exceeded max_input_tokens ({max_in})",
-                totals.tokens.input_tokens
-            ),
-        });
+        return Some(BudgetViolation::exceeded(
+            BudgetViolationKind::MaxInputTokens {
+                used: totals.tokens.input_tokens,
+                limit: max_in,
+            },
+            totals.unpriced_calls,
+        ));
     }
     if let Some(max_out) = budget.max_output_tokens
         && totals.tokens.output_tokens > max_out
     {
-        #[allow(clippy::cast_precision_loss)]
-        return Some(BudgetViolation {
-            metric: "max_output_tokens".to_owned(),
-            limit: Some(max_out as f64),
-            actual: totals.tokens.output_tokens as f64,
-            message: format!(
-                "budget exceeded: output tokens ({}) exceeded max_output_tokens ({max_out})",
-                totals.tokens.output_tokens
-            ),
-        });
+        return Some(BudgetViolation::exceeded(
+            BudgetViolationKind::MaxOutputTokens {
+                used: totals.tokens.output_tokens,
+                limit: max_out,
+            },
+            totals.unpriced_calls,
+        ));
     }
     if let Some(max_usd) = budget.max_cost_usd
         && totals.metered_cost_usd > max_usd
     {
-        return Some(BudgetViolation {
-            metric: "max_cost_usd".to_owned(),
-            limit: Some(max_usd),
-            actual: totals.metered_cost_usd,
-            message: format!(
-                "budget exceeded: metered cost (${:.4}) exceeded max_cost_usd (${max_usd:.4})",
-                totals.metered_cost_usd
-            ),
-        });
+        return Some(BudgetViolation::exceeded(
+            BudgetViolationKind::MaxCostUsd {
+                used: totals.metered_cost_usd,
+                limit: max_usd,
+            },
+            totals.unpriced_calls,
+        ));
     }
     None
 }
@@ -473,16 +789,13 @@ fn check_warning_ratio(
     if let Some(max_usd) = budget.max_cost_usd
         && totals.metered_cost_usd >= max_usd * ratio
     {
-        return Some(BudgetViolation {
-            metric: "max_cost_usd".to_owned(),
-            limit: Some(max_usd),
-            actual: totals.metered_cost_usd,
-            message: format!(
-                "budget warning: metered cost (${:.4}) reached {:.0}% of max_cost_usd (${max_usd:.4})",
-                totals.metered_cost_usd,
-                ratio * 100.0
-            ),
-        });
+        return Some(BudgetViolation::warning(
+            BudgetViolationKind::MaxCostUsd {
+                used: totals.metered_cost_usd,
+                limit: max_usd,
+            },
+            ratio,
+        ));
     }
     if let Some(max_tok) = budget.max_tokens {
         #[allow(clippy::cast_precision_loss)]
@@ -490,16 +803,13 @@ fn check_warning_ratio(
         #[allow(clippy::cast_precision_loss)]
         let limit = max_tok as f64;
         if actual >= limit * ratio {
-            return Some(BudgetViolation {
-                metric: "max_tokens".to_owned(),
-                limit: Some(limit),
-                actual,
-                message: format!(
-                    "budget warning: total tokens ({}) reached {:.0}% of max_tokens ({max_tok})",
-                    totals.tokens.total_tokens,
-                    ratio * 100.0
-                ),
-            });
+            return Some(BudgetViolation::warning(
+                BudgetViolationKind::MaxTokens {
+                    used: totals.tokens.total_tokens,
+                    limit: max_tok,
+                },
+                ratio,
+            ));
         }
     }
     None
@@ -561,15 +871,11 @@ pub fn format_usage_summary(report: &UsageReport) -> String {
     ));
 
     // Always break down by driver kind (`llm` / `decide` / `acp` / custom), provider:model, and billing.
-    let mut by_source: BTreeMap<(String, String, BillingMode), UsageTotals> = BTreeMap::new();
+    let mut by_source: BTreeMap<(String, String, ResolvedBilling), UsageTotals> = BTreeMap::new();
     for call in &report.calls {
         let kind = driver_display_label(&call.src);
-        let model_key = if call.provider.is_empty() {
-            call.model.clone()
-        } else {
-            format!("{}:{}", call.provider, call.model)
-        };
-        let unpriced = call.billing == BillingMode::Api
+        let model_key = format_model_key(&call.provider, &call.model);
+        let unpriced = call.billing == ResolvedBilling::Api
             && call.cost_source == CostSource::Unpriced
             && !call.tokens.is_zero();
         by_source
@@ -606,9 +912,9 @@ pub fn format_usage_summary(report: &UsageReport) -> String {
             }
 
             let billing_tag = match billing {
-                BillingMode::Subscription => ", subscription",
-                BillingMode::Local => ", local",
-                _ => "",
+                ResolvedBilling::Subscription => ", subscription",
+                ResolvedBilling::Local => ", local",
+                ResolvedBilling::Api => "",
             };
             let cost_str = if s_tot.unpriced_calls > 0 {
                 format!(
@@ -616,7 +922,8 @@ pub fn format_usage_summary(report: &UsageReport) -> String {
                     format_usd(s_tot.metered_cost_usd),
                     s_tot.unpriced_calls
                 )
-            } else if *billing == BillingMode::Subscription && s_tot.equivalent_cost_usd > 0.0 {
+            } else if *billing == ResolvedBilling::Subscription && s_tot.equivalent_cost_usd > 0.0
+            {
                 format!(
                     "{} (sub_equiv {})",
                     format_usd(s_tot.metered_cost_usd),
@@ -702,11 +1009,11 @@ mod tests {
         let (totals, outcome, warn) = tracker.record(
             "call_1",
             "drafting",
-            "__starness_builtin_llm__",
+            BuiltinService::Llm.service_name(),
             UsageSample {
                 provider: "custom".into(),
                 model: "mystery-7b".into(),
-                billing: BillingMode::Api,
+                billing: ResolvedBilling::Api,
                 tokens: TokenUsage {
                     input_tokens: 1000,
                     output_tokens: 500,
@@ -733,11 +1040,11 @@ mod tests {
         let (_, outcome, _) = tracker.record(
             "call_1",
             "drafting",
-            "__starness_builtin_llm__",
+            BuiltinService::Llm.service_name(),
             UsageSample {
                 provider: "custom".into(),
                 model: "mystery-7b".into(),
-                billing: BillingMode::Api,
+                billing: ResolvedBilling::Api,
                 tokens: TokenUsage {
                     input_tokens: 100,
                     output_tokens: 50,
@@ -749,7 +1056,46 @@ mod tests {
                 cost_source: CostSource::Unpriced,
             },
         );
-        assert!(matches!(outcome, BudgetCheckOutcome::ExceededFail(_)));
+        assert!(matches!(
+            outcome,
+            BudgetCheckOutcome::ExceededFail(v)
+                if matches!(v.kind, BudgetViolationKind::UnpricedModel { .. })
+        ));
+        assert!(tracker.check_before_invoke().is_err());
+    }
+
+    #[test]
+    fn unpriced_model_enforced_even_when_on_exceeded_is_event() {
+        let tracker = UsageTracker::new(Some(BudgetDef {
+            max_cost_usd: Some(1.0),
+            on_exceeded: BudgetExceededAction::Event,
+            require_pricing: true,
+            ..BudgetDef::default()
+        }));
+        let (_, outcome, _) = tracker.record(
+            "call_1",
+            "drafting",
+            BuiltinService::Llm.service_name(),
+            UsageSample {
+                provider: "custom".into(),
+                model: "unknown-model".into(),
+                billing: ResolvedBilling::Api,
+                tokens: TokenUsage {
+                    input_tokens: 50,
+                    output_tokens: 25,
+                    total_tokens: 75,
+                    ..TokenUsage::default()
+                },
+                metered_cost_usd: None,
+                equivalent_cost_usd: None,
+                cost_source: CostSource::Unpriced,
+            },
+        );
+        assert!(matches!(
+            outcome,
+            BudgetCheckOutcome::ExceededFail(v)
+                if v.kind == BudgetViolationKind::UnpricedModel { model: "custom:unknown-model".into() }
+        ));
         assert!(tracker.check_before_invoke().is_err());
     }
 
@@ -763,11 +1109,11 @@ mod tests {
         let (t1, o1, _) = tracker.record(
             "acp_1",
             "coding",
-            "__starness_builtin_acp__",
+            BuiltinService::Acp.service_name(),
             UsageSample {
                 provider: "anthropic".into(),
                 model: "claude-sonnet-4-5".into(),
-                billing: BillingMode::Subscription,
+                billing: ResolvedBilling::Subscription,
                 tokens: TokenUsage {
                     input_tokens: 600,
                     output_tokens: 200,
@@ -786,11 +1132,11 @@ mod tests {
         let (_, o2, _) = tracker.record(
             "acp_2",
             "coding",
-            "__starness_builtin_acp__",
+            BuiltinService::Acp.service_name(),
             UsageSample {
                 provider: "anthropic".into(),
                 model: "claude-sonnet-4-5".into(),
-                billing: BillingMode::Subscription,
+                billing: ResolvedBilling::Subscription,
                 tokens: TokenUsage {
                     input_tokens: 200,
                     output_tokens: 100,
@@ -802,6 +1148,83 @@ mod tests {
                 cost_source: CostSource::ProviderReported,
             },
         );
-        assert!(matches!(o2, BudgetCheckOutcome::ExceededFail(v) if v.metric == "max_tokens"));
+        assert!(matches!(
+            o2,
+            BudgetCheckOutcome::ExceededFail(v)
+                if v.kind == BudgetViolationKind::MaxTokens { used: 1100, limit: 1000 }
+        ));
+    }
+
+    #[test]
+    fn child_to_parent_qualified_by_state_avoids_collision() {
+        let parent = Arc::new(UsageTracker::new(None));
+        let child = UsageTracker::with_parent_and_scope(
+            None,
+            Some(Arc::clone(&parent)),
+            Some("sub_flow".to_owned()),
+            None,
+        );
+        let sample = |cost: f64, tok: u64| UsageSample {
+            provider: "test".into(),
+            model: "m".into(),
+            billing: ResolvedBilling::Api,
+            tokens: TokenUsage {
+                input_tokens: tok,
+                output_tokens: 0,
+                total_tokens: tok,
+                ..TokenUsage::default()
+            },
+            metered_cost_usd: Some(cost),
+            equivalent_cost_usd: None,
+            cost_source: CostSource::ProviderReported,
+        };
+        parent.record("p1", "work", BuiltinService::Llm.service_name(), sample(0.10, 100));
+        child.record("c1", "work", BuiltinService::Llm.service_name(), sample(0.25, 250));
+
+        let parent_report = parent.report();
+        assert_eq!(parent_report.totals.calls, 2);
+        assert_eq!(parent_report.by_state.len(), 2);
+        assert_eq!(parent_report.by_state["work"].tokens.total_tokens, 100);
+        assert_eq!(
+            parent_report.by_state["sub_flow.work"].tokens.total_tokens,
+            250
+        );
+        assert_eq!(child.report().by_state["work"].tokens.total_tokens, 250);
+    }
+
+    #[test]
+    fn usage_snapshot_roundtrip_preserves_warned_and_exceeded() {
+        let tracker = UsageTracker::new(Some(BudgetDef {
+            max_cost_usd: Some(0.10),
+            warn_at_ratio: Some(0.5),
+            on_exceeded: BudgetExceededAction::Fail,
+            ..BudgetDef::default()
+        }));
+        tracker.record(
+            "c1",
+            "work",
+            BuiltinService::Llm.service_name(),
+            UsageSample {
+                provider: "test".into(),
+                model: "m".into(),
+                billing: ResolvedBilling::Api,
+                tokens: TokenUsage {
+                    input_tokens: 10,
+                    output_tokens: 5,
+                    total_tokens: 15,
+                    ..TokenUsage::default()
+                },
+                metered_cost_usd: Some(0.20),
+                equivalent_cost_usd: None,
+                cost_source: CostSource::ProviderReported,
+            },
+        );
+        let snap = tracker.snapshot();
+        let json = serde_json::to_string(&snap).expect("serialize snapshot");
+        let parsed: UsageSnapshot = serde_json::from_str(&json).expect("deserialize snapshot");
+        let restored = UsageTracker::from_snapshot(parsed);
+        assert_eq!(restored.totals().calls, 1);
+        assert!(restored.check_before_invoke().is_err());
+        assert!(restored.report().budget_exceeded);
     }
 }

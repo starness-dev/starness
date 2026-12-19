@@ -6,14 +6,14 @@ use std::time::Instant;
 
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::Value;
-use starness_ir::{BUDGET_EXCEEDED_EVENT, BUDGET_WARNING_EVENT, UsageTotals};
+use starness_ir::UsageTotals;
 use starness_starlark::{CompiledAgentTool, CompiledChart, TypeRegistry};
 use starlark::values::OwnedFrozenValue;
 
 use crate::HostCallbacks;
 use crate::engine::{ActorMailbox, ChildMailboxMap};
 use crate::trace::{ProgressKind, TraceEvent, TraceHub};
-use crate::usage::{BudgetCheckOutcome, BudgetViolation, UsageSample, UsageTracker};
+use crate::usage::{BudgetViolation, UsageSample, UsageTracker};
 
 /// Identity of one `invoke`, attached to every trace record emitted during its execution.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -205,13 +205,19 @@ impl ExecCtx {
         })
     }
 
-    /// Records normalized token and cost usage on this invocation's [`TraceHub`] and ancestors,
-    /// raising budget warning/exceeded events or failing if a hard cap is crossed.
+    /// Records normalized token and cost usage on this invocation's [`TraceHub`] and ancestors
+    /// via a single `UsageTracker` rollup path, raising budget warning/exceeded events or failing
+    /// if a hard cap is crossed.
     pub fn report_usage(&self, sample: UsageSample) -> anyhow::Result<()> {
         let (Some(hub), Some(meta)) = (&self.trace_hub, &self.invoke_meta) else {
             return Ok(());
         };
-        let (totals, outcome, unpriced_warn) = hub.usage_tracker().record_local(
+        let (totals, unpriced_warn, log_messages, hard_fail): (
+            UsageTotals,
+            Option<String>,
+            Vec<String>,
+            Option<String>,
+        ) = hub.usage_tracker().record_and_dispatch(
             &meta.invoke_id,
             &meta.state,
             &meta.src,
@@ -228,65 +234,14 @@ impl ExecCtx {
             metered_cost_usd: sample.metered_cost_usd,
             equivalent_cost_usd: sample.equivalent_cost_usd,
             cost_source: sample.cost_source,
-            totals: totals.clone(),
+            totals,
         });
         if let Some(warn_msg) = unpriced_warn {
             self.report_progress(ProgressKind::Log, warn_msg);
         }
-
-        let mut hard_fail: Option<String> = None;
-        let mut handle_outcome =
-            |target_hub: &TraceHub, target_totals: &UsageTotals, target_outcome: BudgetCheckOutcome| {
-                match target_outcome {
-                    BudgetCheckOutcome::Ok => {}
-                    BudgetCheckOutcome::Warning(v) => {
-                        self.report_progress(ProgressKind::Log, v.message.clone());
-                        target_hub.raise_budget_event(
-                            BUDGET_WARNING_EVENT,
-                            serde_json::json!({
-                                "metric": v.metric,
-                                "limit": v.limit,
-                                "actual": v.actual,
-                                "message": v.message,
-                                "totals": target_totals,
-                            }),
-                        );
-                    }
-                    BudgetCheckOutcome::ExceededEvent(v) => {
-                        self.report_progress(ProgressKind::Log, v.message.clone());
-                        target_hub.raise_budget_event(
-                            BUDGET_EXCEEDED_EVENT,
-                            serde_json::json!({
-                                "metric": v.metric,
-                                "limit": v.limit,
-                                "actual": v.actual,
-                                "message": v.message,
-                                "totals": target_totals,
-                            }),
-                        );
-                    }
-                    BudgetCheckOutcome::ExceededFail(v) => {
-                        if hard_fail.is_none() {
-                            hard_fail = Some(v.message);
-                        }
-                    }
-                }
-            };
-
-        handle_outcome(hub, &totals, outcome);
-
-        let mut ancestor = hub.parent_hub().map(Arc::clone);
-        while let Some(parent_hub) = ancestor {
-            let (p_totals, p_outcome, _) = parent_hub.usage_tracker().record_local(
-                &meta.invoke_id,
-                &meta.state,
-                &meta.src,
-                sample.clone(),
-            );
-            handle_outcome(&parent_hub, &p_totals, p_outcome);
-            ancestor = parent_hub.parent_hub().map(Arc::clone);
+        for msg in log_messages {
+            self.report_progress(ProgressKind::Log, msg);
         }
-
         if let Some(msg) = hard_fail {
             Err(anyhow::anyhow!("{msg}"))
         } else {

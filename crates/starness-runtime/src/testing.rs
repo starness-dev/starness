@@ -16,7 +16,9 @@ use starlark::environment::Module;
 use starlark::eval::Evaluator;
 use starlark::values::structs::AllocStruct;
 use starlark::values::{Heap, OwnedFrozenValue, Value as StarlarkValue};
-use starness_ir::{BudgetDef, BuiltinService, SECRET_MARKER_KEY, StateId, StateNodeDef, StatePath};
+use starness_ir::{
+    BudgetOverride, BuiltinService, SECRET_MARKER_KEY, StateId, StateNodeDef, StatePath,
+};
 use starness_starlark::{
     AcpStubOutput, ArtifactMode, CompiledAgentTool, CompiledChart, CompiledTestSuite,
     DecideStubOutput, DecisionAnswerVal, ExecStubOutput, Expectation, HttpStubOutput,
@@ -1167,9 +1169,9 @@ impl StubInvoker {
             if let Some(budget_val) = input.get("budget")
                 && !budget_val.is_null()
             {
-                let call_budget: BudgetDef = serde_json::from_value(budget_val.clone())
+                let call_budget: BudgetOverride = serde_json::from_value(budget_val.clone())
                     .context("invalid `budget` on invoke_statechart")?;
-                child_callbacks = child_callbacks.with_budget(call_budget);
+                child_callbacks = child_callbacks.with_budget_override(call_budget);
             }
 
             let parent_ref = exec
@@ -1218,7 +1220,7 @@ impl StubInvoker {
             let sample = crate::usage::UsageSample {
                 provider: "statechart".to_owned(),
                 model: chart_id.clone(),
-                billing: starness_ir::BillingMode::Api,
+                billing: starness_ir::ResolvedBilling::Api,
                 tokens: starness_ir::TokenUsage {
                     input_tokens,
                     output_tokens,
