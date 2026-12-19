@@ -1776,8 +1776,9 @@ fn build_top_level_typecheck_source(source: &str) -> Option<String> {
 
         let is_top_level = line.len() == trimmed.len();
 
-        // Skip top-level `load(...)` (including multi-line loads) and top-level `def ...:` blocks.
-        if is_top_level && trimmed.starts_with("load(") {
+        // Skip top-level `load(...)`, `X = record(...)`, and `def ...:` blocks.
+        // Starlark's typechecker rejects `ImportedRecord | dict` as a binary op inside `def` bodies.
+        if is_top_level && (trimmed.starts_with("load(") || is_top_level_record_def(trimmed)) {
             let mut paren_depth: i32 = 0;
             while i < lines.len() {
                 for ch in lines[i].chars() {
@@ -1840,4 +1841,14 @@ fn build_top_level_typecheck_source(source: &str) -> Option<String> {
         out.push('\n');
     }
     Some(out)
+}
+
+fn is_top_level_record_def(trimmed: &str) -> bool {
+    let Some((lhs, rhs)) = trimmed.split_once('=') else {
+        return false;
+    };
+    let lhs = lhs.trim();
+    !lhs.is_empty()
+        && lhs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && rhs.trim_start().starts_with("record(")
 }

@@ -178,17 +178,10 @@ def invoke_cmd(
     )
 "#;
 
-/// Virtual Starlark module source for `@starness/acp` (also aliased as `@starness/agents`).
-pub const ACP_MODULE_ID: &str = "@starness/acp.star";
-pub const ACP_MODULE_SOURCE: &str = r#"
-AgentProtocol = enum("ACP", "CLAUDE_CLI", "CODEX_CLI", "AGY_CLI")
-ArtifactMode = enum("replace", "append", "once")
+/// Virtual Starlark module source for `@starness/pricing` (shared billing and pricing schema).
+pub const PRICING_MODULE_ID: &str = "@starness/pricing.star";
+pub const PRICING_MODULE_SOURCE: &str = r#"
 BillingMode = enum("auto", "api", "subscription", "local")
-
-artifact_tool = __starness_artifact_tool__
-read_tool = __starness_read_tool__
-artifact = __starness_artifact__
-artifact_list = __starness_artifact_list__
 
 ModelPricing = record(
     input_per_million = float,
@@ -221,11 +214,25 @@ def model_pricing(
         cache_write_per_million = cw,
     )
 
-def _normalize_billing(billing: BillingMode | str) -> str:
+def normalize_billing(billing: BillingMode | str) -> str:
     raw = str(billing.value) if type(billing) == "enum" else str(billing).lower()
     if raw not in ["auto", "api", "subscription", "local"]:
         fail("`billing` must be one of `auto`, `api`, `subscription`, or `local`, got `" + raw + "`")
     return raw
+"#;
+
+/// Virtual Starlark module source for `@starness/acp` (also aliased as `@starness/agents`).
+pub const ACP_MODULE_ID: &str = "@starness/acp.star";
+pub const ACP_MODULE_SOURCE: &str = r#"
+load("@starness/pricing", "BillingMode", "ModelPricing", "model_pricing", _normalize_billing = "normalize_billing")
+
+AgentProtocol = enum("ACP", "CLAUDE_CLI", "CODEX_CLI", "AGY_CLI")
+ArtifactMode = enum("replace", "append", "once")
+
+artifact_tool = __starness_artifact_tool__
+read_tool = __starness_read_tool__
+artifact = __starness_artifact__
+artifact_list = __starness_artifact_list__
 
 AcpAgent = record(
     id = str,
@@ -640,46 +647,10 @@ def invoke_mcp(
 /// Virtual Starlark module source for `@starness/decide` (typed LLM / System One decisions via `decision-rs`).
 pub const DECIDE_MODULE_ID: &str = "@starness/decide.star";
 pub const DECIDE_MODULE_SOURCE: &str = r#"
+load("@starness/pricing", "BillingMode", "ModelPricing", "model_pricing", _normalize_billing = "normalize_billing")
+
 DecisionProviderKind = enum("typesafe", "gemini", "openai", "openrouter", "cloudflare")
 ImageDetail = enum("auto", "low", "high")
-BillingMode = enum("auto", "api", "subscription", "local")
-
-ModelPricing = record(
-    input_per_million = float,
-    output_per_million = float,
-    cache_read_per_million = field(float | None, None),
-    cache_write_per_million = field(float | None, None),
-)
-
-def model_pricing(
-    *,
-    input_per_million: float | int,
-    output_per_million: float | int,
-    cache_read_per_million: float | int | None = None,
-    cache_write_per_million: float | int | None = None,
-) -> ModelPricing:
-    inp = float(input_per_million)
-    out = float(output_per_million)
-    if inp < 0.0 or out < 0.0:
-        fail("model_pricing rates must be >= 0.0")
-    cr = float(cache_read_per_million) if cache_read_per_million != None else None
-    cw = float(cache_write_per_million) if cache_write_per_million != None else None
-    if cr != None and cr < 0.0:
-        fail("model_pricing `cache_read_per_million` must be >= 0.0")
-    if cw != None and cw < 0.0:
-        fail("model_pricing `cache_write_per_million` must be >= 0.0")
-    return ModelPricing(
-        input_per_million = inp,
-        output_per_million = out,
-        cache_read_per_million = cr,
-        cache_write_per_million = cw,
-    )
-
-def _normalize_billing(billing: BillingMode | str) -> str:
-    raw = str(billing.value) if type(billing) == "enum" else str(billing).lower()
-    if raw not in ["auto", "api", "subscription", "local"]:
-        fail("`billing` must be one of `auto`, `api`, `subscription`, or `local`, got `" + raw + "`")
-    return raw
 
 DecisionProvider = record(
     provider = str,
@@ -1093,49 +1064,13 @@ def confidence(event: dict, name: str) -> float | None:
 /// Virtual Starlark module source for `@starness/llm` (chat, tool calling, structured `Record` extraction, attachments, and caching via `genai`).
 pub const LLM_MODULE_ID: &str = "@starness/llm.star";
 pub const LLM_MODULE_SOURCE: &str = r#"
+load("@starness/pricing", "BillingMode", "ModelPricing", "model_pricing", _normalize_billing = "normalize_billing")
+
 ReasoningEffort = enum("zero", "minimal", "low", "medium", "high", "xhigh", "max")
 CachePolicy = enum("ephemeral", "memory", "5m", "1h", "24h")
 ToolChoice = enum("auto", "none", "required")
-BillingMode = enum("auto", "api", "subscription", "local")
 
 llm_structured = __starness_llm_structured__
-
-ModelPricing = record(
-    input_per_million = float,
-    output_per_million = float,
-    cache_read_per_million = field(float | None, None),
-    cache_write_per_million = field(float | None, None),
-)
-
-def model_pricing(
-    *,
-    input_per_million: float | int,
-    output_per_million: float | int,
-    cache_read_per_million: float | int | None = None,
-    cache_write_per_million: float | int | None = None,
-) -> ModelPricing:
-    inp = float(input_per_million)
-    out = float(output_per_million)
-    if inp < 0.0 or out < 0.0:
-        fail("model_pricing rates must be >= 0.0")
-    cr = float(cache_read_per_million) if cache_read_per_million != None else None
-    cw = float(cache_write_per_million) if cache_write_per_million != None else None
-    if cr != None and cr < 0.0:
-        fail("model_pricing `cache_read_per_million` must be >= 0.0")
-    if cw != None and cw < 0.0:
-        fail("model_pricing `cache_write_per_million` must be >= 0.0")
-    return ModelPricing(
-        input_per_million = inp,
-        output_per_million = out,
-        cache_read_per_million = cr,
-        cache_write_per_million = cw,
-    )
-
-def _normalize_billing(billing: BillingMode | str) -> str:
-    raw = str(billing.value) if type(billing) == "enum" else str(billing).lower()
-    if raw not in ["auto", "api", "subscription", "local"]:
-        fail("`billing` must be one of `auto`, `api`, `subscription`, or `local`, got `" + raw + "`")
-    return raw
 
 LlmModel = record(
     model = str,
@@ -1794,6 +1729,9 @@ def assert_invoked(
 /// Resolves a `@starness/*` virtual module path to `(canonical_module_id, source_code)`.
 pub fn resolve_builtin_module(load_path: &str) -> Option<(&'static str, &'static str)> {
     match load_path {
+        "@starness/pricing" | "@starness/pricing.star" | "/@starness/pricing.star" => {
+            Some((PRICING_MODULE_ID, PRICING_MODULE_SOURCE))
+        }
         "@starness/http" | "@starness/http.star" | "/@starness/http.star" => {
             Some((HTTP_MODULE_ID, HTTP_MODULE_SOURCE))
         }

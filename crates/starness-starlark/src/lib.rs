@@ -35,8 +35,8 @@ pub use stdlib::{
     ACP_MODULE_ID, BUILTIN_ACP_SERVICE, BUILTIN_BATCH_SERVICE, BUILTIN_DECIDE_SERVICE,
     BUILTIN_EXEC_SERVICE, BUILTIN_HTTP_SERVICE, BUILTIN_LLM_SERVICE, BUILTIN_MCP_SERVICE,
     BUILTIN_STATECHART_SERVICE, DECIDE_MODULE_ID, EVAL_MODULE_ID, EXEC_MODULE_ID, HTTP_MODULE_ID,
-    LLM_MODULE_ID, MCP_MODULE_ID, SECRETS_MODULE_ID, STATECHART_MODULE_ID, TEST_MODULE_ID,
-    is_builtin_service, resolve_builtin_module,
+    LLM_MODULE_ID, MCP_MODULE_ID, PRICING_MODULE_ID, SECRETS_MODULE_ID, STATECHART_MODULE_ID,
+    TEST_MODULE_ID, is_builtin_service, resolve_builtin_module,
 };
 pub use testing::{
     AcpStubOutput, CompiledTestSuite, DecideStubOutput, DecisionAnswerVal, ExecStubOutput,
@@ -1488,5 +1488,41 @@ chart = statechart(
             "expected all 4 errors in one pass, got {}",
             diags.len()
         );
+    }
+
+    #[test]
+    fn shared_pricing_module_unifies_billing_and_model_pricing_types_across_ai_modules() {
+        let src = r#"
+load("@starness/pricing", P_Billing = "BillingMode", P_Pricing = "ModelPricing", p_model_pricing = "model_pricing")
+load("@starness/llm", L_Billing = "BillingMode", L_Pricing = "ModelPricing", l_model_pricing = "model_pricing", "llm_model")
+load("@starness/decide", D_Billing = "BillingMode", D_Pricing = "ModelPricing", d_model_pricing = "model_pricing", "openai_decision")
+load("@starness/acp", A_Billing = "BillingMode", A_Pricing = "ModelPricing", a_model_pricing = "model_pricing", "acp_agent")
+
+if P_Billing != L_Billing or P_Billing != D_Billing or P_Billing != A_Billing:
+    fail("BillingMode enum identity must be shared across @starness/pricing, llm, decide, acp")
+
+if P_Pricing != L_Pricing or P_Pricing != D_Pricing or P_Pricing != A_Pricing:
+    fail("ModelPricing record identity must be shared across @starness/pricing, llm, decide, acp")
+
+shared_rates = l_model_pricing(input_per_million = 1.0, output_per_million = 2.0)
+_direct_rates = p_model_pricing(input_per_million = 1.0, output_per_million = 2.0)
+_d_rates = d_model_pricing(input_per_million = 1.0, output_per_million = 2.0)
+_a_rates = a_model_pricing(input_per_million = 1.0, output_per_million = 2.0)
+
+_llm = llm_model("gpt-6-luna", billing = P_Billing("api"), pricing = shared_rates)
+_dec = openai_decision("gpt-6-luna", billing = L_Billing("api"), pricing = shared_rates)
+_acp = acp_agent(id = "worker", command = "claude", billing = D_Billing("subscription"), pricing = shared_rates)
+
+CustomModelCfg = record(
+    pricing = field(P_Pricing | dict | None, None),
+)
+_custom_cfg = CustomModelCfg(pricing = shared_rates)
+
+S = state_space("done")
+chart = statechart(id = "pricing_shared", initial = S.done, states = {S.done: final_state()})
+"#;
+        let compiled = compile_starlark_str("pricing_shared.star", src, None)
+            .expect("shared pricing module types should unify across llm/decide/acp");
+        assert_eq!(compiled.ir.id, "pricing_shared");
     }
 }

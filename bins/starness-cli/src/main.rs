@@ -3473,9 +3473,38 @@ impl StarnessLspContext {
 fn build_builtin_lsp_interfaces(
     globals: &starlark::environment::Globals,
 ) -> HashMap<String, Interface> {
+    struct BuiltinModuleLoader<'a> {
+        globals: &'a starlark::environment::Globals,
+        dialect: &'a starlark::syntax::Dialect,
+    }
+    impl starlark::eval::FileLoader for BuiltinModuleLoader<'_> {
+        fn load(&self, path: &str) -> starlark::Result<starlark::environment::FrozenModule> {
+            let (canon_id, src) = resolve_builtin_module(path)
+                .ok_or_else(|| anyhow::anyhow!("unknown builtin module `{path}`"))?;
+            let ast = AstModule::parse(canon_id, src.to_owned(), self.dialect)
+                .map_err(|e| starlark::Error::new_other(anyhow::anyhow!("{e:#}")))?;
+            let frozen = Module::with_temp_heap(|m| {
+                {
+                    let mut eval = Evaluator::new(&m);
+                    eval.set_loader(self);
+                    eval.eval_module(ast, self.globals)?;
+                }
+                m.freeze()
+                    .map_err(|e| starlark::Error::new_other(anyhow::anyhow!("{e:?}")))
+            })?;
+            Ok(frozen)
+        }
+    }
+
     let dialect = chart_dialect();
+    let loader = BuiltinModuleLoader {
+        globals,
+        dialect: &dialect,
+    };
     let mut map = HashMap::new();
     for alias in [
+        "@starness/pricing",
+        "@starness/pricing.star",
         "@starness/http",
         "@starness/http.star",
         "@starness/exec",
@@ -3504,6 +3533,7 @@ fn build_builtin_lsp_interfaces(
             && let Ok(frozen) = Module::with_temp_heap(|m| {
                 {
                     let mut eval = Evaluator::new(&m);
+                    eval.set_loader(&loader);
                     let _ = eval.eval_module(ast, globals);
                 }
                 m.freeze()
