@@ -2,10 +2,11 @@
 //! and instantiates validated Starlark `Record` values from MCP JSON tool arguments.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use anyhow::{Context, bail};
-use serde_json::{Map, Value as JsonValue, json};
+use serde_json::{Value as JsonValue, json};
+pub use starness_ir::{RecordFieldShape, TypeShape};
 use starlark::environment::{FrozenModule, Module};
 use starlark::eval::Evaluator;
 use starlark::values::dict::{AllocDict, DictRef};
@@ -33,122 +34,17 @@ pub fn with_active_type_registry<R>(registry: &TypeRegistry, f: impl FnOnce() ->
     f()
 }
 
-/// Parsed structural representation of a Starlark type expression for JSON Schema & runtime coercion.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TypeShape {
-    Null,
-    Bool,
-    Int,
-    Float,
-    Str,
-    Any,
-    List(Box<TypeShape>),
-    Dict(Box<TypeShape>),
-    Union(Vec<TypeShape>),
-    Enum(Vec<String>),
-    Record(Vec<RecordFieldShape>),
-    Named(String),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RecordFieldShape {
-    pub name: String,
-    pub shape: TypeShape,
-    pub has_default: bool,
-}
-
-impl TypeShape {
-    pub fn allows_null(&self, defs: &HashMap<String, TypeShape>) -> bool {
-        match self {
-            Self::Null | Self::Any => true,
-            Self::Union(items) => items.iter().any(|i| i.allows_null(defs)),
-            Self::Named(name) => defs.get(name).is_some_and(|d| d.allows_null(defs)),
-            _ => false,
-        }
-    }
-
-    pub fn to_json_schema(&self, defs: &HashMap<String, TypeShape>) -> JsonValue {
-        match self {
-            Self::Null => json!({ "type": "null" }),
-            Self::Bool => json!({ "type": "boolean" }),
-            Self::Int => json!({ "type": "integer" }),
-            Self::Float => json!({ "type": "number" }),
-            Self::Str => json!({ "type": "string" }),
-            Self::Any => json!({}),
-            Self::List(item) => json!({
-                "type": "array",
-                "items": item.to_json_schema(defs),
-            }),
-            Self::Dict(val) => json!({
-                "type": "object",
-                "additionalProperties": val.to_json_schema(defs),
-            }),
-            Self::Enum(variants) => json!({
-                "type": "string",
-                "enum": variants,
-            }),
-            Self::Union(items) => {
-                let mut non_null = Vec::new();
-                let mut has_null = false;
-                for item in items {
-                    if matches!(item, Self::Null) {
-                        has_null = true;
-                    } else {
-                        non_null.push(item.to_json_schema(defs));
-                    }
-                }
-                if has_null && non_null.len() == 1 {
-                    let mut single = non_null.into_iter().next().unwrap();
-                    if let Some(obj) = single.as_object_mut()
-                        && let Some(JsonValue::String(t)) = obj.get("type").cloned()
-                        && !obj.contains_key("enum")
-                    {
-                        obj.insert("type".to_owned(), json!([t, "null"]));
-                        return single;
-                    }
-                    return json!({ "anyOf": [single, { "type": "null" }] });
-                }
-                let mut all = non_null;
-                if has_null {
-                    all.push(json!({ "type": "null" }));
-                }
-                json!({ "anyOf": all })
-            }
-            Self::Record(fields) => {
-                let mut props = Map::new();
-                let mut required = Vec::new();
-                for f in fields {
-                    props.insert(f.name.clone(), f.shape.to_json_schema(defs));
-                    if !f.has_default && !f.shape.allows_null(defs) {
-                        required.push(JsonValue::String(f.name.clone()));
-                    }
-                }
-                json!({
-                    "type": "object",
-                    "properties": props,
-                    "required": required,
-                    "additionalProperties": false,
-                })
-            }
-            Self::Named(name) => match defs.get(name) {
-                Some(resolved) => resolved.to_json_schema(defs),
-                None => json!({ "type": "string" }),
-            },
-        }
-    }
-}
-
 /// Registry of frozen Starlark `record(...)` and `enum(...)` type constructors in a compiled chart.
 #[derive(Debug, Clone, Default)]
 pub struct TypeRegistry {
-    pub shapes: HashMap<String, TypeShape>,
+    pub shapes: BTreeMap<String, TypeShape>,
     pub ctors: HashMap<String, OwnedFrozenValue>,
 }
 
 impl TypeRegistry {
     /// Scans all loaded frozen modules for `record(...)` and `enum(...)` constructors.
     pub fn from_frozen_modules(modules: &[FrozenModule]) -> Self {
-        let mut shapes = HashMap::new();
+        let mut shapes = BTreeMap::new();
         let mut ctors = HashMap::new();
 
         for m in modules {
@@ -313,15 +209,18 @@ pub fn instantiate_record_with_registry<'v>(
     let obj = args_json
         .as_object()
         .context("tool arguments must be a JSON object")?;
-    build_record_value(module, root_ctor, root_shape, registry, obj)
+    // SAFETY: `module.frozen_heap()` retains a reference to `root_ctor.owner()` for `'v`.
+    let ctor_val = unsafe { root_ctor.owned_frozen_value(module.frozen_heap()) }.to_value();
+    let mut eval = Evaluator::new(module);
+    build_record_with_eval(&mut eval, ctor_val, root_shape, registry, obj)
 }
 
-fn build_record_value<'v>(
-    module: &Module<'v>,
-    ctor: &OwnedFrozenValue,
+fn build_record_with_eval<'v>(
+    eval: &mut Evaluator<'v, '_, '_>,
+    ctor_val: Value<'v>,
     shape: &TypeShape,
     registry: &TypeRegistry,
-    obj: &Map<String, JsonValue>,
+    obj: &serde_json::Map<String, JsonValue>,
 ) -> anyhow::Result<Value<'v>> {
     let TypeShape::Record(fields) = registry.resolve(shape) else {
         bail!("expected record schema, got `{shape:?}`");
@@ -333,11 +232,11 @@ fn build_record_value<'v>(
     for (k, v) in obj {
         seen.insert(k.as_str());
         let coerced = if let Some(field_def) = fields.iter().find(|f| &f.name == k) {
-            coerce_json_for_shape(module, &field_def.shape, registry, v)
+            coerce_json_with_eval(eval, &field_def.shape, registry, v)
                 .with_context(|| format!("invalid field `{k}`"))?
         } else {
             // Pass unknown fields through so Starlark's record constructor reports an exact extra-parameter error.
-            alloc_plain_json(v, module.heap())
+            alloc_plain_json(v, eval.heap())
         };
         named_vals.push((k.clone(), coerced));
     }
@@ -352,19 +251,14 @@ fn build_record_value<'v>(
         }
     }
 
-    // SAFETY: `module.frozen_heap()` retains a reference to `ctor.owner()` for `'v`.
-    let ctor_val = unsafe { ctor.owned_frozen_value(module.frozen_heap()) }.to_value();
-    let named_refs: Vec<(&str, Value<'v>)> = named_vals
-        .iter()
-        .map(|(k, v)| (k.as_str(), *v))
-        .collect();
-    let mut eval = Evaluator::new(module);
+    let named_refs: Vec<(&str, Value<'v>)> =
+        named_vals.iter().map(|(k, v)| (k.as_str(), *v)).collect();
     eval.eval_function(ctor_val, &[], &named_refs)
         .map_err(|e| anyhow::anyhow!("{e:#}"))
 }
 
-fn coerce_json_for_shape<'v>(
-    module: &Module<'v>,
+fn coerce_json_with_eval<'v>(
+    eval: &mut Evaluator<'v, '_, '_>,
     shape: &TypeShape,
     registry: &TypeRegistry,
     val: &JsonValue,
@@ -377,68 +271,68 @@ fn coerce_json_for_shape<'v>(
             if let (Some(target_shape), Some(ctor)) =
                 (registry.shapes.get(name), registry.ctors.get(name))
             {
+                // SAFETY: `eval.frozen_heap()` retains a reference to `ctor.owner()` for `'v`.
+                let ctor_val = unsafe { ctor.owned_frozen_value(eval.frozen_heap()) }.to_value();
                 match target_shape {
                     TypeShape::Record(_) => {
                         let obj = val
                             .as_object()
                             .with_context(|| format!("expected object for record `{name}`"))?;
-                        return build_record_value(module, ctor, target_shape, registry, obj);
+                        return build_record_with_eval(eval, ctor_val, target_shape, registry, obj);
                     }
                     TypeShape::Enum(_) => {
                         let s = val
                             .as_str()
                             .with_context(|| format!("expected string for enum `{name}`"))?;
-                        // SAFETY: `module.frozen_heap()` retains a reference to `ctor.owner()` for `'v`.
-                        let ctor_val =
-                            unsafe { ctor.owned_frozen_value(module.frozen_heap()) }.to_value();
-                        let arg = module.heap().alloc_str(s).to_value();
-                        let mut eval = Evaluator::new(module);
+                        let arg = eval.heap().alloc_str(s).to_value();
                         return eval
                             .eval_function(ctor_val, &[arg], &[])
                             .map_err(|e| anyhow::anyhow!("{e:#}"));
                     }
-                    other => return coerce_json_for_shape(module, other, registry, val),
+                    other => return coerce_json_with_eval(eval, other, registry, val),
                 }
             }
-            Ok(alloc_plain_json(val, module.heap()))
+            Ok(alloc_plain_json(val, eval.heap()))
         }
         TypeShape::List(item_shape) => {
             let Some(arr) = val.as_array() else {
-                return Ok(alloc_plain_json(val, module.heap()));
+                return Ok(alloc_plain_json(val, eval.heap()));
             };
             let mut items = Vec::with_capacity(arr.len());
             for (idx, elem) in arr.iter().enumerate() {
                 items.push(
-                    coerce_json_for_shape(module, item_shape, registry, elem)
+                    coerce_json_with_eval(eval, item_shape, registry, elem)
                         .with_context(|| format!("at index [{idx}]"))?,
                 );
             }
-            Ok(module.heap().alloc(AllocList(items)))
+            Ok(eval.heap().alloc(AllocList(items)))
         }
         TypeShape::Dict(val_shape) => {
             let Some(map) = val.as_object() else {
-                return Ok(alloc_plain_json(val, module.heap()));
+                return Ok(alloc_plain_json(val, eval.heap()));
             };
             let mut entries = Vec::with_capacity(map.len());
             for (k, v) in map {
-                let cv = coerce_json_for_shape(module, val_shape, registry, v)
+                let cv = coerce_json_with_eval(eval, val_shape, registry, v)
                     .with_context(|| format!("at key `{k}`"))?;
-                entries.push((k.as_str(), cv));
+                entries.push((k.clone(), cv));
             }
-            Ok(module.heap().alloc(AllocDict(entries)))
+            Ok(eval
+                .heap()
+                .alloc(AllocDict(entries.iter().map(|(k, v)| (k.as_str(), *v)))))
         }
         TypeShape::Union(variants) => {
             for variant in variants {
                 if matches!(variant, TypeShape::Null) {
                     continue;
                 }
-                if let Ok(coerced) = coerce_json_for_shape(module, variant, registry, val) {
+                if let Ok(coerced) = coerce_json_with_eval(eval, variant, registry, val) {
                     return Ok(coerced);
                 }
             }
-            Ok(alloc_plain_json(val, module.heap()))
+            Ok(alloc_plain_json(val, eval.heap()))
         }
-        _ => Ok(alloc_plain_json(val, module.heap())),
+        _ => Ok(alloc_plain_json(val, eval.heap())),
     }
 }
 
@@ -716,8 +610,8 @@ fn sanitize_json_spec_name(raw: &str) -> Option<String> {
 fn collect_active_shapes_and_name<'v>(
     target_ctor: Value<'v>,
     eval: &Evaluator<'v, '_, '_>,
-) -> (HashMap<String, TypeShape>, Option<String>) {
-    let mut defs: HashMap<String, TypeShape> = HashMap::new();
+) -> (BTreeMap<String, TypeShape>, Option<String>) {
+    let mut defs: BTreeMap<String, TypeShape> = BTreeMap::new();
     let mut matched_name: Option<String> = None;
 
     ACTIVE_TYPE_REGISTRY.with(|slot| {
@@ -762,117 +656,10 @@ pub fn instantiate_record_in_eval<'v>(
     let obj = obj_json
         .as_object()
         .context("structured payload must be a JSON object")?;
-    let TypeShape::Record(fields) = &shape else {
-        bail!("expected `record(...)` schema");
-    };
-
     let active_reg = ACTIVE_TYPE_REGISTRY.with(|slot| slot.borrow().clone());
     let empty_reg = TypeRegistry::default();
     let reg = active_reg.as_ref().unwrap_or(&empty_reg);
-
-    let mut named_vals: Vec<(String, Value<'v>)> = Vec::with_capacity(obj.len() + fields.len());
-    let mut seen = std::collections::HashSet::new();
-
-    for (k, v) in obj {
-        seen.insert(k.as_str());
-        let coerced = if let Some(field_def) = fields.iter().find(|f| &f.name == k) {
-            coerce_json_in_eval(eval, &field_def.shape, reg, v)
-                .with_context(|| format!("invalid field `{k}`"))?
-        } else {
-            alloc_plain_json(v, eval.heap())
-        };
-        named_vals.push((k.clone(), coerced));
-    }
-
-    for field_def in fields {
-        if !seen.contains(field_def.name.as_str())
-            && !field_def.has_default
-            && field_def.shape.allows_null(&reg.shapes)
-        {
-            named_vals.push((field_def.name.clone(), Value::new_none()));
-        }
-    }
-
-    let named_refs: Vec<(&str, Value<'v>)> =
-        named_vals.iter().map(|(k, v)| (k.as_str(), *v)).collect();
-    eval.eval_function(ctor_val, &[], &named_refs)
-        .map_err(|e| anyhow::anyhow!("{e:#}"))
-}
-
-fn coerce_json_in_eval<'v>(
-    eval: &mut Evaluator<'v, '_, '_>,
-    shape: &TypeShape,
-    registry: &TypeRegistry,
-    val: &JsonValue,
-) -> anyhow::Result<Value<'v>> {
-    if val.is_null() {
-        return Ok(Value::new_none());
-    }
-    match shape {
-        TypeShape::Named(name) => {
-            if let (Some(target_shape), Some(ctor)) =
-                (registry.shapes.get(name), registry.ctors.get(name))
-            {
-                // SAFETY: `eval.frozen_heap()` retains a reference to `ctor.owner()` for `'v`.
-                let ctor_val = unsafe { ctor.owned_frozen_value(eval.frozen_heap()) }.to_value();
-                match target_shape {
-                    TypeShape::Record(_) => {
-                        return instantiate_record_in_eval(ctor_val, val, eval);
-                    }
-                    TypeShape::Enum(_) => {
-                        let s = val
-                            .as_str()
-                            .with_context(|| format!("expected string for enum `{name}`"))?;
-                        let arg = eval.heap().alloc_str(s).to_value();
-                        return eval
-                            .eval_function(ctor_val, &[arg], &[])
-                            .map_err(|e| anyhow::anyhow!("{e:#}"));
-                    }
-                    other => return coerce_json_in_eval(eval, other, registry, val),
-                }
-            }
-            Ok(alloc_plain_json(val, eval.heap()))
-        }
-        TypeShape::List(item_shape) => {
-            let Some(arr) = val.as_array() else {
-                return Ok(alloc_plain_json(val, eval.heap()));
-            };
-            let mut items = Vec::with_capacity(arr.len());
-            for (idx, elem) in arr.iter().enumerate() {
-                items.push(
-                    coerce_json_in_eval(eval, item_shape, registry, elem)
-                        .with_context(|| format!("at index [{idx}]"))?,
-                );
-            }
-            Ok(eval.heap().alloc(AllocList(items)))
-        }
-        TypeShape::Dict(val_shape) => {
-            let Some(map) = val.as_object() else {
-                return Ok(alloc_plain_json(val, eval.heap()));
-            };
-            let mut entries = Vec::with_capacity(map.len());
-            for (k, v) in map {
-                let cv = coerce_json_in_eval(eval, val_shape, registry, v)
-                    .with_context(|| format!("at key `{k}`"))?;
-                entries.push((k.clone(), cv));
-            }
-            Ok(eval
-                .heap()
-                .alloc(AllocDict(entries.iter().map(|(k, v)| (k.as_str(), *v)))))
-        }
-        TypeShape::Union(variants) => {
-            for variant in variants {
-                if matches!(variant, TypeShape::Null) {
-                    continue;
-                }
-                if let Ok(coerced) = coerce_json_in_eval(eval, variant, registry, val) {
-                    return Ok(coerced);
-                }
-            }
-            Ok(alloc_plain_json(val, eval.heap()))
-        }
-        _ => Ok(alloc_plain_json(val, eval.heap())),
-    }
+    build_record_with_eval(eval, ctor_val, &shape, reg, obj)
 }
 
 #[cfg(test)]
@@ -975,5 +762,33 @@ Plan = record(
         .unwrap();
         let _ = frozen.frozen_heap().dupe();
         assert!(err.contains("CRITICAL"), "unexpected error: {err}");
+
+        // Eval-time path must produce the exact same record and errors as frozen-heap path.
+        let eval_roundtrip = with_active_type_registry(&registry, || {
+            Module::with_temp_heap(|temp_mod| {
+                // SAFETY: `temp_mod.frozen_heap()` retains `plan_ctor.owner()`.
+                let ctor_val =
+                    unsafe { plan_ctor.owned_frozen_value(temp_mod.frozen_heap()) }.to_value();
+                let mut eval = Evaluator::new(&temp_mod);
+                let rec = instantiate_record_in_eval(ctor_val, &valid_args, &mut eval).unwrap();
+                Ok::<_, starlark::Error>(rec.to_json_value().unwrap())
+            })
+            .unwrap()
+        });
+        assert_eq!(eval_roundtrip, roundtrip_json);
+
+        let eval_err = with_active_type_registry(&registry, || {
+            Module::with_temp_heap(|temp_mod| {
+                // SAFETY: `temp_mod.frozen_heap()` retains `plan_ctor.owner()`.
+                let ctor_val =
+                    unsafe { plan_ctor.owned_frozen_value(temp_mod.frozen_heap()) }.to_value();
+                let mut eval = Evaluator::new(&temp_mod);
+                let res = instantiate_record_in_eval(ctor_val, &bad_enum, &mut eval);
+                assert!(res.is_err(), "expected invalid enum variant to fail in eval");
+                Ok::<_, starlark::Error>(format!("{:#}", res.unwrap_err()))
+            })
+            .unwrap()
+        });
+        assert!(eval_err.contains("CRITICAL"), "unexpected eval error: {eval_err}");
     }
 }

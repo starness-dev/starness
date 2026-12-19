@@ -168,7 +168,7 @@ pub fn format_chart_check_details(
 
     let rec_count = compiled.type_registry.shapes.len();
     let rec_word = if rec_count == 1 { "record" } else { "records" };
-    let out_count = compiled.final_output_schemas.len();
+    let out_count = compiled.ir.schema.final_outputs.len();
     let schemas_desc = if out_count > 0 {
         format!("schemas: {rec_count} {rec_word}, {out_count} typed output(s)")
     } else {

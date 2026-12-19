@@ -18,10 +18,11 @@ use starlark::values::{
     Freeze, FreezeResult, Freezer, Heap, NoSerialize, OwnedFrozenValue, StarlarkValue, Trace,
     Value, ValueLike, starlark_value,
 };
-use starness_ir::{InvokeDef, MachineDef, StateId, StateKind, StateNodeDef};
+use starness_ir::{
+    InvokeDef, MachineDef, RecordFieldShape, StateId, StateKind, StateNodeDef, TypeShape,
+};
 
 use crate::loader::CompiledChart;
-use crate::schema::TypeShape;
 use crate::stdlib::{
     BUILTIN_ACP_SERVICE, BUILTIN_BATCH_SERVICE, BUILTIN_DECIDE_SERVICE, BUILTIN_EXEC_SERVICE,
     BUILTIN_HTTP_SERVICE, BUILTIN_LLM_SERVICE, BUILTIN_MCP_SERVICE, BUILTIN_STATECHART_SERVICE,
@@ -519,9 +520,20 @@ impl<'a, 'v> MachineIndex<'a, 'v> {
                 .into_iter()
                 .map(|s| s.as_str().to_owned())
                 .collect();
-            let ctx_fields = initial_rec.and_then(extract_record_fields_from_value);
+            let ctx_fields = ir
+                .schema
+                .context
+                .as_ref()
+                .and_then(|ctx| record_fields_from_shape(&ctx.shape))
+                .or_else(|| initial_rec.and_then(extract_record_fields_from_value));
             let mut final_output_shapes = HashMap::new();
+            for (state_id, named) in &ir.schema.final_outputs {
+                final_output_shapes.insert(state_id.as_str().to_owned(), named.shape.clone());
+            }
             for (state_id, explicit_ty, static_rec) in final_meta {
+                if final_output_shapes.contains_key(&state_id) {
+                    continue;
+                }
                 if let Some(ty_val) = explicit_ty
                     && let Ok(shape) = crate::schema::parse_type_expr(&ty_val.to_string())
                 {
@@ -533,7 +545,7 @@ impl<'a, 'v> MachineIndex<'a, 'v> {
                 {
                     let fields_vec = fields_map
                         .into_iter()
-                        .map(|(name, shape)| crate::schema::RecordFieldShape {
+                        .map(|(name, shape)| starness_ir::RecordFieldShape {
                             name,
                             shape,
                             has_default: false,
@@ -578,7 +590,9 @@ impl<'a, 'v> MachineIndex<'a, 'v> {
                     }
                 }
             }
-            if let Some(ctx_rec) = m.initial_record_context {
+            if let Some(ctx_schema) = &ir.schema.context {
+                context_fields = record_fields_from_shape(&ctx_schema.shape);
+            } else if let Some(ctx_rec) = m.initial_record_context {
                 context_fields = extract_record_fields_from_value(ctx_rec);
             }
         } else if let Some(m) = machine_val.downcast_ref::<FrozenStarlarkMachine>() {
@@ -610,7 +624,9 @@ impl<'a, 'v> MachineIndex<'a, 'v> {
                     }
                 }
             }
-            if let Some(ctx_rec) = m.initial_record_context {
+            if let Some(ctx_schema) = &ir.schema.context {
+                context_fields = record_fields_from_shape(&ctx_schema.shape);
+            } else if let Some(ctx_rec) = m.initial_record_context {
                 context_fields = extract_record_fields_from_value(ctx_rec.to_value());
             }
         }
@@ -762,6 +778,18 @@ fn collect_machine_index<'a>(
             );
         }
     }
+}
+
+fn record_fields_from_shape(shape: &TypeShape) -> Option<HashMap<String, TypeShape>> {
+    let TypeShape::Record(fields) = shape else {
+        return None;
+    };
+    Some(
+        fields
+            .iter()
+            .map(|f| (f.name.clone(), f.shape.clone()))
+            .collect(),
+    )
 }
 
 fn extract_record_fields_from_value(val: Value<'_>) -> Option<HashMap<String, TypeShape>> {
@@ -2143,7 +2171,7 @@ pub fn validate_json_against_shape(val: &JsonValue, shape: &TypeShape) -> anyhow
             let Some(obj) = val.as_object() else {
                 bail!("expected record/dict, got `{val}`");
             };
-            let known: HashMap<&str, &crate::schema::RecordFieldShape> =
+            let known: HashMap<&str, &RecordFieldShape> =
                 fields.iter().map(|f| (f.name.as_str(), f)).collect();
             for (k, v) in obj {
                 let Some(f) = known.get(k.as_str()) else {

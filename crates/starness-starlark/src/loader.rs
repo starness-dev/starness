@@ -5,7 +5,8 @@ use std::sync::{Arc, Mutex};
 use indexmap::IndexMap;
 use starness_ir::{
     AssignRef, DelayRef, DiagnosticRenderOptions, GuardRef, IrDiagnostic, IrValidationError,
-    MachineDef, SourceSpan, StateId, StateNodeDef, format_ir_diagnostics,
+    MachineDef, NamedTypeSchema, SourceSpan, StateId, StateNodeDef, TypeShape,
+    format_ir_diagnostics,
 };
 use dupe::{Dupe, OptionDupedExt};
 use starlark::environment::{FrozenModule, Module};
@@ -19,7 +20,7 @@ use thiserror::Error;
 use crate::dsl::{chart_dialect, chart_globals};
 use crate::eval::{CompiledEvalSuite, FrozenStarlarkEvalSuite};
 use crate::inspect::{AstScan, scan_ast_module};
-use crate::schema::{TypeRegistry, TypeShape, parse_type_expr, with_active_type_registry};
+use crate::schema::{TypeRegistry, parse_type_expr, with_active_type_registry};
 use crate::stdlib::{BUILTIN_STATECHART_SERVICE, resolve_builtin_module};
 use crate::testing::{CompiledTestSuite, FrozenStarlarkTestSuite, validate_json_against_shape};
 use crate::types::{
@@ -72,14 +73,6 @@ impl CompiledAgentTool {
     }
 }
 
-/// Resolved static type schema for a `final_state(output = ...)` terminal output.
-#[derive(Debug, Clone)]
-pub struct CompiledFinalOutput {
-    pub type_name: String,
-    pub shape: TypeShape,
-    pub json_schema: serde_json::Value,
-}
-
 /// Compiled, validated statechart paired with thread-safe frozen Starlark callables.
 #[derive(Debug, Clone)]
 pub struct CompiledChart {
@@ -93,8 +86,6 @@ pub struct CompiledChart {
     pub tools: HashMap<String, CompiledAgentTool>,
     /// Compiled child statecharts indexed by both slot name (`__starlark_statechart_N`) and child `ir.id`.
     pub child_charts: HashMap<String, Arc<CompiledChart>>,
-    /// Declared typed output schemas keyed by terminal `StateId`.
-    pub final_output_schemas: BTreeMap<StateId, CompiledFinalOutput>,
     pub type_registry: TypeRegistry,
     /// Optional frozen `RecordType` constructor if `machine(context = ...)` used a Starlark `record(...)`.
     pub context_record_type: Option<OwnedFrozenValue>,
@@ -1187,12 +1178,17 @@ fn compile_frozen_machine_inner(
         .initial_record_context
         .and_then(|initial_rec| find_matching_record_type(initial_rec, loaded_modules));
 
-    // Resolve declared terminal `final_state(output = ...)` schemas.
-    let final_output_schemas =
+    let mut ir = machine.ir.0.clone();
+    ir.schema.types = type_registry.shapes.clone();
+    ir.schema.context = context_record_type
+        .as_ref()
+        .and_then(|ctor| resolve_record_type_from_ctor_value(ctor.value(), &type_registry));
+    ir.schema.events = ir.collect_event_defs();
+    ir.schema.final_outputs =
         resolve_final_output_schemas(machine, loaded_modules, &type_registry, &ast_scan);
 
     // Collect which child chart slots have an explicit `max_depth` bound on their invoke site.
-    let bounded_slots = collect_max_depth_bounded_slots(&machine.ir.0.states);
+    let bounded_slots = collect_max_depth_bounded_slots(&ir.states);
 
     // Recursively compile statically referenced child statecharts with cycle detection.
     let mut child_charts: HashMap<String, Arc<CompiledChart>> = HashMap::new();
@@ -1271,7 +1267,7 @@ fn compile_frozen_machine_inner(
     visiting.pop();
 
     let compiled = CompiledChart {
-        ir: machine.ir.0.clone(),
+        ir,
         guards,
         reducers,
         delays,
@@ -1280,7 +1276,6 @@ fn compile_frozen_machine_inner(
         outputs,
         tools,
         child_charts,
-        final_output_schemas,
         type_registry,
         context_record_type,
         ast_scan,
@@ -1321,11 +1316,11 @@ fn collect_max_depth_bounded_slots(states: &IndexMap<StateId, StateNodeDef>) -> 
 fn resolve_record_type_by_name(
     name: &str,
     type_registry: &TypeRegistry,
-) -> Option<CompiledFinalOutput> {
+) -> Option<NamedTypeSchema> {
     let shape = type_registry.shapes.get(name)?.clone();
     let json_schema = shape.to_json_schema(&type_registry.shapes);
-    Some(CompiledFinalOutput {
-        type_name: name.to_owned(),
+    Some(NamedTypeSchema {
+        name: name.to_owned(),
         shape,
         json_schema,
     })
@@ -1334,7 +1329,7 @@ fn resolve_record_type_by_name(
 fn resolve_record_type_from_ctor_value(
     ctor_val: starlark::values::Value<'_>,
     type_registry: &TypeRegistry,
-) -> Option<CompiledFinalOutput> {
+) -> Option<NamedTypeSchema> {
     let rendered = ctor_val.to_string();
     let short_name = rendered
         .split('[')
@@ -1346,14 +1341,14 @@ fn resolve_record_type_from_ctor_value(
         return Some(found);
     }
     let shape = parse_type_expr(&rendered).ok()?;
-    let type_name = type_registry
+    let name = type_registry
         .shapes
         .iter()
         .find_map(|(k, v)| (v == &shape).then(|| k.clone()))
         .unwrap_or(short_name);
     let json_schema = shape.to_json_schema(&type_registry.shapes);
-    Some(CompiledFinalOutput {
-        type_name,
+    Some(NamedTypeSchema {
+        name,
         shape,
         json_schema,
     })
@@ -1364,7 +1359,7 @@ fn resolve_final_output_schemas(
     loaded_modules: &[FrozenModule],
     type_registry: &TypeRegistry,
     ast_scan: &AstScan,
-) -> BTreeMap<StateId, CompiledFinalOutput> {
+) -> BTreeMap<StateId, NamedTypeSchema> {
     let mut out = BTreeMap::new();
     let final_ids: HashSet<String> = machine
         .ir
@@ -1414,28 +1409,6 @@ fn resolve_final_output_schemas(
         }
     }
     out
-}
-
-fn extract_context_record_shape(chart: &CompiledChart) -> Option<(String, TypeShape)> {
-    let ctor = chart.context_record_type.as_ref()?;
-    let rendered = ctor.value().to_string();
-    let short_name = rendered
-        .split('[')
-        .next()
-        .unwrap_or(&rendered)
-        .trim()
-        .to_owned();
-    if let Some(shape) = chart.type_registry.shapes.get(&short_name) {
-        return Some((short_name, shape.clone()));
-    }
-    let shape = parse_type_expr(&rendered).ok()?;
-    let name = chart
-        .type_registry
-        .shapes
-        .iter()
-        .find_map(|(k, v)| (v == &shape).then(|| k.clone()))
-        .unwrap_or(short_name);
-    Some((name, shape))
 }
 
 fn find_statechart_slot_span(
@@ -1513,8 +1486,11 @@ fn validate_statechart_invokes(compiled: &CompiledChart) -> Result<(), ChartComp
                 };
 
                 // 1. Validate static `input` against child's context Record schema (partial dict or full Record).
-                if let Some((ctx_rec_name, TypeShape::Record(fields))) =
-                    extract_context_record_shape(child)
+                if let Some(NamedTypeSchema {
+                    name: ctx_rec_name,
+                    shape: TypeShape::Record(fields),
+                    ..
+                }) = child.ir.schema.context.as_ref()
                     && let Some(raw_input) = inv.input.get("input")
                 {
                     let is_dynamic_slot = raw_input
@@ -1590,15 +1566,20 @@ fn validate_statechart_invokes(compiled: &CompiledChart) -> Result<(), ChartComp
                     .map(|s| s.as_str().to_owned())
                     .collect();
                 let child_output_type_names: BTreeSet<String> = child
-                    .final_output_schemas
+                    .ir
+                    .schema
+                    .final_outputs
                     .values()
-                    .map(|o| o.type_name.clone())
+                    .map(|o| o.name.clone())
                     .collect();
 
                 for hint in matching_hints {
                     // Check dynamic input constructor / dict keys if child has a typed context Record.
-                    if let Some((ctx_rec_name, TypeShape::Record(fields))) =
-                        extract_context_record_shape(child)
+                    if let Some(NamedTypeSchema {
+                        name: ctx_rec_name,
+                        shape: TypeShape::Record(fields),
+                        ..
+                    }) = child.ir.schema.context.as_ref()
                     {
                         if let Some(ctor_or_fn) = &hint.input_ctor {
                             let resolved_ctor = compiled
@@ -1607,7 +1588,7 @@ fn validate_statechart_invokes(compiled: &CompiledChart) -> Result<(), ChartComp
                                 .get(ctor_or_fn)
                                 .unwrap_or(ctor_or_fn);
                             if compiled.type_registry.shapes.contains_key(resolved_ctor)
-                                && resolved_ctor != &ctx_rec_name
+                                && resolved_ctor != ctx_rec_name
                             {
                                 push_invoke_diag(
                                     diagnostics,

@@ -1600,6 +1600,21 @@ fn collect_states_with_ui(
     }
 }
 
+#[derive(Debug, Serialize)]
+struct MachineSummary<'a> {
+    id: &'a str,
+    description: Option<&'a str>,
+    initial: &'a str,
+    completable: bool,
+    default_context: &'a Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    context_schema: Option<&'a Value>,
+    instance_counts: &'a HashMap<String, usize>,
+    states_with_ui: Vec<String>,
+    initial_ui: Option<Value>,
+    initial_allowed_events: Vec<String>,
+}
+
 fn machine_summary_json(
     reg: &RegisteredMachine,
     counts: &HashMap<String, usize>,
@@ -1614,17 +1629,25 @@ fn machine_summary_json(
         .chart
         .ir
         .allowed_events_for_active_states(&initial_active);
-    json!({
-        "id": reg.chart.ir.id,
-        "description": reg.chart.ir.description,
-        "initial": reg.chart.ir.initial.as_str(),
-        "completable": reg.completable,
-        "default_context": reg.chart.ir.context,
-        "instance_counts": counts,
-        "states_with_ui": states_with_ui,
-        "initial_ui": initial_ui,
-        "initial_allowed_events": initial_allowed_events,
-    })
+    let summary = MachineSummary {
+        id: &reg.chart.ir.id,
+        description: reg.chart.ir.description.as_deref(),
+        initial: reg.chart.ir.initial.as_str(),
+        completable: reg.completable,
+        default_context: &reg.chart.ir.context,
+        context_schema: reg
+            .chart
+            .ir
+            .schema
+            .context
+            .as_ref()
+            .map(|c| &c.json_schema),
+        instance_counts: counts,
+        states_with_ui,
+        initial_ui,
+        initial_allowed_events,
+    };
+    serde_json::to_value(summary).unwrap_or(Value::Null)
 }
 
 fn parse_http_event(path_event: Option<&str>, body: &[u8]) -> anyhow::Result<(String, Value)> {
@@ -2250,5 +2273,71 @@ fn infer_mime_from_filename(name: &str) -> &'static str {
         Some("mp4") => "video/mp4",
         Some("zip") => "application/zip",
         _ => "application/octet-stream",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn machine_summary_includes_context_schema_only_when_typed() {
+        let typed_src = r#"
+Ctx = record(retries = int, note = str | None)
+S = state_space("idle", "done")
+chart = statechart(
+    id = "typed",
+    initial = S.idle,
+    context = Ctx(retries = 0, note = None),
+    states = {
+        S.idle: state(on = [transition(event = "FINISH", target = S.done)]),
+        S.done: final_state(),
+    },
+)
+"#;
+        let typed_chart =
+            starness_starlark::compile_starlark_str("typed.star", typed_src, Some("chart"))
+                .expect("compile typed chart");
+        let typed_reg = RegisteredMachine {
+            chart: typed_chart,
+            callbacks: HostCallbacks::default(),
+            ui_sheet: None,
+            diagram: String::new(),
+            completable: true,
+        };
+        let typed_json = machine_summary_json(&typed_reg, &HashMap::new());
+        assert_eq!(
+            typed_json["context_schema"]["properties"]["retries"]["type"],
+            "integer"
+        );
+        assert_eq!(
+            typed_json["context_schema"]["properties"]["note"]["type"],
+            json!(["string", "null"])
+        );
+
+        let untyped_src = r#"
+S = state_space("idle", "done")
+chart = statechart(
+    id = "untyped",
+    initial = S.idle,
+    context = {"retries": 0},
+    states = {
+        S.idle: state(on = [transition(event = "FINISH", target = S.done)]),
+        S.done: final_state(),
+    },
+)
+"#;
+        let untyped_chart =
+            starness_starlark::compile_starlark_str("untyped.star", untyped_src, Some("chart"))
+                .expect("compile untyped chart");
+        let untyped_reg = RegisteredMachine {
+            chart: untyped_chart,
+            callbacks: HostCallbacks::default(),
+            ui_sheet: None,
+            diagram: String::new(),
+            completable: true,
+        };
+        let untyped_json = machine_summary_json(&untyped_reg, &HashMap::new());
+        assert!(untyped_json.get("context_schema").is_none());
     }
 }

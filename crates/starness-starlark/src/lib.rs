@@ -20,17 +20,18 @@ pub use inspect::{
     inspect_compiled_chart, scan_ast_module,
 };
 pub use loader::{
-    ChartCompileError, CompiledAgentTool, CompiledArtifact, CompiledChart, CompiledFinalOutput,
-    FsResolver, InMemoryResolver, SourceResolver, compile_eval_suite_file, compile_eval_suite_str,
+    ChartCompileError, CompiledAgentTool, CompiledArtifact, CompiledChart, FsResolver,
+    InMemoryResolver, SourceResolver, compile_eval_suite_file, compile_eval_suite_str,
     compile_eval_suite_with_resolver, compile_starlark_artifact_file,
     compile_starlark_artifact_file_with_source, compile_starlark_file, compile_starlark_str,
     compile_test_suite_file, compile_test_suite_str, compile_test_suite_with_resolver,
     compile_with_resolver,
 };
 pub use schema::{
-    RecordFieldShape, TypeRegistry, TypeShape, alloc_plain_json, instantiate_record_with_registry,
-    parse_type_expr, with_active_type_registry,
+    TypeRegistry, alloc_plain_json, instantiate_record_with_registry, parse_type_expr,
+    with_active_type_registry,
 };
+pub use starness_ir::{RecordFieldShape, TypeShape};
 pub use stdlib::{
     ACP_MODULE_ID, BUILTIN_ACP_SERVICE, BUILTIN_BATCH_SERVICE, BUILTIN_DECIDE_SERVICE,
     BUILTIN_EXEC_SERVICE, BUILTIN_HTTP_SERVICE, BUILTIN_LLM_SERVICE, BUILTIN_MCP_SERVICE,
@@ -199,6 +200,18 @@ chart = machine(
             compiled.context_record_type.is_some(),
             "expected OrderCtx RecordType to be captured from loaded module"
         );
+        assert!(compiled.ir.schema.types.contains_key("OrderCtx"));
+        assert!(compiled.ir.schema.types.contains_key("OrderEvent"));
+        let ctx_schema = compiled
+            .ir
+            .schema
+            .context
+            .as_ref()
+            .expect("expected ir.schema.context");
+        assert_eq!(ctx_schema.name, "OrderCtx");
+        assert_eq!(ctx_schema.json_schema["properties"]["retries"]["type"], "integer");
+        assert!(compiled.ir.schema.events.contains_key("START"));
+        assert!(compiled.ir.schema.events.contains_key("FINISH"));
     }
 
     #[test]
@@ -1298,8 +1311,20 @@ chart = statechart(
             .expect("valid parent+child statecharts should compile");
         assert!(compiled.child_charts.contains_key("verify_flow"));
         let child = &compiled.child_charts["verify_flow"];
-        assert!(child.final_output_schemas.contains_key(&starness_ir::StateId::from("submitted")));
-        assert!(child.final_output_schemas.contains_key(&starness_ir::StateId::from("needs_rework")));
+        assert!(
+            child
+                .ir
+                .schema
+                .final_outputs
+                .contains_key(&starness_ir::StateId::from("submitted"))
+        );
+        assert!(
+            child
+                .ir
+                .schema
+                .final_outputs
+                .contains_key(&starness_ir::StateId::from("needs_rework"))
+        );
 
         let inspected = inspect_compiled_chart(&compiled);
         assert_eq!(inspected.child_statecharts.len(), 1);

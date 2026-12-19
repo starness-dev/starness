@@ -17,7 +17,6 @@ use starness_ir::model::ProviderId;
 use starness_ir::{SECRET_MARKER_KEY, StateId, StateKind, StateNodeDef};
 
 use crate::loader::CompiledChart;
-use crate::schema::parse_type_expr;
 use crate::stdlib::{
     BUILTIN_ACP_SERVICE, BUILTIN_BATCH_SERVICE, BUILTIN_DECIDE_SERVICE, BUILTIN_EXEC_SERVICE,
     BUILTIN_HTTP_SERVICE, BUILTIN_LLM_SERVICE, BUILTIN_MCP_SERVICE, BUILTIN_STATECHART_SERVICE,
@@ -1122,20 +1121,21 @@ pub fn inspect_compiled_chart(compiled: &CompiledChart) -> ChartInspection {
             .then_with(|| a.service.cmp(&b.service))
     });
 
-    // Derive `context_schema` from `context_record_type` when present.
-    let context_schema = compiled.context_record_type.as_ref().and_then(|ctor| {
-        let rendered = ctor.value().to_string();
-        parse_type_expr(&rendered)
-            .ok()
-            .map(|shape| shape.to_json_schema(&compiled.type_registry.shapes))
-    });
+    let context_schema = compiled
+        .ir
+        .schema
+        .context
+        .as_ref()
+        .map(|ctx| ctx.json_schema.clone());
 
     let terminal_outputs: Vec<TerminalOutputInfo> = compiled
-        .final_output_schemas
+        .ir
+        .schema
+        .final_outputs
         .iter()
         .map(|(state_id, out)| TerminalOutputInfo {
             state: state_id.as_str().to_owned(),
-            record_type: out.type_name.clone(),
+            record_type: out.name.clone(),
             schema: out.json_schema.clone(),
         })
         .collect();
@@ -1182,12 +1182,12 @@ fn collect_child_statecharts_info(
                     .and_then(|k| compiled.child_charts.get(k))
                     .or_else(|| ref_id.and_then(|k| compiled.child_charts.get(k)));
                 if let Some(child_chart) = child {
-                    let input_schema = child_chart.context_record_type.as_ref().and_then(|ctor| {
-                        let rendered = ctor.value().to_string();
-                        parse_type_expr(&rendered)
-                            .ok()
-                            .map(|shape| shape.to_json_schema(&child_chart.type_registry.shapes))
-                    });
+                    let input_schema = child_chart
+                        .ir
+                        .schema
+                        .context
+                        .as_ref()
+                        .map(|ctx| ctx.json_schema.clone());
                     let final_states = child_chart
                         .ir
                         .final_state_ids()
@@ -1195,11 +1195,13 @@ fn collect_child_statecharts_info(
                         .map(|s| s.as_str().to_owned())
                         .collect();
                     let terminal_outputs = child_chart
-                        .final_output_schemas
+                        .ir
+                        .schema
+                        .final_outputs
                         .iter()
                         .map(|(fs, fo)| TerminalOutputInfo {
                             state: fs.as_str().to_owned(),
-                            record_type: fo.type_name.clone(),
+                            record_type: fo.name.clone(),
                             schema: fo.json_schema.clone(),
                         })
                         .collect();

@@ -7,8 +7,8 @@ use indexmap::{IndexMap, IndexSet};
 use serde::ser::SerializeMap;
 use starness_ir::{
     ActionDef, ActiveStateBody, AfterDef, AssignRef, DelayRef, FinalOutput, GuardRef, InvokeDef,
-    IrDiagnostic, MachineDef, OutcomeDef, SECRET_MARKER_KEY, SendTarget, SourceSpan, StateId,
-    StateKind, StateNodeDef, TransitionDef, TransitionKind,
+    IrDiagnostic, MachineDef, MachineSchema, OutcomeDef, SECRET_MARKER_KEY, SendTarget,
+    SourceSpan, StateId, StateKind, StateNodeDef, TransitionDef, TransitionKind, TypeShape,
 };
 use starlark::any::ProvidesStaticType;
 use starlark::coerce::Coerce;
@@ -26,8 +26,6 @@ use starlark::values::{
     Freeze, FreezeResult, Freezer, FrozenValue, Heap, NoSerialize, StarlarkValue, Trace,
     UnpackValue, Value, ValueLifetimeless, ValueLike, starlark_value,
 };
-
-use crate::schema::TypeShape;
 
 /// Accepts either a raw `str` or a Starlark `enum(...)` variant (`EnumValue`),
 /// extracting the underlying string name while preserving static typechecking.
@@ -50,17 +48,175 @@ impl<'v> UnpackValue<'v> for SymbolOrEnum {
             return Ok(Some(Self(s.to_owned())));
         }
         if EnumValue::from_value(value).is_some() {
-            let json = value.to_json_value()?;
-            match json {
-                serde_json::Value::String(s) => return Ok(Some(Self(s))),
-                other => {
-                    return Err(starlark::Error::new_other(anyhow::anyhow!(
-                        "enum variant must wrap a string value, got `{other}`"
-                    )));
-                }
-            }
+            let s = serde::Serialize::serialize(&value, EnumStringExtractor)
+                .map_err(|e| starlark::Error::new_other(anyhow::anyhow!(e.0)))?;
+            return Ok(Some(Self(s)));
         }
         Ok(None)
+    }
+}
+
+struct EnumStringError(String);
+
+impl fmt::Display for EnumStringError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl fmt::Debug for EnumStringError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
+impl std::error::Error for EnumStringError {}
+
+impl serde::ser::Error for EnumStringError {
+    fn custom<T: fmt::Display>(msg: T) -> Self {
+        Self(msg.to_string())
+    }
+}
+
+struct EnumStringExtractor;
+
+impl EnumStringExtractor {
+    fn unexpected(kind: &str) -> EnumStringError {
+        EnumStringError(format!(
+            "enum variant must wrap a string value, got `{kind}`"
+        ))
+    }
+}
+
+impl serde::Serializer for EnumStringExtractor {
+    type Ok = String;
+    type Error = EnumStringError;
+    type SerializeSeq = serde::ser::Impossible<String, EnumStringError>;
+    type SerializeTuple = serde::ser::Impossible<String, EnumStringError>;
+    type SerializeTupleStruct = serde::ser::Impossible<String, EnumStringError>;
+    type SerializeTupleVariant = serde::ser::Impossible<String, EnumStringError>;
+    type SerializeMap = serde::ser::Impossible<String, EnumStringError>;
+    type SerializeStruct = serde::ser::Impossible<String, EnumStringError>;
+    type SerializeStructVariant = serde::ser::Impossible<String, EnumStringError>;
+
+    fn serialize_str(self, v: &str) -> Result<Self::Ok, Self::Error> {
+        Ok(v.to_owned())
+    }
+    fn serialize_char(self, v: char) -> Result<Self::Ok, Self::Error> {
+        Ok(v.to_string())
+    }
+    fn serialize_bool(self, _: bool) -> Result<Self::Ok, Self::Error> {
+        Err(Self::unexpected("bool"))
+    }
+    fn serialize_i8(self, _: i8) -> Result<Self::Ok, Self::Error> {
+        Err(Self::unexpected("int"))
+    }
+    fn serialize_i16(self, _: i16) -> Result<Self::Ok, Self::Error> {
+        Err(Self::unexpected("int"))
+    }
+    fn serialize_i32(self, _: i32) -> Result<Self::Ok, Self::Error> {
+        Err(Self::unexpected("int"))
+    }
+    fn serialize_i64(self, _: i64) -> Result<Self::Ok, Self::Error> {
+        Err(Self::unexpected("int"))
+    }
+    fn serialize_u8(self, _: u8) -> Result<Self::Ok, Self::Error> {
+        Err(Self::unexpected("int"))
+    }
+    fn serialize_u16(self, _: u16) -> Result<Self::Ok, Self::Error> {
+        Err(Self::unexpected("int"))
+    }
+    fn serialize_u32(self, _: u32) -> Result<Self::Ok, Self::Error> {
+        Err(Self::unexpected("int"))
+    }
+    fn serialize_u64(self, _: u64) -> Result<Self::Ok, Self::Error> {
+        Err(Self::unexpected("int"))
+    }
+    fn serialize_f32(self, _: f32) -> Result<Self::Ok, Self::Error> {
+        Err(Self::unexpected("float"))
+    }
+    fn serialize_f64(self, _: f64) -> Result<Self::Ok, Self::Error> {
+        Err(Self::unexpected("float"))
+    }
+    fn serialize_bytes(self, _: &[u8]) -> Result<Self::Ok, Self::Error> {
+        Err(Self::unexpected("bytes"))
+    }
+    fn serialize_none(self) -> Result<Self::Ok, Self::Error> {
+        Err(Self::unexpected("None"))
+    }
+    fn serialize_some<T: ?Sized + serde::Serialize>(self, _: &T) -> Result<Self::Ok, Self::Error> {
+        Err(Self::unexpected("some"))
+    }
+    fn serialize_unit(self) -> Result<Self::Ok, Self::Error> {
+        Err(Self::unexpected("None"))
+    }
+    fn serialize_unit_struct(self, _: &'static str) -> Result<Self::Ok, Self::Error> {
+        Err(Self::unexpected("unit"))
+    }
+    fn serialize_unit_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+    ) -> Result<Self::Ok, Self::Error> {
+        Err(Self::unexpected("variant"))
+    }
+    fn serialize_newtype_struct<T: ?Sized + serde::Serialize>(
+        self,
+        _: &'static str,
+        v: &T,
+    ) -> Result<Self::Ok, Self::Error> {
+        v.serialize(self)
+    }
+    fn serialize_newtype_variant<T: ?Sized + serde::Serialize>(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        _: &T,
+    ) -> Result<Self::Ok, Self::Error> {
+        Err(Self::unexpected("variant"))
+    }
+    fn serialize_seq(self, _: Option<usize>) -> Result<Self::SerializeSeq, Self::Error> {
+        Err(Self::unexpected("list"))
+    }
+    fn serialize_tuple(self, _: usize) -> Result<Self::SerializeTuple, Self::Error> {
+        Err(Self::unexpected("tuple"))
+    }
+    fn serialize_tuple_struct(
+        self,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self::SerializeTupleStruct, Self::Error> {
+        Err(Self::unexpected("tuple"))
+    }
+    fn serialize_tuple_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self::SerializeTupleVariant, Self::Error> {
+        Err(Self::unexpected("variant"))
+    }
+    fn serialize_map(self, _: Option<usize>) -> Result<Self::SerializeMap, Self::Error> {
+        Err(Self::unexpected("dict"))
+    }
+    fn serialize_struct(
+        self,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self::SerializeStruct, Self::Error> {
+        Err(Self::unexpected("struct"))
+    }
+    fn serialize_struct_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self::SerializeStructVariant, Self::Error> {
+        Err(Self::unexpected("variant"))
     }
 }
 
@@ -1608,6 +1764,7 @@ pub fn build_and_validate_machine<'v>(
         output,
         description,
         budget,
+        schema: MachineSchema::default(),
         span: machine_span.clone(),
         budget_span,
         secret_spans,
@@ -2146,5 +2303,50 @@ fn lower_node<'v>(
         meta: node.meta.map(|j| j.0),
         description: node.description,
         span: node.span.0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use starlark::environment::{GlobalsBuilder, LibraryExtension, Module};
+    use starlark::eval::Evaluator;
+    use starlark::syntax::{AstModule, Dialect};
+
+    use super::*;
+
+    #[test]
+    fn symbol_or_enum_unpacks_strings_and_enum_variants() {
+        let globals = GlobalsBuilder::extended_by(&[LibraryExtension::EnumType]).build();
+        Module::with_temp_heap(|module| {
+            let src = r#"
+Evt = enum("START", "STOP")
+start = Evt("START")
+raw = "RAW"
+num = 42
+"#;
+            let ast = AstModule::parse("sym.star", src.to_owned(), &Dialect::Standard).unwrap();
+            {
+                let mut eval = Evaluator::new(&module);
+                eval.eval_module(ast, &globals).unwrap();
+            }
+
+            let start_val = module.get("start").unwrap();
+            assert_eq!(
+                SymbolOrEnum::unpack_value_impl(start_val).unwrap(),
+                Some(SymbolOrEnum("START".to_owned()))
+            );
+
+            let raw_val = module.get("raw").unwrap();
+            assert_eq!(
+                SymbolOrEnum::unpack_value_impl(raw_val).unwrap(),
+                Some(SymbolOrEnum("RAW".to_owned()))
+            );
+
+            let num_val = module.get("num").unwrap();
+            assert_eq!(SymbolOrEnum::unpack_value_impl(num_val).unwrap(), None);
+
+            Ok::<_, starlark::Error>(())
+        })
+        .unwrap();
     }
 }
