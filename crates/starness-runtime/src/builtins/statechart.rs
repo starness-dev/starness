@@ -168,7 +168,6 @@ pub async fn execute_statechart(_ctx: Value, input: Value) -> anyhow::Result<Val
                 run_chart.ir.id.clone(),
                 svc_scope.meta.invoke_id.clone(),
                 crate::trace_action_labels(&run_chart),
-                crate::collect_top_level_final_outputs(&run_chart.ir),
             )
         }
         None => crate::new_trace_hub(&run_chart),

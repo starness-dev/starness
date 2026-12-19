@@ -1,0 +1,438 @@
+use std::collections::HashMap;
+use std::fmt;
+
+use indexmap::IndexMap;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use starness_ir::{
+    ActionDef, AfterDef, EffectSpec, FinalOutput, InvokeDef, MachineDef, OutcomeDef, StateId,
+    StateKind, StateNodeDef, TransitionDef,
+};
+
+/// Lifecycle status of a running or terminated statechart instance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MachineStatus {
+    Running,
+    Done,
+    Stopped,
+    Error,
+}
+
+impl MachineStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Done => "done",
+            Self::Stopped => "stopped",
+            Self::Error => "error",
+        }
+    }
+}
+
+/// Terminal reason explaining why an engine stopped executing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StopReason {
+    Completed,
+    Cancelled,
+    Aborted(String),
+    Error(String),
+}
+
+/// Typed error wrapper indicating a fatal harness abort that must halt the engine
+/// without routing through `on_error` transitions (e.g. `ScenarioAbort`).
+#[derive(Debug, Clone)]
+pub struct FatalAbort(pub String);
+
+impl fmt::Display for FatalAbort {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for FatalAbort {}
+
+/// Provenance recorded in trace events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EventOrigin {
+    Init,
+    External,
+    Internal,
+    Always,
+    After,
+    DoneState,
+    DoneActor,
+    ErrorActor,
+}
+
+/// Internal or external event processed by the statechart engine.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EngineEvent {
+    pub event_type: String,
+    pub payload: Value,
+    pub origin: EventOrigin,
+    /// When produced by an `invoke` completion/error, identifies the exact `(owner_node, ordinal)`.
+    pub invoke_source: Option<(NodeId, usize)>,
+    /// When produced by an `after` timer, identifies the exact `(owner_node, after_index)`.
+    pub after_source: Option<(NodeId, usize)>,
+}
+
+impl EngineEvent {
+    pub fn external(event_type: impl Into<String>, payload: Value) -> Self {
+        Self {
+            event_type: event_type.into(),
+            payload,
+            origin: EventOrigin::External,
+            invoke_source: None,
+            after_source: None,
+        }
+    }
+
+    pub fn internal(event_type: impl Into<String>, payload: Value) -> Self {
+        Self {
+            event_type: event_type.into(),
+            payload,
+            origin: EventOrigin::Internal,
+            invoke_source: None,
+            after_source: None,
+        }
+    }
+
+    pub fn always() -> Self {
+        Self {
+            event_type: String::new(),
+            payload: Value::Null,
+            origin: EventOrigin::Always,
+            invoke_source: None,
+            after_source: None,
+        }
+    }
+
+    pub fn after(owner: NodeId, after_index: usize, state_id: &str, delay_ms: f64) -> Self {
+        let ms_label = if delay_ms.fract() == 0.0 {
+            format!("{}", delay_ms as u64)
+        } else {
+            format!("{delay_ms}")
+        };
+        Self {
+            event_type: format!("xstate.after.{ms_label}.{state_id}"),
+            payload: Value::Null,
+            origin: EventOrigin::After,
+            invoke_source: None,
+            after_source: Some((owner, after_index)),
+        }
+    }
+
+    pub fn done_state(state_id: &str) -> Self {
+        Self {
+            event_type: format!("xstate.done.state.{state_id}"),
+            payload: Value::Null,
+            origin: EventOrigin::DoneState,
+            invoke_source: None,
+            after_source: None,
+        }
+    }
+
+    pub fn done_actor(owner: NodeId, ordinal: usize, invoke_id: &str, output: Value) -> Self {
+        let mut map = serde_json::Map::new();
+        map.insert("output".to_owned(), output);
+        Self {
+            event_type: format!("xstate.done.actor.{invoke_id}"),
+            payload: Value::Object(map),
+            origin: EventOrigin::DoneActor,
+            invoke_source: Some((owner, ordinal)),
+            after_source: None,
+        }
+    }
+
+    pub fn error_actor(owner: NodeId, ordinal: usize, invoke_id: &str, error: String) -> Self {
+        let mut map = serde_json::Map::new();
+        map.insert("error".to_owned(), Value::String(error));
+        Self {
+            event_type: format!("xstate.error.actor.{invoke_id}"),
+            payload: Value::Object(map),
+            origin: EventOrigin::ErrorActor,
+            invoke_source: Some((owner, ordinal)),
+            after_source: None,
+        }
+    }
+}
+
+/// Live observable state published by [`StarnessActor`](crate::StarnessActor) over `tokio::sync::watch`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActorView {
+    pub state_ids: Vec<String>,
+    pub status: MachineStatus,
+    pub output: Value,
+    pub error: Option<String>,
+    pub stop_reason: Option<StopReason>,
+    pub in_flight_invokes: usize,
+}
+
+/// Full resumable snapshot produced and consumed by the owned engine.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EngineSnapshot {
+    pub active_states: Vec<String>,
+    #[serde(default)]
+    pub history: HashMap<String, String>,
+    pub context: Value,
+    pub status: MachineStatus,
+    #[serde(default)]
+    pub output: Value,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+/// Summary of one processed event / macrostep.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StepReport {
+    pub actions: Vec<String>,
+    pub changed: bool,
+    pub unhandled: bool,
+}
+
+/// Unique token identifying one live service invocation instance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct InvokeToken(pub u64);
+
+/// Descriptor emitted when entering a state that declares an `invoke`.
+#[derive(Debug, Clone)]
+pub struct InvokeSpec {
+    pub token: InvokeToken,
+    pub owner_node: NodeId,
+    pub ordinal: usize,
+    pub invoke_id: String,
+    pub state_key: String,
+    pub service_name: String,
+    pub effect: EffectSpec,
+    pub context_snapshot: Value,
+}
+
+/// Side effects produced by a macrostep for the sync or async driver to perform.
+#[derive(Debug, Default)]
+pub struct StepEffects {
+    pub start_invokes: Vec<InvokeSpec>,
+    pub cancel_invokes: Vec<InvokeToken>,
+}
+
+/// Dense index into [`IrGraph::nodes`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct NodeId(pub usize);
+
+#[derive(Debug, Clone)]
+pub struct IrNode {
+    pub id: NodeId,
+    pub key: StateId,
+    pub path: Vec<StateId>,
+    pub dotted_rel: String,
+    pub dotted_full: String,
+    pub parent: Option<NodeId>,
+    pub children: Vec<NodeId>,
+    pub depth: usize,
+    pub is_compound: bool,
+    pub is_parallel: bool,
+    pub is_final: bool,
+    pub is_history: bool,
+    pub history_deep: bool,
+    pub history_default_target: Option<StateId>,
+    pub initial_child: Option<NodeId>,
+    pub tags: Vec<String>,
+    pub entry: Vec<ActionDef>,
+    pub exit: Vec<ActionDef>,
+    pub on: Vec<TransitionDef>,
+    pub always: Vec<OutcomeDef>,
+    pub after: Vec<AfterDef>,
+    pub on_done: Vec<OutcomeDef>,
+    pub invoke: Vec<InvokeDef>,
+    pub final_output: Option<FinalOutput>,
+}
+
+/// Pre-indexed read-only view of a [`MachineDef`] enabling O(1) parent/LCA/target lookups
+/// without mutating the source IR.
+#[derive(Debug, Clone)]
+pub struct IrGraph {
+    pub machine_id: String,
+    pub root_initial: StateId,
+    pub root_context: Value,
+    pub root_output: Option<Value>,
+    pub nodes: Vec<IrNode>,
+    pub root_children: Vec<NodeId>,
+    by_state_id: HashMap<StateId, NodeId>,
+    by_rel_path: HashMap<String, NodeId>,
+}
+
+impl IrGraph {
+    pub fn from_ir(ir: &MachineDef) -> Self {
+        let mut graph = Self {
+            machine_id: ir.id.clone(),
+            root_initial: ir.initial.clone(),
+            root_context: ir.context.clone(),
+            root_output: ir.output.clone(),
+            nodes: Vec::new(),
+            root_children: Vec::new(),
+            by_state_id: HashMap::new(),
+            by_rel_path: HashMap::new(),
+        };
+        let mut root_children = Vec::new();
+        graph.build_map(&ir.states, None, &[], 1, &mut root_children);
+        graph.root_children = root_children;
+        graph
+    }
+
+    fn build_map(
+        &mut self,
+        states: &IndexMap<StateId, StateNodeDef>,
+        parent: Option<NodeId>,
+        parent_path: &[StateId],
+        depth: usize,
+        out_children: &mut Vec<NodeId>,
+    ) {
+        for (state_id, node) in states {
+            let id = NodeId(self.nodes.len());
+            let mut path = parent_path.to_vec();
+            path.push(state_id.clone());
+            let dotted_rel = path
+                .iter()
+                .map(StateId::as_str)
+                .collect::<Vec<_>>()
+                .join(".");
+            let dotted_full = format!("{}.{}", self.machine_id, dotted_rel);
+
+            let (is_compound, is_parallel, is_final, is_history, history_deep, history_default) =
+                match &node.kind {
+                    StateKind::Atomic(_) => (false, false, false, false, false, None),
+                    StateKind::Compound { .. } => (true, false, false, false, false, None),
+                    StateKind::Parallel { .. } => (false, true, false, false, false, None),
+                    StateKind::Final { .. } => (false, false, true, false, false, None),
+                    StateKind::History {
+                        deep,
+                        default_target,
+                    } => (false, false, false, true, *deep, default_target.clone()),
+                };
+
+            self.by_state_id.entry(state_id.clone()).or_insert(id);
+            self.by_rel_path.insert(dotted_rel.clone(), id);
+
+            self.nodes.push(IrNode {
+                id,
+                key: state_id.clone(),
+                path: path.clone(),
+                dotted_rel,
+                dotted_full,
+                parent,
+                children: Vec::new(),
+                depth,
+                is_compound,
+                is_parallel,
+                is_final,
+                is_history,
+                history_deep,
+                history_default_target: history_default,
+                initial_child: None,
+                tags: node.tags.clone(),
+                entry: node.entry().to_vec(),
+                exit: node.exit().to_vec(),
+                on: node.on().to_vec(),
+                always: node.always().to_vec(),
+                after: node.after().to_vec(),
+                on_done: node.on_done().to_vec(),
+                invoke: node.invoke().to_vec(),
+                final_output: node.final_output().cloned(),
+            });
+            out_children.push(id);
+
+            let mut child_ids = Vec::new();
+            let initial_child = match &node.kind {
+                StateKind::Compound {
+                    initial, states, ..
+                } => {
+                    self.build_map(states, Some(id), &path, depth + 1, &mut child_ids);
+                    child_ids
+                        .iter()
+                        .copied()
+                        .find(|cid| &self.nodes[cid.0].key == initial)
+                }
+                StateKind::Parallel { states, .. } => {
+                    self.build_map(states, Some(id), &path, depth + 1, &mut child_ids);
+                    None
+                }
+                StateKind::Atomic(_) | StateKind::Final { .. } | StateKind::History { .. } => None,
+            };
+
+            self.nodes[id.0].children = child_ids;
+            self.nodes[id.0].initial_child = initial_child;
+        }
+    }
+
+    #[inline]
+    pub fn node(&self, id: NodeId) -> &IrNode {
+        &self.nodes[id.0]
+    }
+
+    pub fn root_initial_node(&self) -> Option<NodeId> {
+        self.root_children
+            .iter()
+            .copied()
+            .find(|id| self.nodes[id.0].key == self.root_initial)
+            .or_else(|| self.by_state_id.get(&self.root_initial).copied())
+    }
+
+    pub fn resolve_state_id(&self, state_id: &StateId) -> Option<NodeId> {
+        self.by_state_id.get(state_id).copied()
+    }
+
+    pub fn resolve_rel_path(&self, rel_path: &str) -> Option<NodeId> {
+        self.by_rel_path.get(rel_path).copied()
+    }
+
+    /// Resolves a target `StateId`, preferring a sibling/child within `scope` before global `#id`.
+    pub fn resolve_target(&self, scope: NodeId, target: &StateId) -> Option<NodeId> {
+        let mut cursor = Some(scope);
+        while let Some(node_id) = cursor {
+            if let Some(child) = self.nodes[node_id.0]
+                .children
+                .iter()
+                .copied()
+                .find(|cid| &self.nodes[cid.0].key == target)
+            {
+                return Some(child);
+            }
+            cursor = self.nodes[node_id.0].parent;
+        }
+        self.root_children
+            .iter()
+            .copied()
+            .find(|cid| &self.nodes[cid.0].key == target)
+            .or_else(|| self.by_state_id.get(target).copied())
+    }
+
+    pub fn is_descendant(&self, node: NodeId, ancestor: NodeId) -> bool {
+        let mut cursor = self.nodes[node.0].parent;
+        while let Some(p) = cursor {
+            if p == ancestor {
+                return true;
+            }
+            cursor = self.nodes[p.0].parent;
+        }
+        false
+    }
+
+    /// Proper lowest common ancestor of `a` and `b` (`None` represents machine root).
+    pub fn proper_lca(&self, a: NodeId, b: NodeId) -> Option<NodeId> {
+        let mut ancestors_a = Vec::new();
+        let mut cur = self.nodes[a.0].parent;
+        while let Some(p) = cur {
+            ancestors_a.push(p);
+            cur = self.nodes[p.0].parent;
+        }
+        let mut cur_b = self.nodes[b.0].parent;
+        while let Some(p) = cur_b {
+            if ancestors_a.contains(&p) {
+                return Some(p);
+            }
+            cur_b = self.nodes[p.0].parent;
+        }
+        None
+    }
+}

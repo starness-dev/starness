@@ -1,0 +1,293 @@
+pub mod actor;
+pub mod clock;
+pub mod host;
+pub mod step;
+pub mod types;
+
+pub use actor::ActorHandle;
+pub use clock::{EngineClock, RealClock, SimulatedClock};
+pub use host::{ChartEngineHost, origin_to_value};
+pub use step::{Engine, EngineHost, extract_fatal_abort};
+pub use types::{
+    ActorView, EngineEvent, EngineSnapshot, EventOrigin, FatalAbort, InvokeSpec, InvokeToken,
+    IrGraph, IrNode, MachineStatus, NodeId, StepEffects, StepReport, StopReason,
+};
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use serde_json::json;
+    use starness_starlark::compile_starlark_str;
+
+    use super::*;
+    use crate::trace::TraceEvent;
+    use crate::{HostCallbacks, StarnessActor, StarnessSyncRunner};
+
+    #[tokio::test]
+    async fn dynamic_final_output_evaluated_on_entry() {
+        let src = r#"
+Ctx = record(count = field(int, 3))
+S = state_space("idle", "done")
+chart = statechart(
+    id = "dyn_out",
+    initial = S.idle,
+    context = Ctx(),
+    states = {
+        S.idle: state(on = [transition(event = "FINISH", target = S.done)]),
+        S.done: final_state(output = lambda ctx: {"total": ctx.count * 2}),
+    },
+)
+"#;
+        let chart = compile_starlark_str("dyn_out.star", src, None).expect("compile");
+
+        let mut runner = StarnessSyncRunner::start(&chart, HostCallbacks::new()).expect("start");
+        let mut rx = runner.subscribe_traces();
+        runner.send("FINISH").expect("FINISH");
+        assert!(runner.is_done());
+        assert_eq!(runner.output(), &json!({"total": 6}));
+
+        let trace_out = rx.drain().into_iter().find_map(|r| match r.event {
+            TraceEvent::Transition { output, .. } if !output.is_null() => Some(output),
+            _ => None,
+        });
+        assert_eq!(trace_out, Some(json!({"total": 6})));
+
+        let actor = StarnessActor::spawn(&chart, HostCallbacks::new()).expect("spawn");
+        actor.send("FINISH").await.expect("FINISH");
+        actor.wait_done().await.expect("wait_done");
+        assert_eq!(actor.output(), json!({"total": 6}));
+        actor.stop().await;
+    }
+
+    #[tokio::test]
+    async fn fatal_abort_halts_without_routing_to_on_error() {
+        let src = r#"
+S = state_space("running", "fallback", "done")
+chart = statechart(
+    id = "abort_test",
+    initial = S.running,
+    states = {
+        S.running: state(
+            invoke = invoke(
+                src = "WORK",
+                on_done = S.done,
+                on_error = S.fallback,
+            ),
+        ),
+        S.fallback: final_state(),
+        S.done: final_state(),
+    },
+)
+"#;
+        let chart = compile_starlark_str("abort_test.star", src, None).expect("compile");
+
+        let sync_cb = HostCallbacks::new()
+            .on_sync_service("WORK", |_ctx, _inp| Err(anyhow::Error::new(FatalAbort("boom".to_owned()))));
+        let runner = StarnessSyncRunner::start(&chart, sync_cb).expect("start returns aborted runner");
+        assert_eq!(runner.status(), MachineStatus::Stopped);
+        assert_eq!(
+            runner.stop_reason(),
+            Some(&StopReason::Aborted("boom".to_owned()))
+        );
+        assert!(runner.is_in("running"));
+        assert!(!runner.is_in("fallback"));
+
+        let async_cb = HostCallbacks::new().on_async_service("WORK", |_ctx, _inp| async move {
+            Err(anyhow::Error::new(FatalAbort("async_boom".to_owned())))
+        });
+        let actor = StarnessActor::spawn(&chart, async_cb).expect("spawn");
+        let mut rx = actor.subscribe();
+        let final_view = loop {
+            let v = rx.borrow().clone();
+            if v.status != MachineStatus::Running {
+                break v;
+            }
+            rx.changed().await.expect("actor channel open");
+        };
+        assert_eq!(final_view.status, MachineStatus::Stopped);
+        assert_eq!(
+            final_view.stop_reason,
+            Some(StopReason::Aborted("async_boom".to_owned()))
+        );
+        assert!(actor.is_in("running"));
+        assert!(!actor.is_in("fallback"));
+        actor.stop().await;
+    }
+
+    #[tokio::test]
+    async fn snapshot_rehydrate_preserves_state_history_and_context_without_rerunning_entry() {
+        let src = r#"
+Ctx = record(note = field(str, ""))
+S = state_space("work", "work_hist", "step_a", "step_b", "paused", "done")
+chart = statechart(
+    id = "rehydrate_test",
+    initial = S.work,
+    context = Ctx(),
+    states = {
+        S.work: compound_state(
+            initial = S.step_a,
+            on = [transition(event = "PAUSE", target = S.paused)],
+            states = {
+                S.work_hist: shallow_history(target = S.step_a),
+                S.step_a: state(
+                    on = [
+                        transition(
+                            event = "NEXT",
+                            target = S.step_b,
+                            assign = lambda ctx, _ev: update(ctx, note = "at_b"),
+                        ),
+                    ],
+                ),
+                S.step_b: state(
+                    on = [transition(event = "DONE", target = S.done)],
+                ),
+            },
+        ),
+        S.paused: state(
+            entry = ["ON_PAUSE"],
+            on = [transition(event = "RESUME", target = S.work_hist)],
+        ),
+        S.done: final_state(),
+    },
+)
+"#;
+        let chart = compile_starlark_str("rehydrate_test.star", src, None).expect("compile");
+
+        let first_entries = Arc::new(AtomicUsize::new(0));
+        let fe_clone = Arc::clone(&first_entries);
+        let first_cb = HostCallbacks::new().on_action("ON_PAUSE", move |_ctx, _ev| {
+            fe_clone.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+
+        let a1 = StarnessActor::spawn(&chart, first_cb).expect("spawn 1");
+        a1.send("NEXT").await.expect("NEXT");
+        a1.send("PAUSE").await.expect("PAUSE");
+        assert_eq!(first_entries.load(Ordering::SeqCst), 1);
+        let snap = a1.snapshot().await.expect("snapshot");
+        a1.stop().await;
+
+        assert_eq!(snap.active_states, vec!["paused".to_owned()]);
+        assert_eq!(snap.history.get("work").map(String::as_str), Some("step_b"));
+        assert_eq!(snap.context["note"], json!("at_b"));
+
+        let second_entries = Arc::new(AtomicUsize::new(0));
+        let se_clone = Arc::clone(&second_entries);
+        let second_cb = HostCallbacks::new().on_action("ON_PAUSE", move |_ctx, _ev| {
+            se_clone.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+
+        let a2 = StarnessActor::spawn_from_snapshot(&chart, second_cb, snap).expect("spawn 2");
+        assert_eq!(second_entries.load(Ordering::SeqCst), 0);
+        assert!(a2.is_in("paused"));
+        assert_eq!(a2.context().await.unwrap()["note"], json!("at_b"));
+
+        a2.send("RESUME").await.expect("RESUME");
+        assert!(a2.is_in("step_b"));
+        a2.stop().await;
+    }
+
+    #[tokio::test]
+    async fn actor_view_tracks_in_flight_invokes_and_cancels_on_exit() {
+        let src = r#"
+S = state_space("working", "cancelled", "done")
+chart = statechart(
+    id = "inflight_test",
+    initial = S.working,
+    states = {
+        S.working: state(
+            invoke = invoke(src = "SLOW", on_done = S.done),
+            on = [transition(event = "CANCEL", target = S.cancelled)],
+        ),
+        S.cancelled: final_state(),
+        S.done: final_state(),
+    },
+)
+"#;
+        let chart = compile_starlark_str("inflight_test.star", src, None).expect("compile");
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let gate_svc = Arc::clone(&gate);
+        let cb = HostCallbacks::new().on_async_service("SLOW", move |_ctx, _inp| {
+            let g = Arc::clone(&gate_svc);
+            async move {
+                g.notified().await;
+                Ok(json!({}))
+            }
+        });
+
+        let actor = StarnessActor::spawn(&chart, cb).expect("spawn");
+        assert_eq!(actor.subscribe().borrow().in_flight_invokes, 1);
+
+        actor.send("CANCEL").await.expect("CANCEL");
+        let view = actor.subscribe().borrow().clone();
+        assert_eq!(view.in_flight_invokes, 0);
+        assert_eq!(view.status, MachineStatus::Done);
+        assert!(actor.is_in("cancelled"));
+        actor.stop().await;
+    }
+
+    #[test]
+    fn always_cycle_guard_errors_cleanly() {
+        let src = r#"
+S = state_space("a", "b")
+chart = statechart(
+    id = "cycle_test",
+    initial = S.a,
+    states = {
+        S.a: state(always = S.b),
+        S.b: state(always = S.a),
+    },
+)
+"#;
+        let chart = compile_starlark_str("cycle_test.star", src, None).expect("compile");
+        let err = match StarnessSyncRunner::start(&chart, HostCallbacks::new()) {
+            Ok(_) => panic!("cycle should error"),
+            Err(e) => e,
+        };
+        assert!(err.to_string().contains("max microsteps"), "got: {err}");
+    }
+
+    #[test]
+    fn deep_history_restores_nested_active_state() {
+        let src = r#"
+S = state_space("work", "work_deep", "phase", "phase_a", "phase_b", "paused")
+chart = statechart(
+    id = "deep_hist_test",
+    initial = S.work,
+    states = {
+        S.work: compound_state(
+            initial = S.phase,
+            on = [transition(event = "PAUSE", target = S.paused)],
+            states = {
+                S.work_deep: deep_history(target = S.phase),
+                S.phase: compound_state(
+                    initial = S.phase_a,
+                    states = {
+                        S.phase_a: state(on = [transition(event = "ADVANCE", target = S.phase_b)]),
+                        S.phase_b: state(),
+                    },
+                ),
+            },
+        ),
+        S.paused: state(on = [transition(event = "RESUME", target = S.work_deep)]),
+    },
+)
+"#;
+        let chart = compile_starlark_str("deep_hist_test.star", src, None).expect("compile");
+        let mut runner = StarnessSyncRunner::start(&chart, HostCallbacks::new()).expect("start");
+        assert!(runner.is_in("phase_a"));
+
+        runner.send("ADVANCE").expect("ADVANCE");
+        assert!(runner.is_in("phase_b"));
+
+        runner.send("PAUSE").expect("PAUSE");
+        assert!(runner.is_in("paused"));
+
+        runner.send("RESUME").expect("RESUME");
+        assert!(runner.is_in("phase_b"));
+        assert!(!runner.is_in("phase_a"));
+    }
+}

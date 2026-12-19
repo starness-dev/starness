@@ -31,13 +31,13 @@ use rmcp::transport::streamable_http_server::StreamableHttpService;
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use starness_ir::{MachineDef, StateId, StateKind, StateNodeDef, StatePath, UiViewSheet};
+use starness_ir::{MachineDef, StateId, UiViewSheet};
 use starness_starlark::CompiledChart;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tokio_util::sync::CancellationToken;
-use xstate_statemachine::core::Status;
+use crate::engine::{EngineSnapshot, MachineStatus as Status};
 
 use crate::mcp_server::{
     DEFAULT_MCP_SETTLE_TIMEOUT, McpInstanceView, McpMachineBackend, McpMachineEntry,
@@ -64,99 +64,6 @@ pub struct PersistedChartState {
     pub output: Value,
     #[serde(default)]
     pub error: Option<String>,
-}
-
-/// Applies a [`PersistedChartState`] onto a cloned [`MachineDef`] so spawning a new actor
-/// resumes in the saved active states, context, and shallow-history targets.
-pub fn apply_persisted_state_to_ir(ir: &mut MachineDef, saved: &PersistedChartState) {
-    apply_snapshot_fields_to_ir(ir, &saved.context, &saved.history, &saved.active_states);
-}
-
-/// Applies an [`InstanceSnapshot`] onto a cloned [`MachineDef`] for SQLite rehydration.
-pub fn apply_instance_snapshot_to_ir(ir: &mut MachineDef, snap: &InstanceSnapshot) {
-    apply_snapshot_fields_to_ir(ir, &snap.context, &snap.history, &snap.active_states);
-}
-
-fn apply_snapshot_fields_to_ir(
-    ir: &mut MachineDef,
-    context: &Value,
-    history: &HashMap<String, String>,
-    active_states: &[String],
-) {
-    if context.is_object() {
-        ir.context = context.clone();
-    }
-
-    // Restore shallow/deep history `default_target` fallbacks from `history`.
-    for (compound_id, last_child) in history {
-        set_history_default_recursive(&mut ir.states, compound_id, last_child);
-    }
-
-    // Restore `initial` pointers along the saved active state path(s).
-    for path in active_states {
-        let parsed = StatePath::parse(path).strip_machine_prefix(&ir.id);
-        if let Some((root_seg, rest)) = parsed.segments().split_first()
-            && ir.states.contains_key(root_seg)
-        {
-            ir.initial = root_seg.clone();
-            if let Some(root_node) = ir.states.get_mut(root_seg) {
-                set_compound_initials_along_path(root_node, rest);
-            }
-        }
-    }
-}
-
-fn set_compound_initials_along_path(node: &mut StateNodeDef, remaining: &[StateId]) {
-    let Some((next_seg, rest)) = remaining.split_first() else {
-        return;
-    };
-    match &mut node.kind {
-        StateKind::Compound {
-            initial, states, ..
-        } => {
-            if states.contains_key(next_seg) {
-                *initial = next_seg.clone();
-                if let Some(child) = states.get_mut(next_seg) {
-                    set_compound_initials_along_path(child, rest);
-                }
-            }
-        }
-        StateKind::Parallel { states, .. } => {
-            if let Some(region) = states.get_mut(next_seg) {
-                set_compound_initials_along_path(region, rest);
-            }
-        }
-        StateKind::Atomic(_) | StateKind::Final { .. } | StateKind::History { .. } => {}
-    }
-}
-
-fn set_history_default_recursive(
-    states: &mut indexmap::IndexMap<StateId, StateNodeDef>,
-    target_compound: &str,
-    last_child: &str,
-) {
-    for (sid, node) in states.iter_mut() {
-        match &mut node.kind {
-            StateKind::Compound {
-                states: children, ..
-            } => {
-                if sid.as_str() == target_compound {
-                    for child_node in children.values_mut() {
-                        if let StateKind::History { default_target, .. } = &mut child_node.kind {
-                            *default_target = Some(StateId::new(last_child));
-                        }
-                    }
-                }
-                set_history_default_recursive(children, target_compound, last_child);
-            }
-            StateKind::Parallel {
-                states: children, ..
-            } => {
-                set_history_default_recursive(children, target_compound, last_child);
-            }
-            StateKind::Atomic(_) | StateKind::Final { .. } | StateKind::History { .. } => {}
-        }
-    }
 }
 
 /// Records direct `<compound> -> <child>` pairs observed in `active_states` for history persistence.
@@ -522,11 +429,18 @@ async fn spawn_or_rehydrate_instance(
 ) -> anyhow::Result<InstanceSnapshot> {
     let mut chart = reg.chart.clone();
     let mut initial_history = HashMap::new();
-    let created_at_ms = match rehydrated {
+    let (created_at_ms, engine_snapshot) = match rehydrated {
         Some(saved) => {
             initial_history = saved.history.clone();
-            apply_instance_snapshot_to_ir(&mut chart.ir, saved);
-            saved.created_at_ms
+            let snap = EngineSnapshot {
+                active_states: saved.active_states.clone(),
+                history: saved.history.clone(),
+                context: saved.context.clone(),
+                status: Status::Running,
+                output: saved.output.clone(),
+                error: saved.error.clone(),
+            };
+            (saved.created_at_ms, Some(snap))
         }
         None => {
             if let Some(patch) = context_patch
@@ -536,19 +450,28 @@ async fn spawn_or_rehydrate_instance(
                     ctx_map.insert(k.clone(), v.clone());
                 }
             }
-            now_epoch_ms()
+            (now_epoch_ms(), None)
         }
     };
 
     let machine_id = chart.ir.id.clone();
     let base_seq = server.store.max_trace_seq(&machine_id, &instance_id)?;
     let instance_ir = chart.ir.clone();
-    let actor = StarnessActor::spawn_instance(
-        &chart,
-        reg.callbacks.clone(),
-        instance_id.clone(),
-        base_seq,
-    )?;
+    let actor = match engine_snapshot {
+        Some(snap) => StarnessActor::spawn_instance_from_snapshot(
+            &chart,
+            reg.callbacks.clone(),
+            instance_id.clone(),
+            base_seq,
+            snap,
+        )?,
+        None => StarnessActor::spawn_instance(
+            &chart,
+            reg.callbacks.clone(),
+            instance_id.clone(),
+            base_seq,
+        )?,
+    };
     let mut trace_rx = actor.subscribe_traces();
 
     let live = Arc::new(LiveInstance {

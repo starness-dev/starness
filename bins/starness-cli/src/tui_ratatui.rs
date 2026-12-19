@@ -35,7 +35,7 @@ use starness_runtime::{
     ProgressKind, StarnessActor, TraceEvent, TraceRecord, active_states_have_autonomous_work,
 };
 use starness_starlark::CompiledChart;
-use xstate_statemachine::core::Status;
+use starness_runtime::engine::MachineStatus as Status;
 
 const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 

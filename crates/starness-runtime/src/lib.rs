@@ -1,8 +1,9 @@
-//! Compiles [`CompiledChart`] into `xstate-statemachine` (`xstate-core` + `xstate-tokio`),
+//! Executes [`CompiledChart`] directly via the owned Harel statechart [`engine`],
 //! bridging pure frozen Starlark guards, delays & reducers with effectful Rust host callbacks.
 
 pub mod atif;
 pub mod builtins;
+pub mod engine;
 pub mod eval;
 pub mod mcp_auth;
 pub mod mcp_server;
@@ -42,9 +43,13 @@ pub use pricing::{
     DecisionModelCheck, DriverFamily, LlmModelCheck, ModelCatalogRow, ModelListFilter,
     PricingService, PricingStatus, ResolvedCost,
 };
+pub use engine::{
+    ActorView, EngineClock, EngineSnapshot, FatalAbort, MachineStatus, RealClock, SimulatedClock,
+    StopReason,
+};
 pub use serve::{
-    PersistedChartState, ServeDefinition, ServeOptions, apply_persisted_state_to_ir,
-    bind_serve_listener, record_compound_history, serve_charts_http,
+    PersistedChartState, ServeDefinition, ServeOptions, bind_serve_listener,
+    record_compound_history, serve_charts_http,
 };
 pub use store::{InstanceSnapshot, InstanceStatus, SqliteStore};
 pub use trace::{
@@ -65,9 +70,9 @@ use std::sync::Arc;
 use indexmap::IndexMap;
 use serde_json::{Map, Value};
 use starness_ir::{
-    ActionDef, AssignRef, CallableId, DelayRef, EffectSpec, EmitPayload, FinalOutput, GuardRef,
-    InvokeDef, MachineDef, OutcomeDef, SendTarget, StateId, StateKind, StateNodeDef, StatePath,
-    TransitionDef, TransitionKind, ValueExpr,
+    ActionDef, AssignRef, CallableId, DelayRef, EffectSpec, FinalOutput, GuardRef, InvokeDef,
+    MachineDef, OutcomeDef, StateId, StateKind, StateNodeDef, StatePath, TransitionDef,
+    TransitionKind, ValueExpr,
 };
 use starness_starlark::{CallableArity, CompiledCallable, CompiledChart};
 use starlark::environment::Module;
@@ -76,19 +81,6 @@ use starlark::values::dict::AllocDict;
 use starlark::values::list::AllocList;
 use starlark::values::{Heap, OwnedFrozenValue, Value as StarlarkVal};
 use thiserror::Error;
-use xstate_statemachine::core::builder::{
-    Action as BuilderAction, DelayKey, Guard as BuilderGuard, History as BuilderHistory,
-    Invoke as BuilderInvoke, MachineBuilder, StateBuilder, Transition as BuilderTransition,
-};
-use xstate_statemachine::core::config::StateConfig;
-use xstate_statemachine::core::export;
-use xstate_statemachine::core::{
-    ActionScope, DynContext, Error as XStateError, Event, Machine, MachineLogic, RealClock,
-    SimulatedClock, Status, SyncInterpreter,
-};
-use xstate_statemachine::tokio::{
-    Interpreter as AsyncInterpreter, Options as ActorOptions, spawn_with_observers,
-};
 
 /// Errors produced during machine compilation or runtime execution.
 #[derive(Debug, Error)]
@@ -100,26 +92,11 @@ pub enum ChartRuntimeError {
     Execution(String),
 }
 
-impl From<XStateError> for ChartRuntimeError {
-    fn from(err: XStateError) -> Self {
-        Self::Execution(err.to_string())
-    }
-}
-
 /// Event view passed to Rust host callbacks.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChartEvent {
     pub event_type: String,
     pub payload: Value,
-}
-
-impl ChartEvent {
-    fn from_xstate(event: &Event) -> Self {
-        Self {
-            event_type: event.ty.to_string(),
-            payload: event.payload.clone(),
-        }
-    }
 }
 
 type SyncActionHandler =
@@ -146,7 +123,7 @@ pub struct HostCallbacks {
     dynamic_delays: HashMap<String, SyncDelayHandler>,
     sync_services: HashMap<String, SyncServiceHandler>,
     async_services: HashMap<String, AsyncServiceHandler>,
-    child_machines: HashMap<String, Machine>,
+    child_machines: HashMap<String, Arc<CompiledChart>>,
     strict_actions: bool,
     budget_override: Option<starness_ir::BudgetDef>,
 }
@@ -286,8 +263,9 @@ impl HostCallbacks {
         name: impl Into<String>,
         child: &CompiledChart,
     ) -> Result<Self, ChartRuntimeError> {
-        let machine = compile_ir_to_machine(&child.ir)?;
-        self.child_machines.insert(name.into(), machine);
+        validate_ir_for_runtime(&child.ir)?;
+        self.child_machines
+            .insert(name.into(), Arc::new(child.clone()));
         Ok(self)
     }
 
@@ -298,62 +276,27 @@ impl HostCallbacks {
     }
 }
 
-/// Compiles a pure [`MachineDef`] into an `xstate_core::Machine` using explicit `#<state_id>` node IDs
-/// across all state kinds (including `History` pseudo-states).
-pub fn compile_ir_to_machine(ir: &MachineDef) -> Result<Machine, ChartRuntimeError> {
-    let mut builder = MachineBuilder::new(&ir.id)
-        .initial(ir.initial.as_str())
-        .context(ir.context.clone());
-
-    if let Some(out) = &ir.output {
-        builder = builder.output(out.clone());
-    }
-    if let Some(desc) = &ir.description {
-        builder = builder.description(desc);
-    }
-
-    for (state_id, node) in &ir.states {
-        builder = add_root_child_state(builder, state_id, node);
-    }
-
-    let mut config = builder
-        .build_config()
-        .map_err(|e| ChartRuntimeError::EngineCompile(e.to_string()))?;
-
-    // Ensure every child node (including History pseudo-states) carries `custom_id = Some(key)`
-    // so `#<state_id>` resolves unambiguously from any depth in the hierarchy.
-    for child in &mut config.root.states {
-        assign_custom_ids_recursive(child);
-    }
-
-    Machine::from_config(config).map_err(|e| ChartRuntimeError::EngineCompile(e.to_string()))
-}
-
-fn assign_custom_ids_recursive(state: &mut StateConfig) {
-    if state.custom_id.is_none() {
-        state.custom_id = Some(state.key.clone());
-    }
-    for child in &mut state.states {
-        assign_custom_ids_recursive(child);
-    }
+fn validate_ir_for_runtime(ir: &MachineDef) -> Result<(), ChartRuntimeError> {
+    ir.validate().map_err(|errs| {
+        let summary = errs
+            .into_iter()
+            .map(|e| e.to_string())
+            .collect::<Vec<_>>()
+            .join("; ");
+        ChartRuntimeError::EngineCompile(summary)
+    })
 }
 
 /// Renders a clean Harel `stateDiagram-v2` Mermaid diagram from a [`CompiledChart`].
 pub fn render_mermaid(chart: &CompiledChart) -> Result<String, ChartRuntimeError> {
-    let _machine = compile_ir_to_machine(&chart.ir)?;
+    validate_ir_for_runtime(&chart.ir)?;
     Ok(render_harel_mermaid(&chart.ir, &chart.callables))
 }
 
 /// Renders a Harel `stateDiagram-v2` Mermaid diagram directly from [`MachineDef`].
 pub fn render_ir_mermaid(ir: &MachineDef) -> Result<String, ChartRuntimeError> {
-    let _machine = compile_ir_to_machine(ir)?;
+    validate_ir_for_runtime(ir)?;
     Ok(render_harel_mermaid(ir, &[]))
-}
-
-/// Renders the raw `xstate_core::export::to_mermaid` output if needed for XState compatibility.
-pub fn render_xstate_mermaid(chart: &CompiledChart) -> Result<String, ChartRuntimeError> {
-    let machine = compile_ir_to_machine(&chart.ir)?;
-    Ok(export::to_mermaid(&machine))
 }
 
 const MERMAID_KEYWORDS: &[&str] = &[
@@ -788,778 +731,6 @@ fn emit_outcome_mermaid(
     }
 }
 
-fn add_root_child_state(
-    builder: MachineBuilder,
-    state_id: &StateId,
-    node: &StateNodeDef,
-) -> MachineBuilder {
-    match &node.kind {
-        StateKind::Final { .. } => builder.final_state_with(state_id.as_str(), |sb| {
-            configure_state_node(sb, state_id, node)
-        }),
-        StateKind::Parallel { .. } => builder.parallel_state(state_id.as_str(), |sb| {
-            configure_state_node(sb, state_id, node)
-        }),
-        StateKind::History {
-            deep,
-            default_target,
-        } => {
-            let mut h = if *deep {
-                BuilderHistory::deep()
-            } else {
-                BuilderHistory::shallow()
-            };
-            if let Some(target) = default_target {
-                h = h.target(format!("#{}", target.as_str()));
-            }
-            builder.history(state_id.as_str(), h)
-        }
-        StateKind::Atomic(_) | StateKind::Compound { .. } => {
-            builder.state(state_id.as_str(), |sb| configure_state_node(sb, state_id, node))
-        }
-    }
-}
-
-fn add_nested_child_state(
-    builder: StateBuilder,
-    state_id: &StateId,
-    node: &StateNodeDef,
-) -> StateBuilder {
-    match &node.kind {
-        StateKind::Final { .. } => builder.final_state_with(state_id.as_str(), |sb| {
-            configure_state_node(sb, state_id, node)
-        }),
-        StateKind::Parallel { .. } => builder.parallel_state(state_id.as_str(), |sb| {
-            configure_state_node(sb, state_id, node)
-        }),
-        StateKind::History {
-            deep,
-            default_target,
-        } => {
-            let mut h = if *deep {
-                BuilderHistory::deep()
-            } else {
-                BuilderHistory::shallow()
-            };
-            if let Some(target) = default_target {
-                h = h.target(format!("#{}", target.as_str()));
-            }
-            builder.history(state_id.as_str(), h)
-        }
-        StateKind::Atomic(_) | StateKind::Compound { .. } => {
-            builder.state(state_id.as_str(), |sb| configure_state_node(sb, state_id, node))
-        }
-    }
-}
-
-fn configure_state_node(
-    mut sb: StateBuilder,
-    state_id: &StateId,
-    node: &StateNodeDef,
-) -> StateBuilder {
-    sb = sb.id(state_id.as_str());
-
-    if !node.tags.is_empty() {
-        sb = sb.tags(node.tags.iter().cloned());
-    }
-    if let Some(meta) = &node.meta {
-        sb = sb.meta(meta.clone());
-    }
-    if let Some(desc) = &node.description {
-        sb = sb.description(desc);
-    }
-    if let Some(FinalOutput::Static(out)) = node.final_output() {
-        sb = sb.output(out.clone());
-    }
-
-    for entry_action in node.entry() {
-        sb = sb.entry(lower_action_to_builder(entry_action));
-    }
-    for exit_action in node.exit() {
-        sb = sb.exit(lower_action_to_builder(exit_action));
-    }
-
-    match &node.kind {
-        StateKind::Compound {
-            initial, states, ..
-        } => {
-            sb = sb.initial(initial.as_str());
-            for (child_id, child_node) in states {
-                sb = add_nested_child_state(sb, child_id, child_node);
-            }
-        }
-        StateKind::Parallel { states, .. } => {
-            for (child_id, child_node) in states {
-                sb = add_nested_child_state(sb, child_id, child_node);
-            }
-        }
-        StateKind::Atomic(_) | StateKind::Final { .. } | StateKind::History { .. } => {}
-    }
-
-    let mut grouped: IndexMap<&str, Vec<BuilderTransition>> = IndexMap::new();
-    for tr in node.on() {
-        grouped
-            .entry(tr.event.as_str())
-            .or_default()
-            .push(lower_transition_to_builder(tr));
-    }
-    for (event_name, branches) in grouped {
-        sb = sb.on(event_name, branches);
-    }
-
-    if !node.on_done().is_empty() {
-        sb = sb.on_done(
-            node.on_done()
-                .iter()
-                .map(lower_outcome_to_builder)
-                .collect::<Vec<_>>(),
-        );
-    }
-
-    if !node.always().is_empty() {
-        sb = sb.always(
-            node.always()
-                .iter()
-                .map(lower_outcome_to_builder)
-                .collect::<Vec<_>>(),
-        );
-    }
-
-    let mut after_grouped: IndexMap<String, (DelayKey, Vec<BuilderTransition>)> = IndexMap::new();
-    for after_def in node.after() {
-        let dk = lower_delay_ref_to_key(&after_def.delay);
-        let key_str = dk.key();
-        let entry = after_grouped
-            .entry(key_str)
-            .or_insert_with(|| (dk, Vec::new()));
-        entry
-            .1
-            .extend(after_def.outcomes.iter().map(lower_outcome_to_builder));
-    }
-    for (_k, (delay_key, branches)) in after_grouped {
-        sb = sb.after(delay_key, branches);
-    }
-
-    for (ordinal, inv) in node.invoke().iter().enumerate() {
-        sb = sb.invoke(lower_invoke_to_builder(inv, state_id, ordinal));
-    }
-
-    sb
-}
-
-fn lower_delay_ref_to_key(delay: &DelayRef) -> DelayKey {
-    match delay {
-        DelayRef::FixedMs(ms) => DelayKey::Fixed(*ms),
-        DelayRef::Named(name) => DelayKey::Named(name.clone()),
-        DelayRef::StarlarkSlot(slot) => DelayKey::Named(DelayRef::starlark_slot_name(*slot)),
-    }
-}
-
-fn build_event_object(event_type: &str, payload: &Value) -> Value {
-    let mut map = match payload {
-        Value::Object(m) => m.clone(),
-        Value::Null => Map::new(),
-        other => {
-            let mut m = Map::new();
-            m.insert("payload".to_owned(), other.clone());
-            m
-        }
-    };
-    map.insert("type".to_owned(), Value::String(event_type.to_owned()));
-    Value::Object(map)
-}
-
-fn lower_action_to_builder(action: &ActionDef) -> BuilderAction {
-    match action {
-        ActionDef::Named(name) => BuilderAction::named(name),
-        ActionDef::Raise {
-            event,
-            payload,
-            delay,
-            id,
-        } => {
-            let mut ba = BuilderAction::raise_event(build_event_object(event, payload));
-            if let Some(d) = delay {
-                ba = ba.delay(lower_delay_ref_to_key(d));
-            }
-            if let Some(send_id) = id {
-                ba = ba.id(send_id);
-            }
-            ba
-        }
-        ActionDef::Cancel { send_id } => BuilderAction::cancel(send_id),
-        ActionDef::Emit { event, payload } => {
-            let mut ba =
-                BuilderAction::named("__starness_emit_event").param("event", event.as_str());
-            match payload {
-                EmitPayload::Static(val) => {
-                    ba = ba.param("payload", val.clone());
-                }
-                EmitPayload::DynamicSlot(slot) => {
-                    ba = ba.param("payload_fn", serde_json::json!(slot.0));
-                }
-            }
-            ba
-        }
-        ActionDef::SendTo {
-            target: SendTarget::Parent,
-            event,
-            payload,
-            delay: None,
-            id: None,
-        } => BuilderAction::named("sendParent").param("event", build_event_object(event, payload)),
-        ActionDef::SendTo {
-            target,
-            event,
-            payload,
-            delay,
-            id,
-        } => {
-            let mut ba = BuilderAction::named("sendTo")
-                .param("to", target.as_str())
-                .param("event", build_event_object(event, payload));
-            if let Some(d) = delay {
-                ba = ba.delay(lower_delay_ref_to_key(d));
-            }
-            if let Some(send_id) = id {
-                ba = ba.id(send_id);
-            }
-            ba
-        }
-        ActionDef::Log { expr } => BuilderAction::log(expr.clone()),
-    }
-}
-
-fn lower_invoke_to_builder(inv: &InvokeDef, state_id: &StateId, ordinal: usize) -> BuilderInvoke {
-    let mut bi = BuilderInvoke::new(inv.service_ref().as_service_name());
-    if let Some(id) = &inv.id {
-        bi = bi.id(id);
-    }
-    // Wrap the input in a metadata envelope so service wrappers know which invoke
-    // (and owning state/ordinal) they run for.
-    let trace_id = inv.id.clone().unwrap_or_else(|| state_id.as_str().to_owned());
-    bi = bi.input(serde_json::json!({
-        (trace::INVOKE_ENVELOPE_KEY): { "id": trace_id, "state": state_id.as_str(), "ordinal": ordinal },
-        "input": Value::Null,
-    }));
-    if !inv.on_done.is_empty() {
-        bi = bi.on_done(
-            inv.on_done
-                .iter()
-                .map(lower_outcome_to_builder)
-                .collect::<Vec<_>>(),
-        );
-    }
-    if !inv.on_error.is_empty() {
-        bi = bi.on_error(
-            inv.on_error
-                .iter()
-                .map(lower_outcome_to_builder)
-                .collect::<Vec<_>>(),
-        );
-    }
-    bi
-}
-
-fn lower_outcome_to_builder(outcome: &OutcomeDef) -> BuilderTransition {
-    let mut bt = match &outcome.target {
-        Some(target) => BuilderTransition::to(format!("#{}", target.as_str())),
-        None => BuilderTransition::targetless(),
-    };
-    if outcome.reenter {
-        bt = bt.reenter();
-    }
-    if let Some(desc) = &outcome.description {
-        bt = bt.description(desc);
-    }
-    if let Some(guard_ref) = &outcome.guard {
-        bt = bt.guard(lower_guard_to_builder(guard_ref));
-    }
-    if let Some(assign_ref) = &outcome.assign {
-        bt = bt.action(BuilderAction::named(assign_ref.runtime_name()));
-    }
-    for action in &outcome.actions {
-        bt = bt.action(lower_action_to_builder(action));
-    }
-    bt
-}
-
-fn lower_transition_to_builder(tr: &TransitionDef) -> BuilderTransition {
-    match &tr.kind {
-        TransitionKind::Forbid => {
-            let mut fb = BuilderTransition::forbidden();
-            if let Some(desc) = &tr.description {
-                fb = fb.description(desc);
-            }
-            fb
-        }
-        TransitionKind::Transition {
-            target,
-            guard,
-            actions,
-            assign,
-            reenter,
-        } => {
-            let mut bt = match target {
-                Some(target) => BuilderTransition::to(format!("#{}", target.as_str())),
-                None => BuilderTransition::targetless(),
-            };
-            if *reenter {
-                bt = bt.reenter();
-            }
-            if let Some(desc) = &tr.description {
-                bt = bt.description(desc);
-            }
-            if let Some(guard_ref) = guard {
-                bt = bt.guard(lower_guard_to_builder(guard_ref));
-            }
-            if let Some(assign_ref) = assign {
-                bt = bt.action(BuilderAction::named(assign_ref.runtime_name()));
-            }
-            for action in actions {
-                bt = bt.action(lower_action_to_builder(action));
-            }
-            bt
-        }
-    }
-}
-
-fn lower_guard_to_builder(guard: &GuardRef) -> BuilderGuard {
-    match guard {
-        GuardRef::Named(name) => BuilderGuard::named(name),
-        GuardRef::StarlarkSlot(slot) => BuilderGuard::named(GuardRef::starlark_slot_name(*slot)),
-        GuardRef::StateIn(state_id) => BuilderGuard::state_in(format!("#{}", state_id.as_str())),
-        GuardRef::AllOf(items) => {
-            BuilderGuard::and(items.iter().map(lower_guard_to_builder).collect::<Vec<_>>())
-        }
-        GuardRef::AnyOf(items) => {
-            BuilderGuard::or(items.iter().map(lower_guard_to_builder).collect::<Vec<_>>())
-        }
-        GuardRef::Not(inner) => BuilderGuard::not(lower_guard_to_builder(inner)),
-    }
-}
-
-/// Builds a `MachineLogic<DynContext>` merging frozen Starlark guards, delays & reducers with Rust `HostCallbacks`.
-pub fn build_machine_logic(
-    chart: &CompiledChart,
-    callbacks: &HostCallbacks,
-) -> MachineLogic<DynContext> {
-    build_machine_logic_traced(chart, callbacks, None)
-}
-
-/// Like [`build_machine_logic`], additionally emitting `service_*` records into `trace`.
-pub fn build_machine_logic_traced(
-    chart: &CompiledChart,
-    callbacks: &HostCallbacks,
-    trace: Option<Arc<TraceHub>>,
-) -> MachineLogic<DynContext> {
-    build_machine_logic_traced_with_depth(chart, callbacks, trace, 0)
-}
-
-#[derive(Default)]
-struct IrCallableIndex {
-    guards: HashSet<CallableId>,
-    reducers: HashSet<CallableId>,
-    delays: HashSet<CallableId>,
-    effects: HashMap<(String, usize), EffectSpec>,
-}
-
-impl IrCallableIndex {
-    fn from_states(states: &IndexMap<StateId, StateNodeDef>) -> Self {
-        let mut idx = Self::default();
-        idx.walk(states);
-        idx
-    }
-
-    fn walk(&mut self, states: &IndexMap<StateId, StateNodeDef>) {
-        for (state_id, node) in states {
-            for act in node.entry().iter().chain(node.exit().iter()) {
-                self.record_action(act);
-            }
-            for tr in node.on() {
-                if let Some(g) = tr.guard() {
-                    self.record_guard(g);
-                }
-                if let Some(AssignRef::StarlarkSlot(id)) = tr.assign() {
-                    self.reducers.insert(*id);
-                }
-                for act in tr.actions() {
-                    self.record_action(act);
-                }
-            }
-            for outcome in node.always().iter().chain(node.on_done().iter()) {
-                self.record_outcome(outcome);
-            }
-            for after_def in node.after() {
-                if let DelayRef::StarlarkSlot(id) = after_def.delay {
-                    self.delays.insert(id);
-                }
-                for outcome in &after_def.outcomes {
-                    self.record_outcome(outcome);
-                }
-            }
-            for (ordinal, inv) in node.invoke().iter().enumerate() {
-                self.effects
-                    .insert((state_id.as_str().to_owned(), ordinal), inv.effect.clone());
-                for outcome in inv.on_done.iter().chain(inv.on_error.iter()) {
-                    self.record_outcome(outcome);
-                }
-            }
-            if let Some(children) = node.children() {
-                self.walk(children);
-            }
-        }
-    }
-
-    fn record_guard(&mut self, guard: &GuardRef) {
-        match guard {
-            GuardRef::StarlarkSlot(id) => {
-                self.guards.insert(*id);
-            }
-            GuardRef::AllOf(items) | GuardRef::AnyOf(items) => {
-                for item in items {
-                    self.record_guard(item);
-                }
-            }
-            GuardRef::Not(inner) => self.record_guard(inner),
-            GuardRef::Named(_) | GuardRef::StateIn(_) => {}
-        }
-    }
-
-    fn record_action(&mut self, action: &ActionDef) {
-        match action {
-            ActionDef::Raise {
-                delay: Some(DelayRef::StarlarkSlot(id)),
-                ..
-            }
-            | ActionDef::SendTo {
-                delay: Some(DelayRef::StarlarkSlot(id)),
-                ..
-            } => {
-                self.delays.insert(*id);
-            }
-            _ => {}
-        }
-    }
-
-    fn record_outcome(&mut self, outcome: &OutcomeDef) {
-        if let Some(g) = &outcome.guard {
-            self.record_guard(g);
-        }
-        if let Some(AssignRef::StarlarkSlot(id)) = outcome.assign {
-            self.reducers.insert(id);
-        }
-        for act in &outcome.actions {
-            self.record_action(act);
-        }
-    }
-}
-
-pub(crate) fn build_machine_logic_traced_with_depth(
-    chart: &CompiledChart,
-    callbacks: &HostCallbacks,
-    trace: Option<Arc<TraceHub>>,
-    nesting_depth: u32,
-) -> MachineLogic<DynContext> {
-    let mut logic = MachineLogic::dynamic();
-    let record_ctor = chart.context_record_type.clone();
-    let type_registry = Arc::new(chart.type_registry.clone());
-    let ir_idx = IrCallableIndex::from_states(&chart.ir.states);
-
-    for guard_id in &ir_idx.guards {
-        let Some(entry) = chart.callable(*guard_id) else {
-            continue;
-        };
-        let guard_name = GuardRef::starlark_slot_name(*guard_id);
-        let guard_fn = entry.func.clone();
-        let rec_ctor = record_ctor.clone();
-        let reg = Arc::clone(&type_registry);
-        let gname = entry.name.clone();
-        logic = logic.guard(guard_name, move |ctx, event, _params| {
-            eval_starlark_guard(&gname, &guard_fn, rec_ctor.as_ref(), &reg, ctx, event)
-        });
-    }
-
-    for reducer_id in &ir_idx.reducers {
-        let Some(entry) = chart.callable(*reducer_id) else {
-            continue;
-        };
-        let reducer_name = AssignRef::starlark_slot_name(*reducer_id);
-        let reducer_fn = entry.func.clone();
-        let rec_ctor = record_ctor.clone();
-        let reg = Arc::clone(&type_registry);
-        let rname = entry.name.clone();
-        logic = logic.action(
-            reducer_name,
-            move |scope: &mut ActionScope<'_, DynContext>| {
-                let next_ctx = eval_starlark_reducer(
-                    &rname,
-                    &reducer_fn,
-                    rec_ctor.as_ref(),
-                    &reg,
-                    scope.context,
-                    scope.event,
-                )?;
-                *scope.context = next_ctx;
-                Ok(())
-            },
-        );
-    }
-
-    for (guard_name, handler) in &callbacks.guards {
-        let handler = Arc::clone(handler);
-        let gname = guard_name.clone();
-        logic = logic.guard(guard_name.clone(), move |ctx, event, _params| {
-            let ce = ChartEvent::from_xstate(event);
-            handler(ctx, &ce).map_err(|e| XStateError::Logic(format!("guard `{gname}`: {e:#}")))
-        });
-    }
-
-    let mut registered_actions: HashSet<String> = HashSet::new();
-    for (action_name, handler) in &callbacks.actions {
-        registered_actions.insert(action_name.clone());
-        let handler = Arc::clone(handler);
-        let aname = action_name.clone();
-        logic = logic.action(
-            action_name.clone(),
-            move |scope: &mut ActionScope<'_, DynContext>| {
-                let ce = ChartEvent::from_xstate(scope.event);
-                handler(scope.context, &ce)
-                    .map_err(|e| XStateError::Logic(format!("action `{aname}`: {e:#}")))
-            },
-        );
-    }
-
-    let callables = Arc::new(chart.callables.clone());
-    {
-        let callables = Arc::clone(&callables);
-        let rec_ctor = record_ctor.clone();
-        let reg = Arc::clone(&type_registry);
-        let hub = trace.clone();
-        registered_actions.insert("__starness_emit_event".to_owned());
-        logic = logic.action(
-            "__starness_emit_event",
-            move |scope: &mut ActionScope<'_, DynContext>| {
-                let event_name = scope
-                    .params
-                    .get("event")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                let static_payload = scope
-                    .params
-                    .get("payload")
-                    .cloned()
-                    .unwrap_or(Value::Null);
-                let resolved_payload = if let Some(slot_idx) = scope
-                    .params
-                    .get("payload_fn")
-                    .and_then(Value::as_u64)
-                    .and_then(|n| usize::try_from(n).ok())
-                {
-                    let Some(callable) = callables.get(slot_idx) else {
-                        return Err(XStateError::Logic(format!(
-                            "missing emit_event payload callback `{slot_idx}`"
-                        )));
-                    };
-                    eval_starlark_emit_payload(
-                        callable,
-                        rec_ctor.as_ref(),
-                        &reg,
-                        scope.context,
-                        scope.event,
-                    )?
-                } else {
-                    static_payload
-                };
-                scope.emit(build_event_object(&event_name, &resolved_payload));
-                if let Some(hub) = &hub {
-                    hub.record_emitted(event_name, resolved_payload);
-                }
-                Ok(())
-            },
-        );
-    }
-
-    if !callbacks.strict_actions {
-        let mut declared_actions = HashSet::new();
-        collect_declared_named_actions(&chart.ir.states, &mut declared_actions);
-        for action_name in declared_actions {
-            if !registered_actions.contains(&action_name) {
-                logic = logic.action(action_name, |_scope| Ok(()));
-            }
-        }
-    }
-
-    for delay_id in &ir_idx.delays {
-        let Some(entry) = chart.callable(*delay_id) else {
-            continue;
-        };
-        let delay_name = DelayRef::starlark_slot_name(*delay_id);
-        let delay_fn = entry.func.clone();
-        let rec_ctor = record_ctor.clone();
-        let reg = Arc::clone(&type_registry);
-        let dname = entry.name.clone();
-        logic = logic.delay_fn(delay_name, move |ctx, event| {
-            eval_starlark_delay(&dname, &delay_fn, rec_ctor.as_ref(), &reg, ctx, event)
-        });
-    }
-
-    for (delay_name, ms) in &callbacks.fixed_delays {
-        logic = logic.delay(delay_name.clone(), *ms);
-    }
-
-    for (delay_name, handler) in &callbacks.dynamic_delays {
-        let handler = Arc::clone(handler);
-        let dname = delay_name.clone();
-        logic = logic.delay_fn(delay_name.clone(), move |ctx, event| {
-            let ce = ChartEvent::from_xstate(event);
-            handler(ctx, &ce).map_err(|e| XStateError::Logic(format!("delay `{dname}`: {e:#}")))
-        });
-    }
-
-    let effects = Arc::new(ir_idx.effects);
-    let tool_slots = Arc::new(chart.tools.clone());
-
-    for (service_name, service_fn) in &callbacks.sync_services {
-        let service_fn = Arc::clone(service_fn);
-        let sname = service_name.clone();
-        let callables = Arc::clone(&callables);
-        let effects = Arc::clone(&effects);
-        let type_registry = Arc::clone(&type_registry);
-        let rec_ctor = record_ctor.clone();
-        let hub = trace.clone();
-        logic = logic.service(service_name.clone(), move |ctx, raw_input| {
-            let (meta, fallback_input) = trace::split_invoke_envelope(raw_input, &sname);
-            let scope = hub
-                .as_ref()
-                .zip(meta.clone())
-                .map(|(hub, meta)| trace::ServiceScope::new(Arc::clone(hub), meta));
-            let started = std::time::Instant::now();
-            let run = || -> Result<Value, XStateError> {
-                let resolved_input = match meta
-                    .as_ref()
-                    .and_then(|m| effects.get(&(m.state.clone(), m.ordinal)))
-                {
-                    Some(effect) => eval_value_expr(
-                        &sname,
-                        &effect.to_input_expr(),
-                        &callables,
-                        rec_ctor.as_ref(),
-                        &type_registry,
-                        ctx,
-                    )?,
-                    None => fallback_input.clone(),
-                };
-                if let Some(scope) = &scope {
-                    scope.started(&resolved_input);
-                }
-                service_fn(ctx, &resolved_input)
-                    .map_err(|e| XStateError::Logic(format!("service `{sname}`: {e:#}")))
-            };
-            match &scope {
-                Some(s) => {
-                    let result = trace::with_sync_scope(s.clone(), run);
-                    s.finished(result.as_ref().map_err(ToString::to_string), started);
-                    result
-                }
-                None => run(),
-            }
-        });
-    }
-
-    let child_charts = Arc::new(chart.child_charts.clone());
-    let child_charts_by_id = Arc::new(chart.child_charts_by_id.clone());
-    let callbacks_for_children = Arc::new(callbacks.clone());
-    for (service_name, service_fn) in &callbacks.async_services {
-        let service_fn = Arc::clone(service_fn);
-        let sname = service_name.clone();
-        let callables = Arc::clone(&callables);
-        let effects = Arc::clone(&effects);
-        let tool_slots = Arc::clone(&tool_slots);
-        let child_charts = Arc::clone(&child_charts);
-        let child_charts_by_id = Arc::clone(&child_charts_by_id);
-        let callbacks_for_children = Arc::clone(&callbacks_for_children);
-        let type_registry = Arc::clone(&type_registry);
-        let rec_ctor = record_ctor.clone();
-        let hub = trace.clone();
-        logic = logic.async_service(service_name.clone(), move |ctx, raw_input| {
-            let (meta, fallback_input) = trace::split_invoke_envelope(&raw_input, &sname);
-            let resolved = match meta
-                .as_ref()
-                .and_then(|m| effects.get(&(m.state.clone(), m.ordinal)))
-            {
-                Some(effect) => eval_value_expr(
-                    &sname,
-                    &effect.to_input_expr(),
-                    &callables,
-                    rec_ctor.as_ref(),
-                    &type_registry,
-                    &ctx,
-                ),
-                None => Ok(fallback_input),
-            };
-            let scope = hub
-                .as_ref()
-                .zip(meta)
-                .map(|(hub, meta)| trace::ServiceScope::new(Arc::clone(hub), meta));
-            let tool_scope = (!tool_slots.is_empty()).then(|| builtins::mcp::ToolRuntimeScope {
-                tools: Arc::clone(&tool_slots),
-                type_registry: Arc::clone(&type_registry),
-                context_record_type: rec_ctor.clone(),
-                ctx_snapshot: ctx.clone(),
-            });
-            let statechart_scope = (!child_charts.is_empty() || !child_charts_by_id.is_empty())
-                .then(|| builtins::statechart::StateChartRuntimeScope {
-                    child_charts: Arc::clone(&child_charts),
-                    child_charts_by_id: Arc::clone(&child_charts_by_id),
-                    callbacks: Arc::clone(&callbacks_for_children),
-                    nesting_depth,
-                });
-            let service_fn = Arc::clone(&service_fn);
-            let sname = sname.clone();
-            Box::pin(async move {
-                let resolved_input = resolved?;
-                let started = std::time::Instant::now();
-                let inner_fut = service_fn(ctx, resolved_input.clone());
-                let with_tools_fut = async move {
-                    match tool_scope {
-                        Some(ts) => builtins::mcp::with_tool_runtime_scope(ts, inner_fut).await,
-                        None => inner_fut.await,
-                    }
-                };
-                let scoped_fut = async move {
-                    match statechart_scope {
-                        Some(ss) => {
-                            builtins::statechart::with_statechart_runtime_scope(ss, with_tools_fut)
-                                .await
-                        }
-                        None => with_tools_fut.await,
-                    }
-                };
-                let result = match &scope {
-                    Some(scope) => {
-                        scope.started(&resolved_input);
-                        trace::with_async_scope(scope.clone(), scoped_fut).await
-                    }
-                    None => scoped_fut.await,
-                }
-                .map_err(|e| XStateError::Logic(format!("service `{sname}`: {e:#}")));
-                if let Some(scope) = &scope {
-                    scope.finished(result.as_ref().map_err(ToString::to_string), started);
-                }
-                result
-            })
-        });
-    }
-
-    for (service_name, child_machine) in &callbacks.child_machines {
-        logic = logic.machine_service(service_name.clone(), child_machine.clone());
-    }
-
-    logic
-}
-
 fn push_named_actions(actions: &[ActionDef], out: &mut HashSet<String>) {
     for act in actions {
         if let ActionDef::Named(name) = act {
@@ -1568,7 +739,7 @@ fn push_named_actions(actions: &[ActionDef], out: &mut HashSet<String>) {
     }
 }
 
-fn collect_declared_named_actions(
+pub(crate) fn collect_declared_named_actions(
     states: &IndexMap<StateId, StateNodeDef>,
     out: &mut HashSet<String>,
 ) {
@@ -1597,20 +768,20 @@ fn collect_declared_named_actions(
     }
 }
 
-fn eval_starlark_guard(
+pub(crate) fn eval_starlark_guard(
     guard_name: &str,
     guard_fn: &OwnedFrozenValue,
     record_ctor: Option<&OwnedFrozenValue>,
     type_registry: &starness_starlark::TypeRegistry,
     ctx: &Value,
-    event: &Event,
-) -> Result<bool, XStateError> {
+    _event_type: &str,
+    event_json: &Value,
+) -> Result<bool, ChartRuntimeError> {
     starness_starlark::with_active_type_registry(type_registry, || {
         Module::with_temp_heap(|module| {
             let ctx_val = alloc_context_on_heap(&module, record_ctor, Some(type_registry), ctx)
-                .map_err(|e| XStateError::Logic(format!("guard `{guard_name}`: {e}")))?;
-            let event_json = event_to_starlark_json(event);
-            let event_val = json_to_starlark_value(&event_json, module.heap());
+                .map_err(|e| ChartRuntimeError::Execution(format!("guard `{guard_name}`: {e}")))?;
+            let event_val = json_to_starlark_value(event_json, module.heap());
 
             // SAFETY: `module.frozen_heap()` retains a reference to `guard_fn.owner()` for `'v`.
             let callable_val =
@@ -1619,10 +790,10 @@ fn eval_starlark_guard(
             let mut eval = Evaluator::new(&module);
             let result = eval
                 .eval_function(callable_val, &[ctx_val, event_val], &[])
-                .map_err(|e| XStateError::Logic(format!("guard `{guard_name}`: {e:#}")))?;
+                .map_err(|e| ChartRuntimeError::Execution(format!("guard `{guard_name}`: {e:#}")))?;
 
             result.unpack_bool().ok_or_else(|| {
-                XStateError::Logic(format!(
+                ChartRuntimeError::Execution(format!(
                     "guard `{guard_name}` returned `{}`, expected `bool`",
                     result.get_type()
                 ))
@@ -1631,20 +802,20 @@ fn eval_starlark_guard(
     })
 }
 
-fn eval_starlark_reducer(
+pub(crate) fn eval_starlark_reducer(
     reducer_name: &str,
     reducer_fn: &OwnedFrozenValue,
     record_ctor: Option<&OwnedFrozenValue>,
     type_registry: &starness_starlark::TypeRegistry,
     ctx: &Value,
-    event: &Event,
-) -> Result<Value, XStateError> {
+    _event_type: &str,
+    event_json: &Value,
+) -> Result<Value, ChartRuntimeError> {
     starness_starlark::with_active_type_registry(type_registry, || {
         Module::with_temp_heap(|module| {
             let ctx_val = alloc_context_on_heap(&module, record_ctor, Some(type_registry), ctx)
-                .map_err(|e| XStateError::Logic(format!("reducer `{reducer_name}`: {e}")))?;
-            let event_json = event_to_starlark_json(event);
-            let event_val = json_to_starlark_value(&event_json, module.heap());
+                .map_err(|e| ChartRuntimeError::Execution(format!("reducer `{reducer_name}`: {e}")))?;
+            let event_val = json_to_starlark_value(event_json, module.heap());
 
             // SAFETY: `module.frozen_heap()` retains a reference to `reducer_fn.owner()` for `'v`.
             let callable_val =
@@ -1653,20 +824,22 @@ fn eval_starlark_reducer(
             let mut eval = Evaluator::new(&module);
             let result = eval
                 .eval_function(callable_val, &[ctx_val, event_val], &[])
-                .map_err(|e| XStateError::Logic(format!("reducer `{reducer_name}`: {e:#}")))?;
+                .map_err(|e| {
+                    ChartRuntimeError::Execution(format!("reducer `{reducer_name}`: {e:#}"))
+                })?;
 
-            let next_json = result
-                .to_json_value()
-                .map_err(|e| XStateError::Logic(format!("reducer `{reducer_name}`: {e:#}")))?;
+            let next_json = result.to_json_value().map_err(|e| {
+                ChartRuntimeError::Execution(format!("reducer `{reducer_name}`: {e:#}"))
+            })?;
 
             if !next_json.is_object() {
-                return Err(XStateError::Logic(format!(
+                return Err(ChartRuntimeError::Execution(format!(
                     "assign reducer `{reducer_name}` must return a dict or record, got `{}`",
                     result.get_type()
                 )));
             }
             if let Some(secret_path) = starness_ir::find_secret_marker_path(&next_json) {
-                return Err(XStateError::Logic(format!(
+                return Err(ChartRuntimeError::Execution(format!(
                     "assign reducer `{reducer_name}` cannot store `secret(...)` in `{secret_path}`"
                 )));
             }
@@ -1676,20 +849,20 @@ fn eval_starlark_reducer(
     })
 }
 
-fn eval_starlark_emit_payload(
+pub(crate) fn eval_starlark_emit_payload(
     callable: &CompiledCallable,
     record_ctor: Option<&OwnedFrozenValue>,
     type_registry: &starness_starlark::TypeRegistry,
     ctx: &Value,
-    event: &Event,
-) -> Result<Value, XStateError> {
+    _event_type: &str,
+    event_json: &Value,
+) -> Result<Value, ChartRuntimeError> {
     let label = &callable.name;
     starness_starlark::with_active_type_registry(type_registry, || {
         Module::with_temp_heap(|module| {
             let ctx_val = alloc_context_on_heap(&module, record_ctor, Some(type_registry), ctx)
-                .map_err(|e| XStateError::Logic(format!("emit_event `{label}`: {e}")))?;
-            let event_json = event_to_starlark_json(event);
-            let event_val = json_to_starlark_value(&event_json, module.heap());
+                .map_err(|e| ChartRuntimeError::Execution(format!("emit_event `{label}`: {e}")))?;
+            let event_val = json_to_starlark_value(event_json, module.heap());
 
             // SAFETY: `module.frozen_heap()` retains a reference to `callable.func.owner()` for `'v`.
             let callable_val =
@@ -1702,10 +875,10 @@ fn eval_starlark_emit_payload(
                     eval.eval_function(callable_val, &[ctx_val, event_val], &[])
                 }
             }
-            .map_err(|e| XStateError::Logic(format!("emit_event `{label}`: {e:#}")))?;
+            .map_err(|e| ChartRuntimeError::Execution(format!("emit_event `{label}`: {e:#}")))?;
 
             result.to_json_value().map_err(|e| {
-                XStateError::Logic(format!(
+                ChartRuntimeError::Execution(format!(
                     "emit_event `{label}` payload must be JSON-serializable: {e:#}"
                 ))
             })
@@ -1713,20 +886,20 @@ fn eval_starlark_emit_payload(
     })
 }
 
-fn eval_starlark_delay(
+pub(crate) fn eval_starlark_delay(
     delay_name: &str,
     delay_fn: &OwnedFrozenValue,
     record_ctor: Option<&OwnedFrozenValue>,
     type_registry: &starness_starlark::TypeRegistry,
     ctx: &Value,
-    event: &Event,
-) -> Result<f64, XStateError> {
+    _event_type: &str,
+    event_json: &Value,
+) -> Result<f64, ChartRuntimeError> {
     starness_starlark::with_active_type_registry(type_registry, || {
         Module::with_temp_heap(|module| {
             let ctx_val = alloc_context_on_heap(&module, record_ctor, Some(type_registry), ctx)
-                .map_err(|e| XStateError::Logic(format!("delay `{delay_name}`: {e}")))?;
-            let event_json = event_to_starlark_json(event);
-            let event_val = json_to_starlark_value(&event_json, module.heap());
+                .map_err(|e| ChartRuntimeError::Execution(format!("delay `{delay_name}`: {e}")))?;
+            let event_val = json_to_starlark_value(event_json, module.heap());
 
             // SAFETY: `module.frozen_heap()` retains a reference to `delay_fn.owner()` for `'v`.
             let callable_val =
@@ -1735,19 +908,19 @@ fn eval_starlark_delay(
             let mut eval = Evaluator::new(&module);
             let result = eval
                 .eval_function(callable_val, &[ctx_val, event_val], &[])
-                .map_err(|e| XStateError::Logic(format!("delay `{delay_name}`: {e:#}")))?;
+                .map_err(|e| ChartRuntimeError::Execution(format!("delay `{delay_name}`: {e:#}")))?;
 
-            let json_num = result
-                .to_json_value()
-                .map_err(|e| XStateError::Logic(format!("delay `{delay_name}`: {e:#}")))?;
+            let json_num = result.to_json_value().map_err(|e| {
+                ChartRuntimeError::Execution(format!("delay `{delay_name}`: {e:#}"))
+            })?;
             let ms = json_num.as_f64().ok_or_else(|| {
-                XStateError::Logic(format!(
+                ChartRuntimeError::Execution(format!(
                     "delay `{delay_name}` returned `{}`, expected non-negative int/float ms",
                     result.get_type()
                 ))
             })?;
             if !ms.is_finite() || ms < 0.0 {
-                return Err(XStateError::Logic(format!(
+                return Err(ChartRuntimeError::Execution(format!(
                     "delay `{delay_name}` must return finite ms >= 0, got {ms}"
                 )));
             }
@@ -1756,19 +929,19 @@ fn eval_starlark_delay(
     })
 }
 
-fn eval_value_expr(
+pub(crate) fn eval_value_expr(
     service_name: &str,
     expr: &ValueExpr,
     callables: &[CompiledCallable],
     record_ctor: Option<&OwnedFrozenValue>,
     type_registry: &starness_starlark::TypeRegistry,
     ctx: &Value,
-) -> Result<Value, XStateError> {
+) -> Result<Value, ChartRuntimeError> {
     match expr {
         ValueExpr::Literal(val) => Ok(val.clone()),
         ValueExpr::Callable(id) => {
             let callable = callables.get(id.0).ok_or_else(|| {
-                XStateError::Logic(format!(
+                ChartRuntimeError::Execution(format!(
                     "service `{service_name}` missing callable slot `{id}`"
                 ))
             })?;
@@ -1809,11 +982,13 @@ fn eval_starlark_input_fn(
     record_ctor: Option<&OwnedFrozenValue>,
     type_registry: &starness_starlark::TypeRegistry,
     ctx: &Value,
-) -> Result<Value, XStateError> {
+) -> Result<Value, ChartRuntimeError> {
     starness_starlark::with_active_type_registry(type_registry, || {
         Module::with_temp_heap(|module| {
             let ctx_val = alloc_context_on_heap(&module, record_ctor, Some(type_registry), ctx)
-                .map_err(|e| XStateError::Logic(format!("service `{service_name}` input: {e}")))?;
+                .map_err(|e| {
+                    ChartRuntimeError::Execution(format!("service `{service_name}` input: {e}"))
+                })?;
 
             // SAFETY: `module.frozen_heap()` retains a reference to `callable.func.owner()` for `'v`.
             let callable_val =
@@ -1829,11 +1004,13 @@ fn eval_starlark_input_fn(
                     eval.eval_function(callable_val, &[ctx_val, empty_ev], &[])
                 }
             }
-            .map_err(|e| XStateError::Logic(format!("service `{service_name}` input: {e:#}")))?;
+            .map_err(|e| {
+                ChartRuntimeError::Execution(format!("service `{service_name}` input: {e:#}"))
+            })?;
 
-            result
-                .to_json_value()
-                .map_err(|e| XStateError::Logic(format!("service `{service_name}` input: {e:#}")))
+            result.to_json_value().map_err(|e| {
+                ChartRuntimeError::Execution(format!("service `{service_name}` input: {e:#}"))
+            })
         })
     })
 }
@@ -1867,21 +1044,6 @@ pub(crate) fn alloc_context_on_heap<'v>(
     Ok(json_to_starlark_value(ctx, module.heap()))
 }
 
-fn event_to_starlark_json(event: &Event) -> Value {
-    let mut obj = match &event.payload {
-        Value::Object(map) => map.clone(),
-        Value::Null => Map::new(),
-        other => {
-            let mut m = Map::new();
-            m.insert("payload".to_owned(), other.clone());
-            m
-        }
-    };
-    obj.entry("type".to_owned())
-        .or_insert_with(|| Value::String(event.ty.to_string()));
-    Value::Object(obj)
-}
-
 fn json_to_starlark_value<'v>(json: &Value, heap: Heap<'v>) -> StarlarkVal<'v> {
     match json {
         Value::Null => StarlarkVal::new_none(),
@@ -1913,9 +1075,42 @@ fn state_matches_query(machine_id: &str, active_ids: &[String], query: &str) -> 
 }
 
 /// Readable labels for internal action names (Starlark reducer slots -> `assign <fn>`).
+fn collect_reducer_slots(states: &IndexMap<StateId, StateNodeDef>, out: &mut HashSet<CallableId>) {
+    for node in states.values() {
+        for tr in node.on() {
+            if let Some(AssignRef::StarlarkSlot(id)) = tr.assign() {
+                out.insert(*id);
+            }
+        }
+        for outcome in node.always().iter().chain(node.on_done().iter()) {
+            if let Some(AssignRef::StarlarkSlot(id)) = outcome.assign {
+                out.insert(id);
+            }
+        }
+        for after_def in node.after() {
+            for outcome in &after_def.outcomes {
+                if let Some(AssignRef::StarlarkSlot(id)) = outcome.assign {
+                    out.insert(id);
+                }
+            }
+        }
+        for inv in node.invoke() {
+            for outcome in inv.on_done.iter().chain(inv.on_error.iter()) {
+                if let Some(AssignRef::StarlarkSlot(id)) = outcome.assign {
+                    out.insert(id);
+                }
+            }
+        }
+        if let Some(children) = node.children() {
+            collect_reducer_slots(children, out);
+        }
+    }
+}
+
 pub(crate) fn trace_action_labels(chart: &CompiledChart) -> HashMap<String, String> {
-    let idx = IrCallableIndex::from_states(&chart.ir.states);
-    idx.reducers
+    let mut reducers = HashSet::new();
+    collect_reducer_slots(&chart.ir.states, &mut reducers);
+    reducers
         .into_iter()
         .filter_map(|id| {
             let entry = chart.callable(id)?;
@@ -1928,10 +1123,9 @@ pub(crate) fn trace_action_labels(chart: &CompiledChart) -> HashMap<String, Stri
 }
 
 fn new_trace_hub(chart: &CompiledChart) -> Arc<TraceHub> {
-    TraceHub::with_final_outputs(
+    TraceHub::with_history_capacity(
         chart.ir.id.clone(),
         trace_action_labels(chart),
-        collect_top_level_final_outputs(&chart.ir),
         trace::DEFAULT_HISTORY_CAPACITY,
     )
 }
@@ -1947,7 +1141,6 @@ fn new_instance_trace_hub(
         Some(instance_id),
         base_seq,
         trace_action_labels(chart),
-        collect_top_level_final_outputs(&chart.ir),
         history_cap,
     )
 }
@@ -2005,16 +1198,6 @@ pub fn active_states_have_autonomous_work(ir: &MachineDef, active_paths: &[Strin
     false
 }
 
-fn collect_top_level_final_outputs(ir: &MachineDef) -> HashMap<String, Value> {
-    let mut map = HashMap::new();
-    for (sid, node) in &ir.states {
-        if let Some(FinalOutput::Static(out)) = node.final_output() {
-            map.insert(sid.as_str().to_owned(), out.clone());
-        }
-    }
-    map
-}
-
 /// Merges a JSON object patch (or replaces `base` if either is not an object) into `base`.
 pub(crate) fn merge_context_patch(base: &mut Value, patch: Value) -> anyhow::Result<()> {
     match (base, patch) {
@@ -2046,6 +1229,49 @@ fn find_state_node<'a>(
         }
     }
     None
+}
+
+pub(crate) fn eval_final_state_output_slot(
+    chart: &CompiledChart,
+    state_id: &str,
+    slot: CallableId,
+    ctx: &Value,
+) -> Result<Value, ChartRuntimeError> {
+    let Some(entry) = chart.callable(slot) else {
+        return Err(ChartRuntimeError::Execution(format!(
+            "missing frozen output callable `{slot}` for final state `{state_id}`"
+        )));
+    };
+    let frozen_fn = &entry.func;
+    starness_starlark::with_active_type_registry(&chart.type_registry, || {
+        Module::with_temp_heap(|module| {
+            let ctx_val = alloc_context_on_heap(
+                &module,
+                chart.context_record_type.as_ref(),
+                Some(&chart.type_registry),
+                ctx,
+            )
+            .map_err(|e| {
+                ChartRuntimeError::Execution(format!("final_state `{state_id}` output: {e}"))
+            })?;
+            // SAFETY: `module.frozen_heap()` retains a reference to `frozen_fn.owner()` for `'v`.
+            let callable_val =
+                unsafe { frozen_fn.owned_frozen_value(module.frozen_heap()) }.to_value();
+            let mut eval = Evaluator::new(&module);
+            let out_val = eval
+                .eval_function(callable_val, &[ctx_val], &[])
+                .map_err(|e| {
+                    ChartRuntimeError::Execution(format!(
+                        "final_state `{state_id}` output callable failed: {e}"
+                    ))
+                })?;
+            out_val.to_json_value().map_err(|e| {
+                ChartRuntimeError::Execution(format!(
+                    "final_state `{state_id}` output is not JSON-serializable: {e}"
+                ))
+            })
+        })
+    })
 }
 
 /// Evaluates the static or dynamic (`output = lambda ctx: ...`) output of terminal `state_id`.
@@ -2100,15 +1326,16 @@ pub fn eval_final_state_output(
     }
 }
 
-/// Synchronous statechart runner backed by `xstate_statemachine::SyncInterpreter`.
+/// Synchronous statechart runner backed by the owned Harel statechart [`engine::Engine`].
 pub struct StarnessSyncRunner {
     machine_id: String,
     chart: Arc<CompiledChart>,
-    final_outputs: HashMap<String, Value>,
+    host: engine::ChartEngineHost,
+    engine: engine::Engine,
     sim_clock: Option<SimulatedClock>,
     trace: Arc<TraceHub>,
+    last_leaves: Vec<String>,
     pending_budget_events: Arc<std::sync::Mutex<std::collections::VecDeque<(String, Value)>>>,
-    inner: SyncInterpreter<DynContext>,
 }
 
 /// Alias preserved for compatibility.
@@ -2135,7 +1362,7 @@ impl StarnessSyncRunner {
     fn start_with_clock(
         chart: &CompiledChart,
         callbacks: HostCallbacks,
-        clock: Arc<dyn xstate_statemachine::core::Clock>,
+        clock: Arc<dyn EngineClock>,
         sim_clock: Option<SimulatedClock>,
     ) -> Result<Self, ChartRuntimeError> {
         let hub = new_trace_hub(chart);
@@ -2146,10 +1373,10 @@ impl StarnessSyncRunner {
         chart: &CompiledChart,
         callbacks: HostCallbacks,
         hub: Arc<TraceHub>,
-        clock: Arc<dyn xstate_statemachine::core::Clock>,
+        clock: Arc<dyn EngineClock>,
         sim_clock: Option<SimulatedClock>,
     ) -> Result<Self, ChartRuntimeError> {
-        let machine = compile_ir_to_machine(&chart.ir)?;
+        validate_ir_for_runtime(&chart.ir)?;
         if let Some(budget) = &chart.ir.budget {
             hub.apply_budget(budget);
         }
@@ -2166,34 +1393,143 @@ impl StarnessSyncRunner {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push_back((ev_type, payload));
         }));
-        let logic = build_machine_logic_traced(chart, &callbacks, Some(Arc::clone(&hub)));
-        let mut inner = SyncInterpreter::with_clock(machine, logic, clock);
-        inner.observe(trace::TraceObserver::new(Arc::clone(&hub)));
-        inner.start()?;
+
+        let chart_arc = Arc::new(chart.clone());
+        let graph = Arc::new(engine::IrGraph::from_ir(&chart_arc.ir));
+        let host = engine::ChartEngineHost::new(
+            Arc::clone(&chart_arc),
+            callbacks,
+            Some(Arc::clone(&hub)),
+            0,
+        );
+        let mut eng = engine::Engine::new(graph, clock);
+        let (startup_report, startup_effects) = match eng.start(&host) {
+            Ok(pair) => pair,
+            Err(err) => {
+                hub.emit(TraceEvent::Error {
+                    message: err.to_string(),
+                });
+                return Err(err);
+            }
+        };
+        let init_leaves = hub.strip_machine_prefix(eng.active_leaf_full_ids());
+        hub.emit(TraceEvent::Started {
+            states: init_leaves.clone(),
+            actions: hub.label_actions(startup_report.actions.iter().map(String::as_str)),
+            context: eng.context().clone(),
+            status: eng.status().as_str().to_owned(),
+        });
+
         let mut runner = Self {
             machine_id: chart.ir.id.clone(),
-            chart: Arc::new(chart.clone()),
-            final_outputs: collect_top_level_final_outputs(&chart.ir),
+            chart: chart_arc,
+            host,
+            engine: eng,
             sim_clock,
             trace: hub,
+            last_leaves: init_leaves,
             pending_budget_events,
-            inner,
         };
-        runner.drain_budget_events()?;
+        runner.drain_effects_and_budget(startup_effects)?;
         Ok(runner)
     }
 
-    fn drain_budget_events(&mut self) -> Result<(), ChartRuntimeError> {
+    fn emit_transition_record(&mut self, event: &engine::EngineEvent, report: &engine::StepReport) {
+        let to = self
+            .trace
+            .strip_machine_prefix(self.engine.active_leaf_full_ids());
+        let from = std::mem::replace(&mut self.last_leaves, to.clone());
+        self.trace.emit(TraceEvent::Transition {
+            event: TraceEventInfo {
+                event_type: event.event_type.clone(),
+                payload: event.payload.clone(),
+                origin: engine::origin_to_value(event.origin),
+            },
+            from,
+            to,
+            actions: self
+                .trace
+                .label_actions(report.actions.iter().map(String::as_str)),
+            changed: report.changed,
+            unhandled: report.unhandled,
+            context: self.engine.context().clone(),
+            status: self.engine.status().as_str().to_owned(),
+            output: self.engine.output().clone(),
+            error: self.engine.error().map(str::to_owned),
+        });
+    }
+
+    fn drain_effects_and_budget(
+        &mut self,
+        initial: engine::StepEffects,
+    ) -> Result<(), ChartRuntimeError> {
+        let mut pending_starts: Vec<engine::InvokeSpec> = initial.start_invokes;
+        let mut completions: std::collections::VecDeque<(
+            engine::InvokeSpec,
+            Result<Value, anyhow::Error>,
+        )> = std::collections::VecDeque::new();
+
         loop {
-            let next = self
+            if self.engine.status() != MachineStatus::Running {
+                break;
+            }
+
+            if !pending_starts.is_empty() {
+                let batch = std::mem::take(&mut pending_starts);
+                for spec in batch {
+                    let result = self.host.run_sync_invoke(&spec);
+                    if let Err(err) = &result
+                        && let Some(abort_msg) = engine::extract_fatal_abort(err)
+                    {
+                        let _ = self.engine.abort(abort_msg.clone());
+                        self.trace.emit(TraceEvent::Error { message: abort_msg });
+                        return Ok(());
+                    }
+                    completions.push_back((spec, result));
+                }
+                continue;
+            }
+
+            if let Some((spec, result)) = completions.pop_front() {
+                if !self.engine.complete_invoke_token(spec.owner_node, spec.token) {
+                    continue;
+                }
+                let ev = match result {
+                    Ok(output) => engine::EngineEvent::done_actor(
+                        spec.owner_node,
+                        spec.ordinal,
+                        &spec.invoke_id,
+                        output,
+                    ),
+                    Err(err) => engine::EngineEvent::error_actor(
+                        spec.owner_node,
+                        spec.ordinal,
+                        &spec.invoke_id,
+                        format!("{err:#}"),
+                    ),
+                };
+                let (report, effects) = self.engine.step(&ev, &self.host)?;
+                self.emit_transition_record(&ev, &report);
+                completions.retain(|(s, _)| !effects.cancel_invokes.contains(&s.token));
+                pending_starts.extend(effects.start_invokes);
+                continue;
+            }
+
+            let next_budget = self
                 .pending_budget_events
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .pop_front();
-            let Some((ev_type, payload)) = next else {
-                break;
-            };
-            self.inner.send(Event::with_payload(ev_type, payload))?;
+            if let Some((ev_type, payload)) = next_budget {
+                let ev = engine::EngineEvent::external(ev_type, payload);
+                let (report, effects) = self.engine.step(&ev, &self.host)?;
+                self.emit_transition_record(&ev, &report);
+                completions.retain(|(s, _)| !effects.cancel_invokes.contains(&s.token));
+                pending_starts.extend(effects.start_invokes);
+                continue;
+            }
+
+            break;
         }
         Ok(())
     }
@@ -2213,23 +1549,36 @@ impl StarnessSyncRunner {
         Arc::clone(&self.trace)
     }
 
+    /// Returns the machine's current lifecycle [`MachineStatus`].
+    pub fn status(&self) -> MachineStatus {
+        self.engine.status()
+    }
+
+    /// Returns the terminal [`StopReason`], if the machine stopped or aborted.
+    pub fn stop_reason(&self) -> Option<&StopReason> {
+        self.engine.stop_reason()
+    }
+
     /// Advances simulated time by `ms` milliseconds and fires any due `after(...)` or delayed `raise` timers.
     pub fn advance_ms(&mut self, ms: f64) -> Result<(), ChartRuntimeError> {
-        match &self.sim_clock {
-            Some(clock) => {
-                self.inner.advance(clock, ms)?;
+        let now_ms = match &self.sim_clock {
+            Some(clock) => clock.advance_ms(ms),
+            None => self.engine.clock().now_ms(),
+        };
+        while let Some(ev) = self.engine.pop_due_timer(now_ms) {
+            if self.engine.status() != MachineStatus::Running {
+                break;
             }
-            None => {
-                self.inner.tick()?;
-            }
+            let (report, effects) = self.engine.step(&ev, &self.host)?;
+            self.emit_transition_record(&ev, &report);
+            self.drain_effects_and_budget(effects)?;
         }
-        self.drain_budget_events()
+        Ok(())
     }
 
     /// Sends an event without payload.
     pub fn send(&mut self, event_type: &str) -> Result<(), ChartRuntimeError> {
-        self.inner.send(Event::new(event_type))?;
-        self.drain_budget_events()
+        self.send_with_payload(event_type, Value::Null)
     }
 
     /// Sends an event with a JSON payload object.
@@ -2238,53 +1587,43 @@ impl StarnessSyncRunner {
         event_type: &str,
         payload: Value,
     ) -> Result<(), ChartRuntimeError> {
-        self.inner.send(Event::with_payload(event_type, payload))?;
-        self.drain_budget_events()
+        if self.engine.status() != MachineStatus::Running {
+            self.trace.emit(TraceEvent::EventDropped {
+                event_type: event_type.to_owned(),
+                reason: "machine_not_running".to_owned(),
+            });
+            return Ok(());
+        }
+        let ev = engine::EngineEvent::external(event_type, payload);
+        let (report, effects) = self.engine.step(&ev, &self.host)?;
+        self.emit_transition_record(&ev, &report);
+        self.drain_effects_and_budget(effects)
     }
 
     /// Returns the active leaf state IDs.
     pub fn state_ids(&self) -> Vec<String> {
-        self.inner.state_ids()
+        self.engine.active_leaf_full_ids()
     }
 
     /// Returns active relative state paths stripped of `<machine_id>.` prefix.
     pub fn active_states(&self) -> Vec<String> {
-        self.inner
-            .state_ids()
-            .into_iter()
-            .map(|s| {
-                StatePath::parse(&s)
-                    .strip_machine_prefix(&self.machine_id)
-                    .as_dotted()
-            })
-            .collect()
+        self.engine.active_leaf_rel_ids()
     }
 
     /// Checks whether `state` is currently active.
     pub fn is_in(&self, state: &str) -> bool {
-        if self.inner.matches(state) || self.inner.matches(&format!("{}.{state}", self.machine_id))
-        {
+        let stripped = state
+            .strip_prefix(&format!("{}.", self.machine_id))
+            .unwrap_or(state);
+        if self.engine.matches_state_id(&StateId::new(stripped)) {
             return true;
         }
-        state_matches_query(&self.machine_id, &self.inner.state_ids(), state)
+        state_matches_query(&self.machine_id, &self.engine.active_leaf_full_ids(), state)
     }
 
     /// Returns the union of `tags` across all currently active states (including active ancestors).
     pub fn active_tags(&self) -> Vec<String> {
-        let Some(state) = self.inner.state() else {
-            return Vec::new();
-        };
-        let machine = self.inner.machine();
-        let mut seen = HashSet::new();
-        let mut out = Vec::new();
-        for sid in state.configuration() {
-            for tag in &machine.node(sid).tags {
-                if seen.insert(tag.as_str()) {
-                    out.push(tag.to_string());
-                }
-            }
-        }
-        out
+        self.engine.active_tags()
     }
 
     /// Returns `true` if any currently active state carries `tag`.
@@ -2294,24 +1633,14 @@ impl StarnessSyncRunner {
 
     /// Returns the machine's final `output` (`Value::Null` until `Done` or when unset).
     pub fn output(&self) -> &Value {
-        if let Some(active) = self.inner.state() {
-            let root_out = active.output();
-            if !root_out.is_null() {
-                return root_out;
-            }
-            if self.is_done() {
-                for st in self.active_states() {
-                    if let Some(leaf_out) = self.final_outputs.get(&st) {
-                        return leaf_out;
-                    }
-                }
-            }
-        }
-        &Value::Null
+        self.engine.output()
     }
 
     /// Evaluates the terminal output (including dynamic `final_state(output = lambda ctx: ...)`).
     pub fn resolved_output(&self) -> Result<Value, ChartRuntimeError> {
+        if !self.output().is_null() {
+            return Ok(self.output().clone());
+        }
         if self.is_done() {
             let ctx = self.context();
             for st in self.active_states() {
@@ -2326,33 +1655,37 @@ impl StarnessSyncRunner {
 
     /// Drains events emitted by `emit_event(...)` actions.
     pub fn take_emitted(&mut self) -> Vec<Value> {
-        self.inner.take_emitted()
+        self.engine.take_emitted()
     }
 
     /// Drains values written by `log_action(...)` actions.
     pub fn take_logs(&mut self) -> Vec<(Option<String>, Value)> {
-        self.inner.take_logs()
+        self.engine.take_logs()
     }
 
     /// Returns the current extended state context.
     pub fn context(&self) -> &Value {
-        self.inner.context().expect("started runner always has context")
+        self.engine.context()
     }
 
     /// Returns `true` once the root machine has reached a top-level `final_state`.
     pub fn is_done(&self) -> bool {
-        self.inner.status() == Status::Done
+        self.engine.is_done()
+    }
+
+    /// Captures a resumable [`EngineSnapshot`] of the runner.
+    pub fn snapshot(&self) -> EngineSnapshot {
+        self.engine.snapshot()
     }
 }
 
-/// Asynchronous Tokio actor runner backed by `xstate_statemachine::tokio::spawn`.
+/// Asynchronous Tokio actor runner backed by the owned Harel statechart [`engine::ActorHandle`].
 #[derive(Clone)]
 pub struct StarnessActor {
     machine_id: String,
     chart: Arc<CompiledChart>,
-    final_outputs: Arc<HashMap<String, Value>>,
     trace: Arc<TraceHub>,
-    inner: AsyncInterpreter<DynContext>,
+    inner: engine::ActorHandle,
 }
 
 /// Alias preserved for compatibility.
@@ -2365,7 +1698,17 @@ impl StarnessActor {
         callbacks: HostCallbacks,
     ) -> Result<Self, ChartRuntimeError> {
         let hub = new_trace_hub(chart);
-        Self::spawn_with_hub(chart, callbacks, hub)
+        Self::spawn_with_hub(chart, callbacks, hub, None)
+    }
+
+    /// Spawns the compiled statechart resuming directly from a persisted [`EngineSnapshot`].
+    pub fn spawn_from_snapshot(
+        chart: &CompiledChart,
+        callbacks: HostCallbacks,
+        snapshot: EngineSnapshot,
+    ) -> Result<Self, ChartRuntimeError> {
+        let hub = new_trace_hub(chart);
+        Self::spawn_with_hub(chart, callbacks, hub, Some(snapshot))
     }
 
     /// Spawns a multi-instance actor carrying `instance_id` on every [`TraceRecord`] and starting
@@ -2377,15 +1720,28 @@ impl StarnessActor {
         base_seq: u64,
     ) -> Result<Self, ChartRuntimeError> {
         let hub = new_instance_trace_hub(chart, instance_id.into(), base_seq, 256);
-        Self::spawn_with_hub(chart, callbacks, hub)
+        Self::spawn_with_hub(chart, callbacks, hub, None)
+    }
+
+    /// Spawns a multi-instance actor resuming directly from a persisted [`EngineSnapshot`].
+    pub fn spawn_instance_from_snapshot(
+        chart: &CompiledChart,
+        callbacks: HostCallbacks,
+        instance_id: impl Into<String>,
+        base_seq: u64,
+        snapshot: EngineSnapshot,
+    ) -> Result<Self, ChartRuntimeError> {
+        let hub = new_instance_trace_hub(chart, instance_id.into(), base_seq, 256);
+        Self::spawn_with_hub(chart, callbacks, hub, Some(snapshot))
     }
 
     fn spawn_with_hub(
         chart: &CompiledChart,
         callbacks: HostCallbacks,
         hub: Arc<TraceHub>,
+        snapshot: Option<EngineSnapshot>,
     ) -> Result<Self, ChartRuntimeError> {
-        Self::spawn_with_hub_and_depth(chart, callbacks, hub, 0)
+        Self::spawn_with_hub_depth_and_snapshot(chart, callbacks, hub, 0, snapshot)
     }
 
     pub(crate) fn spawn_with_hub_and_depth(
@@ -2394,37 +1750,46 @@ impl StarnessActor {
         hub: Arc<TraceHub>,
         nesting_depth: u32,
     ) -> Result<Self, ChartRuntimeError> {
+        Self::spawn_with_hub_depth_and_snapshot(chart, callbacks, hub, nesting_depth, None)
+    }
+
+    fn spawn_with_hub_depth_and_snapshot(
+        chart: &CompiledChart,
+        callbacks: HostCallbacks,
+        hub: Arc<TraceHub>,
+        nesting_depth: u32,
+        snapshot: Option<EngineSnapshot>,
+    ) -> Result<Self, ChartRuntimeError> {
+        validate_ir_for_runtime(&chart.ir)?;
         if let Some(budget) = &chart.ir.budget {
             hub.apply_budget(budget);
         }
         if let Some(override_b) = &callbacks.budget_override {
             hub.apply_budget(override_b);
         }
-        let machine = compile_ir_to_machine(&chart.ir)?;
-        let logic = build_machine_logic_traced_with_depth(
-            chart,
-            &callbacks,
+        let chart_arc = Arc::new(chart.clone());
+        let graph = Arc::new(engine::IrGraph::from_ir(&chart_arc.ir));
+        let host = engine::ChartEngineHost::new(
+            Arc::clone(&chart_arc),
+            callbacks,
             Some(Arc::clone(&hub)),
             nesting_depth,
         );
-        let observer: Arc<dyn xstate_statemachine::core::Observer<DynContext>> =
-            trace::TraceObserver::new(Arc::clone(&hub));
-        let inner = spawn_with_observers(machine, logic, ActorOptions::default(), vec![observer])?;
+        let inner = engine::ActorHandle::spawn(graph, host, Arc::clone(&hub), snapshot)?;
         let sink_actor = inner.clone();
         hub.set_budget_event_sink(Arc::new(move |event_type, payload| {
             let actor = sink_actor.clone();
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 handle.spawn(async move {
                     let _ = actor
-                        .send_and_wait(Event::with_payload(event_type, payload))
+                        .send_and_wait(engine::EngineEvent::external(event_type, payload))
                         .await;
                 });
             }
         }));
         Ok(Self {
             machine_id: chart.ir.id.clone(),
-            chart: Arc::new(chart.clone()),
-            final_outputs: Arc::new(collect_top_level_final_outputs(&chart.ir)),
+            chart: chart_arc,
             trace: hub,
             inner,
         })
@@ -2452,14 +1817,15 @@ impl StarnessActor {
     }
 
     /// Subscribes to live state/status updates from the actor.
-    pub fn subscribe(&self) -> tokio::sync::watch::Receiver<xstate_statemachine::tokio::View> {
+    pub fn subscribe(&self) -> tokio::sync::watch::Receiver<ActorView> {
         self.inner.subscribe()
     }
 
     /// Sends an event and waits until the macrostep completes.
     pub async fn send(&self, event_type: &str) -> Result<(), ChartRuntimeError> {
-        self.inner.send_and_wait(Event::new(event_type)).await?;
-        Ok(())
+        self.inner
+            .send_and_wait(engine::EngineEvent::external(event_type, Value::Null))
+            .await
     }
 
     /// Sends an event with a JSON payload and waits until the macrostep completes.
@@ -2469,9 +1835,8 @@ impl StarnessActor {
         payload: Value,
     ) -> Result<(), ChartRuntimeError> {
         self.inner
-            .send_and_wait(Event::with_payload(event_type, payload))
-            .await?;
-        Ok(())
+            .send_and_wait(engine::EngineEvent::external(event_type, payload))
+            .await
     }
 
     /// Returns active relative state paths stripped of `<machine_id>.` prefix.
@@ -2495,37 +1860,30 @@ impl StarnessActor {
 
     /// Returns `true` once the actor has reached a top-level `final_state`.
     pub fn is_done(&self) -> bool {
-        self.inner.view().status == Status::Done
+        self.inner.view().status == MachineStatus::Done
     }
 
     /// Returns the actor's final `output` once completed.
     pub fn output(&self) -> Value {
-        let root_out = self.inner.view().output;
-        if !root_out.is_null() {
-            return root_out;
-        }
-        if self.is_done() {
-            for st in self.active_states() {
-                if let Some(leaf_out) = self.final_outputs.get(&st) {
-                    return leaf_out.clone();
-                }
-            }
-        }
-        Value::Null
+        self.inner.view().output
     }
 
     /// Evaluates the actor's terminal output (including dynamic `final_state(output = lambda ctx: ...)`).
     pub async fn resolved_output(&self) -> Result<Value, ChartRuntimeError> {
+        let out = self.output();
+        if !out.is_null() {
+            return Ok(out);
+        }
         if self.is_done() {
             let ctx = self.context().await?;
             for st in self.active_states() {
-                let out = eval_final_state_output(&self.chart, &st, &ctx)?;
-                if !out.is_null() {
-                    return Ok(out);
+                let eval_out = eval_final_state_output(&self.chart, &st, &ctx)?;
+                if !eval_out.is_null() {
+                    return Ok(eval_out);
                 }
             }
         }
-        Ok(self.output())
+        Ok(Value::Null)
     }
 
     /// Fetches a snapshot of the actor's current extended state context.
@@ -2534,7 +1892,12 @@ impl StarnessActor {
         Ok(snap.context)
     }
 
-    /// Waits reactively until the actor finishes (`Status::Done`) or stops/errors.
+    /// Fetches a full resumable [`EngineSnapshot`] from the actor.
+    pub async fn snapshot(&self) -> Result<EngineSnapshot, ChartRuntimeError> {
+        self.inner.snapshot().await
+    }
+
+    /// Waits reactively until the actor finishes (`MachineStatus::Done`) or stops/errors.
     pub async fn wait_done(&self) -> Result<(), ChartRuntimeError> {
         let view = self.inner.wait_done().await;
         if let Some(err) = view.error {
@@ -2555,7 +1918,7 @@ impl StarnessActor {
                 if let Some(err) = &view.error {
                     return Err(ChartRuntimeError::Execution(err.clone()));
                 }
-                if view.status != Status::Running {
+                if view.status != MachineStatus::Running {
                     return Err(ChartRuntimeError::Execution(format!(
                         "actor stopped in {:?} before reaching `{state}`",
                         view.state_ids

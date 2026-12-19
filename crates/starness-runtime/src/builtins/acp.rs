@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use starness_starlark::CompiledChart;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStdin, ChildStdout, Command};
-use xstate_statemachine::core::Status;
+use crate::engine::MachineStatus as Status;
 
 use crate::builtins::mcp::{BridgeLaunchSpec, TurnMcpServer};
 use crate::builtins::render_state_context_block;

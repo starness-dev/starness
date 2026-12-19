@@ -30,8 +30,6 @@ use starness_ir::{
     UsageTotals,
 };
 use tokio::sync::mpsc;
-use xstate_statemachine::core::engine::{ActiveState, StepReport};
-use xstate_statemachine::core::{DynContext, Error as XStateError, Event, Machine, Observer};
 
 use crate::usage::{BudgetCheckOutcome, BudgetViolation, UsageReport, UsageSample, UsageTracker};
 
@@ -42,6 +40,7 @@ pub type BudgetEventSink = Arc<dyn Fn(String, Value) + Send + Sync>;
 pub const DEFAULT_HISTORY_CAPACITY: usize = 10_000;
 
 /// Key of the metadata envelope wrapped around every `invoke` input at compile time.
+#[allow(dead_code)] // Removed in Wave 2b (ONT-03).
 pub(crate) const INVOKE_ENVELOPE_KEY: &str = "__starness_invoke__";
 
 /// Category of a streaming [`TraceEvent::ServiceProgress`] chunk.
@@ -215,7 +214,6 @@ pub struct TraceHub {
     parent_hub: Option<Arc<TraceHub>>,
     started: Instant,
     action_labels: HashMap<String, String>,
-    final_outputs: HashMap<String, Value>,
     usage_tracker: Arc<UsageTracker>,
     budget_event_sink: Mutex<Option<BudgetEventSink>>,
     inner: Arc<Mutex<HubInner>>,
@@ -243,24 +241,7 @@ impl TraceHub {
         action_labels: HashMap<String, String>,
         history_cap: usize,
     ) -> Arc<Self> {
-        Self::with_final_outputs(machine_id, action_labels, HashMap::new(), history_cap)
-    }
-
-    /// Creates a hub with both `action_labels` and top-level `final_state(output = ...)` fallbacks.
-    pub fn with_final_outputs(
-        machine_id: impl Into<String>,
-        action_labels: HashMap<String, String>,
-        final_outputs: HashMap<String, Value>,
-        history_cap: usize,
-    ) -> Arc<Self> {
-        Self::with_instance_context(
-            machine_id,
-            None,
-            0,
-            action_labels,
-            final_outputs,
-            history_cap,
-        )
+        Self::with_instance_context(machine_id, None, 0, action_labels, history_cap)
     }
 
     /// Creates a hub optionally scoped to a specific `instance_id` and starting sequence offset.
@@ -269,7 +250,6 @@ impl TraceHub {
         instance_id: Option<String>,
         base_seq: u64,
         action_labels: HashMap<String, String>,
-        final_outputs: HashMap<String, Value>,
         history_cap: usize,
     ) -> Arc<Self> {
         Arc::new(Self {
@@ -280,7 +260,6 @@ impl TraceHub {
             parent_hub: None,
             started: Instant::now(),
             action_labels,
-            final_outputs,
             usage_tracker: Arc::new(UsageTracker::with_parent(None, current_usage_tracker())),
             budget_event_sink: Mutex::new(None),
             inner: Arc::new(Mutex::new(HubInner {
@@ -301,7 +280,6 @@ impl TraceHub {
         child_machine_id: impl Into<String>,
         parent_invoke_id: impl Into<String>,
         action_labels: HashMap<String, String>,
-        final_outputs: HashMap<String, Value>,
     ) -> Arc<Self> {
         let child_id = child_machine_id.into();
         let mut path = parent
@@ -317,7 +295,6 @@ impl TraceHub {
             parent_hub: Some(Arc::clone(parent)),
             started: parent.started,
             action_labels,
-            final_outputs,
             usage_tracker: Arc::new(UsageTracker::with_parent(
                 None,
                 Some(Arc::clone(&parent.usage_tracker)),
@@ -502,102 +479,6 @@ impl TraceReceiver {
     }
 }
 
-/// Engine observer translating `xstate-core` lifecycle hooks into [`TraceRecord`]s.
-pub(crate) struct TraceObserver {
-    hub: Arc<TraceHub>,
-    last_states: Mutex<Vec<String>>,
-}
-
-impl TraceObserver {
-    pub(crate) fn new(hub: Arc<TraceHub>) -> Arc<Self> {
-        Arc::new(Self {
-            hub,
-            last_states: Mutex::new(Vec::new()),
-        })
-    }
-
-    fn swap_states(&self, next: &[String]) -> Vec<String> {
-        let mut guard = self
-            .last_states
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        std::mem::replace(&mut *guard, next.to_vec())
-    }
-}
-
-fn event_info(event: &Event) -> TraceEventInfo {
-    TraceEventInfo {
-        event_type: event.ty.to_string(),
-        payload: event.payload.clone(),
-        origin: serde_json::to_value(event.origin).unwrap_or(Value::Null),
-    }
-}
-
-impl Observer<DynContext> for TraceObserver {
-    fn on_start(&self, machine: &Machine, state: &ActiveState<DynContext>, report: &StepReport) {
-        let states = self.hub.strip_machine_prefix(state.leaf_ids(machine));
-        self.swap_states(&states);
-        self.hub.emit(TraceEvent::Started {
-            states,
-            actions: self.hub.label_actions(report.actions.iter().map(|a| &**a)),
-            context: state.context().clone(),
-            status: state.status().as_str().to_owned(),
-        });
-    }
-
-    fn on_event(
-        &self,
-        machine: &Machine,
-        event: &Event,
-        report: &StepReport,
-        state: &ActiveState<DynContext>,
-    ) {
-        let to = self.hub.strip_machine_prefix(state.leaf_ids(machine));
-        let from = self.swap_states(&to);
-        let mut output = state.output().clone();
-        if output.is_null() && state.status() == xstate_statemachine::core::Status::Done {
-            for st in &to {
-                if let Some(leaf_out) = self.hub.final_outputs.get(st) {
-                    output = leaf_out.clone();
-                    break;
-                }
-            }
-        }
-        self.hub.emit(TraceEvent::Transition {
-            event: event_info(event),
-            from,
-            to,
-            actions: self.hub.label_actions(report.actions.iter().map(|a| &**a)),
-            changed: report.changed,
-            unhandled: report.unhandled,
-            context: state.context().clone(),
-            status: state.status().as_str().to_owned(),
-            output,
-            error: state.error().map(str::to_owned),
-        });
-    }
-
-    fn on_event_dropped(&self, _machine: &Machine, event: &Event, reason: &'static str) {
-        self.hub.emit(TraceEvent::EventDropped {
-            event_type: event.ty.to_string(),
-            reason: reason.to_owned(),
-        });
-    }
-
-    fn on_error(&self, _machine: &Machine, error: &XStateError) {
-        self.hub.emit(TraceEvent::Error {
-            message: error.to_string(),
-        });
-    }
-
-    fn on_stop(&self, machine: &Machine, state: &ActiveState<DynContext>) {
-        self.hub.emit(TraceEvent::Stopped {
-            states: self.hub.strip_machine_prefix(state.leaf_ids(machine)),
-            status: state.status().as_str().to_owned(),
-        });
-    }
-}
-
 /// Identity of one `invoke`, recovered from the compile-time input envelope.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct InvokeMeta {
@@ -608,6 +489,7 @@ pub(crate) struct InvokeMeta {
 }
 
 /// Splits a raw service input into its invoke metadata (if present) and the user's input.
+#[allow(dead_code)] // Removed in Wave 2b (ONT-03).
 pub(crate) fn split_invoke_envelope(raw: &Value, src: &str) -> (Option<InvokeMeta>, Value) {
     if let Value::Object(map) = raw
         && let Some(Value::Object(meta)) = map.get(INVOKE_ENVELOPE_KEY)

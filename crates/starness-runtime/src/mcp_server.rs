@@ -31,7 +31,7 @@ use starness_starlark::CompiledChart;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
-use xstate_statemachine::core::Status;
+use crate::engine::MachineStatus as Status;
 
 use crate::{HostCallbacks, StarnessActor, active_states_have_autonomous_work, render_mermaid};
 
