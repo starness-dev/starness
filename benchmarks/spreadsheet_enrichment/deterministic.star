@@ -118,12 +118,14 @@ def _extract_http_body(item: dict) -> dict:
     out = item.get("output")
     if type(out) != "dict":
         return {}
-    body = out.get("json")
+    body = out.get("body")
     if type(body) == "dict":
         return body
-    raw_text = out.get("body")
-    if type(raw_text) == "str" and raw_text.strip():
-        return json.decode(raw_text)
+    if type(body) == "str" and body.strip():
+        return json.decode(body)
+    j = out.get("json")
+    if type(j) == "dict":
+        return j
     return out
 
 def store_accounts(ctx: DetCtx, ev: dict) -> DetCtx:

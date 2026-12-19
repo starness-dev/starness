@@ -19,6 +19,18 @@ Given `fixtures/invoices.csv` (30 customer invoices including boundary traps):
 
 ---
 
+## Measured Results (`gpt-6-luna` + `codex`)
+
+Recorded on `2026-12-19` via `run_benchmark.star` (saved in `results.json`); all three variants passed 5/5 ground-truth checks:
+
+| Variant | Pass | Calls | Total Tokens | vs Deterministic | Metered Cost | Duration |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| `deterministic` (`gpt-6-luna`) | PASS | 1 | **1,130** (491 in / 639 out) | **1.0x** | **\$0.0004** | **4.6s** |
+| `agent_llm` (`gpt-6-luna` loop) | PASS | 3 | **5,396** (4,122 in / 1,274 out) | **4.8x** | **\$0.0010** | **9.2s** (2.0x) |
+| `agent_acp` (`codex` harness) | PASS | 1 | **230,868** (228,973 in / 1,895 out; 199.1k cached) | **204.3x** | subscription | **79.2s** (17.2x) |
+
+---
+
 ## Quick Start
 
 ### 1. Verify statically & run offline tests (\$0 spent)

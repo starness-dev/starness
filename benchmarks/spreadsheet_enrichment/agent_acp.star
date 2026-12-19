@@ -34,7 +34,7 @@ def build_chart() -> StateChart:
                     id = "acp_enrichment_agent",
                     agent = lambda ctx: agent_spec(
                         ctx.agent,
-                        read_only = True,
+                        read_only = False,
                         cwd = ctx.cwd if ctx.cwd else None,
                     ),
                     prompt = build_agent_prompt,
