@@ -8,6 +8,7 @@ pub mod eval;
 pub mod mcp_auth;
 pub mod mcp_server;
 pub mod pricing;
+pub mod scxml;
 pub mod serve;
 pub mod store;
 pub mod testing;
@@ -43,6 +44,7 @@ pub use pricing::{
     DecisionModelCheck, DriverFamily, LlmModelCheck, ModelCatalogRow, ModelListFilter,
     PricingService, PricingStatus, ResolvedCost,
 };
+pub use scxml::to_scxml;
 pub use engine::{
     ActorView, EngineClock, EngineSnapshot, FatalAbort, MachineStatus, RealClock, SimulatedClock,
     StopReason,
