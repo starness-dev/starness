@@ -119,7 +119,7 @@ pub struct ActorHandle {
 impl ActorHandle {
     pub fn spawn(
         graph: Arc<IrGraph>,
-        mut host: ChartEngineHost,
+        host: ChartEngineHost,
         trace: Arc<TraceHub>,
         initial_snapshot: Option<EngineSnapshot>,
     ) -> Result<Self, ChartRuntimeError> {

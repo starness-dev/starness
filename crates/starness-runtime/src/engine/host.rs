@@ -8,9 +8,10 @@ use starness_starlark::{CompiledCallable, CompiledChart};
 use super::actor::{ActorMailbox, ChildMailboxEntry, ChildMailboxMap};
 use super::step::EngineHost;
 use super::types::{EngineEvent, EventOrigin};
-use crate::trace::{self, InvokeMeta, TraceHub};
+use crate::exec_ctx::{ExecCtx, InvokeMeta, StateChartRuntimeScope, ToolRuntimeScope};
+use crate::trace::TraceHub;
 use crate::{
-    ChartEvent, ChartRuntimeError, HostCallbacks, builtins, eval_starlark_delay,
+    ChartEvent, ChartRuntimeError, HostCallbacks, eval_starlark_delay,
     eval_starlark_emit_payload, eval_starlark_guard, eval_starlark_reducer, eval_value_expr,
 };
 
@@ -96,10 +97,33 @@ impl ChartEngineHost {
         )
     }
 
-    pub(crate) fn make_service_scope(&self, meta: InvokeMeta) -> Option<trace::ServiceScope> {
-        self.trace
-            .as_ref()
-            .map(|hub| trace::ServiceScope::new(Arc::clone(hub), meta))
+    fn make_exec_ctx(
+        &self,
+        meta: InvokeMeta,
+        ctx_snapshot: &Value,
+        auto_forward: bool,
+    ) -> ExecCtx {
+        let tools = (!self.tool_slots.is_empty()).then(|| ToolRuntimeScope {
+            tools: Arc::clone(&self.tool_slots),
+            type_registry: Arc::clone(&self.type_registry),
+            context_record_type: self.chart.context_record_type.clone(),
+            ctx_snapshot: ctx_snapshot.clone(),
+        });
+        let invoke_id = meta.invoke_id.clone();
+        let statecharts = (!self.child_charts.is_empty() || !self.child_charts_by_id.is_empty())
+            .then(|| StateChartRuntimeScope {
+                child_charts: Arc::clone(&self.child_charts),
+                child_charts_by_id: Arc::clone(&self.child_charts_by_id),
+                callbacks: Arc::clone(&self.callbacks_for_children),
+                nesting_depth: self.nesting_depth,
+                parent_mailbox: self.self_mailbox.clone(),
+                parent_children: Arc::clone(&self.child_mailboxes),
+                invoke_id,
+                auto_forward,
+            });
+        ExecCtx::new(self.trace.as_ref().map(Arc::clone), Some(meta))
+            .with_tools(tools)
+            .with_statecharts(statecharts)
     }
 
     pub fn run_sync_invoke(
@@ -112,19 +136,31 @@ impl ChartEngineHost {
             src: spec.service_name.clone(),
             ordinal: spec.ordinal,
         };
-        let scope = self.make_service_scope(meta);
+        let exec = self.make_exec_ctx(meta, &spec.context_snapshot, spec.auto_forward);
         let started = std::time::Instant::now();
+        let builtin = spec.effect.builtin_service();
 
-        let execute = || -> Result<Value, anyhow::Error> {
+        let result = (|| -> Result<Value, anyhow::Error> {
             let resolved_input = self
                 .resolve_invoke_input(&spec.service_name, &spec.effect, &spec.context_snapshot)
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
-            if let Some(s) = &scope {
-                s.started(&resolved_input);
-            }
+            exec.started(&resolved_input);
             if let Some(service_fn) = self.callbacks.sync_services.get(&spec.service_name) {
-                return service_fn(&spec.context_snapshot, &resolved_input)
+                return service_fn(&exec, &spec.context_snapshot, &resolved_input)
                     .map_err(|e| e.context(format!("service `{}`", spec.service_name)));
+            }
+            if let Some(builtin_svc) = builtin
+                && let Some(driver) = &self.callbacks.effect_driver
+            {
+                if let Some(res) =
+                    driver.execute_sync(builtin_svc, &exec, &spec.context_snapshot, &resolved_input)
+                {
+                    return res.map_err(|e| e.context(format!("service `{}`", spec.service_name)));
+                }
+                anyhow::bail!(
+                    "service `{}` is async-only and requires `StarnessActor`",
+                    spec.service_name
+                );
             }
             if let Some(child_chart) = self.callbacks.child_machines.get(&spec.service_name) {
                 let mut child_run = (**child_chart).clone();
@@ -147,16 +183,10 @@ impl ChartEngineHost {
                 );
             }
             anyhow::bail!("missing service `{}`", spec.service_name)
-        };
+        })();
 
-        match &scope {
-            Some(s) => {
-                let result = trace::with_sync_scope(s.clone(), execute);
-                s.finished(result.as_ref().map_err(|e| format!("{e:#}")), started);
-                result
-            }
-            None => execute(),
-        }
+        exec.finished(result.as_ref().map_err(|e| format!("{e:#}")), started);
+        result
     }
 
     pub async fn run_async_invoke(
@@ -169,35 +199,18 @@ impl ChartEngineHost {
             src: spec.service_name.clone(),
             ordinal: spec.ordinal,
         };
-        let scope = self.make_service_scope(meta);
+        let exec = self.make_exec_ctx(meta, &spec.context_snapshot, spec.auto_forward);
         let resolved_input = self
             .resolve_invoke_input(&spec.service_name, &spec.effect, &spec.context_snapshot)
             .map_err(|e| anyhow::anyhow!("{e}"));
         let started = std::time::Instant::now();
 
         let service_name = spec.service_name.clone();
+        let builtin = spec.effect.builtin_service();
         let ctx = spec.context_snapshot;
-        let tool_scope = (!self.tool_slots.is_empty()).then(|| builtins::mcp::ToolRuntimeScope {
-            tools: Arc::clone(&self.tool_slots),
-            type_registry: Arc::clone(&self.type_registry),
-            context_record_type: self.chart.context_record_type.clone(),
-            ctx_snapshot: ctx.clone(),
-        });
-        let statechart_scope = (!self.child_charts.is_empty()
-            || !self.child_charts_by_id.is_empty())
-        .then(|| builtins::statechart::StateChartRuntimeScope {
-            child_charts: Arc::clone(&self.child_charts),
-            child_charts_by_id: Arc::clone(&self.child_charts_by_id),
-            callbacks: Arc::clone(&self.callbacks_for_children),
-            nesting_depth: self.nesting_depth,
-            parent_mailbox: self.self_mailbox.clone(),
-            parent_children: Arc::clone(&self.child_mailboxes),
-            invoke_id: spec.invoke_id.clone(),
-            auto_forward: spec.auto_forward,
-        });
-
         let async_svc = self.callbacks.async_services.get(&service_name).cloned();
         let sync_svc = self.callbacks.sync_services.get(&service_name).cloned();
+        let effect_driver = self.callbacks.effect_driver.clone();
         let child_chart = self.callbacks.child_machines.get(&service_name).cloned();
         let child_callbacks = self.callbacks.clone().without_budget_override();
         let parent_mailbox_for_child = self.self_mailbox.clone();
@@ -206,81 +219,64 @@ impl ChartEngineHost {
         let auto_forward_for_child = spec.auto_forward;
         let child_nesting_depth = self.nesting_depth + 1;
 
-        let fut = async move {
+        let res = async {
             let resolved_input = resolved_input?;
-            if let Some(s) = &scope {
-                s.started(&resolved_input);
-            }
-            let inner = async {
-                if let Some(handler) = async_svc {
-                    handler(ctx, resolved_input).await
-                } else if let Some(handler) = sync_svc {
-                    handler(&ctx, &resolved_input)
-                } else if let Some(child) = child_chart {
-                    let mut child_run = (*child).clone();
-                    if !resolved_input.is_null() {
-                        crate::merge_context_patch(&mut child_run.ir.context, resolved_input)?;
-                    }
-                    let actor = crate::StarnessActor::spawn_with_parent_and_depth(
-                        &child_run,
-                        child_callbacks,
-                        None,
-                        child_nesting_depth,
-                        parent_mailbox_for_child,
-                    )
+            exec.started(&resolved_input);
+            if let Some(handler) = async_svc {
+                handler(exec.clone(), ctx, resolved_input).await
+            } else if let Some(handler) = sync_svc {
+                handler(&exec, &ctx, &resolved_input)
+            } else if let Some(builtin_svc) = builtin
+                && let Some(driver) = effect_driver
+            {
+                driver
+                    .execute_async(builtin_svc, exec.clone(), ctx, resolved_input)
+                    .await
+            } else if let Some(child) = child_chart {
+                let mut child_run = (*child).clone();
+                if !resolved_input.is_null() {
+                    crate::merge_context_patch(&mut child_run.ir.context, resolved_input)?;
+                }
+                let actor = crate::StarnessActor::spawn_with_parent_and_depth(
+                    &child_run,
+                    child_callbacks,
+                    None,
+                    child_nesting_depth,
+                    parent_mailbox_for_child,
+                )
+                .map_err(|e| anyhow::anyhow!("child machine `{service_name}`: {e}"))?;
+                if let Ok(mut map) = child_mailboxes_for_child.lock() {
+                    map.insert(
+                        invoke_id_for_child.clone(),
+                        ChildMailboxEntry {
+                            mailbox: actor.mailbox(),
+                            auto_forward: auto_forward_for_child,
+                        },
+                    );
+                }
+                let wait_res = actor
+                    .wait_done()
+                    .await
+                    .map_err(|e| anyhow::anyhow!("child machine `{service_name}`: {e}"));
+                if let Ok(mut map) = child_mailboxes_for_child.lock() {
+                    map.remove(&invoke_id_for_child);
+                }
+                wait_res?;
+                let out = actor
+                    .resolved_output()
+                    .await
                     .map_err(|e| anyhow::anyhow!("child machine `{service_name}`: {e}"))?;
-                    if let Ok(mut map) = child_mailboxes_for_child.lock() {
-                        map.insert(
-                            invoke_id_for_child.clone(),
-                            ChildMailboxEntry {
-                                mailbox: actor.mailbox(),
-                                auto_forward: auto_forward_for_child,
-                            },
-                        );
-                    }
-                    let wait_res = actor
-                        .wait_done()
-                        .await
-                        .map_err(|e| anyhow::anyhow!("child machine `{service_name}`: {e}"));
-                    if let Ok(mut map) = child_mailboxes_for_child.lock() {
-                        map.remove(&invoke_id_for_child);
-                    }
-                    wait_res?;
-                    let out = actor
-                        .resolved_output()
-                        .await
-                        .map_err(|e| anyhow::anyhow!("child machine `{service_name}`: {e}"))?;
-                    actor.stop().await;
-                    Ok(out)
-                } else {
-                    anyhow::bail!("missing service `{service_name}`")
-                }
-            };
-            let with_tools = async move {
-                match tool_scope {
-                    Some(ts) => builtins::mcp::with_tool_runtime_scope(ts, inner).await,
-                    None => inner.await,
-                }
-            };
-            let scoped = async move {
-                match statechart_scope {
-                    Some(ss) => {
-                        builtins::statechart::with_statechart_runtime_scope(ss, with_tools).await
-                    }
-                    None => with_tools.await,
-                }
-            };
-            let res = match &scope {
-                Some(s) => trace::with_async_scope(s.clone(), scoped).await,
-                None => scoped.await,
+                actor.stop().await;
+                Ok(out)
+            } else {
+                anyhow::bail!("missing service `{service_name}`")
             }
-            .map_err(|e| e.context(format!("service `{service_name}`")));
-            if let Some(s) = &scope {
-                s.finished(res.as_ref().map_err(|e| format!("{e:#}")), started);
-            }
-            res
-        };
-        fut.await
+        }
+        .await
+        .map_err(|e| e.context(format!("service `{service_name}`")));
+
+        exec.finished(res.as_ref().map_err(|e| format!("{e:#}")), started);
+        res
     }
 }
 

@@ -12,26 +12,21 @@
 //! [`DEFAULT_HISTORY_CAPACITY`] records) are replayed first, so a subscriber that attaches after
 //! the machine started still sees `started` and everything since, with no gaps or duplicates.
 //!
-//! Services report streaming output with [`report_progress`]. The built-in `@starness/acp`,
-//! `@starness/exec`, and `@starness/http` drivers already do; custom
+//! Services report streaming output with [`ExecCtx::report_progress`](crate::ExecCtx::report_progress).
+//! The built-in `@starness/acp`, `@starness/exec`, and `@starness/http` drivers already do; custom
 //! [`HostCallbacks`](crate::HostCallbacks) services can call it too. It is a cheap no-op when the
 //! current service is not being traced.
 
-use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
-use secrecy::{ExposeSecret, SecretString};
 use serde::Serialize;
 use serde_json::Value;
-use starness_ir::{
-    BUDGET_EXCEEDED_EVENT, BUDGET_WARNING_EVENT, BillingMode, BudgetDef, CostSource, TokenUsage,
-    UsageTotals,
-};
+use starness_ir::{BillingMode, BudgetDef, CostSource, TokenUsage, UsageTotals};
 use tokio::sync::mpsc;
 
-use crate::usage::{BudgetCheckOutcome, BudgetViolation, UsageReport, UsageSample, UsageTracker};
+use crate::usage::{UsageReport, UsageTracker};
 
 /// Callback invoked by [`TraceHub`] to raise built-in budget events into the running statechart.
 pub type BudgetEventSink = Arc<dyn Fn(String, Value) + Send + Sync>;
@@ -274,7 +269,7 @@ impl TraceHub {
             parent_hub: None,
             started: Instant::now(),
             action_labels,
-            usage_tracker: Arc::new(UsageTracker::with_parent(None, current_usage_tracker())),
+            usage_tracker: Arc::new(UsageTracker::with_parent(None, None)),
             budget_event_sink,
             inner: Arc::new(Mutex::new(HubInner {
                 seq: base_seq,
@@ -353,6 +348,10 @@ impl TraceHub {
     /// Applies (or merges stricter) budget limits onto this run's [`UsageTracker`].
     pub fn apply_budget(&self, budget: &BudgetDef) {
         self.usage_tracker.apply_budget_override(budget);
+    }
+
+    pub(crate) fn parent_hub(&self) -> Option<&Arc<TraceHub>> {
+        self.parent_hub.as_ref()
     }
 
     pub(crate) fn raise_budget_event(&self, event_type: &str, payload: Value) {
@@ -486,280 +485,5 @@ impl TraceReceiver {
             out.push(r);
         }
         out
-    }
-}
-
-/// Identity of one `invoke`, attached to every trace event emitted while it executes.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct InvokeMeta {
-    pub invoke_id: String,
-    pub state: String,
-    pub src: String,
-    pub ordinal: usize,
-}
-
-/// Active service scope: where [`report_progress`] chunks are delivered.
-#[derive(Clone)]
-pub(crate) struct ServiceScope {
-    pub hub: Arc<TraceHub>,
-    pub meta: InvokeMeta,
-    redactions: Arc<Mutex<Vec<(SecretString, String)>>>,
-}
-
-impl ServiceScope {
-    pub(crate) fn new(hub: Arc<TraceHub>, meta: InvokeMeta) -> Self {
-        Self {
-            hub,
-            meta,
-            redactions: Arc::new(Mutex::new(Vec::new())),
-        }
-    }
-
-    fn register_redaction(&self, needle: SecretString, placeholder: &str) {
-        if needle.expose_secret().is_empty() {
-            return;
-        }
-        let mut guard = self
-            .redactions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard
-            .iter()
-            .any(|(n, _)| n.expose_secret() == needle.expose_secret())
-        {
-            return;
-        }
-        guard.push((needle, placeholder.to_owned()));
-        guard.sort_by_key(|a| std::cmp::Reverse(a.0.expose_secret().len()));
-    }
-
-    fn scrub_text(&self, text: &str) -> String {
-        let guard = self
-            .redactions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        crate::builtins::secrets::scrub_with_entries(text, &guard)
-    }
-
-    fn scrub_json(&self, val: &Value) -> Value {
-        let guard = self
-            .redactions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        crate::builtins::secrets::scrub_json_with_entries(val, &guard)
-    }
-
-    pub(crate) fn started(&self, input: &Value) {
-        self.hub.emit(TraceEvent::ServiceStarted {
-            invoke_id: self.meta.invoke_id.clone(),
-            state: self.meta.state.clone(),
-            src: self.meta.src.clone(),
-            input: self.scrub_json(input),
-        });
-    }
-
-    pub(crate) fn finished(&self, result: Result<&Value, String>, started: Instant) {
-        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let (ok, output, error) = match result {
-            Ok(v) => (true, Some(self.scrub_json(v)), None),
-            Err(e) => (false, None, Some(self.scrub_text(&e))),
-        };
-        self.hub.emit(TraceEvent::ServiceFinished {
-            invoke_id: self.meta.invoke_id.clone(),
-            state: self.meta.state.clone(),
-            src: self.meta.src.clone(),
-            ok,
-            output,
-            error,
-            duration_ms,
-        });
-    }
-
-    fn progress(&self, stream: ProgressKind, chunk: String) {
-        self.hub.emit(TraceEvent::ServiceProgress {
-            invoke_id: self.meta.invoke_id.clone(),
-            state: self.meta.state.clone(),
-            src: self.meta.src.clone(),
-            stream,
-            chunk: self.scrub_text(&chunk),
-        });
-    }
-}
-
-/// Registers a secret redaction pair (`raw_secret` -> `<secret:NAME>`) on the active [`ServiceScope`].
-pub(crate) fn register_scope_redaction(raw_secret: SecretString, placeholder: &str) {
-    if let Some(scope) = current_scope() {
-        scope.register_redaction(raw_secret, placeholder);
-    }
-}
-
-tokio::task_local! {
-    static ASYNC_SCOPE: ServiceScope;
-}
-
-thread_local! {
-    static SYNC_SCOPE: RefCell<Option<ServiceScope>> = const { RefCell::new(None) };
-}
-
-/// Runs `fut` with `scope` as the current service scope for [`report_progress`].
-pub(crate) async fn with_async_scope<F: std::future::Future>(scope: ServiceScope, fut: F) -> F::Output {
-    ASYNC_SCOPE.scope(scope, fut).await
-}
-
-/// Runs `f` with `scope` as the current service scope for [`report_progress`] on this thread.
-pub(crate) fn with_sync_scope<R>(scope: ServiceScope, f: impl FnOnce() -> R) -> R {
-    struct Reset(Option<ServiceScope>);
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            let prev = self.0.take();
-            SYNC_SCOPE.with(|s| *s.borrow_mut() = prev);
-        }
-    }
-    let prev = SYNC_SCOPE.with(|s| s.borrow_mut().replace(scope));
-    let _reset = Reset(prev);
-    f()
-}
-
-pub(crate) fn current_scope() -> Option<ServiceScope> {
-    ASYNC_SCOPE
-        .try_with(Clone::clone)
-        .ok()
-        .or_else(|| SYNC_SCOPE.with(|s| s.borrow().clone()))
-}
-
-/// Returns `true` when called from inside a traced service, so callers can skip
-/// building progress strings that nobody will see.
-pub fn progress_enabled() -> bool {
-    ASYNC_SCOPE.try_with(|_| ()).is_ok() || SYNC_SCOPE.with(|s| s.borrow().is_some())
-}
-
-/// Reports one chunk of streaming output from the currently running service.
-///
-/// Call this from inside a service registered with
-/// [`HostCallbacks::on_async_service`](crate::HostCallbacks::on_async_service) or
-/// [`HostCallbacks::on_sync_service`](crate::HostCallbacks::on_sync_service). Outside a traced
-/// service (or from a task spawned with `tokio::spawn`, which does not inherit the scope) it
-/// does nothing.
-pub fn report_progress(stream: ProgressKind, chunk: impl Into<String>) {
-    if let Some(scope) = current_scope() {
-        scope.progress(stream, chunk.into());
-    }
-}
-
-/// Returns the parent [`UsageTracker`] if currently executing inside a traced service scope.
-pub(crate) fn current_usage_tracker() -> Option<Arc<UsageTracker>> {
-    current_scope().map(|scope| Arc::clone(scope.hub.usage_tracker()))
-}
-
-/// Pre-call budget gate checked by `@starness/llm`, `@starness/decide`, and `@starness/acp`.
-///
-/// Always returns `Ok(())` when no hard budget cap has been exceeded (including reporting-only mode).
-pub fn check_budget_before_invoke() -> anyhow::Result<()> {
-    if let Some(scope) = current_scope() {
-        scope.hub.usage_tracker().check_before_invoke()?;
-    }
-    Ok(())
-}
-
-/// Checks whether an in-flight incremental usage update (e.g. ACP `usage_update`) crosses a hard cap.
-pub fn check_streaming_budget(
-    incremental_tokens: u64,
-    incremental_metered_usd: f64,
-) -> Option<BudgetViolation> {
-    current_scope().and_then(|scope| {
-        scope
-            .hub
-            .usage_tracker()
-            .check_streaming_cap(incremental_tokens, incremental_metered_usd)
-    })
-}
-
-/// Records one call's normalized token & cost usage into the active run's [`UsageTracker`] and
-/// [`TraceHub`], raising budget warning/exceeded events or failing if a hard budget is crossed.
-pub fn report_usage(sample: UsageSample) -> anyhow::Result<()> {
-    let Some(scope) = current_scope() else {
-        return Ok(());
-    };
-    let (totals, outcome, unpriced_warn) = scope.hub.usage_tracker().record_local(
-        &scope.meta.invoke_id,
-        &scope.meta.state,
-        &scope.meta.src,
-        sample.clone(),
-    );
-    scope.hub.emit(TraceEvent::UsageRecorded {
-        invoke_id: scope.meta.invoke_id.clone(),
-        state: scope.meta.state.clone(),
-        src: scope.meta.src.clone(),
-        provider: sample.provider.clone(),
-        model: sample.model.clone(),
-        billing: sample.billing,
-        tokens: sample.tokens,
-        metered_cost_usd: sample.metered_cost_usd,
-        equivalent_cost_usd: sample.equivalent_cost_usd,
-        cost_source: sample.cost_source,
-        totals: totals.clone(),
-    });
-    if let Some(warn_msg) = unpriced_warn {
-        scope.progress(ProgressKind::Log, warn_msg);
-    }
-
-    let mut hard_fail: Option<String> = None;
-    let mut handle_outcome = |hub: &TraceHub, totals: &UsageTotals, outcome: BudgetCheckOutcome| {
-        match outcome {
-            BudgetCheckOutcome::Ok => {}
-            BudgetCheckOutcome::Warning(v) => {
-                scope.progress(ProgressKind::Log, v.message.clone());
-                hub.raise_budget_event(
-                    BUDGET_WARNING_EVENT,
-                    serde_json::json!({
-                        "metric": v.metric,
-                        "limit": v.limit,
-                        "actual": v.actual,
-                        "message": v.message,
-                        "totals": totals,
-                    }),
-                );
-            }
-            BudgetCheckOutcome::ExceededEvent(v) => {
-                scope.progress(ProgressKind::Log, v.message.clone());
-                hub.raise_budget_event(
-                    BUDGET_EXCEEDED_EVENT,
-                    serde_json::json!({
-                        "metric": v.metric,
-                        "limit": v.limit,
-                        "actual": v.actual,
-                        "message": v.message,
-                        "totals": totals,
-                    }),
-                );
-            }
-            BudgetCheckOutcome::ExceededFail(v) => {
-                if hard_fail.is_none() {
-                    hard_fail = Some(v.message);
-                }
-            }
-        }
-    };
-
-    handle_outcome(&scope.hub, &totals, outcome);
-
-    // Roll up usage to every ancestor TraceHub so parent budgets accumulate and fire
-    // warning/exceeded events on the parent actor immediately.
-    let mut ancestor = scope.hub.parent_hub.as_ref().map(Arc::clone);
-    while let Some(parent_hub) = ancestor {
-        let (p_totals, p_outcome, _) = parent_hub.usage_tracker().record_local(
-            &scope.meta.invoke_id,
-            &scope.meta.state,
-            &scope.meta.src,
-            sample.clone(),
-        );
-        handle_outcome(&parent_hub, &p_totals, p_outcome);
-        ancestor = parent_hub.parent_hub.as_ref().map(Arc::clone);
-    }
-
-    if let Some(msg) = hard_fail {
-        Err(anyhow::anyhow!("{msg}"))
-    } else {
-        Ok(())
     }
 }

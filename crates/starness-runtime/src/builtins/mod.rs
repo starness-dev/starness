@@ -11,9 +11,9 @@ pub mod secrets;
 pub mod statechart;
 
 use serde_json::Value;
-use starness_ir::BuiltinService;
 
 use crate::HostCallbacks;
+use crate::driver::BuiltinEffectDriver;
 
 /// Formats an optional `context = ...` value (`True`, string, or JSON value) into `<context>...</context>`.
 pub(crate) fn render_state_context_block(
@@ -32,18 +32,7 @@ pub(crate) fn render_state_context_block(
     Some(format!("<context>\n{body}\n</context>"))
 }
 
-/// Registers all built-in `@starness/*` async drivers (`http`, `exec`, `acp`, `mcp`, `decide`, `llm`, `batch`) onto `callbacks`.
+/// Attaches the default [`BuiltinEffectDriver`] for all built-in `@starness/*` services onto `callbacks`.
 pub fn register_builtin_drivers(callbacks: HostCallbacks) -> HostCallbacks {
-    callbacks
-        .on_async_service(BuiltinService::Http.service_name(), http::execute_http_request)
-        .on_async_service(BuiltinService::Exec.service_name(), exec::execute_command)
-        .on_async_service(BuiltinService::Acp.service_name(), acp::execute_acp_turn)
-        .on_async_service(BuiltinService::Mcp.service_name(), mcp::execute_mcp_client_call)
-        .on_async_service(BuiltinService::Decide.service_name(), decide::execute_decision)
-        .on_async_service(BuiltinService::Llm.service_name(), llm::execute_llm)
-        .on_async_service(BuiltinService::Batch.service_name(), batch::execute_batch)
-        .on_async_service(
-            BuiltinService::Statechart.service_name(),
-            statechart::execute_statechart,
-        )
+    callbacks.with_effect_driver(BuiltinEffectDriver)
 }

@@ -10,17 +10,23 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
 use crate::builtins::secrets::{SecretScrubber, resolve_secret_string_map};
-use crate::trace::{ProgressKind, progress_enabled, report_progress};
+use crate::exec_ctx::ExecCtx;
+use crate::trace::ProgressKind;
 
 /// Executes an `ExecSpec` (or `list[str]`) command specification from `@starness/exec`.
 /// Uses `kill_on_drop(true)` so exiting the owning state immediately terminates the child process.
-pub async fn execute_command(_ctx: Value, input: Value) -> anyhow::Result<Value> {
-    let mut scrubber = SecretScrubber::new();
-    let res = execute_command_inner(&input, &mut scrubber).await;
+pub async fn execute_command(
+    exec: &ExecCtx,
+    _ctx: Value,
+    input: Value,
+) -> anyhow::Result<Value> {
+    let mut scrubber = SecretScrubber::with_exec(exec);
+    let res = execute_command_inner(exec, &input, &mut scrubber).await;
     scrubber.scrub_result(res)
 }
 
 async fn execute_command_inner(
+    exec: &ExecCtx,
     input: &Value,
     scrubber: &mut SecretScrubber,
 ) -> anyhow::Result<Value> {
@@ -104,8 +110,8 @@ async fn execute_command_inner(
     // (`kill_on_drop`), the process-group guard, and the readers together.
     let run = async {
         let (stdout_bytes, stderr_bytes, status) = tokio::try_join!(
-            read_streamed(stdout_pipe, ProgressKind::Stdout),
-            read_streamed(stderr_pipe, ProgressKind::Stderr),
+            read_streamed(exec, stdout_pipe, ProgressKind::Stdout),
+            read_streamed(exec, stderr_pipe, ProgressKind::Stderr),
             child.wait(),
         )?;
         Ok::<_, std::io::Error>((stdout_bytes, stderr_bytes, status))
@@ -153,6 +159,7 @@ fn parse_string_list(arr: &[Value]) -> anyhow::Result<Vec<String>> {
 
 /// Reads `pipe` to EOF, returning all bytes and reporting each line as `stream` progress.
 async fn read_streamed<R: AsyncRead + Unpin>(
+    exec: &ExecCtx,
     pipe: R,
     stream: ProgressKind,
 ) -> std::io::Result<Vec<u8>> {
@@ -166,9 +173,9 @@ async fn read_streamed<R: AsyncRead + Unpin>(
             break;
         }
         all.extend_from_slice(&line);
-        if progress_enabled() {
+        if exec.progress_enabled() {
             let text = String::from_utf8_lossy(&line);
-            report_progress(stream, text.trim_end_matches(['\n', '\r']));
+            exec.report_progress(stream, text.trim_end_matches(['\n', '\r']));
         }
     }
     Ok(all)
@@ -229,7 +236,7 @@ mod tests {
             "check": false
         });
 
-        let err = execute_command(Value::Null, input)
+        let err = execute_command(&ExecCtx::empty(), Value::Null, input)
             .await
             .expect_err("command should time out");
         assert!(err.to_string().contains("timed out"), "unexpected error: {err}");

@@ -1407,7 +1407,7 @@ chart = statechart(
     let s_clone = Arc::clone(&started);
     let c_clone = Arc::clone(&completed);
 
-    let cb = HostCallbacks::new().on_async_service("SLOW", move |_ctx, _inp| {
+    let cb = HostCallbacks::new().on_async_service("SLOW", move |_exec, _ctx, _inp| {
         let s = Arc::clone(&s_clone);
         let c = Arc::clone(&c_clone);
         async move {

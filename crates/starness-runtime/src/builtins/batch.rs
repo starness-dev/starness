@@ -7,7 +7,8 @@ use serde_json::{Value, json};
 
 use crate::builtins::{exec, http, mcp, statechart};
 use starness_starlark::INVOKE_STATECHART_REF_KEY;
-use crate::trace::{ProgressKind, report_progress};
+use crate::exec_ctx::ExecCtx;
+use crate::trace::ProgressKind;
 
 const DEFAULT_MAX_CONCURRENCY: usize = 4;
 const MAX_CONCURRENCY_CAP: usize = 64;
@@ -44,7 +45,7 @@ fn infer_kind(explicit: Option<&str>, spec: &Value) -> anyhow::Result<String> {
     )
 }
 
-async fn run_single_item(ctx: Value, item: ParsedBatchItem) -> (usize, Value) {
+async fn run_single_item(exec: &ExecCtx, ctx: Value, item: ParsedBatchItem) -> (usize, Value) {
     let ParsedBatchItem {
         index,
         id,
@@ -52,13 +53,13 @@ async fn run_single_item(ctx: Value, item: ParsedBatchItem) -> (usize, Value) {
         spec,
     } = item;
 
-    report_progress(ProgressKind::ToolCall, format!("{id} ({kind}) running"));
+    exec.report_progress(ProgressKind::ToolCall, format!("{id} ({kind}) running"));
 
     let res = match kind.as_str() {
-        "exec" => exec::execute_command(ctx, spec).await,
-        "http" => http::execute_http_request(ctx, spec).await,
-        "mcp" => mcp::execute_mcp_client_call(ctx, spec).await,
-        "statechart" => statechart::execute_statechart(ctx, spec).await,
+        "exec" => exec::execute_command(exec, ctx, spec).await,
+        "http" => http::execute_http_request(exec, ctx, spec).await,
+        "mcp" => mcp::execute_mcp_client_call(exec, ctx, spec).await,
+        "statechart" => statechart::execute_statechart(exec, ctx, spec).await,
         other => Err(anyhow::anyhow!(
             "unsupported batch item kind `{other}` (expected `exec`, `http`, `mcp`, or `statechart`)"
         )),
@@ -66,7 +67,7 @@ async fn run_single_item(ctx: Value, item: ParsedBatchItem) -> (usize, Value) {
 
     match res {
         Ok(output) => {
-            report_progress(ProgressKind::ToolCall, format!("{id} ({kind}) ok"));
+            exec.report_progress(ProgressKind::ToolCall, format!("{id} ({kind}) ok"));
             (
                 index,
                 json!({
@@ -80,7 +81,7 @@ async fn run_single_item(ctx: Value, item: ParsedBatchItem) -> (usize, Value) {
         }
         Err(err) => {
             let msg = format!("{err:#}");
-            report_progress(ProgressKind::ToolCall, format!("{id} ({kind}) error: {msg}"));
+            exec.report_progress(ProgressKind::ToolCall, format!("{id} ({kind}) error: {msg}"));
             (
                 index,
                 json!({
@@ -99,7 +100,7 @@ async fn run_single_item(ctx: Value, item: ParsedBatchItem) -> (usize, Value) {
 ///
 /// Dropping the returned future (for example on `INTERRUPT` or state exit) cancels all in-flight
 /// child operations immediately.
-pub async fn execute_batch(ctx: Value, input: Value) -> anyhow::Result<Value> {
+pub async fn execute_batch(exec: &ExecCtx, ctx: Value, input: Value) -> anyhow::Result<Value> {
     let obj = input
         .as_object()
         .context("invoke_all input must be an object with `items`")?;
@@ -144,7 +145,7 @@ pub async fn execute_batch(ctx: Value, input: Value) -> anyhow::Result<Value> {
     let mut indexed_results: Vec<(usize, Value)> = stream::iter(parsed)
         .map(|item| {
             let ctx_clone = ctx.clone();
-            async move { run_single_item(ctx_clone, item).await }
+            async move { run_single_item(exec, ctx_clone, item).await }
         })
         .buffer_unordered(max_concurrency)
         .collect()
@@ -198,7 +199,7 @@ mod tests {
             ]
         });
 
-        let out = execute_batch(json!({}), input)
+        let out = execute_batch(&ExecCtx::empty(), json!({}), input)
             .await
             .expect("batch should succeed with per-item error isolation");
         assert_eq!(out["ok_count"], 2);

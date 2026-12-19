@@ -29,7 +29,8 @@ use crate::pricing::{
     DriverFamily, LlmModelCheck, PricingService, parse_billing_mode_value,
     parse_model_pricing_value,
 };
-use crate::trace::{ProgressKind, check_budget_before_invoke, report_progress, report_usage};
+use crate::exec_ctx::ExecCtx;
+use crate::trace::ProgressKind;
 use crate::usage::UsageSample;
 use starness_ir::{BillingMode, ModelPricing, TokenUsage};
 
@@ -58,13 +59,14 @@ struct ParsedModelSpec {
 }
 
 /// Executes an `invoke_llm(...)` specification from `@starness/llm`.
-pub async fn execute_llm(ctx: Value, input: Value) -> anyhow::Result<Value> {
-    let mut scrubber = SecretScrubber::new();
-    let res = execute_llm_inner(&ctx, &input, &mut scrubber).await;
+pub async fn execute_llm(exec: &ExecCtx, ctx: Value, input: Value) -> anyhow::Result<Value> {
+    let mut scrubber = SecretScrubber::with_exec(exec);
+    let res = execute_llm_inner(exec, &ctx, &input, &mut scrubber).await;
     scrubber.scrub_result(res)
 }
 
 async fn execute_llm_inner(
+    exec: &ExecCtx,
     machine_ctx: &Value,
     input: &Value,
     scrubber: &mut SecretScrubber,
@@ -73,7 +75,7 @@ async fn execute_llm_inner(
         .as_object()
         .ok_or_else(|| anyhow::anyhow!("`@starness/llm` input must be an object"))?;
 
-    check_budget_before_invoke()?;
+    exec.check_budget_before_invoke()?;
 
     let raw_model = obj
         .get("model")
@@ -208,7 +210,7 @@ async fn execute_llm_inner(
         target.auth = AuthData::from_single(api_key.expose_secret());
     } else if let AuthData::FromEnv(env_name) = &target.auth {
         let env_val = std::env::var(env_name).ok().filter(|v| !v.is_empty());
-        let active_machine = crate::trace::current_scope().map(|s| s.hub.machine_id().to_owned());
+        let active_machine = exec.machine_id();
         if let Some(val) = env_val {
             let secret = SecretString::from(val.clone());
             scrubber.register(env_name, &secret);
@@ -220,7 +222,7 @@ async fn execute_llm_inner(
         } else if let Ok(Some(sec)) = crate::builtins::secrets::keychain_get_scoped(
             crate::builtins::secrets::DEFAULT_KEYCHAIN_SERVICE,
             env_name,
-            active_machine.as_deref(),
+            active_machine,
         ) {
             scrubber.register(env_name, &sec);
             target.auth = AuthData::from_single(sec.expose_secret());
@@ -260,9 +262,9 @@ async fn execute_llm_inner(
     let deadline = Duration::from_millis(timeout_ms);
     let outcome = tokio::time::timeout(deadline, async {
         if stream {
-            run_streaming_chat(client, target, chat_req, &options).await
+            run_streaming_chat(exec, client, target, chat_req, &options).await
         } else {
-            run_oneshot_chat(client, target, chat_req, &options).await
+            run_oneshot_chat(exec, client, target, chat_req, &options).await
         }
     })
     .await
@@ -284,7 +286,7 @@ async fn execute_llm_inner(
                     "LLM `{requested_model_name}` did not return valid JSON for schema `{spec_name}`"
                 )
             })?;
-            report_progress(ProgressKind::Artifact, format!("{spec_name}: {parsed}"));
+            exec.report_progress(ProgressKind::Artifact, format!("{spec_name}: {parsed}"));
             parsed
         }
         _ => Value::Null,
@@ -353,7 +355,7 @@ async fn execute_llm_inner(
         None,
         &token_usage,
     );
-    report_usage(UsageSample {
+    exec.report_usage(UsageSample {
         provider: provider_str.clone(),
         model: effective_model.clone(),
         billing: resolved.effective_billing,
@@ -400,6 +402,7 @@ struct ChatOutcome {
 }
 
 async fn run_oneshot_chat(
+    exec: &ExecCtx,
     client: &Client,
     target: genai::ServiceTarget,
     chat_req: ChatRequest,
@@ -414,13 +417,13 @@ async fn run_oneshot_chat(
     let tool_calls: Vec<ToolCall> = res.tool_calls().into_iter().cloned().collect();
 
     if let Some(thought) = &reasoning {
-        report_progress(ProgressKind::AgentThought, thought.clone());
+        exec.report_progress(ProgressKind::AgentThought, thought.clone());
     }
     if !text.is_empty() {
-        report_progress(ProgressKind::AgentText, text.clone());
+        exec.report_progress(ProgressKind::AgentText, text.clone());
     }
     for tc in &tool_calls {
-        report_progress(
+        exec.report_progress(
             ProgressKind::ToolCall,
             format!("{}({})", tc.fn_name, tc.fn_arguments),
         );
@@ -444,6 +447,7 @@ async fn run_oneshot_chat(
 }
 
 async fn run_streaming_chat(
+    exec: &ExecCtx,
     client: &Client,
     target: genai::ServiceTarget,
     chat_req: ChatRequest,
@@ -470,13 +474,13 @@ async fn run_streaming_chat(
             ChatStreamEvent::Chunk(chunk) => {
                 if !chunk.content.is_empty() {
                     streamed_text.push_str(&chunk.content);
-                    report_progress(ProgressKind::AgentText, chunk.content);
+                    exec.report_progress(ProgressKind::AgentText, chunk.content);
                 }
             }
             ChatStreamEvent::ReasoningChunk(chunk) => {
                 if !chunk.content.is_empty() {
                     streamed_reasoning.push_str(&chunk.content);
-                    report_progress(ProgressKind::AgentThought, chunk.content);
+                    exec.report_progress(ProgressKind::AgentThought, chunk.content);
                 }
             }
             ChatStreamEvent::ThoughtSignatureChunk(chunk) => {
@@ -486,7 +490,7 @@ async fn run_streaming_chat(
             }
             ChatStreamEvent::ToolCallChunk(tc_chunk) => {
                 let tc = tc_chunk.tool_call;
-                report_progress(
+                exec.report_progress(
                     ProgressKind::ToolCall,
                     format!("{}({})", tc.fn_name, tc.fn_arguments),
                 );
@@ -1167,7 +1171,7 @@ mod tests {
             "timeout_ms": 10000
         });
 
-        let out = execute_llm(json!({}), input.clone())
+        let out = execute_llm(&ExecCtx::empty(), json!({}), input.clone())
             .await
             .expect("streaming structured LLM call should succeed");
         assert_eq!(out["provider"], "openai");
@@ -1181,7 +1185,7 @@ mod tests {
 
         let mut non_stream_input = input;
         non_stream_input["stream"] = json!(false);
-        let err = execute_llm(json!({}), non_stream_input)
+        let err = execute_llm(&ExecCtx::empty(), json!({}), non_stream_input)
             .await
             .expect_err("401 should fail");
         let _ = std::fs::remove_file(&secret_file);
@@ -1289,6 +1293,7 @@ mod tests {
         }]);
 
         let turn1 = execute_llm(
+            &ExecCtx::empty(),
             json!({}),
             json!({
                 "model": base_model,
@@ -1307,6 +1312,7 @@ mod tests {
         assert_eq!(turn1["tool_calls"][0]["args"]["command"], "echo hi");
 
         let turn2 = execute_llm(
+            &ExecCtx::empty(),
             json!({}),
             json!({
                 "model": base_model,

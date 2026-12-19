@@ -3,8 +3,10 @@
 
 pub mod atif;
 pub mod builtins;
+pub mod driver;
 pub mod engine;
 pub mod eval;
+pub mod exec_ctx;
 pub mod mcp_auth;
 pub mod mcp_server;
 pub mod pricing;
@@ -54,11 +56,9 @@ pub use serve::{
     record_compound_history, serve_charts_http,
 };
 pub use store::{InstanceSnapshot, InstanceStatus, SqliteStore};
-pub use trace::{
-    ProgressKind, TraceEvent, TraceEventInfo, TraceHub, TraceReceiver, TraceRecord,
-    check_budget_before_invoke, check_streaming_budget, progress_enabled, report_progress,
-    report_usage,
-};
+pub use driver::{BuiltinEffectDriver, EffectDriver, EffectFuture};
+pub use exec_ctx::{ExecCtx, InvokeMeta, StateChartRuntimeScope, ToolRuntimeScope};
+pub use trace::{ProgressKind, TraceEvent, TraceEventInfo, TraceHub, TraceReceiver, TraceRecord};
 pub use usage::{
     BudgetCheckOutcome, BudgetViolation, UsageRecord, UsageReport, UsageSample, UsageTracker,
     format_count, format_usage_summary, format_usd,
@@ -106,11 +106,11 @@ type SyncActionHandler =
 type SyncGuardHandler =
     Arc<dyn Fn(&Value, &ChartEvent) -> anyhow::Result<bool> + Send + Sync + 'static>;
 type SyncServiceHandler =
-    Arc<dyn Fn(&Value, &Value) -> anyhow::Result<Value> + Send + Sync + 'static>;
+    Arc<dyn Fn(&ExecCtx, &Value, &Value) -> anyhow::Result<Value> + Send + Sync + 'static>;
 type SyncDelayHandler =
     Arc<dyn Fn(&Value, &ChartEvent) -> anyhow::Result<f64> + Send + Sync + 'static>;
 type AsyncServiceHandler = Arc<
-    dyn Fn(Value, Value) -> Pin<Box<dyn Future<Output = anyhow::Result<Value>> + Send>>
+    dyn Fn(ExecCtx, Value, Value) -> Pin<Box<dyn Future<Output = anyhow::Result<Value>> + Send>>
         + Send
         + Sync
         + 'static,
@@ -125,6 +125,7 @@ pub struct HostCallbacks {
     dynamic_delays: HashMap<String, SyncDelayHandler>,
     sync_services: HashMap<String, SyncServiceHandler>,
     async_services: HashMap<String, AsyncServiceHandler>,
+    effect_driver: Option<Arc<dyn EffectDriver>>,
     child_machines: HashMap<String, Arc<CompiledChart>>,
     strict_actions: bool,
     budget_override: Option<starness_ir::BudgetDef>,
@@ -151,6 +152,7 @@ impl std::fmt::Debug for HostCallbacks {
                 "async_services",
                 &self.async_services.keys().collect::<Vec<_>>(),
             )
+            .field("has_effect_driver", &self.effect_driver.is_some())
             .field(
                 "child_machines",
                 &self.child_machines.keys().collect::<Vec<_>>(),
@@ -235,27 +237,43 @@ impl HostCallbacks {
         self
     }
 
-    /// Registers a synchronous service `(ctx, input) -> Result<Value>` usable in both
+    /// Attaches a typed [`EffectDriver`] for built-in `@starness/*` services.
+    #[must_use]
+    pub fn with_effect_driver<D: EffectDriver>(mut self, driver: D) -> Self {
+        self.effect_driver = Some(Arc::new(driver));
+        self
+    }
+
+    /// Attaches a shared typed [`EffectDriver`] for built-in `@starness/*` services.
+    #[must_use]
+    pub fn with_effect_driver_arc(mut self, driver: Arc<dyn EffectDriver>) -> Self {
+        self.effect_driver = Some(driver);
+        self
+    }
+
+    /// Registers a synchronous service `(exec, ctx, input) -> Result<Value>` usable in both
     /// [`ChartSyncRunner`] and [`ChartActor`] via Starlark `invoke(src = ...)`.
     #[must_use]
     pub fn on_sync_service<F>(mut self, name: impl Into<String>, handler: F) -> Self
     where
-        F: Fn(&Value, &Value) -> anyhow::Result<Value> + Send + Sync + 'static,
+        F: Fn(&ExecCtx, &Value, &Value) -> anyhow::Result<Value> + Send + Sync + 'static,
     {
         self.sync_services.insert(name.into(), Arc::new(handler));
         self
     }
 
-    /// Registers an asynchronous Tokio service `(ctx, input) -> Future<Result<Value>>`
+    /// Registers an asynchronous Tokio service `(exec, ctx, input) -> Future<Result<Value>>`
     /// invoked via Starlark `invoke(src = ...)` and cancelled automatically if the state exits.
     #[must_use]
     pub fn on_async_service<F, Fut>(mut self, name: impl Into<String>, handler: F) -> Self
     where
-        F: Fn(Value, Value) -> Fut + Send + Sync + 'static,
+        F: Fn(ExecCtx, Value, Value) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = anyhow::Result<Value>> + Send + 'static,
     {
-        self.async_services
-            .insert(name.into(), Arc::new(move |ctx, inp| Box::pin(handler(ctx, inp))));
+        self.async_services.insert(
+            name.into(),
+            Arc::new(move |exec, ctx, inp| Box::pin(handler(exec, ctx, inp))),
+        );
         self
     }
 
@@ -2237,7 +2255,7 @@ chart = machine(
 "#;
         let chart = compile_starlark_str("checkout_invoke.star", src, None).expect("compile");
 
-        let ok_callbacks = HostCallbacks::new().on_sync_service("STRIPE_CHARGE", |ctx, input| {
+        let ok_callbacks = HostCallbacks::new().on_sync_service("STRIPE_CHARGE", |_exec, ctx, input| {
             assert_eq!(ctx["amount"], json!(4900));
             assert_eq!(input["currency"], json!("USD"));
             Ok(json!({"receipt_id": "rcpt_9988"}))
@@ -2249,7 +2267,7 @@ chart = machine(
         assert!(runner.is_done());
         assert_eq!(runner.context()["receipt_id"], json!("rcpt_9988"));
 
-        let err_callbacks = HostCallbacks::new().on_sync_service("STRIPE_CHARGE", |_ctx, _inp| {
+        let err_callbacks = HostCallbacks::new().on_sync_service("STRIPE_CHARGE", |_exec, _ctx, _inp| {
             anyhow::bail!("card_declined")
         });
 
@@ -2302,7 +2320,7 @@ chart = machine(
         let chart = compile_starlark_str("async_payment.star", src, None).expect("compile");
 
         let ok_callbacks =
-            HostCallbacks::new().on_async_service("AUTHORIZE_PAYMENT", |_ctx, _input| async move {
+            HostCallbacks::new().on_async_service("AUTHORIZE_PAYMENT", |_exec, _ctx, _input| async move {
                 tokio::time::sleep(std::time::Duration::from_millis(15)).await;
                 Ok(json!({"token": "tok_live_abc"}))
             });
@@ -2315,7 +2333,7 @@ chart = machine(
         actor.stop().await;
 
         let slow_callbacks =
-            HostCallbacks::new().on_async_service("AUTHORIZE_PAYMENT", |_ctx, _input| async move {
+            HostCallbacks::new().on_async_service("AUTHORIZE_PAYMENT", |_exec, _ctx, _input| async move {
                 tokio::time::sleep(std::time::Duration::from_secs(5)).await;
                 Ok(json!({"token": "should_never_arrive"}))
             });
@@ -3137,9 +3155,9 @@ chart = machine(
 )
 "#;
         let chart = compile_starlark_str("custom.star", src, None).expect("compile");
-        let callbacks = HostCallbacks::new().on_async_service("JOB", |_ctx, input| async move {
+        let callbacks = HostCallbacks::new().on_async_service("JOB", |exec, _ctx, input| async move {
             for i in 0..input["n"].as_u64().unwrap_or(0) {
-                report_progress(ProgressKind::Log, format!("step {i}"));
+                exec.report_progress(ProgressKind::Log, format!("step {i}"));
             }
             anyhow::bail!("job exploded")
         });

@@ -11,7 +11,8 @@ use serde_json::{Map, Value, json};
 use crate::builtins::secrets::{
     SecretScrubber, resolve_secret_string_map, resolve_secrets_in_value,
 };
-use crate::trace::{ProgressKind, report_progress};
+use crate::exec_ctx::ExecCtx;
+use crate::trace::ProgressKind;
 
 fn shared_http_client() -> &'static Client {
     static CLIENT: OnceLock<Client> = OnceLock::new();
@@ -24,13 +25,18 @@ fn shared_http_client() -> &'static Client {
 }
 
 /// Executes an `HttpRequest` JSON specification resolved from `@starness/http`.
-pub async fn execute_http_request(_ctx: Value, input: Value) -> anyhow::Result<Value> {
-    let mut scrubber = SecretScrubber::new();
-    let res = execute_http_request_inner(&input, &mut scrubber).await;
+pub async fn execute_http_request(
+    exec: &ExecCtx,
+    _ctx: Value,
+    input: Value,
+) -> anyhow::Result<Value> {
+    let mut scrubber = SecretScrubber::with_exec(exec);
+    let res = execute_http_request_inner(exec, &input, &mut scrubber).await;
     scrubber.scrub_result(res)
 }
 
 async fn execute_http_request_inner(
+    exec: &ExecCtx,
     input: &Value,
     scrubber: &mut SecretScrubber,
 ) -> anyhow::Result<Value> {
@@ -78,7 +84,7 @@ async fn execute_http_request_inner(
         req = req.body(b.to_owned());
     }
 
-    report_progress(ProgressKind::Http, format!("{method_str} {url}"));
+    exec.report_progress(ProgressKind::Http, format!("{method_str} {url}"));
 
     let response = req
         .send()
@@ -100,7 +106,7 @@ async fn execute_http_request_inner(
         .await
         .context("failed reading HTTP response body")?;
 
-    report_progress(
+    exec.report_progress(
         ProgressKind::Http,
         format!("{method_str} {url} -> {status} ({} bytes)", bytes.len()),
     );
