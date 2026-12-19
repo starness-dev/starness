@@ -1,18 +1,20 @@
 pub mod diagnostics;
 pub mod model;
+pub mod schema;
 pub mod state_path;
 pub mod usage;
 pub use diagnostics::{
     DiagnosticRenderOptions, DiagnosticSeverity, IrDiagnostic, SourceSpan, SpannedDiagnostic,
     did_you_mean, format_ir_diagnostics, format_spanned_diagnostic, format_spanned_diagnostics,
 };
+pub use schema::{EventDef, MachineSchema, NamedTypeSchema, RecordFieldShape, TypeShape};
 pub use state_path::StatePath;
 pub use usage::{
     BUDGET_EXCEEDED_EVENT, BUDGET_WARNING_EVENT, BillingMode, BudgetDef, BudgetExceededAction,
     CostSource, ModelPricing, TokenUsage, UsageCost, UsageTotals,
 };
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 
 use diagnostics::{HintCandidates, collect_local_state_names, state_list_note};
@@ -584,6 +586,8 @@ pub struct MachineDef {
     pub description: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget: Option<BudgetDef>,
+    #[serde(default)]
+    pub schema: MachineSchema,
     /// Source call-site span of `statechart(...)` / `machine(...)`.
     #[serde(skip)]
     pub span: Option<SourceSpan>,
@@ -725,6 +729,36 @@ struct NodeRecord<'a> {
 }
 
 impl MachineDef {
+    /// Collects all declared transition and `forbid` event names across the state hierarchy.
+    pub fn collect_event_defs(&self) -> BTreeMap<String, EventDef> {
+        fn walk(states: &IndexMap<StateId, StateNodeDef>, out: &mut BTreeMap<String, EventDef>) {
+            for node in states.values() {
+                for tr in node.on() {
+                    if tr.event.is_empty() {
+                        continue;
+                    }
+                    out.entry(tr.event.clone())
+                        .and_modify(|existing| {
+                            if existing.description.is_none() {
+                                existing.description = tr.description.clone();
+                            }
+                        })
+                        .or_insert_with(|| EventDef {
+                            name: tr.event.clone(),
+                            payload_schema: None,
+                            description: tr.description.clone(),
+                        });
+                }
+                if let Some(children) = node.children() {
+                    walk(children, out);
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        walk(&self.states, &mut out);
+        out
+    }
+
     /// Returns all `Final` state IDs declared anywhere in this statechart (in declaration order).
     pub fn final_state_ids(&self) -> Vec<StateId> {
         fn walk(states: &IndexMap<StateId, StateNodeDef>, out: &mut Vec<StateId>) {
@@ -1778,6 +1812,7 @@ mod tests {
             output: None,
             description: None,
             budget: None,
+            schema: MachineSchema::default(),
             span: None,
             budget_span: None,
             secret_spans: HashMap::new(),
@@ -1927,6 +1962,7 @@ mod tests {
             output: None,
             description: None,
             budget: None,
+            schema: MachineSchema::default(),
             span: None,
             budget_span: None,
             secret_spans: HashMap::new(),
@@ -1980,6 +2016,7 @@ mod tests {
             output: None,
             description: None,
             budget: None,
+            schema: MachineSchema::default(),
             span: None,
             budget_span: None,
             secret_spans: HashMap::new(),
@@ -2078,6 +2115,7 @@ mod tests {
             output: None,
             description: None,
             budget: None,
+            schema: MachineSchema::default(),
             span: None,
             budget_span: None,
             secret_spans: HashMap::new(),
@@ -2132,6 +2170,7 @@ mod tests {
             output: None,
             description: None,
             budget: None,
+            schema: MachineSchema::default(),
             span: None,
             budget_span: None,
             secret_spans: HashMap::new(),
@@ -2338,6 +2377,7 @@ mod tests {
             output: None,
             description: None,
             budget: None,
+            schema: MachineSchema::default(),
             span: None,
             budget_span: None,
             secret_spans: HashMap::new(),

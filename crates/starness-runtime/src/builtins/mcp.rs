@@ -664,7 +664,7 @@ fn execute_mcp_tool_call(tool_name: &str, args: &Value, ctx: &ServerContext) -> 
 
 fn eval_read_tool(
     tool_name: &str,
-    shape: Option<&starness_starlark::TypeShape>,
+    shape: Option<&starness_ir::TypeShape>,
     schema_ctor: Option<&OwnedFrozenValue>,
     handler: &OwnedFrozenValue,
     args: &Value,
@@ -714,7 +714,7 @@ fn eval_read_tool(
 
 pub(crate) fn eval_and_validate_artifact(
     tool_name: &str,
-    shape: &starness_starlark::TypeShape,
+    shape: &starness_ir::TypeShape,
     schema_ctor: &OwnedFrozenValue,
     validate: Option<&OwnedFrozenValue>,
     args: &Value,
