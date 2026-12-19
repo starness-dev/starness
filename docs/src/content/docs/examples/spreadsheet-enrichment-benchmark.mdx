@@ -1,0 +1,106 @@
+---
+title: "Benchmark: Deterministic Statechart vs. LLM Loop vs. Coding Harness"
+description: Reproducible 3-way Starness benchmark measuring token spend, USD cost, latency, and accuracy across a spreadsheet enrichment workflow.
+sidebar:
+  label: Spreadsheet Enrichment Benchmark
+---
+
+How much do you actually save when you stop spending tokens on control flow?
+
+Instead of relying on hand-waved estimates, Starness ships a self-contained, zero-credential benchmark in [`benchmarks/spreadsheet_enrichment/`](https://github.com/starness-dev/starness/tree/main/benchmarks/spreadsheet_enrichment) that runs the **exact same workflow** across three orchestration tiers—all written as `.star` statecharts and measured with Starness's built-in `UsageTracker` and typed [`statechart_usage(ev)`](/modules/statechart/#child-usage--timing-statechart_usage--statechart_duration_ms).
+
+---
+
+## The Workflow
+
+Given a 30-row CSV (`fixtures/invoices.csv`) and a local mock CRM/escalation HTTP service (`fixtures/mock_service.py`):
+
+1. **Extract & filter** rows where `status == "overdue"`, `amount_usd >= 2500`, and `days_overdue >= 30` (exact ground truth: **6 rows** totaling **\$49,300**, including boundary traps at `$2,500 / 30d`, `$2,499 / 60d`, and `$4,000 / 29d`).
+2. **Look up** each matching account via `GET /accounts/<account_id>`.
+3. **Create an escalation ticket** via `POST /escalations` for each matching invoice.
+4. **Draft** a tailored 1–2 sentence `outreach_note` per account (using CRM `risk_notes`) and a 2–3 sentence `executive_summary`, returning a typed `EnrichmentReport`.
+
+---
+
+## The Three `.star` Variants
+
+| Tier | File | Control Flow | LLM / Agent Scope |
+| :--- | :--- | :--- | :--- |
+| **Tier 3 — Deterministic Statechart** | `deterministic.star` | Explicit states (`read_csv` → parallel `lookup_accounts` → parallel `create_escalations` → `draft_notes`) | **1 scoped `invoke_llm` call** (structured `DraftNotes` over only the 6 enriched records). Zero tokens spent on CSV filtering, HTTP calls, or formatting. |
+| **Tier 2 — `invoke_llm` Tool Loop** | `agent_llm.star` | Probabilistic `thinking <-> acting` ReAct loop | LLM reads the full 30-row CSV into context, calls `lookup_account` & `create_escalation` tools across turns, and submits `EnrichmentReport`. Context grows on every turn. |
+| **Tier 1 — `invoke_agent` ACP Harness** | `agent_acp.star` | Autonomous coding harness (Claude Code, Codex, OpenCode) | Full coding harness with system prompt, shell/HTTP exploration, and a `required = True` `submit_report` MCP artifact tool. |
+
+### Orchestrated by `run_benchmark.star`
+
+`run_benchmark.star` composes all three variants **in-process** via `invoke_statechart`:
+- Starts and stops `fixtures/mock_service.py` automatically.
+- Extracts each variant's isolated token breakdown, metered/subscription USD cost, call count, and wall-clock latency using `statechart_usage(ev) -> StateChartUsage` and `statechart_duration_ms(ev) -> int`.
+- Grades every variant's `EnrichmentReport` deterministically against the 5 ground-truth checks (`matched_count`, `total_overdue_usd`, exact invoice IDs, exact ticket IDs, non-empty outreach notes & summary).
+- Prints a side-by-side Markdown comparison table and optionally writes machine-readable `results.json`.
+
+---
+
+## Visual Comparison
+
+### `deterministic.star` (0 control-flow tokens)
+
+```mermaid
+stateDiagram-v2
+    [*] --> read_csv
+    read_csv : invoke / exec
+    lookup_accounts : invoke / batch
+    create_escalations : invoke / batch
+    draft_notes : invoke / llm
+
+    read_csv --> lookup_accounts : done.invoke.read_invoices_csv / assign store_matches
+    lookup_accounts --> create_escalations : done.invoke.lookup_accounts_batch / assign store_accounts
+    create_escalations --> draft_notes : done.invoke.create_escalations_batch / assign store_tickets
+    draft_notes --> done : done.invoke.draft_outreach_notes / assign store_draft_notes
+    done --> [*]
+```
+
+### `agent_llm.star` (Probabilistic `thinking <-> acting` loop)
+
+```mermaid
+stateDiagram-v2
+    [*] --> thinking
+    thinking : invoke / llm
+    acting : invoke / batch
+
+    thinking --> done : done.invoke.llm_agent_turn [has_submit_report_call] / assign capture_submitted_report
+    thinking --> acting : done.invoke.llm_agent_turn [should_run_tools] / assign record_tool_turn
+    acting --> thinking : done.invoke.execute_llm_tools / assign append_tool_results
+    done --> [*]
+```
+
+---
+
+## Reproduce It Yourself
+
+```bash
+# 1. Static verification & offline unit tests ($0 spent)
+starness check benchmarks/spreadsheet_enrichment/run_benchmark.star \
+  benchmarks/spreadsheet_enrichment/run_benchmark_test.star
+starness test benchmarks/spreadsheet_enrichment/run_benchmark_test.star
+
+# 2. Run the full 3-way benchmark live (auto-manages local mock HTTP service)
+starness run benchmarks/spreadsheet_enrichment/run_benchmark.star
+
+# 3. Swap model or harness, and save results.json
+starness run benchmarks/spreadsheet_enrichment/run_benchmark.star \
+  --context '{"model": "gpt-6-luna", "agent": "codex", "out_path": "benchmarks/spreadsheet_enrichment/results.json"}'
+
+# 4. Run 2-way only (skip ACP harness)
+starness run benchmarks/spreadsheet_enrichment/run_benchmark.star \
+  --context '{"include_acp": false}'
+```
+
+---
+
+## Why the Gap Widens at Scale
+
+- **Quadratic context growth in tool loops:** Every tool call in `agent_llm.star` appends to `messages`, so earlier CSV rows and lookup responses are re-billed on every subsequent turn.
+- **Boundary-condition drift:** Probabilistic loops occasionally slip on `>=` boundary rows (`INV-1016` at `$2,500 / 30d`, `INV-1026` at `$2,499`, `INV-1027` at `29d`), which feels like a minor "papercut" during solo testing but fails silently in production. `deterministic.star` evaluates those predicates in pure Starlark every time.
+- **Zero-cost CI regression tests:** `run_benchmark_test.star` verifies the entire orchestrator, grading logic, and boundary catches in milliseconds at **\$0** using [`@starness/test`](/modules/test/).
+
+See also [Why Statecharts?](/getting-started/why-statecharts/) and [Costs, Usage & Budgeting](/operations/costs-and-budgeting/).

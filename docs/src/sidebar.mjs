@@ -67,6 +67,7 @@ export const sidebar = [
     label: "Examples & Community",
     items: [
       { label: "Curated Examples Walkthrough", slug: "examples" },
+      { label: "Spreadsheet Enrichment Benchmark", slug: "examples/spreadsheet-enrichment-benchmark" },
       { label: "Gratitude", slug: "gratitude" },
     ],
   },
