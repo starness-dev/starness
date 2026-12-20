@@ -164,6 +164,8 @@ pub struct MachineSchema {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub types: BTreeMap<String, TypeShape>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<NamedTypeSchema>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<NamedTypeSchema>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub events: BTreeMap<String, EventDef>,
@@ -216,6 +218,7 @@ mod tests {
         );
         let schema = MachineSchema {
             types,
+            input: None,
             context: Some(NamedTypeSchema {
                 name: "Ctx".to_owned(),
                 shape: ctx_shape,

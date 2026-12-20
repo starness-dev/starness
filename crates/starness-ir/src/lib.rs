@@ -77,6 +77,8 @@ pub enum GuardRef {
     StarlarkSlot(CallableId),
     /// Built-in Harel `In(state)` predicate checking whether another state is currently active.
     StateIn(StateId),
+    /// Matches the terminal `final_state` reported by an invoked child statechart.
+    ChildFinalState(StateId),
     /// Logical AND over child guards (short-circuiting).
     AllOf(Vec<GuardRef>),
     /// Logical OR over child guards (short-circuiting).
@@ -97,6 +99,7 @@ impl GuardRef {
             Self::Named(name) => name.clone(),
             Self::StarlarkSlot(slot) => Self::starlark_slot_name(*slot),
             Self::StateIn(state_id) => format!("stateIn(#{state_id})"),
+            Self::ChildFinalState(state_id) => format!("childFinalState({state_id})"),
             Self::AllOf(children) => {
                 let inner: Vec<String> = children.iter().map(Self::runtime_name).collect();
                 format!("__guard_all_of({})", inner.join(","))
@@ -423,6 +426,9 @@ pub struct InvokeDef {
     /// When `true`, forwards external events received by the parent actor into this invoked child actor.
     #[serde(default)]
     pub auto_forward: bool,
+    /// Explicit branch name when synthesized from `parallel_state(branches = { ... })`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_name: Option<String>,
     /// Source call-site span captured when compiling from Starlark.
     #[serde(skip)]
     pub span: Option<SourceSpan>,
@@ -1558,7 +1564,7 @@ impl MachineDef {
             GuardRef::Not(inner) => {
                 self.validate_guard_refs(scope_idx, from, inner, fallback_span, graph, errors);
             }
-            GuardRef::Named(_) | GuardRef::StarlarkSlot(_) => {}
+            GuardRef::Named(_) | GuardRef::StarlarkSlot(_) | GuardRef::ChildFinalState(_) => {}
         }
     }
 
@@ -2442,6 +2448,7 @@ mod tests {
                         span: None,
                     }],
                     auto_forward: false,
+                    branch_name: None,
                     span: None,
                 }],
                 ..ActiveStateBody::default()
