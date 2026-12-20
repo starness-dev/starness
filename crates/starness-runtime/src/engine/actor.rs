@@ -98,12 +98,15 @@ enum TaskCompletion {
 struct InFlightTask {
     cancel: CancellationToken,
     handle: JoinHandle<()>,
+    cooperative_cancel: bool,
 }
 
 impl InFlightTask {
     fn cancel_and_abort(self) {
         self.cancel.cancel();
-        self.handle.abort();
+        if !self.cooperative_cancel {
+            self.handle.abort();
+        }
     }
 }
 
@@ -575,11 +578,23 @@ impl ActorTask {
         let inv_id_for_map = invoke_id.clone();
         let cancel = self.shutdown.child_token();
         let cancel_task = cancel.clone();
+        let cooperative_cancel = matches!(
+            spec.effect.builtin_service(),
+            Some(starness_ir::BuiltinService::Statechart)
+        );
         let handle = tokio::spawn(async move {
-            let result = tokio::select! {
-                biased;
-                () = cancel_task.cancelled() => return,
-                res = host.run_async_invoke(spec) => res,
+            let result = if cooperative_cancel {
+                let res = host.run_async_invoke(spec, cancel_task.clone()).await;
+                if cancel_task.is_cancelled() {
+                    return;
+                }
+                res
+            } else {
+                tokio::select! {
+                    biased;
+                    () = cancel_task.cancelled() => return,
+                    res = host.run_async_invoke(spec, cancel_task.clone()) => res,
+                }
             };
             let _ = completion_tx.send(TaskCompletion::Invoke {
                 token,
@@ -589,8 +604,17 @@ impl ActorTask {
                 result,
             });
         });
-        self.in_flight
-            .insert(token, (inv_id_for_map, InFlightTask { cancel, handle }));
+        self.in_flight.insert(
+            token,
+            (
+                inv_id_for_map,
+                InFlightTask {
+                    cancel,
+                    handle,
+                    cooperative_cancel,
+                },
+            ),
+        );
     }
 
     fn spawn_dynamic_child(&mut self, spec: SpawnSpec) {
@@ -610,20 +634,42 @@ impl ActorTask {
             service_name,
             effect,
             auto_forward: spec.auto_forward,
+            branch_name: None,
             context_snapshot: spec.context_snapshot,
         };
         let cancel = self.shutdown.child_token();
         let cancel_task = cancel.clone();
+        let cooperative_cancel = matches!(
+            invoke_spec.effect.builtin_service(),
+            Some(starness_ir::BuiltinService::Statechart)
+        );
         let handle = tokio::spawn(async move {
-            let result = tokio::select! {
-                biased;
-                () = cancel_task.cancelled() => return,
-                res = host.run_async_invoke(invoke_spec) => res,
+            let result = if cooperative_cancel {
+                let res = host.run_async_invoke(invoke_spec, cancel_task.clone()).await;
+                if cancel_task.is_cancelled() {
+                    return;
+                }
+                res
+            } else {
+                tokio::select! {
+                    biased;
+                    () = cancel_task.cancelled() => return,
+                    res = host.run_async_invoke(invoke_spec, cancel_task.clone()) => res,
+                }
             };
             let _ = completion_tx.send(TaskCompletion::Spawn { token, id, result });
         });
-        self.spawned_children
-            .insert(id_for_map, (token, InFlightTask { cancel, handle }));
+        self.spawned_children.insert(
+            id_for_map,
+            (
+                token,
+                InFlightTask {
+                    cancel,
+                    handle,
+                    cooperative_cancel,
+                },
+            ),
+        );
     }
 
     fn publish_view(&self) {

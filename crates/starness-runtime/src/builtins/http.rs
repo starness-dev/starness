@@ -196,6 +196,7 @@ mod tests {
                 state: "fetch".to_owned(),
                 src: "__starness_builtin_http__".to_owned(),
                 ordinal: 0,
+                branch_name: None,
             }),
         );
         let ok_input = json!({

@@ -31,7 +31,7 @@ use crate::builtins::mcp::eval_and_validate_artifact;
 use crate::driver::{EffectDriver, EffectFuture};
 use crate::exec_ctx::{ExecCtx, ToolRuntimeScope};
 use crate::trace::TraceEvent;
-use crate::{HostCallbacks, StarnessSyncRunner, eval_final_state_output, merge_context_patch};
+use crate::{HostCallbacks, StarnessSyncRunner};
 
 /// Recorded invocation stored in [`StubInvoker`]'s append-only execution log.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -292,13 +292,6 @@ impl StubInvoker {
         out
     }
 
-    fn infer_branch(&self, state: &str) -> Option<String> {
-        if let Some(b) = state.strip_suffix("_run") {
-            return Some(b.to_owned());
-        }
-        self.parent_map.get(state).cloned()
-    }
-
     /// Resolves the matching `StubKey` in priority order and returns its next `StubResult`.
     #[allow(clippy::too_many_arguments)]
     fn resolve_and_invoke(
@@ -306,12 +299,15 @@ impl StubInvoker {
         kind: InvokeKind,
         state: &str,
         invoke_id: Option<&str>,
+        branch_name: Option<&str>,
         agent_id: Option<&str>,
         batch_item_id: Option<&str>,
         mcp_pair: Option<(&str, &str)>,
         request: InvocationRequest,
     ) -> anyhow::Result<StubPayload> {
-        let branch = self.infer_branch(state);
+        let branch = branch_name
+            .map(str::to_owned)
+            .or_else(|| self.parent_map.get(state).cloned());
         let ancestors = self.ancestors_of(state);
 
         let mut candidates: Vec<StubKey> = Vec::new();
@@ -541,6 +537,7 @@ impl StubInvoker {
             InvokeKind::Decide,
             &state,
             invoke_id.as_deref(),
+            exec.invoke_meta().and_then(|m| m.branch_name.as_deref()),
             None,
             None,
             None,
@@ -633,6 +630,7 @@ impl StubInvoker {
             InvokeKind::Llm,
             &state,
             invoke_id.as_deref(),
+            exec.invoke_meta().and_then(|m| m.branch_name.as_deref()),
             None,
             None,
             None,
@@ -798,6 +796,7 @@ impl StubInvoker {
             InvokeKind::Acp,
             &state,
             invoke_id.as_deref(),
+            exec.invoke_meta().and_then(|m| m.branch_name.as_deref()),
             Some(&agent_id),
             None,
             None,
@@ -939,6 +938,7 @@ impl StubInvoker {
             InvokeKind::Exec,
             &state,
             invoke_id.as_deref(),
+            exec.invoke_meta().and_then(|m| m.branch_name.as_deref()),
             None,
             batch_item_id,
             None,
@@ -1000,6 +1000,7 @@ impl StubInvoker {
             InvokeKind::Mcp,
             &state,
             invoke_id.as_deref(),
+            exec.invoke_meta().and_then(|m| m.branch_name.as_deref()),
             None,
             batch_item_id,
             Some((&server, &tool)),
@@ -1071,6 +1072,7 @@ impl StubInvoker {
             InvokeKind::Http,
             &state,
             invoke_id.as_deref(),
+            exec.invoke_meta().and_then(|m| m.branch_name.as_deref()),
             None,
             batch_item_id,
             None,
@@ -1131,6 +1133,7 @@ impl StubInvoker {
             InvokeKind::StateChart,
             &state,
             invoke_id.as_deref(),
+            exec.invoke_meta().and_then(|m| m.branch_name.as_deref()),
             None,
             batch_item_id,
             None,
@@ -1151,17 +1154,12 @@ impl StubInvoker {
                     )
                 })?;
 
-            let mut run_chart: CompiledChart = (*child_chart_arc).clone();
-            if !child_input.is_null() {
-                merge_context_patch(&mut run_chart.ir.context, child_input)?;
-            }
-
             let mut child_stubs_map: BTreeMap<StubKey, StubSpec> = BTreeMap::new();
             for s in st.child_stubs {
                 child_stubs_map.insert(s.key.clone(), s);
             }
             let child_invoker = Arc::new(StubInvoker::new(
-                run_chart.clone(),
+                (*child_chart_arc).clone(),
                 child_stubs_map,
                 self.callbacks.clone(),
             ));
@@ -1180,12 +1178,13 @@ impl StubInvoker {
                 .map(|(hub, meta)| (hub, meta.invoke_id.as_str()));
             let started = std::time::Instant::now();
             let clock = crate::engine::SimulatedClock::new();
-            let runner = StarnessSyncRunner::start_with_parent_and_clock(
-                &run_chart,
+            let runner = StarnessSyncRunner::start_with_parent_clock_and_input(
+                &child_chart_arc,
                 child_callbacks,
                 parent_ref,
                 Arc::new(clock.clone()),
                 Some(clock),
+                Some(&child_input),
             )
             .map_err(|e| anyhow::anyhow!("child statechart `{chart_id}` failed: {e}"))?;
 
@@ -1198,12 +1197,11 @@ impl StubInvoker {
                 .cloned()
                 .unwrap_or_else(|| "done".to_owned());
             let final_ctx = runner.context().clone();
-            let evaluated_output = eval_final_state_output(&run_chart, &final_state, &final_ctx)
-                .map_err(|e| anyhow::anyhow!("child statechart `{chart_id}` output failed: {e}"))?;
+            let evaluated_output = runner.output().clone();
             let usage_report = runner.trace_hub().usage_tracker().report();
             let duration_ms = started.elapsed().as_millis() as u64;
             return Ok(json!({
-                "statechart": run_chart.ir.id,
+                "statechart": child_chart_arc.ir.id,
                 "final_state": final_state,
                 "output": evaluated_output,
                 "context": final_ctx,
@@ -2893,5 +2891,118 @@ tests = suite(
         let report = run_test_suite(&compiled, None);
         assert_eq!(report.passed, 2, "report={report:#?}");
         assert_eq!(report.failed, 0);
+    }
+
+    #[test]
+    fn deploy_run_state_not_rewritten_and_explicit_branch_name_matches() {
+        let deploy_src = r#"
+load("@starness/exec", "invoke_cmd")
+S = state_space("deploy_run", "done", "failed")
+chart = statechart(
+    id = "legit_deploy_run",
+    initial = S.deploy_run,
+    states = {
+        S.deploy_run: state(
+            invoke = invoke_cmd(
+                cmd = ["echo", "deploying"],
+                on_done = S.done,
+                on_error = S.failed,
+            ),
+        ),
+        S.done: final_state(),
+        S.failed: final_state(),
+    },
+)
+"#;
+        let deploy_chart = starness_starlark::compile_starlark_str("deploy.star", deploy_src, None)
+            .expect("deploy chart compiles");
+        let deploy_node = deploy_chart
+            .ir
+            .states
+            .get(&StateId::from("deploy_run"))
+            .expect("deploy_run node");
+        assert!(deploy_node.invoke()[0].branch_name.is_none());
+
+        let mut wrong_stub = BTreeMap::new();
+        wrong_stub.insert(
+            StubKey::TargetId("deploy".to_owned()),
+            StubSpec {
+                key: StubKey::TargetId("deploy".to_owned()),
+                kind: InvokeKind::Exec,
+                plan: StubPlan::Static(StubResult::Ok(StubPayload::Exec(
+                    starness_starlark::ExecStubOutput {
+                        stdout: "wrong".to_owned(),
+                        stderr: String::new(),
+                        exit_code: 0,
+                    },
+                ))),
+            },
+        );
+        let invoker = Arc::new(StubInvoker::new(
+            deploy_chart.clone(),
+            wrong_stub,
+            Vec::new(),
+        ));
+        let runner = StarnessSyncRunner::start(&deploy_chart, build_stubbed_callbacks(&invoker))
+            .expect("sync runner starts and records abort on unstubbed invoke");
+        assert!(
+            matches!(
+                invoker.take_abort(),
+                Some(ScenarioAbort::UnstubbedInvoke { ref state, .. }) if state == "deploy_run"
+            ),
+            "stub keyed by `deploy` must NOT match a state legitimately named `deploy_run` (got state {:?})",
+            runner.active_states()
+        );
+        assert!(invoker.recorded().is_empty());
+
+        let parallel_src = r#"
+load("@starness/exec", "invoke_cmd")
+S = state_space("checks", "done", "failed")
+chart = statechart(
+    id = "parallel_branch_test",
+    initial = S.checks,
+    states = {
+        S.checks: parallel_state(
+            branches = {
+                "lint": invoke_cmd(cmd = ["echo", "lint"]),
+            },
+            on_done = S.done,
+            on_error = S.failed,
+        ),
+        S.done: final_state(),
+        S.failed: final_state(),
+    },
+)
+"#;
+        let parallel_chart =
+            starness_starlark::compile_starlark_str("parallel.star", parallel_src, None)
+                .expect("parallel chart compiles");
+        let mut branch_stubs = BTreeMap::new();
+        branch_stubs.insert(
+            StubKey::TargetId("lint".to_owned()),
+            StubSpec {
+                key: StubKey::TargetId("lint".to_owned()),
+                kind: InvokeKind::Exec,
+                plan: StubPlan::Static(StubResult::Ok(StubPayload::Exec(
+                    starness_starlark::ExecStubOutput {
+                        stdout: "lint-ok".to_owned(),
+                        stderr: String::new(),
+                        exit_code: 0,
+                    },
+                ))),
+            },
+        );
+        let p_invoker = Arc::new(StubInvoker::new(
+            parallel_chart.clone(),
+            branch_stubs,
+            Vec::new(),
+        ));
+        let runner =
+            StarnessSyncRunner::start(&parallel_chart, build_stubbed_callbacks(&p_invoker))
+                .expect("explicit branch_name stub should match");
+        assert!(runner.is_in("done"));
+        let log = p_invoker.recorded();
+        assert_eq!(log.len(), 1);
+        assert_eq!(log[0].branch.as_deref(), Some("lint"));
     }
 }

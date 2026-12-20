@@ -622,6 +622,9 @@ fn format_guard(guard: &GuardRef) -> String {
         GuardRef::Named(name) => name.clone(),
         GuardRef::StarlarkSlot(slot) => GuardRef::starlark_slot_name(*slot),
         GuardRef::StateIn(state_id) => format!("In('{}')", state_id.as_str()),
+        GuardRef::ChildFinalState(state_id) => {
+            format!("_event.data.output.final_state === '{}'", state_id.as_str())
+        }
         GuardRef::AllOf(items) => items
             .iter()
             .map(format_guard)

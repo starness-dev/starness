@@ -126,7 +126,6 @@ pub struct HostCallbacks {
     sync_services: HashMap<String, SyncServiceHandler>,
     async_services: HashMap<String, AsyncServiceHandler>,
     effect_driver: Option<Arc<dyn EffectDriver>>,
-    child_machines: HashMap<String, Arc<CompiledChart>>,
     strict_actions: bool,
     budget_override: Option<starness_ir::BudgetOverride>,
 }
@@ -153,10 +152,6 @@ impl std::fmt::Debug for HostCallbacks {
                 &self.async_services.keys().collect::<Vec<_>>(),
             )
             .field("has_effect_driver", &self.effect_driver.is_some())
-            .field(
-                "child_machines",
-                &self.child_machines.keys().collect::<Vec<_>>(),
-            )
             .field("strict_actions", &self.strict_actions)
             .finish()
     }
@@ -277,18 +272,6 @@ impl HostCallbacks {
         self
     }
 
-    /// Registers another compiled statechart as an invokable child actor under `name`.
-    pub fn on_child_machine(
-        mut self,
-        name: impl Into<String>,
-        child: &CompiledChart,
-    ) -> Result<Self, ChartRuntimeError> {
-        validate_ir_for_runtime(&child.ir)?;
-        self.child_machines
-            .insert(name.into(), Arc::new(child.clone()));
-        Ok(self)
-    }
-
     /// Returns a copy without `budget_override` (used when forwarding callbacks to child statecharts).
     pub(crate) fn without_budget_override(mut self) -> Self {
         self.budget_override = None;
@@ -369,6 +352,7 @@ fn format_guard_label(guard: &GuardRef, callables: &[CompiledCallable]) -> Strin
             callable_label(callables, *slot, GuardRef::starlark_slot_name(*slot))
         }
         GuardRef::StateIn(state_id) => format!("in {state_id}"),
+        GuardRef::ChildFinalState(state_id) => format!("final_state == {state_id}"),
         GuardRef::AllOf(items) => items
             .iter()
             .map(|g| format_guard_label(g, callables))
@@ -1238,6 +1222,94 @@ pub fn active_states_have_autonomous_work(ir: &MachineDef, active_paths: &[Strin
     false
 }
 
+/// Resolves the initial mutable context JSON for a chart launched with optional `raw_input`.
+///
+/// Rejects secret descriptors in `raw_input`. When the chart declares `input = InputRecord` and
+/// `context = lambda inp: Ctx(...)`, validates `raw_input` against `InputRecord` and evaluates
+/// the initializer callable without mutating `chart.ir.context`. Otherwise falls back to merging
+/// `raw_input` into a clone of `chart.ir.context`.
+pub fn eval_initial_context_for_input(
+    chart: &CompiledChart,
+    raw_input: Option<&Value>,
+) -> anyhow::Result<Value> {
+    if let Some(inp) = raw_input
+        && !inp.is_null()
+        && let Some(secret_path) = starness_ir::find_secret_marker_path(inp)
+    {
+        anyhow::bail!(
+            "secret descriptor at `{secret_path}` cannot be passed into statechart `{}` launch input",
+            chart.ir.id
+        );
+    }
+
+    if let Some(slot) = chart.context_init_callable {
+        let Some(entry) = chart.callable(slot) else {
+            anyhow::bail!(
+                "missing frozen context initializer callable `{slot}` for statechart `{}`",
+                chart.ir.id
+            );
+        };
+        let empty_obj = Value::Object(serde_json::Map::new());
+        let inp_json = match raw_input {
+            Some(v) if !v.is_null() => v,
+            _ => &empty_obj,
+        };
+        let frozen_fn = &entry.func;
+        return starness_starlark::with_active_type_registry(&chart.type_registry, || {
+            Module::with_temp_heap(|module| {
+                let inp_val = alloc_context_on_heap(
+                    &module,
+                    chart.input_record_type.as_ref(),
+                    Some(&chart.type_registry),
+                    inp_json,
+                )
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "invalid launch input for statechart `{}`: {e}",
+                        chart.ir.id
+                    )
+                })?;
+                // SAFETY: `module.frozen_heap()` retains a reference to `frozen_fn.owner()` for `'v`.
+                let callable_val =
+                    unsafe { frozen_fn.owned_frozen_value(module.frozen_heap()) }.to_value();
+                let mut eval = Evaluator::new(&module);
+                let out_val = eval
+                    .eval_function(callable_val, &[inp_val], &[])
+                    .map_err(|e| {
+                        anyhow::anyhow!(
+                            "context initializer callable for statechart `{}` failed: {e}",
+                            chart.ir.id
+                        )
+                    })?;
+                let ctx_json =
+                    starness_starlark::value_to_plain_json(out_val, "statechart.context")
+                        .map_err(|e| {
+                            anyhow::anyhow!(
+                                "statechart `{}` initial context rejected: {e:#}",
+                                chart.ir.id
+                            )
+                        })?;
+                if !ctx_json.is_object() {
+                    anyhow::bail!(
+                        "statechart `{}` context initializer must return a dict or record",
+                        chart.ir.id
+                    );
+                }
+                Ok(ctx_json)
+            })
+        });
+    }
+
+    let mut ctx = chart.ir.context.clone();
+    if let Some(inp) = raw_input
+        && !inp.is_null()
+    {
+        merge_context_patch(&mut ctx, inp.clone())
+            .map_err(|e| e.context(format!("invalid input for statechart `{}`", chart.ir.id)))?;
+    }
+    Ok(ctx)
+}
+
 /// Merges a JSON object patch (or replaces `base` if either is not an object) into `base`.
 pub(crate) fn merge_context_patch(base: &mut Value, patch: Value) -> anyhow::Result<()> {
     match (base, patch) {
@@ -1357,6 +1429,19 @@ impl StarnessSyncRunner {
         Self::start_with_clock(chart, callbacks, Arc::new(clock.clone()), Some(clock))
     }
 
+    /// Compiles and starts a synchronous statechart interpreter with launch input and a deterministic simulated clock.
+    pub fn start_with_input(
+        chart: &CompiledChart,
+        callbacks: HostCallbacks,
+        input: Option<&Value>,
+    ) -> Result<Self, ChartRuntimeError> {
+        let initial_ctx = eval_initial_context_for_input(chart, input)
+            .map_err(|e| ChartRuntimeError::Execution(format!("{e:#}")))?;
+        let mut run_chart = chart.clone();
+        run_chart.ir.context = initial_ctx;
+        Self::start(&run_chart, callbacks)
+    }
+
     /// Compiles and starts a synchronous statechart interpreter backed by wall-clock [`RealClock`].
     pub fn start_real_clock(
         chart: &CompiledChart,
@@ -1381,6 +1466,21 @@ impl StarnessSyncRunner {
             clock,
             sim_clock,
         )
+    }
+
+    pub(crate) fn start_with_parent_clock_and_input(
+        chart: &CompiledChart,
+        callbacks: HostCallbacks,
+        parent: Option<(&Arc<TraceHub>, &str)>,
+        clock: Arc<dyn EngineClock>,
+        sim_clock: Option<SimulatedClock>,
+        input: Option<&Value>,
+    ) -> Result<Self, ChartRuntimeError> {
+        let initial_ctx = eval_initial_context_for_input(chart, input)
+            .map_err(|e| ChartRuntimeError::Execution(format!("{e:#}")))?;
+        let mut run_chart = chart.clone();
+        run_chart.ir.context = initial_ctx;
+        Self::start_with_parent_and_clock(&run_chart, callbacks, parent, clock, sim_clock)
     }
 
     pub(crate) fn start_with_parent_and_clock(
@@ -1740,6 +1840,19 @@ impl StarnessActor {
         Self::spawn_with_channel(chart, callbacks, hub, 0, None, None, sender, receiver)
     }
 
+    /// Spawns the compiled statechart onto the current Tokio runtime with optional launch input.
+    pub fn spawn_with_input(
+        chart: &CompiledChart,
+        callbacks: HostCallbacks,
+        input: Option<&Value>,
+    ) -> Result<Self, ChartRuntimeError> {
+        let initial_ctx = eval_initial_context_for_input(chart, input)
+            .map_err(|e| ChartRuntimeError::Execution(format!("{e:#}")))?;
+        let mut run_chart = chart.clone();
+        run_chart.ir.context = initial_ctx;
+        Self::spawn(&run_chart, callbacks)
+    }
+
     /// Spawns the compiled statechart resuming directly from a persisted [`EngineSnapshot`].
     pub fn spawn_from_snapshot(
         chart: &CompiledChart,
@@ -1813,6 +1926,27 @@ impl StarnessActor {
             None,
         );
         Self::spawn_with_channel(chart, callbacks, hub, 0, None, None, sender, receiver)
+    }
+
+    pub(crate) fn spawn_with_parent_depth_and_input(
+        chart: &CompiledChart,
+        callbacks: HostCallbacks,
+        parent: Option<(&Arc<TraceHub>, &str)>,
+        nesting_depth: u32,
+        parent_mailbox: Option<engine::ActorMailbox>,
+        input: Option<&Value>,
+    ) -> Result<Self, ChartRuntimeError> {
+        let initial_ctx = eval_initial_context_for_input(chart, input)
+            .map_err(|e| ChartRuntimeError::Execution(format!("{e:#}")))?;
+        let mut run_chart = chart.clone();
+        run_chart.ir.context = initial_ctx;
+        Self::spawn_with_parent_and_depth(
+            &run_chart,
+            callbacks,
+            parent,
+            nesting_depth,
+            parent_mailbox,
+        )
     }
 
     pub(crate) fn spawn_with_parent_and_depth(

@@ -168,10 +168,46 @@ pub fn compare_eval_reports(
     }
 }
 
-/// Resolves all [`EvalCaseSpec`]s from a compiled eval suite's dataset (inline, JSONL, or Harbor).
-pub fn resolve_eval_cases(suite: &CompiledEvalSuite) -> anyhow::Result<Vec<EvalCaseSpec>> {
+/// Harbor task metadata kept separate from `expected` assertions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarborCaseMeta {
+    pub task_dir: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verifier: Option<PathBuf>,
+}
+
+/// Resolved runtime eval case across inline, JSONL, and Harbor datasets.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EvalCase {
+    pub name: String,
+    pub context: Value,
+    #[serde(default)]
+    pub events: Vec<EvalEventStep>,
+    #[serde(default)]
+    pub expected: Value,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harbor: Option<HarborCaseMeta>,
+}
+
+impl From<EvalCaseSpec> for EvalCase {
+    fn from(spec: EvalCaseSpec) -> Self {
+        Self {
+            name: spec.name,
+            context: spec.context,
+            events: spec.events,
+            expected: spec.expected,
+            tags: spec.tags,
+            harbor: None,
+        }
+    }
+}
+
+/// Resolves all [`EvalCase`]s from a compiled eval suite's dataset (inline, JSONL, or Harbor).
+pub fn resolve_eval_cases(suite: &CompiledEvalSuite) -> anyhow::Result<Vec<EvalCase>> {
     match &suite.spec.dataset {
-        EvalDatasetSpec::Inline(cases) => Ok(cases.clone()),
+        EvalDatasetSpec::Inline(cases) => Ok(cases.iter().cloned().map(EvalCase::from).collect()),
         EvalDatasetSpec::Jsonl {
             path,
             instruction_key,
@@ -202,7 +238,7 @@ fn resolve_relative_path(base_dir: Option<&Path>, raw: &str) -> PathBuf {
     }
 }
 
-fn load_jsonl_cases(path: &Path, instruction_key: Option<&str>) -> anyhow::Result<Vec<EvalCaseSpec>> {
+fn load_jsonl_cases(path: &Path, instruction_key: Option<&str>) -> anyhow::Result<Vec<EvalCase>> {
     let raw = std::fs::read_to_string(path)
         .with_context(|| format!("failed to read JSONL dataset `{}`", path.display()))?;
     let mut cases = Vec::new();
@@ -232,7 +268,9 @@ fn load_jsonl_cases(path: &Path, instruction_key: Option<&str>) -> anyhow::Resul
             .map(ToOwned::to_owned)
             .unwrap_or_else(|| format!("case_{}", idx + 1));
 
-        let context = if let Some(ctx) = obj.get("context") {
+        let context = if let Some(inp) = obj.get("input") {
+            inp.clone()
+        } else if let Some(ctx) = obj.get("context") {
             ctx.clone()
         } else if let Some(key) = instruction_key {
             let mut m = Map::new();
@@ -278,12 +316,13 @@ fn load_jsonl_cases(path: &Path, instruction_key: Option<&str>) -> anyhow::Resul
             })
             .unwrap_or_default();
 
-        cases.push(EvalCaseSpec {
+        cases.push(EvalCase {
             name,
             context,
             events,
             expected,
             tags,
+            harbor: None,
         });
     }
     Ok(cases)
@@ -294,7 +333,7 @@ fn load_harbor_cases(
     context_key: &str,
     event: Option<&str>,
     event_field: &str,
-) -> anyhow::Result<Vec<EvalCaseSpec>> {
+) -> anyhow::Result<Vec<EvalCase>> {
     if !root.exists() {
         bail!("Harbor dataset path `{}` does not exist", root.display());
     }
@@ -341,25 +380,19 @@ fn load_harbor_cases(
             ctx_map.insert(context_key.to_owned(), Value::String(instruction));
         }
 
-        let mut expected = Map::new();
-        expected.insert(
-            "harbor_task_dir".to_owned(),
-            Value::String(dir.to_string_lossy().into_owned()),
-        );
         let test_sh = dir.join("tests/test.sh");
-        if test_sh.is_file() {
-            expected.insert(
-                "harbor_verifier".to_owned(),
-                Value::String(test_sh.to_string_lossy().into_owned()),
-            );
-        }
+        let verifier = test_sh.is_file().then_some(test_sh);
 
-        cases.push(EvalCaseSpec {
+        cases.push(EvalCase {
             name: task_name,
             context: Value::Object(ctx_map),
             events,
-            expected: Value::Object(expected),
+            expected: Value::Object(Map::new()),
             tags,
+            harbor: Some(HarborCaseMeta {
+                task_dir: dir,
+                verifier,
+            }),
         });
     }
 
@@ -532,7 +565,7 @@ pub async fn run_eval_suite(
 
 async fn run_single_trial(
     suite: &CompiledEvalSuite,
-    case: &EvalCaseSpec,
+    case: &EvalCase,
     attempt: u32,
     trial_max_cost: Option<f64>,
     suite_usage: Arc<UsageTracker>,
@@ -542,11 +575,45 @@ async fn run_single_trial(
     let started = Instant::now();
 
     let mut trial_chart: CompiledChart = suite.chart.clone();
-    trial_chart.ir.context = merge_context(
-        &trial_chart.ir.context,
-        &case.context,
-        options.context_override.as_ref(),
-    );
+    let initial_ctx_res = if suite.chart.context_init_callable.is_some() {
+        let merged_input = merge_context(
+            &Value::Object(Map::new()),
+            &case.context,
+            options.context_override.as_ref(),
+        );
+        crate::eval_initial_context_for_input(&suite.chart, Some(&merged_input))
+    } else {
+        Ok(merge_context(
+            &trial_chart.ir.context,
+            &case.context,
+            options.context_override.as_ref(),
+        ))
+    };
+    match initial_ctx_res {
+        Ok(ctx) => trial_chart.ir.context = ctx,
+        Err(err) => {
+            return EvalTrialReport {
+                case_name: case.name.clone(),
+                attempt,
+                final_state: String::new(),
+                final_states: Vec::new(),
+                status: "error".to_owned(),
+                score: 0.0,
+                passed: false,
+                duration_ms: started.elapsed().as_millis() as u64,
+                cost_usd: 0.0,
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                cached_tokens: 0,
+                rewards: BTreeMap::new(),
+                graders: Vec::new(),
+                error: Some(format!("invalid trial input: {err:#}")),
+                skipped_budget: false,
+                service_error_counts: BTreeMap::new(),
+                service_error_samples: BTreeMap::new(),
+            };
+        }
+    }
 
     let mut callbacks = match &options.callbacks_factory {
         Some(f) => f(),
@@ -887,6 +954,7 @@ async fn evaluate_grader(
                     state: format!("grader:{name}"),
                     src: BuiltinService::Decide.service_name().to_owned(),
                     ordinal,
+                    branch_name: None,
                 }),
             );
             match crate::builtins::decide::execute_decision(
@@ -960,6 +1028,7 @@ async fn evaluate_grader(
                     state: format!("grader:{name}"),
                     src: BuiltinService::Llm.service_name().to_owned(),
                     ordinal,
+                    branch_name: None,
                 }),
             );
             match crate::builtins::llm::execute_llm(
@@ -1129,7 +1198,7 @@ fn merge_context(base: &Value, case_ctx: &Value, cli_override: Option<&Value>) -
 fn aggregate_suite_report(
     suite_name: String,
     machine_id: String,
-    cases: &[EvalCaseSpec],
+    cases: &[EvalCase],
     trials_per_case: u32,
     trials: Vec<EvalTrialReport>,
     output_dir: Option<&Path>,
@@ -1581,5 +1650,63 @@ suite = eval_suite(
         let missing = score_decide_grader_output("quality", 1.0, &json!({"answers": {}}));
         assert_eq!(missing.score, 0.0);
         assert!(missing.error.is_some());
+    }
+
+    #[test]
+    fn load_harbor_cases_uses_typed_harbor_meta_not_expected() {
+        let dir = std::env::temp_dir().join(format!(
+            "starness_harbor_meta_test_{}",
+            std::process::id()
+        ));
+        let task_dir = dir.join("task_alpha");
+        std::fs::create_dir_all(task_dir.join("tests")).unwrap();
+        std::fs::write(task_dir.join("instruction.md"), "fix the bug").unwrap();
+        std::fs::write(task_dir.join("tests/test.sh"), "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::write(
+            task_dir.join("task.toml"),
+            "[task]\nname = \"alpha\"\n[metadata]\ntags = [\"smoke\"]\n",
+        )
+        .unwrap();
+
+        let cases = load_harbor_cases(&dir, "prompt", None, "text").expect("load harbor");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(cases.len(), 1);
+        let c = &cases[0];
+        assert_eq!(c.name, "alpha");
+        assert!(c.expected.get("harbor_task_dir").is_none());
+        assert!(c.expected.get("harbor_verifier").is_none());
+        let harbor = c.harbor.as_ref().expect("harbor meta should be populated");
+        assert_eq!(harbor.task_dir, task_dir);
+        assert_eq!(harbor.verifier, Some(task_dir.join("tests/test.sh")));
+    }
+
+    #[test]
+    fn load_jsonl_cases_preserves_reserved_keys_inside_input_and_context() {
+        let path = std::env::temp_dir().join(format!(
+            "starness_jsonl_reserved_test_{}.jsonl",
+            std::process::id()
+        ));
+        let content = [
+            r#"{"id":"row_1","name":"explicit_input","tags":["a"],"input":{"id":"in-1","name":"kept","tags":["inner"]}}"#,
+            r#"{"id":"row_2","name":"explicit_context","tags":["b"],"context":{"id":"c-1","name":"ctx-kept","tags":["ctx-inner"]}}"#,
+            r#"{"id":"row_3","name":"legacy_top","tags":["c"],"prompt":"hello"}"#,
+        ]
+        .join("\n");
+        std::fs::write(&path, content).unwrap();
+
+        let cases = load_jsonl_cases(&path, None).expect("load jsonl");
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(cases.len(), 3);
+        assert_eq!(
+            cases[0].context,
+            json!({"id": "in-1", "name": "kept", "tags": ["inner"]})
+        );
+        assert_eq!(
+            cases[1].context,
+            json!({"id": "c-1", "name": "ctx-kept", "tags": ["ctx-inner"]})
+        );
+        assert_eq!(cases[2].context, json!({"prompt": "hello"}));
     }
 }

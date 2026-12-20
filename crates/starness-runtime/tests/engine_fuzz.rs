@@ -234,6 +234,7 @@ fn build_fuzz_ir() -> MachineDef {
                 on_done: vec![outcome("r1_done")],
                 on_error: vec![outcome("r1_b")],
                 auto_forward: false,
+                branch_name: None,
                 span: None,
             }],
         ),
@@ -876,6 +877,7 @@ fn build_machine_from_spec(spec: &TopoSpec, acyclic_invokes: bool) -> MachineDef
                         on_done: vec![],
                         on_error: vec![],
                         auto_forward: false,
+                        branch_name: None,
                         span: None,
                     }]
                 } else {
@@ -1261,6 +1263,8 @@ proptest! {
             child_charts_by_id: HashMap::new(),
             type_registry: TypeRegistry::default(),
             context_record_type: None,
+            input_record_type: None,
+            context_init_callable: None,
             ast_scan: AstScan::default(),
             loaded_sources: HashMap::new(),
         };

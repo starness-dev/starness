@@ -12,13 +12,13 @@ use std::time::Instant;
 
 use anyhow::{Context as _, bail};
 use serde_json::{Map, Value, json};
-use starness_ir::{BudgetOverride, find_secret_marker_path};
-use starness_starlark::{CompiledChart, INVOKE_STATECHART_REF_KEY};
+use starness_ir::BudgetOverride;
+use starness_starlark::INVOKE_STATECHART_REF_KEY;
 
 use crate::engine::{ChildMailboxEntry, ChildMailboxMap};
 use crate::exec_ctx::ExecCtx;
 use crate::trace::ProgressKind;
-use crate::{StarnessActor, eval_final_state_output, merge_context_patch};
+use crate::StarnessActor;
 
 /// Hard safety ceiling on nested `invoke_statechart` recursion depth.
 pub const MAX_STATECHART_NESTING_DEPTH: u32 = 32;
@@ -122,20 +122,7 @@ pub async fn execute_statechart(
         );
     }
 
-    // Prepare child chart with merged input context.
-    let mut run_chart: CompiledChart = (*child_chart).clone();
-    if let Some(raw_input) = obj.get("input")
-        && !raw_input.is_null()
-    {
-        if let Some(secret_path) = find_secret_marker_path(raw_input) {
-            bail!(
-                "secret descriptor at `{secret_path}` cannot be passed into child statechart `{}` context",
-                run_chart.ir.id
-            );
-        }
-        merge_context_patch(&mut run_chart.ir.context, raw_input.clone())
-            .with_context(|| format!("invalid input for child statechart `{}`", run_chart.ir.id))?;
-    }
+    let raw_input = obj.get("input");
 
     // Prepare call-site scoped budget (if any) without inheriting parent's CLI override directly
     // (parent budget is enforced via UsageTracker::with_parent roll-up).
@@ -154,19 +141,20 @@ pub async fn execute_statechart(
         .map(|(hub, meta)| {
             exec.report_progress(
                 ProgressKind::Log,
-                format!("starting child statechart `{}`", run_chart.ir.id),
+                format!("starting child statechart `{}`", child_chart.ir.id),
             );
             (hub, meta.invoke_id.as_str())
         });
     let started = Instant::now();
-    let actor = StarnessActor::spawn_with_parent_and_depth(
-        &run_chart,
+    let actor = StarnessActor::spawn_with_parent_depth_and_input(
+        &child_chart,
         child_callbacks,
         parent_ref,
         next_depth,
         scope.parent_mailbox.clone(),
+        raw_input,
     )
-    .with_context(|| format!("failed to spawn child statechart `{}`", run_chart.ir.id))?;
+    .with_context(|| format!("failed to spawn child statechart `{}`", child_chart.ir.id))?;
 
     if let Ok(mut map) = scope.parent_children.lock() {
         map.insert(
@@ -184,12 +172,18 @@ pub async fn execute_statechart(
         scope.invoke_id.clone(),
     );
 
-    // Wait for the child statechart to reach a terminal final_state (or error).
-    guard
-        .actor()
-        .wait_done()
-        .await
-        .with_context(|| format!("child statechart `{}` failed", run_chart.ir.id))?;
+    // Wait for the child statechart to reach a terminal final_state (or error), or stop
+    // synchronously if the parent cancels this invocation.
+    let wait_res = tokio::select! {
+        res = guard.actor().wait_done() => Some(res),
+        () = exec.cancelled() => None,
+    };
+    let Some(wait_res) = wait_res else {
+        let actor = guard.defuse();
+        actor.stop().await;
+        bail!("child statechart `{}` cancelled", child_chart.ir.id);
+    };
+    wait_res.with_context(|| format!("child statechart `{}` failed", child_chart.ir.id))?;
 
     let finished_actor = guard.defuse();
     let final_states = finished_actor.active_states();
@@ -202,21 +196,15 @@ pub async fn execute_statechart(
         .await
         .unwrap_or_else(|_| Value::Object(Map::new()));
 
-    // Evaluate dynamic `final_state(output = lambda ctx: ...)` or static output.
-    let evaluated_output = eval_final_state_output(&run_chart, &final_state, &final_ctx)
-        .with_context(|| {
-            format!(
-                "failed evaluating terminal output for child statechart `{}` in state `{final_state}`",
-                run_chart.ir.id
-            )
-        })?;
+    // Native terminal output evaluated by the engine on entering the `Final` state.
+    let evaluated_output = finished_actor.output();
 
     if parent_ref.is_some() {
         exec.report_progress(
             ProgressKind::Log,
             format!(
                 "child statechart `{}` finished in `{final_state}`",
-                run_chart.ir.id
+                child_chart.ir.id
             ),
         );
     }
@@ -225,7 +213,7 @@ pub async fn execute_statechart(
     let duration_ms = started.elapsed().as_millis() as u64;
 
     Ok(json!({
-        "statechart": run_chart.ir.id,
+        "statechart": child_chart.ir.id,
         "final_state": final_state,
         "output": evaluated_output,
         "context": final_ctx,
@@ -692,5 +680,206 @@ chart = statechart(
         assert_eq!(parent_totals.tokens.total_tokens, 650);
         assert_eq!(parent_totals.calls, 2);
         assert!((parent_totals.metered_cost_usd - 0.25).abs() < 1e-6);
+    }
+
+    #[tokio::test]
+    async fn typed_launch_input_separates_input_from_context_rejects_secrets_and_dispatches_on_final()
+    {
+        let child_src = r#"
+ChildInput = record(
+    item = str,
+    approve = field(bool, True),
+)
+ChildCtx = record(
+    label = str,
+    approved = bool,
+)
+ChildOut = record(summary = str)
+S = state_space("check", "approved", "rejected")
+chart = statechart(
+    id = "typed_child",
+    input = ChildInput,
+    context = lambda inp: ChildCtx(label = "item:" + inp.item, approved = inp.approve),
+    initial = S.check,
+    states = {
+        S.check: state(
+            always = [
+                outcome(target = S.approved, guard = lambda ctx, _ev: ctx.approved),
+                outcome(target = S.rejected),
+            ],
+        ),
+        S.approved: final_state(output = lambda ctx: ChildOut(summary = "ok:" + ctx.label)),
+        S.rejected: final_state(output = lambda ctx: ChildOut(summary = "no:" + ctx.label)),
+    },
+)
+"#;
+        let parent_src = r#"
+load("child.star", "ChildInput", "ChildOut", ChildS = "S", child_chart = "chart")
+ParentCtx = record(
+    approve = field(bool, False),
+    branch = field(str, ""),
+    summary = field(str, ""),
+)
+S = state_space("run", "went_approved", "went_rejected", "failed")
+chart = statechart(
+    id = "typed_parent",
+    initial = S.run,
+    context = ParentCtx(),
+    states = {
+        S.run: state(
+            invoke = invoke_statechart(
+                id = "check_child",
+                chart = child_chart,
+                input = lambda ctx: ChildInput(item = "abc", approve = ctx.approve),
+                on_final = {
+                    ChildS.approved: outcome(
+                        target = S.went_approved,
+                        assign = lambda ctx, ev: update(ctx, branch = "approved", summary = statechart_output(ev, ChildOut).summary),
+                    ),
+                    ChildS.rejected: outcome(
+                        target = S.went_rejected,
+                        assign = lambda ctx, ev: update(ctx, branch = "rejected", summary = statechart_output(ev, ChildOut).summary),
+                    ),
+                },
+                on_error = S.failed,
+            ),
+        ),
+        S.went_approved: final_state(),
+        S.went_rejected: final_state(),
+        S.failed: final_state(),
+    },
+)
+"#;
+        let child_compiled =
+            starness_starlark::compile_starlark_str("child.star", child_src, Some("chart"))
+                .expect("child compiles");
+        assert!(child_compiled.ir.schema.input.is_some());
+        assert!(child_compiled.context_init_callable.is_some());
+        let original_ctx = child_compiled.ir.context.clone();
+
+        // Direct launch with input must not mutate compiled chart IR context.
+        let launched = StarnessActor::spawn_with_input(
+            &child_compiled,
+            HostCallbacks::with_builtins(),
+            Some(&json!({"item": "direct", "approve": true})),
+        )
+        .expect("spawn_with_input should succeed");
+        launched.wait_done().await.expect("child should finish");
+        assert_eq!(child_compiled.ir.context, original_ctx);
+        assert_eq!(launched.output(), json!({"summary": "ok:item:direct"}));
+
+        // Secret marker in launch input must be rejected.
+        let secret_err = StarnessActor::spawn_with_input(
+            &child_compiled,
+            HostCallbacks::with_builtins(),
+            Some(&json!({"item": {"__starness_secret__": {"name": "API_KEY", "source": "env"}}, "approve": true})),
+        );
+        assert!(
+            secret_err.is_err(),
+            "secret descriptor in launch input must be rejected"
+        );
+
+        // Parent `on_final` dispatches strictly by child final state.
+        let resolver = InMemoryResolver::new(HashMap::from([(
+            "child.star".to_owned(),
+            child_src.to_owned(),
+        )]));
+        let parent_compiled = compile_with_resolver("parent.star", parent_src, "chart", &resolver)
+            .expect("parent compiles");
+        let parent = StarnessActor::spawn_with_builtins(&parent_compiled).expect("parent spawns");
+        parent.wait_done().await.expect("parent finishes");
+        assert!(parent.is_in("went_rejected"));
+        let pctx = parent.context().await.unwrap();
+        assert_eq!(pctx["branch"], json!("rejected"));
+        assert_eq!(pctx["summary"], json!("no:item:abc"));
+    }
+
+    #[tokio::test]
+    async fn structured_cancellation_stops_child_actor_before_returning() {
+        use std::sync::Arc;
+        use std::sync::Mutex;
+        use tokio::sync::Notify;
+        use tokio_util::sync::CancellationToken;
+
+        use crate::engine::ChildMailboxMap;
+        use crate::exec_ctx::{ExecCtx, StateChartRuntimeScope};
+
+        let child_src = r#"
+S = state_space("waiting", "done")
+chart = statechart(
+    id = "slow_child",
+    initial = S.waiting,
+    states = {
+        S.waiting: state(invoke = invoke(src = "BLOCK", input = {}, on_done = S.done)),
+        S.done: final_state(),
+    },
+)
+"#;
+        let child_compiled = Arc::new(
+            starness_starlark::compile_starlark_str("slow.star", child_src, Some("chart"))
+                .expect("child compiles"),
+        );
+
+        let started = Arc::new(Notify::new());
+        let stopped = Arc::new(Notify::new());
+        let started_cb = Arc::clone(&started);
+        let stopped_cb = Arc::clone(&stopped);
+        let callbacks = Arc::new(HostCallbacks::default().on_async_service(
+            "BLOCK",
+            move |_exec, _ctx, _inp| {
+                let started_cb = Arc::clone(&started_cb);
+                let stopped_cb = Arc::clone(&stopped_cb);
+                async move {
+                    started_cb.notify_one();
+                    struct Guard(Arc<Notify>);
+                    impl Drop for Guard {
+                        fn drop(&mut self) {
+                            self.0.notify_one();
+                        }
+                    }
+                    let _g = Guard(stopped_cb);
+                    std::future::pending::<anyhow::Result<serde_json::Value>>().await
+                }
+            },
+        ));
+
+        let cancel = CancellationToken::new();
+        let child_mailboxes: ChildMailboxMap = Arc::new(Mutex::new(HashMap::new()));
+        let exec = ExecCtx::empty()
+            .with_cancel_token(cancel.clone())
+            .with_statecharts(Some(StateChartRuntimeScope {
+                child_charts: Arc::new(vec![Some(Arc::clone(&child_compiled))]),
+                child_charts_by_id: Arc::new(HashMap::from([(
+                    "slow_child".to_owned(),
+                    Arc::clone(&child_compiled),
+                )])),
+                callbacks,
+                nesting_depth: 0,
+                parent_mailbox: None,
+                parent_children: Arc::clone(&child_mailboxes),
+                invoke_id: "inv_slow".to_owned(),
+                auto_forward: false,
+            }));
+
+        let task = tokio::spawn(async move {
+            super::execute_statechart(&exec, json!({}), json!({"chart": 0})).await
+        });
+
+        started.notified().await;
+        cancel.cancel();
+        let res = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("execute_statechart should return promptly after cancel")
+            .expect("task should not panic");
+        let err = res.expect_err("cancelled child should return Err");
+        assert!(err.to_string().contains("cancelled"), "unexpected: {err}");
+        // Child actor must already be stopped before execute_statechart returned.
+        assert!(
+            child_mailboxes.lock().unwrap().is_empty(),
+            "child mailbox entry must be removed before execute_statechart returns"
+        );
+        tokio::time::timeout(Duration::from_secs(1), stopped.notified())
+            .await
+            .expect("child BLOCK service must be torn down");
     }
 }

@@ -4,8 +4,9 @@ use std::sync::{Arc, Mutex};
 use serde_json::{Map, Value};
 use starness_ir::{CallableId, EffectSpec, SendTarget};
 use starness_starlark::{CompiledCallable, CompiledChart};
+use tokio_util::sync::CancellationToken;
 
-use super::actor::{ActorMailbox, ChildMailboxEntry, ChildMailboxMap};
+use super::actor::{ActorMailbox, ChildMailboxMap};
 use super::step::EngineHost;
 use super::types::{EngineEvent, EventOrigin};
 use crate::exec_ctx::{ExecCtx, InvokeMeta, StateChartRuntimeScope, ToolRuntimeScope};
@@ -102,6 +103,7 @@ impl ChartEngineHost {
         meta: InvokeMeta,
         ctx_snapshot: &Value,
         auto_forward: bool,
+        cancel_token: CancellationToken,
     ) -> ExecCtx {
         let tools = (!self.tool_slots.is_empty()).then(|| ToolRuntimeScope {
             tools: Arc::clone(&self.tool_slots),
@@ -124,6 +126,7 @@ impl ChartEngineHost {
         ExecCtx::new(self.trace.as_ref().map(Arc::clone), Some(meta))
             .with_tools(tools)
             .with_statecharts(statecharts)
+            .with_cancel_token(cancel_token)
     }
 
     pub fn run_sync_invoke(
@@ -135,8 +138,14 @@ impl ChartEngineHost {
             state: spec.state_key.clone(),
             src: spec.service_name.clone(),
             ordinal: spec.ordinal,
+            branch_name: spec.branch_name.clone(),
         };
-        let exec = self.make_exec_ctx(meta, &spec.context_snapshot, spec.auto_forward);
+        let exec = self.make_exec_ctx(
+            meta,
+            &spec.context_snapshot,
+            spec.auto_forward,
+            CancellationToken::new(),
+        );
         let started = std::time::Instant::now();
         let builtin = spec.effect.builtin_service();
 
@@ -162,20 +171,6 @@ impl ChartEngineHost {
                     spec.service_name
                 );
             }
-            if let Some(child_chart) = self.callbacks.child_machines.get(&spec.service_name) {
-                let mut child_run = (**child_chart).clone();
-                if !resolved_input.is_null() {
-                    crate::merge_context_patch(&mut child_run.ir.context, resolved_input)?;
-                }
-                let child_runner = crate::StarnessSyncRunner::start(
-                    &child_run,
-                    self.callbacks.clone().without_budget_override(),
-                )
-                .map_err(|e| anyhow::anyhow!("child machine `{}`: {e}", spec.service_name))?;
-                return child_runner
-                    .resolved_output()
-                    .map_err(|e| anyhow::anyhow!("child machine `{}`: {e}", spec.service_name));
-            }
             if self.callbacks.async_services.contains_key(&spec.service_name) {
                 anyhow::bail!(
                     "service `{}` is async-only and requires `StarnessActor`",
@@ -193,14 +188,16 @@ impl ChartEngineHost {
     pub async fn run_async_invoke(
         &self,
         spec: super::types::InvokeSpec,
+        cancel_token: CancellationToken,
     ) -> Result<Value, anyhow::Error> {
         let meta = InvokeMeta {
             invoke_id: spec.invoke_id.clone(),
             state: spec.state_key.clone(),
             src: spec.service_name.clone(),
             ordinal: spec.ordinal,
+            branch_name: spec.branch_name.clone(),
         };
-        let exec = self.make_exec_ctx(meta, &spec.context_snapshot, spec.auto_forward);
+        let exec = self.make_exec_ctx(meta, &spec.context_snapshot, spec.auto_forward, cancel_token);
         let resolved_input = self
             .resolve_invoke_input(&spec.service_name, &spec.effect, &spec.context_snapshot)
             .map_err(|e| anyhow::anyhow!("{e}"));
@@ -212,13 +209,6 @@ impl ChartEngineHost {
         let async_svc = self.callbacks.async_services.get(&service_name).cloned();
         let sync_svc = self.callbacks.sync_services.get(&service_name).cloned();
         let effect_driver = self.callbacks.effect_driver.clone();
-        let child_chart = self.callbacks.child_machines.get(&service_name).cloned();
-        let child_callbacks = self.callbacks.clone().without_budget_override();
-        let parent_mailbox_for_child = self.self_mailbox.clone();
-        let child_mailboxes_for_child = Arc::clone(&self.child_mailboxes);
-        let invoke_id_for_child = spec.invoke_id.clone();
-        let auto_forward_for_child = spec.auto_forward;
-        let child_nesting_depth = self.nesting_depth + 1;
 
         let res = async {
             let resolved_input = resolved_input?;
@@ -233,42 +223,6 @@ impl ChartEngineHost {
                 driver
                     .execute_async(builtin_svc, exec.clone(), ctx, resolved_input)
                     .await
-            } else if let Some(child) = child_chart {
-                let mut child_run = (*child).clone();
-                if !resolved_input.is_null() {
-                    crate::merge_context_patch(&mut child_run.ir.context, resolved_input)?;
-                }
-                let actor = crate::StarnessActor::spawn_with_parent_and_depth(
-                    &child_run,
-                    child_callbacks,
-                    None,
-                    child_nesting_depth,
-                    parent_mailbox_for_child,
-                )
-                .map_err(|e| anyhow::anyhow!("child machine `{service_name}`: {e}"))?;
-                if let Ok(mut map) = child_mailboxes_for_child.lock() {
-                    map.insert(
-                        invoke_id_for_child.clone(),
-                        ChildMailboxEntry {
-                            mailbox: actor.mailbox(),
-                            auto_forward: auto_forward_for_child,
-                        },
-                    );
-                }
-                let wait_res = actor
-                    .wait_done()
-                    .await
-                    .map_err(|e| anyhow::anyhow!("child machine `{service_name}`: {e}"));
-                if let Ok(mut map) = child_mailboxes_for_child.lock() {
-                    map.remove(&invoke_id_for_child);
-                }
-                wait_res?;
-                let out = actor
-                    .resolved_output()
-                    .await
-                    .map_err(|e| anyhow::anyhow!("child machine `{service_name}`: {e}"))?;
-                actor.stop().await;
-                Ok(out)
             } else {
                 anyhow::bail!("missing service `{service_name}`")
             }

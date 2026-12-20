@@ -407,6 +407,7 @@ fn inv(id: &str, on_done: Vec<OutcomeDef>, on_error: Vec<OutcomeDef>) -> InvokeD
         on_done,
         on_error,
         auto_forward: false,
+        branch_name: None,
         span: None,
     }
 }

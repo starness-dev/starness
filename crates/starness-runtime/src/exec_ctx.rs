@@ -9,6 +9,7 @@ use serde_json::Value;
 use starness_ir::UsageTotals;
 use starness_starlark::{CompiledAgentTool, CompiledChart, TypeRegistry};
 use starlark::values::OwnedFrozenValue;
+use tokio_util::sync::CancellationToken;
 
 use crate::HostCallbacks;
 use crate::engine::{ActorMailbox, ChildMailboxMap};
@@ -22,6 +23,7 @@ pub struct InvokeMeta {
     pub state: String,
     pub src: String,
     pub ordinal: usize,
+    pub branch_name: Option<String>,
 }
 
 /// Per-invocation Starlark MCP tool evaluation context attached to [`ExecCtx`].
@@ -55,6 +57,7 @@ pub struct ExecCtx {
     redactions: Arc<Mutex<Vec<(SecretString, String)>>>,
     tools: Option<ToolRuntimeScope>,
     statecharts: Option<StateChartRuntimeScope>,
+    cancel_token: CancellationToken,
 }
 
 impl std::fmt::Debug for ExecCtx {
@@ -84,7 +87,22 @@ impl ExecCtx {
             redactions: Arc::new(Mutex::new(Vec::new())),
             tools: None,
             statecharts: None,
+            cancel_token: CancellationToken::new(),
         }
+    }
+
+    #[must_use]
+    pub fn with_cancel_token(mut self, cancel_token: CancellationToken) -> Self {
+        self.cancel_token = cancel_token;
+        self
+    }
+
+    pub fn cancel_token(&self) -> &CancellationToken {
+        &self.cancel_token
+    }
+
+    pub async fn cancelled(&self) {
+        self.cancel_token.cancelled().await;
     }
 
     #[must_use]

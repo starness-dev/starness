@@ -1396,6 +1396,7 @@ fn jsonrpc_err(id: &Value, code: i64, message: &str) -> Value {
 struct SessionState {
     _cwd: PathBuf,
     config: HashMap<String, String>,
+    actor: Option<StarnessActor>,
 }
 
 /// Serves a [`CompiledChart`] over `reader`/`writer` (`stdio`) as a compliant ACP v1 Agent.
@@ -1476,6 +1477,7 @@ where
                         SessionState {
                             _cwd: cwd,
                             config: HashMap::new(),
+                            actor: None,
                         },
                     );
                     send_jsonrpc(
@@ -1526,10 +1528,19 @@ where
                     .to_owned();
                 let prompt_text = extract_prompt_blocks(params);
 
+                let session = sessions.entry(session_id.clone()).or_insert_with(|| {
+                    SessionState {
+                        _cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+                        config: HashMap::new(),
+                        actor: None,
+                    }
+                });
+
                 match execute_chart_prompt_turn(
                     &chart,
                     &session_id,
                     &prompt_text,
+                    &mut session.actor,
                     &mut lines,
                     &mut writer,
                 )
@@ -1618,6 +1629,7 @@ async fn execute_chart_prompt_turn<R, W>(
     base_chart: &CompiledChart,
     session_id: &str,
     prompt_text: &str,
+    session_actor: &mut Option<StarnessActor>,
     lines: &mut tokio::io::Lines<BufReader<R>>,
     writer: &mut W,
 ) -> anyhow::Result<&'static str>
@@ -1625,19 +1637,29 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let mut turn_chart = base_chart.clone();
-    if let Value::Object(ctx_map) = &mut turn_chart.ir.context {
-        if ctx_map.contains_key("prompt") {
-            ctx_map.insert("prompt".to_owned(), Value::String(prompt_text.to_owned()));
-        } else if ctx_map.contains_key("task") {
-            ctx_map.insert("task".to_owned(), Value::String(prompt_text.to_owned()));
-        }
-    }
+    let reused_live = session_actor
+        .as_ref()
+        .is_some_and(|a| !a.is_done() && a.subscribe().borrow().status() == Status::Running);
 
-    let actor = StarnessActor::spawn(&turn_chart, HostCallbacks::with_builtins())?;
+    let actor = if reused_live {
+        session_actor.take().expect("checked Some above")
+    } else {
+        if let Some(prev) = session_actor.take() {
+            prev.stop().await;
+        }
+        let mut turn_chart = base_chart.clone();
+        if let Value::Object(ctx_map) = &mut turn_chart.ir.context {
+            if ctx_map.contains_key("prompt") {
+                ctx_map.insert("prompt".to_owned(), Value::String(prompt_text.to_owned()));
+            } else if ctx_map.contains_key("task") {
+                ctx_map.insert("task".to_owned(), Value::String(prompt_text.to_owned()));
+            }
+        }
+        StarnessActor::spawn(&turn_chart, HostCallbacks::with_builtins())?
+    };
     let mut rx = actor.subscribe();
 
-    // Also dispatch `PROMPT` in case the initial state transitions on an explicit `PROMPT` event.
+    // Dispatch `PROMPT` to advance a live multi-turn session or an initial state listening on `PROMPT`.
     if !actor.is_done() {
         let _ = actor
             .send_with_payload("PROMPT", json!({ "text": prompt_text }))
@@ -1651,13 +1673,13 @@ where
         if view.state_ids != last_states {
             last_states.clone_from(&view.state_ids);
             let active = actor.active_states().join(", ");
-            send_agent_chunk(writer, session_id, &format!("[{}] -> {}\n", turn_chart.ir.id, active))
+            send_agent_chunk(writer, session_id, &format!("[{}] -> {}\n", base_chart.ir.id, active))
                 .await?;
         }
 
         if view.status() != Status::Running {
             if let Some(err_msg) = view.error() {
-                bail!("statechart `{}` errored: {err_msg}", turn_chart.ir.id);
+                bail!("statechart `{}` errored: {err_msg}", base_chart.ir.id);
             }
             let final_ctx = actor.context().await.unwrap_or(Value::Null);
             let output = view.output();
@@ -1677,6 +1699,20 @@ where
             return Ok("end_turn");
         }
 
+        if view.in_flight_invokes == 0
+            && !crate::active_states_have_autonomous_work(&base_chart.ir, &actor.active_states())
+        {
+            let ctx = actor.context().await.unwrap_or(Value::Null);
+            let summary = if let Some(s) = ctx.get("result").and_then(Value::as_str) {
+                s.to_owned()
+            } else {
+                ctx.to_string()
+            };
+            send_agent_chunk(writer, session_id, &summary).await?;
+            *session_actor = Some(actor);
+            return Ok("end_turn");
+        }
+
         tokio::select! {
             changed = rx.changed() => {
                 if changed.is_err() {
@@ -1693,5 +1729,75 @@ where
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn multi_turn_acp_session_preserves_actor_context_across_turns() {
+        let src = r#"
+Ctx = record(
+    turns = field(int, 0),
+    history = field(str, ""),
+    result = field(str, ""),
+)
+S = state_space("ready", "done")
+
+def handle_prompt(ctx: Ctx, ev: dict) -> Ctx:
+    text = ev["text"]
+    next_turns = ctx.turns + 1
+    next_hist = text if ctx.history == "" else ctx.history + ";" + text
+    return update(ctx, turns = next_turns, history = next_hist, result = str(next_turns) + ":" + next_hist)
+
+chart = statechart(
+    id = "chat_agent",
+    initial = S.ready,
+    context = Ctx(),
+    states = {
+        S.ready: state(
+            on = [
+                transition(event = "PROMPT", target = S.ready, assign = handle_prompt),
+                transition(event = "CLOSE", target = S.done),
+            ],
+        ),
+        S.done: final_state(),
+    },
+)
+"#;
+        let chart = starness_starlark::compile_starlark_str("chat.star", src, Some("chart"))
+            .expect("chat chart compiles");
+
+        let input = [
+            json!({"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":"."}}).to_string(),
+            json!({
+                "jsonrpc":"2.0","id":2,"method":"session/prompt",
+                "params":{"sessionId":"sess_1","prompt":[{"type":"text","text":"first"}]}
+            })
+            .to_string(),
+            json!({
+                "jsonrpc":"2.0","id":3,"method":"session/prompt",
+                "params":{"sessionId":"sess_1","prompt":[{"type":"text","text":"second"}]}
+            })
+            .to_string(),
+        ]
+        .join("\n")
+            + "\n";
+
+        let mut output = Vec::new();
+        serve_chart_as_acp_agent(chart, input.as_bytes(), &mut output)
+            .await
+            .expect("acp server should exit cleanly");
+        let text = String::from_utf8(output).expect("utf8 output");
+        assert!(
+            text.contains("1:first"),
+            "expected first turn reply in output:\n{text}"
+        );
+        assert!(
+            text.contains("2:first;second"),
+            "expected preserved multi-turn history in output:\n{text}"
+        );
     }
 }
