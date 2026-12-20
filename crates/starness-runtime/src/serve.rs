@@ -439,9 +439,22 @@ pub async fn serve_charts_http(
     };
     for live in remaining {
         let _ev_guard = live.event_lock.lock().await;
-        let _p_guard = live.persist_lock.lock().await;
-        let snap = live.capture_snapshot(None).await;
-        let _ = state.store.upsert_instance(&snap);
+        {
+            let _p_guard = live.persist_lock.lock().await;
+            if !live.finalized.swap(true, Ordering::SeqCst) {
+                let snap = live.capture_snapshot(None).await;
+                let _ = state.store.upsert_instance(&snap);
+                let usage_snap = live.actor.usage_snapshot();
+                if usage_snap.report.totals.calls > 0 || usage_snap.exceeded.is_some() {
+                    let _ = state.store.upsert_instance_usage(
+                        &live.machine_id,
+                        &live.instance_id,
+                        &usage_snap,
+                        snap.updated_at_ms,
+                    );
+                }
+            }
+        }
         live.actor.stop().await;
         live.actor.trace_hub().close();
     }
@@ -619,6 +632,9 @@ async fn spawn_or_rehydrate_instance(
     tokio::spawn(async move {
         let mut rx = watch_live.actor.subscribe();
         while rx.changed().await.is_ok() {
+            if watch_live.finalized.load(Ordering::SeqCst) {
+                break;
+            }
             let Ok(snap) = sync_and_maybe_finalize(&watch_server, &watch_live, None).await else {
                 continue;
             };
@@ -638,6 +654,14 @@ async fn sync_and_maybe_finalize(
 ) -> anyhow::Result<InstanceSnapshot> {
     let snap = {
         let _p_guard = live.persist_lock.lock().await;
+        if forced_status.is_none()
+            && live.finalized.load(Ordering::SeqCst)
+            && let Some(existing) = server
+                .store
+                .get_instance(&live.machine_id, &live.instance_id)?
+        {
+            return Ok(existing);
+        }
         let snap = live.capture_snapshot(forced_status).await;
         server.store.upsert_instance(&snap)?;
         let usage_snap = live.actor.usage_snapshot();
