@@ -3304,6 +3304,7 @@ fn run_serve(
         db: db.to_owned(),
         shutdown: None,
         default_budget,
+        ..ServeOptions::default()
     };
 
     rt.block_on(async move {

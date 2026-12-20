@@ -81,6 +81,98 @@ pub struct InstanceSnapshot {
     pub updated_at_ms: u64,
 }
 
+/// Persistence backend trait abstracting instance snapshots, trace history, and usage accounting.
+///
+/// [`SqliteStore`] is the default local implementation; hosted deployments can plug in
+/// Postgres, Turso/LibSQL, or remote stores via [`crate::ServeOptions::instance_store`].
+pub trait InstanceStore: Send + Sync + std::fmt::Debug {
+    /// Returns `:memory:`, a file path, or an implementation-defined store identifier.
+    fn target(&self) -> &str;
+
+    /// Inserts a new instance snapshot, returning `Ok(false)` if `(machine, id)` already exists.
+    fn insert_new_instance(&self, snap: &InstanceSnapshot) -> anyhow::Result<bool>;
+
+    /// Inserts or updates an instance snapshot while preserving its original `created_at_ms`.
+    fn upsert_instance(&self, snap: &InstanceSnapshot) -> anyhow::Result<()>;
+
+    /// Fetches a single instance snapshot by `(machine_id, instance_id)`.
+    fn get_instance(
+        &self,
+        machine_id: &str,
+        instance_id: &str,
+    ) -> anyhow::Result<Option<InstanceSnapshot>>;
+
+    /// Lists instances for `machine_id`, optionally filtered by `status`, newest updates first.
+    fn list_instances(
+        &self,
+        machine_id: &str,
+        status_filter: Option<InstanceStatus>,
+        limit: Option<usize>,
+    ) -> anyhow::Result<Vec<InstanceSnapshot>>;
+
+    /// Counts instances grouped by `status` for `machine_id`.
+    fn count_instances_by_status(
+        &self,
+        machine_id: &str,
+    ) -> anyhow::Result<HashMap<String, usize>>;
+
+    /// Lists all non-terminal (`active` or `waiting`) instances across all machines for startup rehydration.
+    fn list_resumable_instances(&self) -> anyhow::Result<Vec<InstanceSnapshot>>;
+
+    /// Deletes an instance and its persisted trace/usage records.
+    fn delete_instance(&self, machine_id: &str, instance_id: &str) -> anyhow::Result<bool>;
+
+    /// Appends one or more [`TraceRecord`]s for `(machine_id, instance_id)`.
+    fn insert_trace_records(
+        &self,
+        machine_id: &str,
+        instance_id: &str,
+        records: &[TraceRecord],
+    ) -> anyhow::Result<()>;
+
+    /// Returns the highest persisted `seq` for `(machine_id, instance_id)`, or `0` when none exist.
+    fn max_trace_seq(&self, machine_id: &str, instance_id: &str) -> anyhow::Result<u64>;
+
+    /// Reads ordered `(seq, record_json)` rows for one instance with `seq > after_seq`.
+    fn read_instance_traces_after(
+        &self,
+        machine_id: &str,
+        instance_id: &str,
+        after_seq: u64,
+        limit: usize,
+    ) -> anyhow::Result<Vec<(u64, String)>>;
+
+    /// Reads ordered `(cursor, seq, record_json)` across all machines & instances with `cursor > after_cursor`.
+    fn read_global_traces_after(
+        &self,
+        after_rowid: i64,
+        limit: usize,
+    ) -> anyhow::Result<Vec<(i64, u64, String)>>;
+
+    /// Persists the authoritative [`crate::UsageSnapshot`] for `(machine_id, instance_id)`.
+    fn upsert_instance_usage(
+        &self,
+        machine_id: &str,
+        instance_id: &str,
+        snapshot: &crate::UsageSnapshot,
+        updated_at_ms: u64,
+    ) -> anyhow::Result<()>;
+
+    /// Loads the persisted [`crate::UsageSnapshot`] for `(machine_id, instance_id)` when present.
+    fn load_instance_usage_snapshot(
+        &self,
+        machine_id: &str,
+        instance_id: &str,
+    ) -> anyhow::Result<Option<crate::UsageSnapshot>>;
+
+    /// Loads the persisted [`crate::UsageReport`] for `(machine_id, instance_id)` (empty report when absent).
+    fn load_instance_usage(
+        &self,
+        machine_id: &str,
+        instance_id: &str,
+    ) -> anyhow::Result<crate::UsageReport>;
+}
+
 /// Thread-safe SQLite store backing `starness serve` (`:memory:` by default, or WAL file on disk).
 pub struct SqliteStore {
     target: String,
@@ -380,7 +472,7 @@ impl SqliteStore {
         Ok(out)
     }
 
-    /// Deletes an instance and all of its cascaded `trace_events` rows from SQLite.
+    /// Deletes an instance and all of its cascaded `trace_events` and `instance_usage` rows from SQLite.
     pub fn delete_instance(&self, machine_id: &str, instance_id: &str) -> anyhow::Result<bool> {
         let conn = self.lock();
         let deleted = conn.execute(
@@ -558,6 +650,109 @@ impl SqliteStore {
             .load_instance_usage_snapshot(machine, instance_id)?
             .map(|snap| snap.report)
             .unwrap_or_default())
+    }
+}
+
+impl InstanceStore for SqliteStore {
+    fn target(&self) -> &str {
+        Self::target(self)
+    }
+
+    fn insert_new_instance(&self, snap: &InstanceSnapshot) -> anyhow::Result<bool> {
+        Self::insert_new_instance(self, snap)
+    }
+
+    fn upsert_instance(&self, snap: &InstanceSnapshot) -> anyhow::Result<()> {
+        Self::upsert_instance(self, snap)
+    }
+
+    fn get_instance(
+        &self,
+        machine_id: &str,
+        instance_id: &str,
+    ) -> anyhow::Result<Option<InstanceSnapshot>> {
+        Self::get_instance(self, machine_id, instance_id)
+    }
+
+    fn list_instances(
+        &self,
+        machine_id: &str,
+        status_filter: Option<InstanceStatus>,
+        limit: Option<usize>,
+    ) -> anyhow::Result<Vec<InstanceSnapshot>> {
+        Self::list_instances(self, machine_id, status_filter, limit)
+    }
+
+    fn count_instances_by_status(
+        &self,
+        machine_id: &str,
+    ) -> anyhow::Result<HashMap<String, usize>> {
+        Self::count_instances_by_status(self, machine_id)
+    }
+
+    fn list_resumable_instances(&self) -> anyhow::Result<Vec<InstanceSnapshot>> {
+        Self::list_resumable_instances(self)
+    }
+
+    fn delete_instance(&self, machine_id: &str, instance_id: &str) -> anyhow::Result<bool> {
+        Self::delete_instance(self, machine_id, instance_id)
+    }
+
+    fn insert_trace_records(
+        &self,
+        machine_id: &str,
+        instance_id: &str,
+        records: &[TraceRecord],
+    ) -> anyhow::Result<()> {
+        Self::insert_trace_records(self, machine_id, instance_id, records)
+    }
+
+    fn max_trace_seq(&self, machine_id: &str, instance_id: &str) -> anyhow::Result<u64> {
+        Self::max_trace_seq(self, machine_id, instance_id)
+    }
+
+    fn read_instance_traces_after(
+        &self,
+        machine_id: &str,
+        instance_id: &str,
+        after_seq: u64,
+        limit: usize,
+    ) -> anyhow::Result<Vec<(u64, String)>> {
+        Self::read_instance_traces_after(self, machine_id, instance_id, after_seq, limit)
+    }
+
+    fn read_global_traces_after(
+        &self,
+        after_rowid: i64,
+        limit: usize,
+    ) -> anyhow::Result<Vec<(i64, u64, String)>> {
+        Self::read_global_traces_after(self, after_rowid, limit)
+    }
+
+    fn upsert_instance_usage(
+        &self,
+        machine_id: &str,
+        instance_id: &str,
+        snapshot: &crate::UsageSnapshot,
+        updated_at_ms: u64,
+    ) -> anyhow::Result<()> {
+        Self::upsert_instance_usage(self, machine_id, instance_id, snapshot, updated_at_ms)
+    }
+
+    fn load_instance_usage_snapshot(
+        &self,
+        machine_id: &str,
+        instance_id: &str,
+    ) -> anyhow::Result<Option<crate::UsageSnapshot>> {
+        Self::load_instance_usage_snapshot(self, machine_id, instance_id)
+    }
+
+    fn load_instance_usage(
+        &self,
+        machine_id: &str,
+        instance_id: &str,
+    ) -> anyhow::Result<crate::UsageReport> {
+        Self::load_instance_usage(self, machine_id, instance_id)
     }
 }
 

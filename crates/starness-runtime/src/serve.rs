@@ -11,8 +11,10 @@
 //! - `GET /machines/:machine/instances/:id` — inspect an instance snapshot
 //! - `POST /machines/:machine/instances/:id/events` (and `/events/:event`) — route an event to an instance
 //! - `POST /machines/:machine/instances/:id/files` — upload a file attachment for an instance (`X-Filename`, raw bytes)
+//! - `GET /machines/:machine/instances/:id/files` — list uploaded [`starness_ir::BlobRef`] handles for an instance
+//! - `GET /machines/:machine/instances/:id/files/:blob_id` — download raw bytes for a stored blob
 //! - `POST /machines/:machine/instances/:id/cancel` — cancel a running/waiting instance
-//! - `DELETE /machines/:machine/instances/:id` — cancel instance (or delete from SQLite with `?purge=true`)
+//! - `DELETE /machines/:machine/instances/:id` — cancel instance (or delete from store & blob store with `?purge=true`)
 //! - `GET /machines/:machine/instances/:id/trace` — per-instance SSE (`text/event-stream`) or JSONL (`?format=jsonl`)
 
 use std::collections::HashMap;
@@ -31,7 +33,7 @@ use rmcp::transport::streamable_http_server::StreamableHttpService;
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use starness_ir::{MachineDef, StateId, UiViewSheet};
+use starness_ir::{MachineDef, StateId, UiViewSheet, infer_mime_from_filename};
 use starness_starlark::CompiledChart;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -44,7 +46,11 @@ use crate::mcp_server::{
     StarnessMcpHandler, build_stateless_http_mcp_service, run_ephemeral_event,
     wait_actor_until_settled,
 };
-use crate::store::{InstanceSnapshot, InstanceStatus, SqliteStore};
+use crate::blob_store::{
+    BlobStore, LocalDirBlobStore, MemoryBlobStore, default_blob_root_for_db,
+    sanitize_upload_filename,
+};
+use crate::store::{InstanceSnapshot, InstanceStatus, InstanceStore, SqliteStore};
 use crate::{
     HostCallbacks, StarnessActor, active_states_have_autonomous_work, machine_is_completable,
     render_mermaid,
@@ -103,6 +109,11 @@ pub struct ServeOptions {
     pub shutdown: Option<Arc<Notify>>,
     /// Optional server-wide default budget override merged strictly with each machine's declared `budget(...)`.
     pub default_budget: Option<starness_ir::BudgetOverride>,
+    /// Optional custom instance persistence store (defaults to `SqliteStore::open(&self.db)`).
+    pub instance_store: Option<Arc<dyn InstanceStore>>,
+    /// Optional custom blob storage backend (defaults to `MemoryBlobStore` for `:memory:` or
+    /// `LocalDirBlobStore` beside `self.db` for file-backed databases).
+    pub blob_store: Option<Arc<dyn BlobStore>>,
 }
 
 impl Default for ServeOptions {
@@ -112,6 +123,8 @@ impl Default for ServeOptions {
             db: ":memory:".to_owned(),
             shutdown: None,
             default_budget: None,
+            instance_store: None,
+            blob_store: None,
         }
     }
 }
@@ -149,7 +162,8 @@ struct McpEndpoints {
 
 struct ServerState {
     machines: IndexMap<String, Arc<RegisteredMachine>>,
-    store: Arc<SqliteStore>,
+    store: Arc<dyn InstanceStore>,
+    blob_store: Arc<dyn BlobStore>,
     live_instances: Mutex<HashMap<(String, String), Arc<LiveInstance>>>,
     create_lock: AsyncMutex<()>,
     next_id_counter: AtomicU64,
@@ -332,7 +346,17 @@ pub async fn serve_charts_http(
         );
     }
 
-    let store = Arc::new(SqliteStore::open(&options.db)?);
+    let store: Arc<dyn InstanceStore> = match options.instance_store {
+        Some(custom) => custom,
+        None => Arc::new(SqliteStore::open(&options.db)?),
+    };
+    let blob_store: Arc<dyn BlobStore> = match options.blob_store {
+        Some(custom) => custom,
+        None if store.target() == ":memory:" => Arc::new(MemoryBlobStore::new()),
+        None => Arc::new(LocalDirBlobStore::new(default_blob_root_for_db(
+            store.target(),
+        ))),
+    };
     let shutdown = options
         .shutdown
         .unwrap_or_else(|| Arc::new(Notify::new()));
@@ -340,6 +364,7 @@ pub async fn serve_charts_http(
     let state = Arc::new(ServerState {
         machines,
         store,
+        blob_store,
         live_instances: Mutex::new(HashMap::new()),
         create_lock: AsyncMutex::new(()),
         next_id_counter: AtomicU64::new(0),
@@ -1239,7 +1264,7 @@ async fn handle_http_connection(
                 .await?;
         }
 
-        // POST /machines/:machine/instances/:id/files — upload an attachment to temp storage
+        // POST /machines/:machine/instances/:id/files — upload an attachment to scoped BlobStore
         ("POST", ["machines", machine_id, "instances", instance_id, "files"]) => {
             if !state.machines.contains_key(*machine_id) {
                 return write_not_found(
@@ -1284,25 +1309,94 @@ async fn handle_http_connection(
                 .filter(|v| !v.is_empty() && v != "application/octet-stream");
             let mime = raw_ct.unwrap_or_else(|| infer_mime_from_filename(&safe_name).to_owned());
 
-            let dir = instance_upload_dir(instance_id);
-            tokio::fs::create_dir_all(&dir)
-                .await
-                .with_context(|| format!("failed to create upload dir {}", dir.display()))?;
-            let seq = UPLOAD_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-            let file_path = dir.join(format!("{seq}-{safe_name}"));
-            tokio::fs::write(&file_path, &body_bytes)
-                .await
-                .with_context(|| format!("failed to write uploaded file {}", file_path.display()))?;
+            let blob_ref = state
+                .blob_store
+                .put(machine_id, instance_id, &safe_name, &mime, &body_bytes)
+                .await?;
 
             write_json_response(
                 &mut write_half,
                 "201 Created",
-                &json!({
-                    "path": file_path.to_string_lossy(),
-                    "name": safe_name,
-                    "mime": mime,
-                    "size": body_bytes.len(),
-                }),
+                &serde_json::to_value(&blob_ref)?,
+            )
+            .await?;
+        }
+
+        // GET /machines/:machine/instances/:id/files — list stored BlobRef handles for an instance
+        ("GET", ["machines", machine_id, "instances", instance_id, "files"]) => {
+            if !state.machines.contains_key(*machine_id) {
+                return write_not_found(
+                    &mut write_half,
+                    format!("machine `{machine_id}` is not registered"),
+                )
+                .await;
+            }
+            let exists = state.get_live(machine_id, instance_id).is_some()
+                || state
+                    .store
+                    .get_instance(machine_id, instance_id)?
+                    .is_some();
+            if !exists {
+                return write_not_found(
+                    &mut write_half,
+                    format!("instance `{instance_id}` not found for machine `{machine_id}`"),
+                )
+                .await;
+            }
+            let blobs = state.blob_store.list(machine_id, instance_id).await?;
+            write_json_response(&mut write_half, "200 OK", &serde_json::to_value(&blobs)?).await?;
+        }
+
+        // GET /machines/:machine/instances/:id/files/:blob_id — fetch raw bytes for a stored blob
+        ("GET", ["machines", machine_id, "instances", instance_id, "files", blob_id]) => {
+            if !state.machines.contains_key(*machine_id) {
+                return write_not_found(
+                    &mut write_half,
+                    format!("machine `{machine_id}` is not registered"),
+                )
+                .await;
+            }
+            let exists = state.get_live(machine_id, instance_id).is_some()
+                || state
+                    .store
+                    .get_instance(machine_id, instance_id)?
+                    .is_some();
+            if !exists {
+                return write_not_found(
+                    &mut write_half,
+                    format!("instance `{instance_id}` not found for machine `{machine_id}`"),
+                )
+                .await;
+            }
+            let Some(meta) = state
+                .blob_store
+                .metadata(machine_id, instance_id, blob_id)
+                .await?
+            else {
+                return write_not_found(
+                    &mut write_half,
+                    format!("blob `{blob_id}` not found for `{machine_id}/{instance_id}`"),
+                )
+                .await;
+            };
+            let Some(bytes) = state
+                .blob_store
+                .get(machine_id, instance_id, blob_id)
+                .await?
+            else {
+                return write_not_found(
+                    &mut write_half,
+                    format!("blob `{blob_id}` payload missing for `{machine_id}/{instance_id}`"),
+                )
+                .await;
+            };
+            let disposition = format_content_disposition(&meta.name);
+            write_bytes_response_with_headers(
+                &mut write_half,
+                "200 OK",
+                &meta.mime,
+                &[("Content-Disposition", disposition.as_str())],
+                &bytes,
             )
             .await?;
         }
@@ -1340,7 +1434,10 @@ async fn handle_http_connection(
 
                 if purge {
                     state.store.delete_instance(machine_id, instance_id)?;
-                    let _ = tokio::fs::remove_dir_all(instance_upload_dir(instance_id)).await;
+                    let _ = state
+                        .blob_store
+                        .delete_for_instance(machine_id, instance_id)
+                        .await?;
                     return write_json_response(
                         &mut write_half,
                         "200 OK",
@@ -1370,7 +1467,10 @@ async fn handle_http_connection(
 
             if purge {
                 state.store.delete_instance(machine_id, instance_id)?;
-                let _ = tokio::fs::remove_dir_all(instance_upload_dir(instance_id)).await;
+                let _ = state
+                    .blob_store
+                    .delete_for_instance(machine_id, instance_id)
+                    .await?;
                 return write_json_response(
                     &mut write_half,
                     "200 OK",
@@ -1611,14 +1711,35 @@ async fn write_bytes_response<W: AsyncWriteExt + Unpin>(
     content_type: &str,
     body: &[u8],
 ) -> anyhow::Result<()> {
-    let header = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n",
+    write_bytes_response_with_headers(writer, status, content_type, &[], body).await
+}
+
+async fn write_bytes_response_with_headers<W: AsyncWriteExt + Unpin>(
+    writer: &mut W,
+    status: &str,
+    content_type: &str,
+    extra_headers: &[(&str, &str)],
+    body: &[u8],
+) -> anyhow::Result<()> {
+    let mut header = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n",
         body.len()
     );
+    for (name, val) in extra_headers {
+        header.push_str(&format!("{name}: {val}\r\n"));
+    }
+    header.push_str("Connection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n");
     writer.write_all(header.as_bytes()).await?;
     writer.write_all(body).await?;
     writer.flush().await?;
     Ok(())
+}
+
+fn format_content_disposition(filename: &str) -> String {
+    let safe = sanitize_upload_filename(filename)
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
+    format!("attachment; filename=\"{safe}\"")
 }
 
 /// Enriches an [`InstanceSnapshot`] JSON object with active `allowed_events` and resolved `ui` spec.
@@ -2281,70 +2402,6 @@ async fn handle_mcp_http_request(
     Ok(())
 }
 
-static UPLOAD_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
-
-fn instance_upload_dir(instance_id: &str) -> std::path::PathBuf {
-    let safe_id: String = instance_id
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let dir_name = if safe_id.is_empty() {
-        "instance".to_owned()
-    } else {
-        safe_id
-    };
-    std::env::temp_dir()
-        .join("starness-uploads")
-        .join(dir_name)
-}
-
-fn sanitize_upload_filename(raw: &str) -> String {
-    let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw).trim();
-    let cleaned: String = base
-        .chars()
-        .filter(|c| !c.is_control() && *c != '/' && *c != '\\' && *c != '\0')
-        .collect();
-    let trimmed = cleaned.trim_matches('.');
-    if trimmed.is_empty() {
-        "upload.bin".to_owned()
-    } else {
-        trimmed.chars().take(180).collect()
-    }
-}
-
-fn infer_mime_from_filename(name: &str) -> &'static str {
-    let ext = name
-        .rsplit('.')
-        .next()
-        .filter(|_| name.contains('.'))
-        .map(str::to_ascii_lowercase);
-    match ext.as_deref() {
-        Some("png") => "image/png",
-        Some("jpg" | "jpeg") => "image/jpeg",
-        Some("gif") => "image/gif",
-        Some("webp") => "image/webp",
-        Some("svg") => "image/svg+xml",
-        Some("pdf") => "application/pdf",
-        Some("txt" | "log") => "text/plain",
-        Some("md" | "markdown") => "text/markdown",
-        Some("json") => "application/json",
-        Some("csv") => "text/csv",
-        Some("html" | "htm") => "text/html",
-        Some("xml") => "application/xml",
-        Some("mp3") => "audio/mpeg",
-        Some("wav") => "audio/wav",
-        Some("mp4") => "video/mp4",
-        Some("zip") => "application/zip",
-        _ => "application/octet-stream",
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2611,6 +2668,7 @@ chart = statechart(
                     db,
                     shutdown: Some(Arc::clone(&shutdown)),
                     default_budget: None,
+                    ..ServeOptions::default()
                 },
             ));
             (addr, shutdown, task)
@@ -2807,6 +2865,7 @@ chart = statechart(
                 db: db_str.clone(),
                 shutdown: Some(Arc::clone(&shutdown)),
                 default_budget: None,
+                ..ServeOptions::default()
             },
         ));
 
@@ -3006,6 +3065,7 @@ chart = statechart(
                     db,
                     shutdown: Some(Arc::clone(&shutdown)),
                     default_budget: None,
+                    ..ServeOptions::default()
                 },
             ));
             (addr, shutdown, task)
@@ -3110,5 +3170,301 @@ chart = statechart(
         let _ = std::fs::remove_file(&db_path);
         let _ = std::fs::remove_file(format!("{db_str}-wal"));
         let _ = std::fs::remove_file(format!("{db_str}-shm"));
+    }
+
+    async fn send_http_bytes(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: &[u8],
+    ) -> (u16, Vec<(String, String)>, Vec<u8>) {
+        let mut stream = TcpStream::connect(addr).await.expect("connect test serve");
+        let mut req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\nConnection: close\r\n",
+            body.len()
+        );
+        for (k, v) in headers {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
+        req.push_str("\r\n");
+        stream.write_all(req.as_bytes()).await.expect("write head");
+        if !body.is_empty() {
+            stream.write_all(body).await.expect("write body");
+        }
+        stream.flush().await.expect("flush");
+        let mut resp = Vec::new();
+        stream.read_to_end(&mut resp).await.expect("read resp");
+        let sep = resp
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("HTTP header separator");
+        let head = String::from_utf8_lossy(&resp[..sep]);
+        let mut lines = head.split("\r\n");
+        let status: u16 = lines
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(0);
+        let resp_headers = lines
+            .filter_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                Some((k.trim().to_ascii_lowercase(), v.trim().to_owned()))
+            })
+            .collect();
+        let resp_body = resp[sep + 4..].to_vec();
+        (status, resp_headers, resp_body)
+    }
+
+    fn simple_wait_chart(id: &str) -> CompiledChart {
+        let src = format!(
+            r#"
+S = state_space("waiting", "done")
+chart = statechart(
+    id = "{id}",
+    initial = S.waiting,
+    states = {{
+        S.waiting: state(on = [transition(event = "DONE", target = S.done)]),
+        S.done: final_state(),
+    }},
+)
+"#
+        );
+        starness_starlark::compile_starlark_str(&format!("{id}.star"), &src, Some("chart"))
+            .expect("compile wait chart")
+    }
+
+    #[tokio::test]
+    async fn serve_blobs_isolate_cross_machine_round_trip_and_survive_restart() {
+        let unique = uuid::Uuid::new_v4();
+        let db_path = std::env::temp_dir().join(format!("starness_blob_srv_{unique}.sqlite"));
+        let db_str = db_path.to_string_lossy().into_owned();
+        let blob_root = default_blob_root_for_db(&db_str);
+
+        let boot_pair = |db: String| async move {
+            let (listener, addr) = bind_serve_listener("127.0.0.1:0").await.unwrap();
+            let shutdown = Arc::new(Notify::new());
+            let defs = vec![
+                ServeDefinition {
+                    chart: simple_wait_chart("m1"),
+                    callbacks: HostCallbacks::default(),
+                    ui_sheet: None,
+                },
+                ServeDefinition {
+                    chart: simple_wait_chart("m2"),
+                    callbacks: HostCallbacks::default(),
+                    ui_sheet: None,
+                },
+            ];
+            let opts = ServeOptions {
+                bind_addr: addr.to_string(),
+                db,
+                shutdown: Some(Arc::clone(&shutdown)),
+                ..ServeOptions::default()
+            };
+            let task = tokio::spawn(serve_charts_http(defs, listener, opts));
+            (addr, shutdown, task)
+        };
+
+        let (addr1, shutdown1, task1) = boot_pair(db_str.clone()).await;
+        for m in ["m1", "m2"] {
+            let (st, _, _) = send_http_bytes(
+                addr1,
+                "POST",
+                &format!("/machines/{m}/instances"),
+                &[("Content-Type", "application/json")],
+                br#"{"id":"shared-id"}"#,
+            )
+            .await;
+            assert_eq!(st, 201);
+        }
+
+        let m1_bytes: &[u8] = b"\x89PNG\r\n\x1a\n\xff\x00m1-first";
+        let m2_bytes: &[u8] = b"m2-payload-binary\x00\xfe";
+        let (st1, _, b1_raw) = send_http_bytes(
+            addr1,
+            "POST",
+            "/machines/m1/instances/shared-id/files",
+            &[
+                ("X-Filename", "../../evil/pic.png"),
+                ("Content-Type", "application/octet-stream"),
+            ],
+            m1_bytes,
+        )
+        .await;
+        assert_eq!(st1, 201);
+        let b1: starness_ir::BlobRef = serde_json::from_slice(&b1_raw).unwrap();
+        assert_eq!(b1.name, "pic.png");
+        assert_eq!(b1.mime, "image/png");
+        assert_eq!(b1.size, m1_bytes.len() as u64);
+        assert_eq!(b1.sha256, crate::sha256_hex(m1_bytes));
+        let b1_path = std::path::PathBuf::from(b1.path.as_deref().expect("local path present"));
+        assert!(b1_path.starts_with(&blob_root));
+
+        let (st2, _, b2_raw) = send_http_bytes(
+            addr1,
+            "POST",
+            "/machines/m2/instances/shared-id/files",
+            &[("X-Filename", "note.txt"), ("Content-Type", "text/plain")],
+            m2_bytes,
+        )
+        .await;
+        assert_eq!(st2, 201);
+        let b2: starness_ir::BlobRef = serde_json::from_slice(&b2_raw).unwrap();
+
+        shutdown1.notify_waiters();
+        task1.await.unwrap().unwrap();
+
+        // Restart against the same SQLite DB; prior uploads survive and new uploads never overwrite them.
+        let (addr2, shutdown2, task2) = boot_pair(db_str.clone()).await;
+        let m1_bytes_2: &[u8] = b"m1-second-upload";
+        let (st1b, _, b1b_raw) = send_http_bytes(
+            addr2,
+            "POST",
+            "/machines/m1/instances/shared-id/files",
+            &[("X-Filename", "pic.png"), ("Content-Type", "image/png")],
+            m1_bytes_2,
+        )
+        .await;
+        assert_eq!(st1b, 201);
+        let b1b: starness_ir::BlobRef = serde_json::from_slice(&b1b_raw).unwrap();
+        assert_ne!(b1.blob_id, b1b.blob_id);
+
+        let (lst_st, _, lst_raw) =
+            send_http_bytes(addr2, "GET", "/machines/m1/instances/shared-id/files", &[], &[]).await;
+        assert_eq!(lst_st, 200);
+        let m1_list: Vec<starness_ir::BlobRef> = serde_json::from_slice(&lst_raw).unwrap();
+        assert_eq!(m1_list.len(), 2);
+        assert!(m1_list.iter().any(|b| b.blob_id == b1.blob_id));
+        assert!(m1_list.iter().any(|b| b.blob_id == b1b.blob_id));
+
+        // Byte-for-byte download preserves Content-Type and Content-Disposition.
+        let (dl_st, dl_hdrs, dl_body) = send_http_bytes(
+            addr2,
+            "GET",
+            &format!("/machines/m1/instances/shared-id/files/{}", b1.blob_id),
+            &[],
+            &[],
+        )
+        .await;
+        assert_eq!(dl_st, 200);
+        assert_eq!(dl_body, m1_bytes);
+        assert!(dl_hdrs.iter().any(|(k, v)| k == "content-type" && v == "image/png"));
+        assert!(
+            dl_hdrs
+                .iter()
+                .any(|(k, v)| k == "content-disposition" && v.contains("filename=\"pic.png\""))
+        );
+
+        // Cross-machine lookup must 404.
+        let (cross_st, _, _) = send_http_bytes(
+            addr2,
+            "GET",
+            &format!("/machines/m1/instances/shared-id/files/{}", b2.blob_id),
+            &[],
+            &[],
+        )
+        .await;
+        assert_eq!(cross_st, 404);
+
+        // Purging m1/shared-id must leave m2/shared-id intact.
+        let (del_st, _, _) = send_http_bytes(
+            addr2,
+            "DELETE",
+            "/machines/m1/instances/shared-id?purge=true",
+            &[],
+            &[],
+        )
+        .await;
+        assert_eq!(del_st, 200);
+        assert!(!b1_path.exists());
+
+        let (m2_dl_st, _, m2_dl_body) = send_http_bytes(
+            addr2,
+            "GET",
+            &format!("/machines/m2/instances/shared-id/files/{}", b2.blob_id),
+            &[],
+            &[],
+        )
+        .await;
+        assert_eq!(m2_dl_st, 200);
+        assert_eq!(m2_dl_body, m2_bytes);
+
+        shutdown2.notify_waiters();
+        task2.await.unwrap().unwrap();
+
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(format!("{db_str}-wal"));
+        let _ = std::fs::remove_file(format!("{db_str}-shm"));
+        let _ = std::fs::remove_dir_all(&blob_root);
+    }
+
+    #[tokio::test]
+    async fn serve_supports_custom_memory_blob_store_with_omitted_path() {
+        let (listener, addr) = bind_serve_listener("127.0.0.1:0").await.unwrap();
+        let shutdown = Arc::new(Notify::new());
+        let mem_blobs = Arc::new(MemoryBlobStore::new());
+        let defs = vec![ServeDefinition {
+            chart: simple_wait_chart("mem_m"),
+            callbacks: HostCallbacks::default(),
+            ui_sheet: None,
+        }];
+        let opts = ServeOptions {
+            bind_addr: addr.to_string(),
+            db: ":memory:".to_owned(),
+            shutdown: Some(Arc::clone(&shutdown)),
+            blob_store: Some(Arc::clone(&mem_blobs) as Arc<dyn BlobStore>),
+            ..ServeOptions::default()
+        };
+        let task = tokio::spawn(serve_charts_http(defs, listener, opts));
+
+        let (st, _, _) = send_http_bytes(
+            addr,
+            "POST",
+            "/machines/mem_m/instances",
+            &[("Content-Type", "application/json")],
+            br#"{"id":"i1"}"#,
+        )
+        .await;
+        assert_eq!(st, 201);
+
+        let payload = b"in-memory-blob-\xff\xfe";
+        let (up_st, _, up_body) = send_http_bytes(
+            addr,
+            "POST",
+            "/machines/mem_m/instances/i1/files",
+            &[("X-Filename", "data.bin"), ("Content-Type", "application/octet-stream")],
+            payload,
+        )
+        .await;
+        assert_eq!(up_st, 201);
+        let uploaded: serde_json::Value = serde_json::from_slice(&up_body).unwrap();
+        assert!(uploaded.get("path").is_none(), "MemoryBlobStore omits path: {uploaded}");
+        let blob_id = uploaded["blob_id"].as_str().unwrap();
+
+        let (dl_st, _, dl_body) = send_http_bytes(
+            addr,
+            "GET",
+            &format!("/machines/mem_m/instances/i1/files/{blob_id}"),
+            &[],
+            &[],
+        )
+        .await;
+        assert_eq!(dl_st, 200);
+        assert_eq!(dl_body, payload);
+
+        let (del_st, _, _) = send_http_bytes(
+            addr,
+            "DELETE",
+            "/machines/mem_m/instances/i1?purge=true",
+            &[],
+            &[],
+        )
+        .await;
+        assert_eq!(del_st, 200);
+        assert!(mem_blobs.list("mem_m", "i1").await.unwrap().is_empty());
+
+        shutdown.notify_waiters();
+        task.await.unwrap().unwrap();
     }
 }

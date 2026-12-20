@@ -28,12 +28,14 @@ rust-embed.workspace = true
 secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 starlark.workspace = true
 starness-ir.workspace = true
 starness-starlark.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 proptest = "1"
