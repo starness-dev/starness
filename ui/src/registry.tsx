@@ -334,6 +334,7 @@ export const { registry: starnessRegistry } = defineRegistry(starnessCatalog, {
           submitEvent={props.submit_event}
           submitLabel={props.submit_label}
           fieldName={props.field_name ?? "text"}
+          filesField={props.files_field ?? "files"}
           interruptEvent={props.interrupt_event}
           interruptLabel={props.interrupt_label}
           allowAttachments={props.allow_attachments}
