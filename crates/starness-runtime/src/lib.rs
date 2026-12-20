@@ -1943,6 +1943,39 @@ impl StarnessActor {
         Self::spawn_with_channel(chart, callbacks, hub, 0, None, None, sender, receiver)
     }
 
+    /// Spawns a multi-instance actor with an explicit `instance_id`, starting trace sequence
+    /// offset, and caller-supplied [`EngineClock`].
+    pub fn spawn_instance_with_clock(
+        chart: &CompiledChart,
+        callbacks: HostCallbacks,
+        instance_id: impl Into<String>,
+        base_seq: u64,
+        clock: Arc<dyn EngineClock>,
+    ) -> Result<Self, ChartRuntimeError> {
+        let (sender, receiver) = engine::actor_channel();
+        let hub = TraceHub::with_options(
+            chart.ir.id.clone(),
+            Some(instance_id.into()),
+            base_seq,
+            trace_action_labels(chart),
+            256,
+            Some(sender.budget_event_sink()),
+            None,
+            None,
+        );
+        Self::spawn_with_channel_and_clock(
+            chart,
+            callbacks,
+            hub,
+            0,
+            None,
+            None,
+            clock,
+            sender,
+            receiver,
+        )
+    }
+
     /// Spawns a multi-instance actor resuming directly from a persisted [`EngineSnapshot`]
     /// and optional persisted [`UsageSnapshot`].
     pub fn spawn_instance_from_snapshot(
@@ -1952,6 +1985,28 @@ impl StarnessActor {
         base_seq: u64,
         snapshot: EngineSnapshot,
         usage_snapshot: Option<UsageSnapshot>,
+    ) -> Result<Self, ChartRuntimeError> {
+        Self::spawn_instance_from_snapshot_with_clock(
+            chart,
+            callbacks,
+            instance_id,
+            base_seq,
+            snapshot,
+            usage_snapshot,
+            Arc::new(RealClock::new()),
+        )
+    }
+
+    /// Spawns a multi-instance actor resuming from a persisted [`EngineSnapshot`] using a
+    /// caller-supplied [`EngineClock`].
+    pub fn spawn_instance_from_snapshot_with_clock(
+        chart: &CompiledChart,
+        callbacks: HostCallbacks,
+        instance_id: impl Into<String>,
+        base_seq: u64,
+        snapshot: EngineSnapshot,
+        usage_snapshot: Option<UsageSnapshot>,
+        clock: Arc<dyn EngineClock>,
     ) -> Result<Self, ChartRuntimeError> {
         let (sender, receiver) = engine::actor_channel();
         let hub = TraceHub::with_options(
@@ -1964,7 +2019,17 @@ impl StarnessActor {
             None,
             usage_snapshot,
         );
-        Self::spawn_with_channel(chart, callbacks, hub, 0, Some(snapshot), None, sender, receiver)
+        Self::spawn_with_channel_and_clock(
+            chart,
+            callbacks,
+            hub,
+            0,
+            Some(snapshot),
+            None,
+            clock,
+            sender,
+            receiver,
+        )
     }
 
     /// Spawns a root actor whose usage rolls up into a shared parent [`UsageTracker`]
@@ -1988,53 +2053,40 @@ impl StarnessActor {
         Self::spawn_with_channel(chart, callbacks, hub, 0, None, None, sender, receiver)
     }
 
-    pub(crate) fn spawn_with_parent_depth_and_input(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn spawn_with_parent_depth_clock_and_input(
         chart: &CompiledChart,
         callbacks: HostCallbacks,
         parent: Option<(&Arc<TraceHub>, &str)>,
         nesting_depth: u32,
         parent_mailbox: Option<engine::ActorMailbox>,
+        clock: Arc<dyn EngineClock>,
         input: Option<&Value>,
     ) -> Result<Self, ChartRuntimeError> {
         let initial_ctx = eval_initial_context_for_input(chart, input)
             .map_err(|e| ChartRuntimeError::Execution(format!("{e:#}")))?;
         let mut run_chart = chart.clone();
         run_chart.ir.context = initial_ctx;
-        Self::spawn_with_parent_and_depth(
-            &run_chart,
-            callbacks,
-            parent,
-            nesting_depth,
-            parent_mailbox,
-        )
-    }
-
-    pub(crate) fn spawn_with_parent_and_depth(
-        chart: &CompiledChart,
-        callbacks: HostCallbacks,
-        parent: Option<(&Arc<TraceHub>, &str)>,
-        nesting_depth: u32,
-        parent_mailbox: Option<engine::ActorMailbox>,
-    ) -> Result<Self, ChartRuntimeError> {
         let (sender, receiver) = engine::actor_channel();
         let sink = Some(sender.budget_event_sink());
         let hub = match parent {
             Some((parent_hub, invoke_id)) => TraceHub::child_scope_with_sink(
                 parent_hub,
-                chart.ir.id.clone(),
+                run_chart.ir.id.clone(),
                 invoke_id.to_owned(),
-                trace_action_labels(chart),
+                trace_action_labels(&run_chart),
                 sink,
             ),
-            None => new_trace_hub_with_sink(chart, sink),
+            None => new_trace_hub_with_sink(&run_chart, sink),
         };
-        Self::spawn_with_channel(
-            chart,
+        Self::spawn_with_channel_and_clock(
+            &run_chart,
             callbacks,
             hub,
             nesting_depth,
             None,
             parent_mailbox,
+            clock,
             sender,
             receiver,
         )

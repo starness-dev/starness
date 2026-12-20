@@ -110,6 +110,7 @@ impl ExecCtx {
         }
     }
 
+    /// Attaches the [`EngineClock`] used by `@starness/clock` and child statecharts.
     #[must_use]
     pub fn with_blob_scope(mut self, blob_scope: Option<BlobRuntimeScope>) -> Self {
         self.blob_scope = blob_scope;
@@ -126,6 +127,7 @@ impl ExecCtx {
         self
     }
 
+    /// Returns the execution clock bound to this invocation (defaults to [`RealClock`]).
     pub fn clock(&self) -> &Arc<dyn EngineClock> {
         &self.clock
     }

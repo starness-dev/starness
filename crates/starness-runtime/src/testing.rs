@@ -1190,13 +1190,12 @@ impl StubInvoker {
                 .zip(exec.invoke_meta())
                 .map(|(hub, meta)| (hub, meta.invoke_id.as_str()));
             let started = std::time::Instant::now();
-            let clock = crate::engine::SimulatedClock::new();
             let runner = StarnessSyncRunner::start_with_parent_clock_and_input(
                 &child_chart_arc,
                 child_callbacks,
                 parent_ref,
-                Arc::new(clock.clone()),
-                Some(clock),
+                Arc::clone(exec.clock()),
+                None,
                 Some(&child_input),
             )
             .map_err(|e| anyhow::anyhow!("child statechart `{chart_id}` failed: {e}"))?;
@@ -3357,6 +3356,170 @@ tests = suite(
             &resolver,
         )
         .expect("stub_llm_canon_test compiles");
+        let report = run_test_suite(&compiled, None);
+        assert_eq!(report.passed, 1, "report: {report:#?}");
+        assert_eq!(report.failed, 0, "report: {report:#?}");
+    }
+
+    #[test]
+    fn starness_test_runs_invoke_clock_in_process_and_advances_with_virtual_time() {
+        let machine_src = r#"
+load("@starness/clock", "invoke_clock", "clock_result")
+
+S = state_space("t1", "wait", "t2", "done")
+chart = statechart(
+    id = "clock_test_m",
+    initial = S.t1,
+    context = {"first": 0, "second": 0, "second_rfc": ""},
+    states = {
+        S.t1: state(
+            invoke = invoke_clock(
+                tz = "UTC",
+                on_done = outcome(
+                    target = S.wait,
+                    assign = lambda ctx, ev: update(ctx, first = clock_result(ev).epoch_ms),
+                ),
+            ),
+        ),
+        S.wait: state(on = [transition(event = "NEXT", target = S.t2)]),
+        S.t2: state(
+            invoke = invoke_clock(
+                tz = "UTC",
+                on_done = outcome(
+                    target = S.done,
+                    assign = lambda ctx, ev: update(
+                        ctx,
+                        second = clock_result(ev).epoch_ms,
+                        second_rfc = clock_result(ev).rfc3339,
+                    ),
+                ),
+            ),
+        ),
+        S.done: final_state(output = lambda ctx: ctx),
+    },
+)
+"#;
+        let test_src = r#"
+load("@starness/test", "suite", "scenario", "send_event", "advance_time", "assert_terminal", "assert_context")
+load("machine.star", "S", machine = "chart")
+
+test_suite = suite(
+    machine = machine,
+    scenarios = [
+        scenario(
+            name = "clock_advances_without_mocks",
+            steps = [
+                advance_time("1h"),
+                send_event("NEXT"),
+            ],
+            expect = [
+                assert_terminal(S.done),
+                assert_context(
+                    first = 0,
+                    second = 3600000,
+                    second_rfc = "1970-01-01T01:00:00.000Z",
+                ),
+            ],
+        ),
+    ],
+)
+"#;
+        let resolver = starness_starlark::InMemoryResolver::new(HashMap::from([(
+            "machine.star".to_owned(),
+            machine_src.to_owned(),
+        )]));
+        let compiled = starness_starlark::compile_test_suite_with_resolver(
+            "clock_test.star",
+            test_src,
+            None,
+            &resolver,
+        )
+        .expect("clock_test compiles");
+        let report = run_test_suite(&compiled, None);
+        assert_eq!(report.passed, 1, "report: {report:#?}");
+        assert_eq!(report.failed, 0, "report: {report:#?}");
+    }
+
+    #[test]
+    fn starness_test_real_statechart_child_shares_parent_virtual_clock() {
+        let child_src = r#"
+load("@starness/clock", "invoke_clock", "clock_result")
+
+ChildCtx = record(ts = field(int, 0))
+S = state_space("read", "done")
+chart = statechart(
+    id = "child_clk",
+    initial = S.read,
+    context = ChildCtx(),
+    states = {
+        S.read: state(
+            invoke = invoke_clock(
+                tz = "UTC",
+                on_done = outcome(
+                    target = S.done,
+                    assign = lambda ctx, ev: update(ctx, ts = clock_result(ev).epoch_ms),
+                ),
+            ),
+        ),
+        S.done: final_state(output = lambda ctx: {"ts": ctx.ts}),
+    },
+)
+"#;
+        let parent_src = r#"
+load("@starness/statechart", "invoke_statechart", "statechart_output")
+load("child.star", child_chart = "chart")
+
+ParentCtx = record(child_ts = field(int, -1))
+S = state_space("wait", "call", "done")
+chart = statechart(
+    id = "parent_clk",
+    initial = S.wait,
+    context = ParentCtx(),
+    states = {
+        S.wait: state(on = [transition(event = "GO", target = S.call)]),
+        S.call: state(
+            invoke = invoke_statechart(
+                chart = child_chart,
+                on_done = outcome(
+                    target = S.done,
+                    assign = lambda ctx, ev: update(ctx, child_ts = statechart_output(ev)["ts"]),
+                ),
+            ),
+        ),
+        S.done: final_state(output = lambda ctx: {"child_ts": ctx.child_ts}),
+    },
+)
+"#;
+        let test_src = r#"
+load("@starness/test", "suite", "scenario", "advance_time", "send_event", "stub_statechart", "assert_terminal", "assert_context")
+load("parent.star", "S", machine = "chart")
+
+test_suite = suite(
+    machine = machine,
+    scenarios = [
+        scenario(
+            name = "child_reads_advanced_parent_clock",
+            stubs = [stub_statechart(S.call, real_statechart = True)],
+            steps = [advance_time("10m"), send_event("GO")],
+            expect = [
+                assert_terminal(S.done),
+                assert_context(child_ts = 600000),
+            ],
+        ),
+    ],
+)
+"#;
+        let resolver = starness_starlark::InMemoryResolver::new(HashMap::from([
+            ("child.star".to_owned(), child_src.to_owned()),
+            ("parent.star".to_owned(), parent_src.to_owned()),
+        ]));
+        let compiled = starness_starlark::compile_test_suite_with_resolver(
+            "child_clock_test.star",
+            test_src,
+            None,
+            &resolver,
+        )
+        .expect("child_clock_test compiles");
         let report = run_test_suite(&compiled, None);
         assert_eq!(report.passed, 1, "report: {report:#?}");
         assert_eq!(report.failed, 0, "report: {report:#?}");

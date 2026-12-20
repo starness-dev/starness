@@ -61,6 +61,8 @@ impl SimulatedClock {
         }
     }
 
+    /// Creates a simulated clock anchored at `epoch_ms` wall-clock Unix milliseconds (`now_ms` starts at `0.0`).
+    /// Both `now_ms` and `wall_epoch_ms` advance together under [`Self::advance_ms`] and [`Self::set_ms`].
     pub fn with_wall_epoch_ms(epoch_ms: i64) -> Self {
         Self {
             now_ms: Arc::new(Mutex::new(0.0)),
@@ -68,6 +70,7 @@ impl SimulatedClock {
         }
     }
 
+    /// Sets the simulated wall-clock Unix epoch time in milliseconds without altering monotonic `now_ms`.
     pub fn set_wall_epoch_ms(&self, epoch_ms: i64) {
         let mut guard = self
             .wall_epoch_ms
@@ -99,7 +102,18 @@ impl SimulatedClock {
             .now_ms
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard = if ms.is_finite() && ms >= 0.0 { ms } else { 0.0 };
+        let next_ms = if ms.is_finite() && ms >= 0.0 { ms } else { 0.0 };
+        let delta_ms = next_ms - *guard;
+        *guard = next_ms;
+        if delta_ms.is_finite() {
+            let mut wall_guard = self
+                .wall_epoch_ms
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(wall) = wall_guard.as_mut() {
+                *wall = wall.saturating_add(delta_ms.round() as i64);
+            }
+        }
     }
 }
 

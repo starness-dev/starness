@@ -210,6 +210,123 @@ chart = statechart(
         actor.stop().await;
     }
 
+    #[test]
+    fn simulated_clock_set_ms_and_snapshot_deadlines_stay_stable() {
+        let clock = SimulatedClock::with_wall_epoch_ms(1_700_000_000_000);
+        clock.advance_ms(5_000.0);
+        assert_eq!(clock.now_ms(), 5_000.0);
+        assert_eq!(clock.wall_epoch_ms(), Some(1_700_000_005_000));
+        clock.set_ms(2_000.0);
+        assert_eq!(clock.now_ms(), 2_000.0);
+        assert_eq!(clock.wall_epoch_ms(), Some(1_700_000_002_000));
+
+        let src = r#"
+S = state_space("waiting", "done")
+chart = statechart(
+    id = "stable_deadline",
+    initial = S.waiting,
+    states = {
+        S.waiting: state(after = [after(delay = 30000, outcomes = S.done)]),
+        S.done: final_state(),
+    },
+)
+"#;
+        let chart = compile_starlark_str("stable.star", src, None).unwrap();
+        let mut runner = StarnessSyncRunner::start_with_sim_clock(
+            &chart,
+            HostCallbacks::new(),
+            clock.clone(),
+        )
+        .unwrap();
+        let snap1 = runner.snapshot();
+        clock.set_wall_epoch_ms(1_800_000_000_000);
+        let snap2 = runner.snapshot();
+        assert_eq!(snap1.next_wake_at_epoch_ms(), Some(1_700_000_032_000));
+        assert_eq!(
+            snap2.next_wake_at_epoch_ms(),
+            snap1.next_wake_at_epoch_ms(),
+            "persisted WallEpochMs deadline must remain immutable across snapshots"
+        );
+        let _ = runner.send("NOOP");
+    }
+
+    #[tokio::test]
+    async fn clock_propagates_to_child_statechart_and_supports_dynamic_tz() {
+        let child_src = r#"
+load("@starness/clock", "invoke_clock", "clock_result")
+
+ChildCtx = record(tz = field(str, "-05:00"), rfc3339 = field(str, ""), epoch_ms = field(int, 0))
+S = state_space("tick", "done")
+chart = statechart(
+    id = "child_clock",
+    initial = S.tick,
+    context = ChildCtx(),
+    states = {
+        S.tick: state(
+            invoke = invoke_clock(
+                tz = lambda ctx: ctx.tz,
+                on_done = outcome(
+                    target = S.done,
+                    assign = lambda ctx, ev: update(
+                        ctx,
+                        rfc3339 = clock_result(ev).rfc3339,
+                        epoch_ms = clock_result(ev).epoch_ms,
+                    ),
+                ),
+            ),
+        ),
+        S.done: final_state(output = lambda ctx: {"rfc3339": ctx.rfc3339, "epoch_ms": ctx.epoch_ms}),
+    },
+)
+"#;
+        let parent_src = r#"
+load("@starness/statechart", "invoke_statechart", "statechart_output")
+load("child_clock.star", child_chart = "chart")
+
+ParentCtx = record(out = field(dict, {}))
+S = state_space("call", "done")
+chart = statechart(
+    id = "parent_clock",
+    initial = S.call,
+    context = ParentCtx(),
+    states = {
+        S.call: state(
+            invoke = invoke_statechart(
+                chart = child_chart,
+                on_done = outcome(
+                    target = S.done,
+                    assign = lambda ctx, ev: update(ctx, out = statechart_output(ev)),
+                ),
+            ),
+        ),
+        S.done: final_state(output = lambda ctx: ctx.out),
+    },
+)
+"#;
+        let resolver = starness_starlark::InMemoryResolver::new(std::collections::HashMap::from([
+            ("child_clock.star".to_owned(), child_src.to_owned()),
+        ]));
+        let compiled =
+            starness_starlark::compile_with_resolver("parent_clock.star", parent_src, "chart", &resolver)
+                .unwrap();
+        let clock = SimulatedClock::with_wall_epoch_ms(1_700_000_000_123);
+        let actor = StarnessActor::spawn_with_clock(
+            &compiled,
+            HostCallbacks::with_builtins(),
+            Arc::new(clock),
+        )
+        .unwrap();
+        actor.wait_done().await.unwrap();
+        assert_eq!(
+            actor.output(),
+            json!({
+                "epoch_ms": 1_700_000_000_123_i64,
+                "rfc3339": "2023-11-14T17:13:20.123-05:00",
+            })
+        );
+        actor.stop().await;
+    }
+
     #[tokio::test]
     async fn fatal_abort_halts_without_routing_to_on_error() {
         let src = r#"

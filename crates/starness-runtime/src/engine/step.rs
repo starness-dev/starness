@@ -95,6 +95,7 @@ enum TimerKind {
 struct PendingTimer {
     id: TimerId,
     due_ms: f64,
+    wall_due_epoch_ms: Option<i64>,
     owner_node: Option<NodeId>,
     send_id: Option<String>,
     kind: TimerKind,
@@ -329,16 +330,14 @@ impl Engine {
             }
         }
         let now_ms = self.clock.now_ms();
-        let wall_now_ms = self.clock.wall_epoch_ms();
         let mut pending_timers = Vec::new();
         let mut pending_raises = Vec::new();
         for timer in &self.pending_timers {
-            let remaining_ms = (timer.due_ms - now_ms).max(0.0);
-            let deadline = match wall_now_ms {
-                Some(wall_ms) => TimerDeadline::WallEpochMs {
-                    due_at_epoch_ms: wall_ms.saturating_add(remaining_ms.round() as i64),
+            let deadline = match timer.wall_due_epoch_ms {
+                Some(due_at_epoch_ms) => TimerDeadline::WallEpochMs { due_at_epoch_ms },
+                None => TimerDeadline::RelativeMs {
+                    remaining_ms: (timer.due_ms - now_ms).max(0.0),
                 },
-                None => TimerDeadline::RelativeMs { remaining_ms },
             };
             match &timer.kind {
                 TimerKind::After {
@@ -705,10 +704,17 @@ impl Engine {
             // during `always` / `on_done` chains can cancel them!
             for pr in &snapshot.pending_raises {
                 let rem = pr.deadline.remaining_ms(wall_now_ms);
+                let wall_due_epoch_ms = match pr.deadline {
+                    TimerDeadline::WallEpochMs { due_at_epoch_ms } => Some(due_at_epoch_ms),
+                    TimerDeadline::RelativeMs { .. } => {
+                        wall_now_ms.map(|w| w.saturating_add(rem.round() as i64))
+                    }
+                };
                 let timer_id = self.alloc_timer_id(None);
                 self.pending_timers.push(PendingTimer {
                     id: timer_id,
                     due_ms: now_ms + rem,
+                    wall_due_epoch_ms,
                     owner_node: None,
                     send_id: pr.send_id.clone(),
                     kind: TimerKind::Raise {
@@ -719,7 +725,7 @@ impl Engine {
             }
 
             // Build lookup of persisted `after` timer deadlines for restored active states.
-            let mut persisted_after: HashMap<(NodeId, usize), f64> = HashMap::new();
+            let mut persisted_after: HashMap<(NodeId, usize), (f64, Option<i64>)> = HashMap::new();
             for pt in &snapshot.pending_timers {
                 let rel = starness_ir::StatePath::parse(&pt.owner_state)
                     .strip_machine_prefix(&self.graph.machine_id)
@@ -730,7 +736,13 @@ impl Engine {
                     .or_else(|| self.graph.resolve_state_id(&StateId::new(&rel)))
                 {
                     let rem = pt.deadline.remaining_ms(wall_now_ms);
-                    persisted_after.insert((nid, pt.after_index), rem);
+                    let wall_due = match pt.deadline {
+                        TimerDeadline::WallEpochMs { due_at_epoch_ms } => Some(due_at_epoch_ms),
+                        TimerDeadline::RelativeMs { .. } => {
+                            wall_now_ms.map(|w| w.saturating_add(rem.round() as i64))
+                        }
+                    };
+                    persisted_after.insert((nid, pt.after_index), (rem, wall_due));
                 }
             }
 
@@ -1884,10 +1896,15 @@ impl Engine {
                 } => {
                     if let Some(delay_ref) = delay {
                         let ms = self.eval_delay(delay_ref, event, host)?;
+                        let wall_due_epoch_ms = self
+                            .clock
+                            .wall_epoch_ms()
+                            .map(|w| w.saturating_add(ms.round() as i64));
                         let timer_id = self.alloc_timer_id(None);
                         self.pending_timers.push(PendingTimer {
                             id: timer_id,
                             due_ms: self.clock.now_ms() + ms,
+                            wall_due_epoch_ms,
                             owner_node: None,
                             send_id: id.clone(),
                             kind: TimerKind::Raise {
@@ -1937,10 +1954,15 @@ impl Engine {
                     if matches!(target, SendTarget::SelfActor) {
                         if let Some(delay_ref) = delay {
                             let ms = self.eval_delay(delay_ref, event, host)?;
+                            let wall_due_epoch_ms = self
+                                .clock
+                                .wall_epoch_ms()
+                                .map(|w| w.saturating_add(ms.round() as i64));
                             let timer_id = self.alloc_timer_id(None);
                             self.pending_timers.push(PendingTimer {
                                 id: timer_id,
                                 due_ms: self.clock.now_ms() + ms,
+                                wall_due_epoch_ms,
                                 owner_node: None,
                                 send_id: id.clone(),
                                 kind: TimerKind::Raise {
@@ -2052,20 +2074,28 @@ impl Engine {
         node_id: NodeId,
         event: &EngineEvent,
         host: &dyn EngineHost,
-        overrides: &HashMap<(NodeId, usize), f64>,
+        overrides: &HashMap<(NodeId, usize), (f64, Option<i64>)>,
     ) -> Result<(), ChartRuntimeError> {
         let after_defs = self.graph.node(node_id).after.clone();
         let state_id = self.graph.node(node_id).key.as_str().to_owned();
         for (after_index, after_def) in after_defs.into_iter().enumerate() {
-            let ms = if let Some(&persisted_rem) = overrides.get(&(node_id, after_index)) {
-                persisted_rem
-            } else {
-                self.eval_delay(&after_def.delay, event, host)?
-            };
+            let (ms, wall_due_epoch_ms) =
+                if let Some(&(persisted_rem, persisted_wall)) = overrides.get(&(node_id, after_index))
+                {
+                    (persisted_rem, persisted_wall)
+                } else {
+                    let ms = self.eval_delay(&after_def.delay, event, host)?;
+                    let wall_due = self
+                        .clock
+                        .wall_epoch_ms()
+                        .map(|w| w.saturating_add(ms.round() as i64));
+                    (ms, wall_due)
+                };
             let timer_id = self.alloc_timer_id(Some(node_id));
             self.pending_timers.push(PendingTimer {
                 id: timer_id,
                 due_ms: self.clock.now_ms() + ms,
+                wall_due_epoch_ms,
                 owner_node: Some(node_id),
                 send_id: None,
                 kind: TimerKind::After {

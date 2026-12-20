@@ -5,8 +5,18 @@ use std::sync::Mutex;
 
 /// Schedules and cancels durable wall-clock wakeups with an external timer backend
 /// (e.g. Cloud Tasks, SQS, Redis delayed queues, or test recorders).
+///
+/// Implementations must be **idempotent**: `schedule` replaces any existing entry for the same
+/// `(machine, instance_id, timer_id)` tuple, and `cancel` is a no-op when no entry exists.
+///
+/// Canonical `timer_id` formats emitted by `serve`:
+/// - `after:<owner_state>:<after_index>` for state `after` timers
+/// - `raise:<send_id>` for named delayed `raise` / `sendTo(self)` events
+/// - `raise:<event>:<due_at_epoch_ms>:<ordinal>` for unnamed delayed raises
 pub trait TimerScheduler: Send + Sync + std::fmt::Debug {
+    /// Registers or replaces a wakeup for `(machine, instance_id, timer_id)` at `due_at_epoch_ms`.
     fn schedule(&self, machine: &str, instance_id: &str, timer_id: &str, due_at_epoch_ms: i64);
+    /// Removes any pending wakeup for `(machine, instance_id, timer_id)` (no-op if absent).
     fn cancel(&self, machine: &str, instance_id: &str, timer_id: &str);
 }
 
