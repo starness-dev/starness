@@ -715,6 +715,7 @@ async fn spawn_or_rehydrate_instance(
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         map.insert((machine_id.clone(), instance_id.clone()), Arc::clone(&live));
     }
+    server.global_trace_notify.notify_waiters();
 
     // Background task 1: stream `TraceRecord`s into SQLite `trace_events` and persist
     // `instance_usage` whenever a `UsageRecorded` record is observed.
@@ -1717,6 +1718,7 @@ async fn handle_http_connection(
                     .delete_for_instance(machine_id, instance_id)
                     .await?;
                 state.store.delete_instance(machine_id, instance_id)?;
+                state.global_trace_notify.notify_waiters();
                 return write_json_response(
                     &mut write_half,
                     "200 OK",
@@ -1736,6 +1738,7 @@ async fn handle_http_connection(
                 existing.next_wake_at_epoch_ms = None;
                 existing.updated_at_ms = now_epoch_ms();
                 state.store.upsert_instance(&existing)?;
+                state.global_trace_notify.notify_waiters();
             }
             write_json_response(
                 &mut write_half,
@@ -1769,9 +1772,8 @@ async fn handle_http_connection(
             let wants_jsonl = query_params.get("format").is_some_and(|v| v == "jsonl")
                 || accept_header.contains("application/x-ndjson");
             let after_seq = query_params
-                .get("since_seq")
+                .get("after")
                 .and_then(|s| s.parse::<u64>().ok())
-                .or_else(|| query_params.get("after").and_then(|s| s.parse::<u64>().ok()))
                 .or(last_event_id)
                 .unwrap_or(0);
             let follow = query_params
@@ -2306,6 +2308,29 @@ fn parse_http_event(path_event: Option<&str>, body: &[u8]) -> anyhow::Result<(St
     }
 }
 
+async fn drain_instance_traces<W: AsyncWriteExt + Unpin>(
+    writer: &mut W,
+    state: &Arc<ServerState>,
+    machine_id: &str,
+    instance_id: &str,
+    cursor_seq: &mut u64,
+    as_jsonl: bool,
+) -> anyhow::Result<()> {
+    loop {
+        let batch = state
+            .store
+            .read_instance_traces_after(machine_id, instance_id, *cursor_seq, 256)?;
+        if batch.is_empty() {
+            break;
+        }
+        for (seq, json_line) in batch {
+            write_raw_trace_frame(writer, seq, &json_line, as_jsonl).await?;
+            *cursor_seq = seq;
+        }
+    }
+    Ok(())
+}
+
 async fn stream_instance_trace<W: AsyncWriteExt + Unpin>(
     writer: &mut W,
     state: &Arc<ServerState>,
@@ -2318,26 +2343,21 @@ async fn stream_instance_trace<W: AsyncWriteExt + Unpin>(
     write_stream_headers(writer, as_jsonl).await?;
 
     loop {
-        // Register the notification future BEFORE reading SQLite so we never miss a wakeup!
+        // Register notification futures BEFORE reading SQLite so we never miss a wakeup.
+        let global_notified = state.global_trace_notify.notified();
         let live_opt = state.get_live(machine_id, instance_id);
         let notify_arc = live_opt.as_ref().map(|l| Arc::clone(&l.trace_notify));
         let notified_fut = notify_arc.as_ref().map(|n| n.notified());
 
-        loop {
-            let batch = state.store.read_instance_traces_after(
-                machine_id,
-                instance_id,
-                cursor_seq,
-                256,
-            )?;
-            if batch.is_empty() {
-                break;
-            }
-            for (seq, json_line) in batch {
-                write_raw_trace_frame(writer, seq, &json_line, as_jsonl).await?;
-                cursor_seq = seq;
-            }
-        }
+        drain_instance_traces(
+            writer,
+            state,
+            machine_id,
+            instance_id,
+            &mut cursor_seq,
+            as_jsonl,
+        )
+        .await?;
 
         if !follow {
             break;
@@ -2347,21 +2367,15 @@ async fn stream_instance_trace<W: AsyncWriteExt + Unpin>(
             (Some(live), Some(notified)) => {
                 if live.trace_closed.load(Ordering::SeqCst) {
                     // Drain once more after `trace_closed` in case final records landed right before load.
-                    loop {
-                        let batch = state.store.read_instance_traces_after(
-                            machine_id,
-                            instance_id,
-                            cursor_seq,
-                            256,
-                        )?;
-                        if batch.is_empty() {
-                            break;
-                        }
-                        for (seq, json_line) in batch {
-                            write_raw_trace_frame(writer, seq, &json_line, as_jsonl).await?;
-                            cursor_seq = seq;
-                        }
-                    }
+                    drain_instance_traces(
+                        writer,
+                        state,
+                        machine_id,
+                        instance_id,
+                        &mut cursor_seq,
+                        as_jsonl,
+                    )
+                    .await?;
                     break;
                 }
                 tokio::select! {
@@ -2370,24 +2384,27 @@ async fn stream_instance_trace<W: AsyncWriteExt + Unpin>(
                 }
             }
             _ => {
-                // Instance is no longer live (completed, failed, cancelled, or purged).
-                // Perform one final read in case the trace task committed right after `get_live` returned `None`.
-                loop {
-                    let batch = state.store.read_instance_traces_after(
+                // Non-live instances may be terminal/purged OR parked in SQLite awaiting wake/rehydration.
+                let is_non_terminal = state
+                    .store
+                    .get_instance(machine_id, instance_id)?
+                    .is_some_and(|snap| !snap.status.is_terminal());
+                if !is_non_terminal {
+                    drain_instance_traces(
+                        writer,
+                        state,
                         machine_id,
                         instance_id,
-                        cursor_seq,
-                        256,
-                    )?;
-                    if batch.is_empty() {
-                        break;
-                    }
-                    for (seq, json_line) in batch {
-                        write_raw_trace_frame(writer, seq, &json_line, as_jsonl).await?;
-                        cursor_seq = seq;
-                    }
+                        &mut cursor_seq,
+                        as_jsonl,
+                    )
+                    .await?;
+                    break;
                 }
-                break;
+                tokio::select! {
+                    _ = state.shutdown.notified() => break,
+                    _ = global_notified => {}
+                }
             }
         }
     }
@@ -4744,7 +4761,7 @@ chart = statechart(
     }
 
     #[tokio::test]
-    async fn sse_since_seq_and_last_event_id_resume_without_gaps_or_duplicates() {
+    async fn sse_after_and_last_event_id_resume_without_gaps_or_duplicates() {
         let src = r#"
 S = state_space("idle", "stepping", "done")
 chart = statechart(
@@ -4832,19 +4849,17 @@ chart = statechart(
         let all_seqs: Vec<u64> = all_events.iter().map(|(id, _)| id.unwrap()).collect();
         let split_seq = all_seqs[1];
 
-        // Resume via `?since_seq=` and assert exact suffix with zero duplicates or gaps.
+        // Resume via `?after=` and assert exact suffix with zero duplicates or gaps.
         let expected_tail: Vec<u64> = all_seqs.into_iter().filter(|&s| s > split_seq).collect();
-        let (st_since, since_events) = read_sse_events(
+        let (st_after, after_events) = read_sse_events(
             addr,
-            &format!(
-                "/machines/sse_m/instances/{inst_id}/trace?follow=false&since_seq={split_seq}"
-            ),
+            &format!("/machines/sse_m/instances/{inst_id}/trace?follow=false&after={split_seq}"),
             &[],
         )
         .await;
-        assert_eq!(st_since, 200);
-        let since_seqs: Vec<u64> = since_events.iter().map(|(id, _)| id.unwrap()).collect();
-        assert_eq!(since_seqs, expected_tail);
+        assert_eq!(st_after, 200);
+        let after_seqs: Vec<u64> = after_events.iter().map(|(id, _)| id.unwrap()).collect();
+        assert_eq!(after_seqs, expected_tail);
 
         // Resume via `Last-Event-ID` header.
         let (st_hdr, hdr_events) = read_sse_events(
@@ -4857,13 +4872,11 @@ chart = statechart(
         let hdr_seqs: Vec<u64> = hdr_events.iter().map(|(id, _)| id.unwrap()).collect();
         assert_eq!(hdr_seqs, expected_tail);
 
-        // `?since_seq=` takes precedence over `Last-Event-ID`.
+        // `?after=` takes precedence over `Last-Event-ID`.
         let higher_seq = expected_tail[0];
         let (st_prec, prec_events) = read_sse_events(
             addr,
-            &format!(
-                "/machines/sse_m/instances/{inst_id}/trace?follow=false&since_seq={higher_seq}"
-            ),
+            &format!("/machines/sse_m/instances/{inst_id}/trace?follow=false&after={higher_seq}"),
             &[("Last-Event-ID", "0")],
         )
         .await;
@@ -4875,6 +4888,107 @@ chart = statechart(
                 .into_iter()
                 .filter(|&s| s > higher_seq)
                 .collect::<Vec<_>>()
+        );
+
+        shutdown.notify_waiters();
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn sse_trace_follows_parked_non_terminal_instance_until_woken_and_completed() {
+        let src = r#"
+S = state_space("waiting", "done")
+chart = statechart(
+    id = "parked_sse",
+    initial = S.waiting,
+    context = {"step": 0},
+    states = {
+        S.waiting: state(on = [transition(event = "COMPLETE", target = S.done)]),
+        S.done: final_state(output = {"ok": True}),
+    },
+)
+"#;
+        let chart =
+            starness_starlark::compile_starlark_str("parked_sse.star", src, Some("chart")).unwrap();
+        let store = Arc::new(SqliteStore::open(":memory:").unwrap());
+        let (listener, addr) = bind_serve_listener("127.0.0.1:0").await.unwrap();
+        let shutdown = Arc::new(Notify::new());
+        let task = tokio::spawn(serve_charts_http(
+            vec![ServeDefinition {
+                chart,
+                callbacks: HostCallbacks::default(),
+                ui_sheet: None,
+            }],
+            listener,
+            ServeOptions {
+                bind_addr: addr.to_string(),
+                db: ":memory:".to_owned(),
+                instance_store: Some(Arc::clone(&store) as Arc<dyn InstanceStore>),
+                shutdown: Some(Arc::clone(&shutdown)),
+                ..ServeOptions::default()
+            },
+        ));
+
+        // Wait until the server is accepting requests so startup rehydration has finished.
+        for _ in 0..40 {
+            if TcpStream::connect(addr).await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let (st_health, _) = send_http_raw(addr, "GET", "/health", None).await;
+        assert_eq!(st_health, 200);
+
+        // Insert parked instance after startup so it exists in SQLite but NOT in `live_instances`.
+        let parked = InstanceSnapshot {
+            machine: "parked_sse".to_owned(),
+            id: "parked-1".to_owned(),
+            status: InstanceStatus::Waiting,
+            active_states: vec!["waiting".to_owned()],
+            context: json!({"step": 1}),
+            output: Value::Null,
+            error: None,
+            done: false,
+            history: std::collections::HashMap::new(),
+            deep_history: std::collections::HashMap::new(),
+            pending_timers: Vec::new(),
+            pending_raises: Vec::new(),
+            next_wake_at_epoch_ms: None,
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+        };
+        store.upsert_instance(&parked).unwrap();
+
+        // Open SSE stream BEFORE the parked instance is rehydrated into `live_instances`.
+        let sse_task = tokio::spawn(read_sse_events(
+            addr,
+            "/machines/parked_sse/instances/parked-1/trace",
+            &[],
+        ));
+
+        // Give the server a moment to accept the SSE stream and wait on the parked instance.
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        assert!(!sse_task.is_finished(), "SSE stream must stay open for parked non-terminal instance");
+
+        // Send COMPLETE event, waking/rehydrating the instance and finishing it.
+        let (st_ev, _) = send_http_raw(
+            addr,
+            "POST",
+            "/machines/parked_sse/instances/parked-1/events/COMPLETE",
+            None,
+        )
+        .await;
+        assert_eq!(st_ev, 200);
+
+        let (status, events) = tokio::time::timeout(std::time::Duration::from_secs(5), sse_task)
+            .await
+            .expect("SSE stream should close once instance completes")
+            .unwrap();
+        assert_eq!(status, 200);
+        assert!(!events.is_empty(), "expected live trace frames after wakeup");
+        assert!(
+            events.iter().any(|(_, rec)| rec["kind"] == "stopped" || rec["to"] == json!(["done"])),
+            "expected completion trace frame, got: {events:?}"
         );
 
         shutdown.notify_waiters();
