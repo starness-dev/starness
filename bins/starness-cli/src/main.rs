@@ -1440,6 +1440,7 @@ fn run_check(
                 if has_model_err {
                     had_error = true;
                     failed_count += 1;
+                    ui_sheets.remove(&compiled.ir.id);
                     file_reports.push(CheckFileReport {
                         ok: false,
                         file: file_display,
@@ -1932,9 +1933,13 @@ fn run_eval(
             }
         }
 
+        let suite_ok = report.trials.iter().all(|t| t.error.is_none());
+        if !suite_ok {
+            had_error = true;
+        }
         suite_entries.push(serde_json::json!({
             "file": file_display,
-            "ok": true,
+            "ok": suite_ok,
             "report": report,
             "comparison": cmp,
         }));
@@ -2005,6 +2010,7 @@ fn run_test(
         eprintln!("{} {msg}", err_paint.red_bold("ERROR"));
         if json_output {
             let payload = serde_json::json!({
+                "schema_version": HEADLESS_SCHEMA_VERSION,
                 "ok": false,
                 "passed": 0,
                 "failed": 0,
@@ -2103,6 +2109,7 @@ fn run_test(
 
     if json_output {
         let payload = serde_json::json!({
+            "schema_version": HEADLESS_SCHEMA_VERSION,
             "ok": !had_failure,
             "passed": total_passed,
             "failed": total_failed,
@@ -3284,7 +3291,7 @@ fn run_execute_sync(
                 print_run_result_json(&RunResult::from_error(
                     &compiled.ir.id,
                     msg,
-                    run_started.elapsed().as_millis() as u64,
+                    duration_ms_u64(run_started.elapsed()),
                 ));
             }
             return ExitCode::from(1);

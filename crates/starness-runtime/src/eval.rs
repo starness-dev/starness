@@ -25,7 +25,6 @@ use tokio::sync::Semaphore;
 use crate::atif::{AtifExportMeta, AtifTrajectory, trace_records_to_atif};
 use crate::exec_ctx::{ExecCtx, InvokeMeta};
 use crate::headless::HEADLESS_SCHEMA_VERSION;
-use crate::trace::TraceEvent;
 use crate::{HostCallbacks, StarnessActor, UsageTracker, active_states_have_autonomous_work};
 
 fn default_schema_version() -> u32 {
@@ -686,13 +685,15 @@ async fn run_single_trial(
         }
     };
 
+    let deadline = tokio::time::Instant::now() + timeout;
+    let remaining_timeout = || deadline.saturating_duration_since(tokio::time::Instant::now());
     let mut run_error: Option<String> = None;
 
     // Wait for any initial-state autonomous invoke to settle before sending scripted events.
     if !case.events.is_empty()
         && !actor.is_done()
         && active_states_have_autonomous_work(&trial_chart.ir, &actor.active_states())
-        && wait_until_quiescent_or_done(&actor, &trial_chart, timeout)
+        && wait_until_quiescent_or_done(&actor, &trial_chart, remaining_timeout())
             .await
             .is_err()
     {
@@ -715,7 +716,7 @@ async fn run_single_trial(
                 break;
             }
             // Let any autonomous invoked work settle before the next scripted event.
-            if wait_until_quiescent_or_done(&actor, &trial_chart, timeout)
+            if wait_until_quiescent_or_done(&actor, &trial_chart, remaining_timeout())
                 .await
                 .is_err()
             {
@@ -725,16 +726,15 @@ async fn run_single_trial(
         }
     }
 
-    // If still running autonomous work, wait for completion up to timeout.
+    // If still running autonomous work, wait for it to settle into a waiting or terminal state.
     if run_error.is_none()
         && !actor.is_done()
         && active_states_have_autonomous_work(&trial_chart.ir, &actor.active_states())
+        && wait_until_quiescent_or_done(&actor, &trial_chart, remaining_timeout())
+            .await
+            .is_err()
     {
-        match tokio::time::timeout(timeout, actor.wait_done()).await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => run_error = Some(e.to_string()),
-            Err(_) => run_error = Some(format!("trial timed out after {}s", timeout.as_secs())),
-        }
+        run_error = Some(format!("trial timed out after {}s", timeout.as_secs()));
     }
 
     let duration_ms = started.elapsed().as_millis() as u64;
@@ -814,7 +814,15 @@ async fn run_single_trial(
         if total_w > 0.0 { weighted / total_w } else { 0.0 }
     };
     let passed = run_error.is_none() && composite_score >= 0.5;
-    let tool_errors = collect_structured_tool_errors(&trace_records);
+    let tool_errors: Vec<StructuredToolError> = hub
+        .tool_errors()
+        .into_iter()
+        .map(|(tool, message, call_id)| StructuredToolError {
+            tool,
+            message,
+            call_id,
+        })
+        .collect();
     let expected_atif_path = options.output_dir.as_ref().map(|out_dir| {
         out_dir
             .join(sanitize_path_segment(&case.name))
@@ -1394,53 +1402,6 @@ fn aggregate_suite_report(
         service_error_samples,
         output_dir: output_dir.map(|p| p.to_string_lossy().into_owned()),
     }
-}
-
-fn collect_structured_tool_errors(records: &[crate::TraceRecord]) -> Vec<StructuredToolError> {
-    let mut errors = Vec::new();
-    for rec in records {
-        if let TraceEvent::ServiceFinished {
-            invoke_id,
-            src,
-            ok,
-            output,
-            error,
-            ..
-        } = &rec.event
-        {
-            let call_id = (!invoke_id.is_empty()).then(|| invoke_id.clone());
-            if !ok {
-                let message = error
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("service invocation failed")
-                    .to_owned();
-                errors.push(StructuredToolError {
-                    tool: src.clone(),
-                    message,
-                    call_id,
-                });
-            } else if let Some(out) = output
-                && out.get("is_error").and_then(Value::as_bool) == Some(true)
-            {
-                let message = out
-                    .get("text")
-                    .or_else(|| out.get("error"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("tool returned is_error=true")
-                    .to_owned();
-                errors.push(StructuredToolError {
-                    tool: src.clone(),
-                    message,
-                    call_id,
-                });
-            }
-        }
-    }
-    errors
 }
 
 /// Normalizes an arbitrary case name into a single safe directory component contained within

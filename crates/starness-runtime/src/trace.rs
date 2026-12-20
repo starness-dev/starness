@@ -195,6 +195,8 @@ struct HubInner {
     subscribers: Vec<mpsc::UnboundedSender<TraceRecord>>,
     service_error_counts: BTreeMap<String, usize>,
     service_error_samples: BTreeMap<String, String>,
+    transition_count: usize,
+    tool_errors: Vec<(String, String, Option<String>)>,
     closed: bool,
 }
 
@@ -310,6 +312,8 @@ impl TraceHub {
                 subscribers: Vec::new(),
                 service_error_counts: BTreeMap::new(),
                 service_error_samples: BTreeMap::new(),
+                transition_count: 0,
+                tool_errors: Vec::new(),
                 closed: false,
             })),
         })
@@ -406,6 +410,16 @@ impl TraceHub {
         self.lock().service_error_samples.clone()
     }
 
+    /// Returns unbounded count of `Transition` trace events emitted during this run.
+    pub fn transition_count(&self) -> usize {
+        self.lock().transition_count
+    }
+
+    /// Returns unbounded structured tool error tuples `(tool, message, call_id)`.
+    pub fn tool_errors(&self) -> Vec<(String, String, Option<String>)> {
+        self.lock().tool_errors.clone()
+    }
+
     /// Machine id this hub traces.
     pub fn machine_id(&self) -> &str {
         &self.machine_id
@@ -426,19 +440,46 @@ impl TraceHub {
         if inner.closed {
             return;
         }
+        if matches!(&event, TraceEvent::Transition { .. }) {
+            inner.transition_count += 1;
+        }
         if let TraceEvent::ServiceFinished {
+            invoke_id,
             src,
-            ok: false,
+            ok,
+            output,
             error,
             ..
         } = &event
         {
-            *inner.service_error_counts.entry(src.clone()).or_insert(0) += 1;
-            if let Some(err_msg) = error.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let call_id = (!invoke_id.is_empty()).then(|| invoke_id.clone());
+            if !ok {
+                *inner.service_error_counts.entry(src.clone()).or_insert(0) += 1;
+                let err_msg = error
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("service invocation failed");
                 inner
                     .service_error_samples
                     .entry(src.clone())
                     .or_insert_with(|| err_msg.to_owned());
+                inner
+                    .tool_errors
+                    .push((src.clone(), err_msg.to_owned(), call_id));
+            } else if let Some(out) = output
+                && out.get("is_error").and_then(Value::as_bool) == Some(true)
+            {
+                let msg = out
+                    .get("text")
+                    .or_else(|| out.get("error"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("tool returned is_error=true");
+                inner
+                    .tool_errors
+                    .push((src.clone(), msg.to_owned(), call_id));
             }
         }
         inner.seq += 1;

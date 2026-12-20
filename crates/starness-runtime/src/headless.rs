@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
-use secrecy::SecretString;
+use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use starness_ir::{BudgetOverride, BuiltinService, CanonicalMessage, IrDiagnostic};
@@ -162,7 +162,7 @@ pub fn validate_chart_models(file: &str, compiled: &CompiledChart) -> Vec<Struct
                 diagnostics.push(StructuredDiagnostic::error(
                     Some("model-error"),
                     format!(
-                        "{file}: `@starness/decide` provider `{}` does not support `{}` ({detected_type}){supported} (pass a custom `endpoint` to override, or run `starness models list --type decision`)",
+                        "`@starness/decide` provider `{}` does not support `{}` ({detected_type}){supported} (pass a custom `endpoint` to override, or run `starness models list --type decision`)",
                         site.provider, site.model
                     ),
                     Some(file),
@@ -187,7 +187,7 @@ pub fn validate_chart_models(file: &str, compiled: &CompiledChart) -> Vec<Struct
                 diagnostics.push(StructuredDiagnostic::warning(
                     Some("model-warning"),
                     format!(
-                        "{file}: `@starness/decide` model `{}` is not in the local models.dev catalog for `{}`{supported}; run `starness models list --type decision --refresh`",
+                        "`@starness/decide` model `{}` is not in the local models.dev catalog for `{}`{supported}; run `starness models list --type decision --refresh`",
                         site.model, site.provider
                     ),
                     Some(file),
@@ -690,12 +690,14 @@ async fn run_chart_headless_async(
     };
 
     let timeout = options.timeout.unwrap_or(Duration::from_secs(300));
+    let deadline = tokio::time::Instant::now() + timeout;
+    let remaining_timeout = || deadline.saturating_duration_since(tokio::time::Instant::now());
     let mut run_error: Option<String> = None;
 
     if !options.events.is_empty()
         && !actor.is_done()
         && active_states_have_autonomous_work(&chart.ir, &actor.active_states())
-        && wait_until_quiescent_or_done(&actor, chart, timeout)
+        && wait_until_quiescent_or_done(&actor, chart, remaining_timeout())
             .await
             .is_err()
     {
@@ -718,7 +720,7 @@ async fn run_chart_headless_async(
                 run_error = Some(err.to_string());
                 break;
             }
-            if wait_until_quiescent_or_done(&actor, chart, timeout)
+            if wait_until_quiescent_or_done(&actor, chart, remaining_timeout())
                 .await
                 .is_err()
             {
@@ -731,14 +733,11 @@ async fn run_chart_headless_async(
     if run_error.is_none()
         && !actor.is_done()
         && active_states_have_autonomous_work(&chart.ir, &actor.active_states())
+        && wait_until_quiescent_or_done(&actor, chart, remaining_timeout())
+            .await
+            .is_err()
     {
-        match tokio::time::timeout(timeout, actor.wait_done()).await {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => run_error = Some(err.to_string()),
-            Err(_) => {
-                run_error = Some(format!("execution timed out after {}s", timeout.as_secs()));
-            }
-        }
+        run_error = Some(format!("execution timed out after {}s", timeout.as_secs()));
     }
 
     let view = actor.subscribe().borrow().clone();
@@ -769,7 +768,7 @@ async fn run_chart_headless_async(
     actor.stop().await;
     let hub = actor.trace_hub();
     hub.close();
-    let transitions = count_transitions(&hub.history());
+    let transitions = hub.transition_count();
     let ok = run_error.is_none() && status_enum != MachineStatus::Error;
 
     RunResult {
@@ -823,9 +822,8 @@ fn chart_requires_async(chart: &CompiledChart, callbacks: Option<&HostCallbacks>
             }
             for inv in node.invoke() {
                 let service_ref = inv.service_ref();
-                let label = service_ref.display_label();
-                if starness_starlark::is_builtin_service(label)
-                    || callbacks.is_some_and(|cb| cb.has_async_service(label))
+                if service_ref.builtin().is_some()
+                    || callbacks.is_some_and(|cb| cb.has_async_service(service_ref.as_service_name()))
                 {
                     return true;
                 }
@@ -863,8 +861,8 @@ pub struct LlmCompletionRequest {
     pub schema: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub endpoint: Option<String>,
-    #[serde(default, skip_serializing)]
-    pub api_key: Option<String>,
+    #[serde(skip)]
+    pub api_key: Option<SecretString>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -925,8 +923,13 @@ impl LlmCompletionRequest {
         if let Some(ep) = &self.endpoint {
             model_map.insert("endpoint".to_owned(), Value::String(ep.clone()));
         }
-        if let Some(key) = &self.api_key {
-            model_map.insert("api_key".to_owned(), Value::String(key.clone()));
+        if let Some(key) = self
+            .api_key
+            .as_ref()
+            .map(|s| s.expose_secret().trim())
+            .filter(|s| !s.is_empty())
+        {
+            model_map.insert("api_key".to_owned(), Value::String(key.to_owned()));
         }
         if let Some(temp) = self.temperature {
             if !temp.is_finite() {
@@ -1048,11 +1051,23 @@ pub async fn complete_llm_headless(
             branch_name: None,
         }),
     );
-    if let Some(raw_key) = req.api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(raw_key) = req
+        .api_key
+        .as_ref()
+        .map(|s| s.expose_secret().trim())
+        .filter(|s| !s.is_empty())
+    {
         exec.register_secret_redaction(SecretString::from(raw_key.to_owned()), "<secret:api_key>");
     }
 
-    let raw_out = callbacks.dispatch_llm(&exec, driver_input).await;
+    let raw_out = if let Some(ms) = req.timeout_ms {
+        match tokio::time::timeout(Duration::from_millis(ms), callbacks.dispatch_llm(&exec, driver_input)).await {
+            Ok(res) => res,
+            Err(_) => Err(anyhow::anyhow!("headless LLM completion timed out after {ms}ms")),
+        }
+    } else {
+        callbacks.dispatch_llm(&exec, driver_input).await
+    };
     let scrubbed_res = exec.scrub_outcome(raw_out);
     let usage = hub.usage_report();
     hub.close();
@@ -1083,15 +1098,18 @@ pub async fn complete_llm_headless(
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
-    let tool_calls: Vec<LlmToolCall> = out
-        .get("tool_calls")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| serde_json::from_value::<LlmToolCall>(v.clone()).ok())
-                .collect()
-        })
-        .unwrap_or_default();
+    let tool_calls: Vec<LlmToolCall> = match out.get("tool_calls") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .enumerate()
+            .map(|(i, v)| {
+                serde_json::from_value::<LlmToolCall>(v.clone())
+                    .with_context(|| format!("invalid `tool_calls[{i}]` in `@starness/llm` response"))
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?,
+        Some(_) => bail!("`@starness/llm` response field `tool_calls` must be an array"),
+    };
     let message: CanonicalMessage = serde_json::from_value(
         out.get("message")
             .cloned()
@@ -1692,7 +1710,7 @@ chart = statechart(
     async fn complete_llm_headless_scrubs_secrets_redacts_debug_and_rejects_non_finite() {
         let secret_key = "sk-secret-do-not-leak-9999";
         let mut req = base_llm_req("http://127.0.0.1:9/v1".to_owned());
-        req.api_key = Some(secret_key.to_owned());
+        req.api_key = Some(SecretString::from(secret_key.to_owned()));
 
         let debug_str = format!("{req:?}");
         assert!(!debug_str.contains(secret_key), "Debug leaked api_key: {debug_str}");
@@ -1740,7 +1758,7 @@ chart = statechart(
         });
 
         let mut auth_req = base_llm_req(format!("http://{addr}/v1"));
-        auth_req.api_key = Some(secret_key.to_owned());
+        auth_req.api_key = Some(SecretString::from(secret_key.to_owned()));
         let err = complete_llm_headless(auth_req, Arc::new(HostCallbacks::with_builtins()))
             .await
             .expect_err("401 must return error");
@@ -2001,7 +2019,7 @@ chart = statechart(
                 prop_assert_eq!(decoded_run, run);
 
                 let mut llm_req = base_llm_req("http://127.0.0.1:8080/v1".to_owned());
-                llm_req.api_key = Some(secret.clone());
+                llm_req.api_key = Some(SecretString::from(secret.clone()));
                 llm_req.temperature = Some(temp);
                 let req_json = serde_json::to_string(&llm_req).unwrap();
                 prop_assert!(!req_json.contains(&secret));
