@@ -1771,11 +1771,24 @@ async fn handle_http_connection(
 
             let wants_jsonl = query_params.get("format").is_some_and(|v| v == "jsonl")
                 || accept_header.contains("application/x-ndjson");
-            let after_seq = query_params
-                .get("after")
-                .and_then(|s| s.parse::<u64>().ok())
-                .or(last_event_id)
-                .unwrap_or(0);
+            let after_seq = match query_params.get("after") {
+                Some(raw) => match raw.parse::<u64>() {
+                    Ok(seq) => seq,
+                    Err(_) => {
+                        return write_json_response(
+                            &mut write_half,
+                            "400 Bad Request",
+                            &json!({
+                                "error": format!(
+                                    "invalid `after` query parameter `{raw}`: expected a non-negative integer"
+                                )
+                            }),
+                        )
+                        .await;
+                    }
+                },
+                None => last_event_id.unwrap_or(0),
+            };
             let follow = query_params
                 .get("follow")
                 .map(|v| v != "false" && v != "0")
@@ -2343,11 +2356,18 @@ async fn stream_instance_trace<W: AsyncWriteExt + Unpin>(
     write_stream_headers(writer, as_jsonl).await?;
 
     loop {
-        // Register notification futures BEFORE reading SQLite so we never miss a wakeup.
+        // Register and enable notification futures BEFORE reading SQLite so we never miss a wakeup
+        // while `drain_instance_traces` awaits socket I/O or `get_instance` checks SQLite.
         let global_notified = state.global_trace_notify.notified();
+        tokio::pin!(global_notified);
+        global_notified.as_mut().enable();
+
         let live_opt = state.get_live(machine_id, instance_id);
         let notify_arc = live_opt.as_ref().map(|l| Arc::clone(&l.trace_notify));
-        let notified_fut = notify_arc.as_ref().map(|n| n.notified());
+        let mut notified_fut = notify_arc.as_ref().map(|n| Box::pin(n.notified()));
+        if let Some(ref mut f) = notified_fut {
+            f.as_mut().enable();
+        }
 
         drain_instance_traces(
             writer,
@@ -2424,6 +2444,8 @@ async fn stream_global_trace<W: AsyncWriteExt + Unpin>(
 
     loop {
         let notified = state.global_trace_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         loop {
             let batch = state.store.read_global_traces_after(cursor_rowid, 256)?;
             if batch.is_empty() {
@@ -4885,10 +4907,40 @@ chart = statechart(
         assert_eq!(
             prec_seqs,
             expected_tail
-                .into_iter()
+                .iter()
+                .copied()
                 .filter(|&s| s > higher_seq)
                 .collect::<Vec<_>>()
         );
+
+        // JSONL parity: `?format=jsonl&after=<split_seq>` returns the exact same suffix.
+        let mut jsonl_stream = TcpStream::connect(addr).await.unwrap();
+        let jsonl_req = format!(
+            "GET /machines/sse_m/instances/{inst_id}/trace?follow=false&format=jsonl&after={split_seq} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+        );
+        jsonl_stream.write_all(jsonl_req.as_bytes()).await.unwrap();
+        let mut raw_jsonl = String::new();
+        jsonl_stream.read_to_string(&mut raw_jsonl).await.unwrap();
+        let (j_head, j_body) = raw_jsonl.split_once("\r\n\r\n").unwrap();
+        assert!(j_head.starts_with("HTTP/1.1 200 OK"), "got: {j_head}");
+        let jsonl_seqs: Vec<u64> = j_body
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str::<Value>(l).unwrap()["seq"].as_u64().unwrap())
+            .collect();
+        assert_eq!(jsonl_seqs, expected_tail);
+
+        // Malformed `?after=` fails closed with 400 Bad Request instead of silently falling back to 0.
+        for bad in ["not-a-number", "-1", ""] {
+            let (st_bad, body_bad) = send_http_raw(
+                addr,
+                "GET",
+                &format!("/machines/sse_m/instances/{inst_id}/trace?follow=false&after={bad}"),
+                None,
+            )
+            .await;
+            assert_eq!(st_bad, 400, "bad after={bad:?} returned {st_bad}: {body_bad}");
+        }
 
         shutdown.notify_waiters();
         task.await.unwrap().unwrap();
@@ -4990,6 +5042,119 @@ chart = statechart(
             events.iter().any(|(_, rec)| rec["kind"] == "stopped" || rec["to"] == json!(["done"])),
             "expected completion trace frame, got: {events:?}"
         );
+
+        shutdown.notify_waiters();
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn sse_trace_closes_parked_follower_on_non_live_cancel_and_purge() {
+        let src = r#"
+S = state_space("waiting", "done")
+chart = statechart(
+    id = "parked_close",
+    initial = S.waiting,
+    context = {},
+    states = {
+        S.waiting: state(on = [transition(event = "DONE", target = S.done)]),
+        S.done: final_state(output = {"ok": True}),
+    },
+)
+"#;
+        let chart =
+            starness_starlark::compile_starlark_str("parked_close.star", src, Some("chart"))
+                .unwrap();
+        let store = Arc::new(SqliteStore::open(":memory:").unwrap());
+        let (listener, addr) = bind_serve_listener("127.0.0.1:0").await.unwrap();
+        let shutdown = Arc::new(Notify::new());
+        let task = tokio::spawn(serve_charts_http(
+            vec![ServeDefinition {
+                chart,
+                callbacks: HostCallbacks::default(),
+                ui_sheet: None,
+            }],
+            listener,
+            ServeOptions {
+                bind_addr: addr.to_string(),
+                db: ":memory:".to_owned(),
+                instance_store: Some(Arc::clone(&store) as Arc<dyn InstanceStore>),
+                shutdown: Some(Arc::clone(&shutdown)),
+                ..ServeOptions::default()
+            },
+        ));
+
+        for _ in 0..40 {
+            if TcpStream::connect(addr).await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(send_http_raw(addr, "GET", "/health", None).await.0, 200);
+
+        for id in ["parked-cancel", "parked-purge"] {
+            store
+                .upsert_instance(&InstanceSnapshot {
+                    machine: "parked_close".to_owned(),
+                    id: id.to_owned(),
+                    status: InstanceStatus::Waiting,
+                    active_states: vec!["waiting".to_owned()],
+                    context: json!({}),
+                    output: Value::Null,
+                    error: None,
+                    done: false,
+                    history: std::collections::HashMap::new(),
+                    deep_history: std::collections::HashMap::new(),
+                    pending_timers: Vec::new(),
+                    pending_raises: Vec::new(),
+                    next_wake_at_epoch_ms: None,
+                    created_at_ms: 1_000,
+                    updated_at_ms: 1_000,
+                })
+                .unwrap();
+        }
+
+        let sse_cancel = tokio::spawn(read_sse_events(
+            addr,
+            "/machines/parked_close/instances/parked-cancel/trace",
+            &[],
+        ));
+        let sse_purge = tokio::spawn(read_sse_events(
+            addr,
+            "/machines/parked_close/instances/parked-purge/trace",
+            &[],
+        ));
+
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        assert!(!sse_cancel.is_finished());
+        assert!(!sse_purge.is_finished());
+
+        let (st_c, _) = send_http_raw(
+            addr,
+            "DELETE",
+            "/machines/parked_close/instances/parked-cancel",
+            None,
+        )
+        .await;
+        assert_eq!(st_c, 200);
+        let (st_p, _) = send_http_raw(
+            addr,
+            "DELETE",
+            "/machines/parked_close/instances/parked-purge?purge=true",
+            None,
+        )
+        .await;
+        assert_eq!(st_p, 200);
+
+        let (st_sse_c, _) = tokio::time::timeout(std::time::Duration::from_secs(3), sse_cancel)
+            .await
+            .expect("parked SSE follower must close on non-live cancel")
+            .unwrap();
+        assert_eq!(st_sse_c, 200);
+        let (st_sse_p, _) = tokio::time::timeout(std::time::Duration::from_secs(3), sse_purge)
+            .await
+            .expect("parked SSE follower must close on non-live purge")
+            .unwrap();
+        assert_eq!(st_sse_p, 200);
 
         shutdown.notify_waiters();
         task.await.unwrap().unwrap();
