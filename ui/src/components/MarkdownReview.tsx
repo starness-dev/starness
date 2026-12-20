@@ -10,7 +10,12 @@ import {
   Trash2,
 } from "lucide-react";
 
+export type MarkdownReviewAnchor =
+  | { kind: "overview" }
+  | { kind: "markdown"; heading?: string; line: number };
+
 export interface AnchoredComment {
+  anchor?: MarkdownReviewAnchor;
   line?: number;
   heading: string;
   quote: string;
@@ -98,16 +103,35 @@ function normalizeComments(raw: unknown): AnchoredComment[] {
   );
 }
 
+function isOverviewComment(c: AnchoredComment): boolean {
+  if (c.anchor?.kind === "overview") return true;
+  if (c.anchor?.kind === "markdown") return false;
+  return (
+    typeof c.line !== "number" &&
+    (c.heading === "*" || c.heading.toLowerCase() === "overview")
+  );
+}
+
+function isOverviewNote(n: AgentNote): boolean {
+  return typeof n.line !== "number" && (!n.heading || n.heading === "*");
+}
+
 function commentMatchesLine(c: AnchoredComment, ml: MdLine): boolean {
+  if (isOverviewComment(c)) return false;
+  if (c.anchor?.kind === "markdown") return c.anchor.line === ml.lineNum;
   if (typeof c.line === "number") return c.line === ml.lineNum;
   return ml.isHeadingLine && c.heading.toLowerCase() === ml.heading.toLowerCase();
 }
 
 function notesForLine(notes: AgentNote[], ml: MdLine): AgentNote[] {
   return notes.filter((n) => {
+    if (isOverviewNote(n)) return false;
     if (typeof n.line === "number") return n.line === ml.lineNum;
-    if (!n.heading || n.heading === "*") return ml.lineNum === 1;
-    return ml.isHeadingLine && n.heading.toLowerCase() === ml.heading.toLowerCase();
+    return Boolean(
+      ml.isHeadingLine &&
+        n.heading &&
+        n.heading.toLowerCase() === ml.heading.toLowerCase(),
+    );
   });
 }
 
@@ -256,7 +280,15 @@ export function MarkdownReviewView({ props }: { props: MarkdownReviewProps }) {
   const [activeLineNum, setActiveLineNum] = useState<number | null>(null);
   const [editing, setEditing] = useState(false);
   const [draftText, setDraftText] = useState("");
+  const [editingOverview, setEditingOverview] = useState(false);
+  const [overviewDraftText, setOverviewDraftText] = useState("");
   const [busy, setBusy] = useState(false);
+
+  const overviewNotes = useMemo(() => agentNotes.filter(isOverviewNote), [agentNotes]);
+  const overviewComments = useMemo(
+    () => comments.map((c, idx) => ({ c, idx })).filter(({ c }) => isOverviewComment(c)),
+    [comments],
+  );
 
   const activeLine = mdLines.find((ml) => ml.lineNum === activeLineNum) ?? null;
   const activeNotes = activeLine ? notesForLine(agentNotes, activeLine) : [];
@@ -289,6 +321,11 @@ export function MarkdownReviewView({ props }: { props: MarkdownReviewProps }) {
     }
 
     const entry: AnchoredComment = {
+      anchor: {
+        kind: "markdown",
+        heading: activeLine.heading,
+        line: activeLine.lineNum,
+      },
       line: activeLine.lineNum,
       heading: activeLine.heading,
       quote: activeLine.raw.trim(),
@@ -300,6 +337,30 @@ export function MarkdownReviewView({ props }: { props: MarkdownReviewProps }) {
         : [...comments, entry];
     store.set(commentsPath, next);
     setEditing(false);
+  };
+
+  const saveOverviewComment = () => {
+    const trimmed = overviewDraftText.trim();
+    if (!trimmed) {
+      setEditingOverview(false);
+      return;
+    }
+    const entry: AnchoredComment = {
+      anchor: { kind: "overview" },
+      heading: "Overview",
+      quote: "",
+      comment: trimmed,
+    };
+    store.set(commentsPath, [...comments, entry]);
+    setOverviewDraftText("");
+    setEditingOverview(false);
+  };
+
+  const removeCommentAt = (idx: number) => {
+    store.set(
+      commentsPath,
+      comments.filter((_, i) => i !== idx),
+    );
   };
 
   const deleteActiveComment = () => {
@@ -318,6 +379,7 @@ export function MarkdownReviewView({ props }: { props: MarkdownReviewProps }) {
         params: {
           event: eventName,
           payload: { comments },
+          omit_drafts: [commentsPath],
         },
       });
     } finally {
@@ -341,10 +403,90 @@ export function MarkdownReviewView({ props }: { props: MarkdownReviewProps }) {
             </span>
           )}
         </div>
-        <span className="text-[11px] text-zinc-500">
-          Click any line to inspect or comment
-        </span>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => {
+              setEditingOverview((prev) => !prev);
+              setActiveLineNum(null);
+              setEditing(false);
+            }}
+            className="inline-flex items-center gap-1 rounded-md border border-zinc-700 bg-zinc-800 px-2 py-1 text-[11px] text-zinc-200 hover:border-sky-500/50 hover:text-sky-200 cursor-pointer"
+          >
+            <MessageSquarePlus className="h-3 w-3" />
+            Overview comment
+          </button>
+          <span className="text-[11px] text-zinc-500">
+            Click any line to inspect or comment
+          </span>
+        </div>
       </div>
+
+      {/* Explicit Overview anchor section (separate from line 1) */}
+      {(overviewNotes.length > 0 || overviewComments.length > 0 || editingOverview) && (
+        <div
+          data-testid="markdown-overview-section"
+          className="border-b border-zinc-800/80 bg-zinc-950/60 px-4 py-2.5 space-y-2"
+        >
+          <div className="text-[11px] font-semibold uppercase tracking-wide text-zinc-400">
+            Overview
+          </div>
+          {overviewNotes.map((n, idx) => (
+            <div
+              key={idx}
+              className="flex items-start gap-2 rounded-lg border border-sky-500/35 bg-sky-950/25 px-3 py-2 text-xs text-sky-200"
+            >
+              <Info className="h-3.5 w-3.5 mt-0.5 shrink-0 text-sky-400" />
+              <div className="leading-relaxed">
+                {renderInlineMarkdown(n.note || n.text || "")}
+              </div>
+            </div>
+          ))}
+          {overviewComments.map(({ c, idx }) => (
+            <div
+              key={idx}
+              className="flex items-start justify-between gap-2 rounded-lg border border-amber-500/35 bg-amber-950/25 px-3 py-2 text-xs text-amber-100"
+            >
+              <div className="whitespace-pre-wrap leading-relaxed">{c.comment}</div>
+              <button
+                type="button"
+                onClick={() => removeCommentAt(idx)}
+                className="text-zinc-400 hover:text-rose-400 p-0.5 shrink-0 cursor-pointer"
+                title="Delete overview comment"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          ))}
+          {editingOverview && (
+            <div className="space-y-2">
+              <textarea
+                rows={2}
+                value={overviewDraftText}
+                onChange={(e) => setOverviewDraftText(e.target.value)}
+                placeholder="Write overview feedback..."
+                className="w-full rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs text-zinc-100 focus:border-sky-500 focus:outline-none"
+              />
+              <div className="flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setEditingOverview(false)}
+                  className="rounded-md border border-zinc-700 bg-zinc-800 px-3 py-1 text-xs text-zinc-300 hover:bg-zinc-700 cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={saveOverviewComment}
+                  className="rounded-md bg-sky-600 px-3 py-1 text-xs font-medium text-white hover:bg-sky-500 cursor-pointer"
+                >
+                  Save Overview
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Document with per-line gutter + inline comment drawer */}
       <div className="py-1.5 font-sans">

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { JSONUIProvider, Renderer, createStateStore } from "@json-render/react";
+import { JSONUIProvider, Renderer } from "@json-render/react";
 import {
   Braces,
   GitBranch,
@@ -25,6 +25,7 @@ import {
   uploadInstanceFile,
 } from "./api";
 import { starnessRegistry } from "./registry";
+import { createLayeredStateStore } from "./lib/layeredStore";
 import { MermaidDiagram } from "./components/MermaidDiagram";
 import { FallbackEventForm } from "./components/FallbackEventForm";
 import {
@@ -57,7 +58,7 @@ export function App() {
   const [showNewForm, setShowNewForm] = useState(false);
 
   const traceEndRef = useRef<HTMLDivElement | null>(null);
-  const stateStoreRef = useRef(createStateStore({}));
+  const stateStoreRef = useRef(createLayeredStateStore({}));
   const lastInstanceIdRef = useRef<string>("");
   const lastUiKeyRef = useRef<string>("");
 
@@ -97,14 +98,10 @@ export function App() {
       if (lastInstanceIdRef.current !== snap.id) {
         lastInstanceIdRef.current = snap.id;
         lastUiKeyRef.current = nextKey;
-        stateStoreRef.current = createStateStore({ ...(snap.context ?? {}) });
+        stateStoreRef.current.reset(snap.context);
       } else if (lastUiKeyRef.current !== nextKey) {
         lastUiKeyRef.current = nextKey;
-        const updates: Record<string, unknown> = {};
-        for (const [k, v] of Object.entries(snap.context ?? {})) {
-          updates[`/${k}`] = v;
-        }
-        stateStoreRef.current.update(updates);
+        stateStoreRef.current.setServerContext(snap.context);
       }
       setError(null);
     } catch (e) {
@@ -167,7 +164,9 @@ export function App() {
       await refreshInstances(selectedMachine);
       setSelectedInstanceId(created.id);
       setSnapshot(created);
-      stateStoreRef.current = createStateStore({ ...(created.context ?? {}) });
+      lastInstanceIdRef.current = created.id;
+      lastUiKeyRef.current = `${created.id}:${created.active_states.join(",")}:${created.updated_at_ms}`;
+      stateStoreRef.current.reset(created.context);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     }
@@ -179,11 +178,8 @@ export function App() {
       try {
         const updated = await sendEvent(selectedMachine, selectedInstanceId, eventType, payload);
         setSnapshot(updated);
-        const updates: Record<string, unknown> = {};
-        for (const [k, v] of Object.entries(updated.context ?? {})) {
-          updates[`/${k}`] = v;
-        }
-        stateStoreRef.current.update(updates);
+        lastUiKeyRef.current = `${updated.id}:${updated.active_states.join(",")}:${updated.updated_at_ms}`;
+        stateStoreRef.current.reset(updated.context);
         await refreshInstances(selectedMachine);
       } catch (e) {
         setError(e instanceof Error ? e.message : String(e));
@@ -436,18 +432,20 @@ export function App() {
                                 params.payload && typeof params.payload === "object"
                                   ? (params.payload as Record<string, unknown>)
                                   : {};
-                              const liveState = stateStoreRef.current.getSnapshot();
+                              const fields = Array.isArray(params.fields)
+                                ? params.fields.map(String)
+                                : undefined;
+                              const omitDrafts = Array.isArray(params.omit_drafts)
+                                ? params.omit_drafts.map(String)
+                                : undefined;
+                              const draftPayload = stateStoreRef.current.getDraftPayload(
+                                fields,
+                                omitDrafts,
+                              );
                               const mergedPayload: Record<string, unknown> = {
+                                ...draftPayload,
                                 ...explicitPayload,
                               };
-                              for (const [k, v] of Object.entries(liveState)) {
-                                if (
-                                  !(k in mergedPayload) &&
-                                  JSON.stringify(snapshot.context?.[k]) !== JSON.stringify(v)
-                                ) {
-                                  mergedPayload[k] = v;
-                                }
-                              }
                               await handleDispatchEvent(evName, mergedPayload);
                             },
                           }}
