@@ -5,6 +5,7 @@ pub mod step;
 pub mod types;
 
 pub use actor::{ActorHandle, ActorMailbox, ChildMailboxEntry, ChildMailboxMap};
+pub(crate) use actor::{ActorReceiver, ActorSender, actor_channel};
 pub use clock::{EngineClock, RealClock, SimulatedClock};
 pub use host::{ChartEngineHost, origin_to_value};
 pub use step::{Engine, EngineHost, event_matches, extract_fatal_abort};
@@ -85,8 +86,9 @@ chart = statechart(
 "#;
         let chart = compile_starlark_str("abort_test.star", src, None).expect("compile");
 
-        let sync_cb = HostCallbacks::new()
-            .on_sync_service("WORK", |_ctx, _inp| Err(anyhow::Error::new(FatalAbort("boom".to_owned()))));
+        let sync_cb = HostCallbacks::new().on_sync_service("WORK", |_exec, _ctx, _inp| {
+            Err(anyhow::Error::new(FatalAbort("boom".to_owned())))
+        });
         let runner = StarnessSyncRunner::start(&chart, sync_cb).expect("start returns aborted runner");
         assert_eq!(runner.status(), MachineStatus::Stopped);
         assert_eq!(
@@ -98,7 +100,7 @@ chart = statechart(
         assert!(runner.is_in("running"));
         assert!(!runner.is_in("fallback"));
 
-        let async_cb = HostCallbacks::new().on_async_service("WORK", |_ctx, _inp| async move {
+        let async_cb = HostCallbacks::new().on_async_service("WORK", |_exec, _ctx, _inp| async move {
             Err(anyhow::Error::new(FatalAbort("async_boom".to_owned())))
         });
         let actor = StarnessActor::spawn(&chart, async_cb).expect("spawn");
@@ -216,7 +218,7 @@ chart = statechart(
         let chart = compile_starlark_str("inflight_test.star", src, None).expect("compile");
         let gate = Arc::new(tokio::sync::Notify::new());
         let gate_svc = Arc::clone(&gate);
-        let cb = HostCallbacks::new().on_async_service("SLOW", move |_ctx, _inp| {
+        let cb = HostCallbacks::new().on_async_service("SLOW", move |_exec, _ctx, _inp| {
             let g = Arc::clone(&gate_svc);
             async move {
                 g.notified().await;

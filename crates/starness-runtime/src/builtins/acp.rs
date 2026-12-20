@@ -25,22 +25,25 @@ use crate::builtins::render_state_context_block;
 use crate::pricing::{
     DriverFamily, PricingService, parse_billing_mode_value, parse_model_pricing_value,
 };
-use crate::trace::{
-    ProgressKind, check_budget_before_invoke, check_streaming_budget, progress_enabled,
-    report_progress, report_usage,
-};
+use crate::exec_ctx::ExecCtx;
+use crate::trace::ProgressKind;
 use crate::usage::UsageSample;
 use crate::{HostCallbacks, StarnessActor};
 use starness_ir::{BillingMode, ModelPricing, TokenUsage};
 
 /// Executes a single ACP prompt turn against a configured `AcpAgent` subprocess over `stdio`.
-pub async fn execute_acp_turn(ctx: Value, input: Value) -> anyhow::Result<Value> {
-    let mut scrubber = crate::builtins::secrets::SecretScrubber::new();
-    let res = execute_acp_turn_inner(ctx, input, &mut scrubber).await;
+pub async fn execute_acp_turn(
+    exec: &ExecCtx,
+    ctx: Value,
+    input: Value,
+) -> anyhow::Result<Value> {
+    let mut scrubber = crate::builtins::secrets::SecretScrubber::with_exec(exec);
+    let res = execute_acp_turn_inner(exec, ctx, input, &mut scrubber).await;
     scrubber.scrub_result(res)
 }
 
 async fn execute_acp_turn_inner(
+    exec: &ExecCtx,
     ctx: Value,
     input: Value,
     scrubber: &mut crate::builtins::secrets::SecretScrubber,
@@ -49,7 +52,7 @@ async fn execute_acp_turn_inner(
         .as_object()
         .ok_or_else(|| anyhow::anyhow!("`@starness/acp` input must be an object"))?;
 
-    check_budget_before_invoke()?;
+    exec.check_budget_before_invoke()?;
 
     let agent = obj
         .get("agent")
@@ -111,13 +114,13 @@ async fn execute_acp_turn_inner(
         )
     });
     let config_map = agent.get("config").and_then(Value::as_object);
-    let mcp_server = TurnMcpServer::start_if_configured(&input).await?;
+    let mcp_server = TurnMcpServer::start_if_configured(exec, &input).await?;
     let bridge_spec = mcp_server.as_ref().map(|s| s.launch_spec().clone());
 
     match protocol {
         "CLAUDE_CLI" | "CODEX_CLI" | "AGY_CLI" => {
             // These CLIs return the whole answer at the end, so report it as one chunk.
-            report_progress(ProgressKind::Log, format!("running {command_prog} ({protocol})"));
+            exec.report_progress(ProgressKind::Log, format!("running {command_prog} ({protocol})"));
             let combined_prompt = match &context_block {
                 Some(block) => format!("{block}\n\n{prompt_text}"),
                 None => prompt_text.to_owned(),
@@ -165,7 +168,7 @@ async fn execute_acp_turn_inner(
             if let Some(text) = result.get("text").and_then(Value::as_str)
                 && !text.is_empty()
             {
-                report_progress(ProgressKind::AgentText, text);
+                exec.report_progress(ProgressKind::AgentText, text);
             }
             let artifacts = match mcp_server {
                 Some(server) => server.finalize()?,
@@ -175,6 +178,7 @@ async fn execute_acp_turn_inner(
                 obj.insert("artifacts".to_owned(), Value::Object(artifacts));
             }
             extract_and_report_acp_usage(
+                exec,
                 protocol,
                 command_prog,
                 model,
@@ -216,6 +220,7 @@ async fn execute_acp_turn_inner(
     let config_map = agent.get("config").and_then(Value::as_object).cloned();
 
     let turn_fut = run_acp_client_session(
+        exec,
         stdin,
         stdout,
         &canonical_cwd,
@@ -239,6 +244,7 @@ async fn execute_acp_turn_inner(
         obj.insert("artifacts".to_owned(), Value::Object(artifacts));
     }
     extract_and_report_acp_usage(
+        exec,
         protocol,
         command_prog,
         model,
@@ -557,6 +563,7 @@ async fn execute_agy_cli_turn(
 
 #[allow(clippy::too_many_arguments)]
 async fn run_acp_client_session(
+    exec: &ExecCtx,
     mut stdin: ChildStdin,
     stdout: ChildStdout,
     cwd: &Path,
@@ -601,6 +608,7 @@ async fn run_acp_client_session(
     .await?;
 
     let _init_res = await_rpc_response(
+        exec,
         init_id,
         &mut reader,
         &mut stdin,
@@ -633,6 +641,7 @@ async fn run_acp_client_session(
     .await?;
 
     let sess_res = await_rpc_response(
+        exec,
         new_sess_id,
         &mut reader,
         &mut stdin,
@@ -669,6 +678,7 @@ async fn run_acp_client_session(
         )
         .await?;
         if let Err(err) = await_rpc_response(
+            exec,
             cfg_id,
             &mut reader,
             &mut stdin,
@@ -707,6 +717,7 @@ async fn run_acp_client_session(
                 )
                 .await?;
                 let _ = await_rpc_response(
+                    exec,
                     req_id,
                     &mut reader,
                     &mut stdin,
@@ -748,6 +759,7 @@ async fn run_acp_client_session(
     .await?;
 
     let mut prompt_res = await_rpc_response(
+        exec,
         prompt_req_id,
         &mut reader,
         &mut stdin,
@@ -783,6 +795,7 @@ async fn run_acp_client_session(
             .await
             .is_ok()
                 && let Ok(res2) = await_rpc_response(
+                    exec,
                     followup_id,
                     &mut reader,
                     &mut stdin,
@@ -820,6 +833,7 @@ async fn send_jsonrpc<W: AsyncWrite + Unpin>(writer: &mut W, msg: &Value) -> any
 }
 
 async fn await_rpc_response<W: AsyncWrite + Unpin>(
+    exec: &ExecCtx,
     expected_id: u64,
     reader: &mut tokio::io::Lines<BufReader<ChildStdout>>,
     writer: &mut W,
@@ -845,7 +859,7 @@ async fn await_rpc_response<W: AsyncWrite + Unpin>(
                 && let Some(update) = params.get("update")
             {
                 extract_chunk_text(update, accumulated_text);
-                report_acp_update(update);
+                report_acp_update(exec, update);
                 if let Some(kind) = update
                     .get("sessionUpdate")
                     .or_else(|| update.get("type"))
@@ -864,7 +878,7 @@ async fn await_rpc_response<W: AsyncWrite + Unpin>(
                             }
                         })
                         .unwrap_or(0.0);
-                    if let Some(violation) = check_streaming_budget(used, usd) {
+                    if let Some(violation) = exec.check_streaming_budget(used, usd) {
                         if let Some(sid) = params.get("sessionId").and_then(Value::as_str) {
                             let _ = send_jsonrpc(
                                 writer,
@@ -909,6 +923,7 @@ async fn await_rpc_response<W: AsyncWrite + Unpin>(
 /// a normalized `"usage"` object onto `result`.
 #[allow(clippy::too_many_arguments)]
 fn extract_and_report_acp_usage(
+    exec: &ExecCtx,
     protocol: &str,
     command_prog: &str,
     configured_model: &str,
@@ -939,7 +954,7 @@ fn extract_and_report_acp_usage(
         reported_cost_usd,
         &tokens,
     );
-    report_usage(UsageSample {
+    exec.report_usage(UsageSample {
         provider: provider.clone(),
         model: model.clone(),
         billing: resolved.effective_billing,
@@ -1173,8 +1188,8 @@ fn extract_acp_protocol_usage(
 }
 
 /// Forwards one ACP `session/update` as trace progress (agent text, thoughts, tool calls, plans).
-fn report_acp_update(update: &Value) {
-    if !progress_enabled() {
+fn report_acp_update(exec: &ExecCtx, update: &Value) {
+    if !exec.progress_enabled() {
         return;
     }
     let kind = update
@@ -1193,12 +1208,12 @@ fn report_acp_update(update: &Value) {
     match kind {
         "agent_message_chunk" | "message_chunk" | "" => {
             if let Some(t) = content_text() {
-                report_progress(ProgressKind::AgentText, t);
+                exec.report_progress(ProgressKind::AgentText, t);
             }
         }
         "agent_thought_chunk" => {
             if let Some(t) = content_text() {
-                report_progress(ProgressKind::AgentThought, t);
+                exec.report_progress(ProgressKind::AgentThought, t);
             }
         }
         "tool_call" | "tool_call_update" => {
@@ -1211,7 +1226,7 @@ fn report_acp_update(update: &Value) {
             } else {
                 format!("{label} [{status}]")
             };
-            report_progress(ProgressKind::ToolCall, chunk);
+            exec.report_progress(ProgressKind::ToolCall, chunk);
         }
         "plan" => {
             let entries = update
@@ -1229,7 +1244,7 @@ fn report_acp_update(update: &Value) {
                         .join("\n")
                 })
                 .unwrap_or_default();
-            report_progress(ProgressKind::Plan, entries);
+            exec.report_progress(ProgressKind::Plan, entries);
         }
         _ => {}
     }

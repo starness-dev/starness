@@ -24,7 +24,8 @@ use crate::pricing::{
     DecisionModelCheck, DriverFamily, PricingService, parse_billing_mode_value,
     parse_model_pricing_value,
 };
-use crate::trace::{ProgressKind, check_budget_before_invoke, report_progress, report_usage};
+use crate::exec_ctx::ExecCtx;
+use crate::trace::ProgressKind;
 use crate::usage::UsageSample;
 use starness_ir::TokenUsage;
 
@@ -44,13 +45,18 @@ pub(crate) struct QuestionMeta {
 }
 
 /// Executes an `invoke_decision(...)` specification from `@starness/decide`.
-pub async fn execute_decision(_ctx: Value, input: Value) -> anyhow::Result<Value> {
-    let mut scrubber = SecretScrubber::new();
-    let res = execute_decision_inner(&input, &mut scrubber).await;
+pub async fn execute_decision(
+    exec: &ExecCtx,
+    _ctx: Value,
+    input: Value,
+) -> anyhow::Result<Value> {
+    let mut scrubber = SecretScrubber::with_exec(exec);
+    let res = execute_decision_inner(exec, &input, &mut scrubber).await;
     scrubber.scrub_result(res)
 }
 
 async fn execute_decision_inner(
+    exec: &ExecCtx,
     input: &Value,
     scrubber: &mut SecretScrubber,
 ) -> anyhow::Result<Value> {
@@ -58,7 +64,7 @@ async fn execute_decision_inner(
         .as_object()
         .ok_or_else(|| anyhow::anyhow!("`@starness/decide` input must be an object"))?;
 
-    check_budget_before_invoke()?;
+    exec.check_budget_before_invoke()?;
 
     let provider_obj = obj
         .get("provider")
@@ -166,7 +172,7 @@ async fn execute_decision_inner(
 
     let (questions_schema, metas) = build_questions_schema(questions_obj)?;
 
-    report_progress(
+    exec.report_progress(
         ProgressKind::Log,
         format!(
             "decision `{provider_str}` (`{model_str}`) asking {} question(s)",
@@ -180,6 +186,7 @@ async fn execute_decision_inner(
         // configuration, inputs, images, and schema with `decision-rs` above, then execute and
         // decode the OpenAI Decisions envelope without `#[serde(flatten)]`.
         return execute_openai_without_flatten(
+            exec,
             &client,
             model_str,
             endpoint_opt,
@@ -319,7 +326,7 @@ async fn execute_decision_inner(
         }
     }
 
-    report_progress(
+    exec.report_progress(
         ProgressKind::Log,
         format!(
             "decision `{provider_str}` -> [{}] ({}ms)",
@@ -356,7 +363,7 @@ async fn execute_decision_inner(
         u.reported_cost_usd,
         &token_usage,
     );
-    report_usage(UsageSample {
+    exec.report_usage(UsageSample {
         provider: provider_str.to_owned(),
         model: effective_model.to_owned(),
         billing: resolved.effective_billing,
@@ -668,6 +675,7 @@ fn distribution_to_json(dist: &Distribution, level_names: Option<&[String]>) -> 
 
 #[allow(clippy::too_many_arguments)]
 async fn execute_openai_without_flatten(
+    exec: &ExecCtx,
     client: &Client,
     model_str: &str,
     endpoint_opt: Option<&str>,
@@ -1056,7 +1064,7 @@ async fn execute_openai_without_flatten(
         }
     }
 
-    report_progress(
+    exec.report_progress(
         ProgressKind::Log,
         format!(
             "decision `openai` -> [{}] ({latency_ms}ms)",
@@ -1099,7 +1107,7 @@ async fn execute_openai_without_flatten(
         reported_cost,
         &token_usage,
     );
-    report_usage(UsageSample {
+    exec.report_usage(UsageSample {
         provider: "openai".to_owned(),
         model: returned_model.clone().unwrap_or_else(|| model_str.to_owned()),
         billing: resolved.effective_billing,
@@ -1196,7 +1204,7 @@ mod tests {
                 "ok": { "kind": "noul", "instructions": "is ok?" }
             }
         });
-        let err = execute_decision(Value::Null, input)
+        let err = execute_decision(&ExecCtx::empty(), Value::Null, input)
             .await
             .expect_err("chat model must be rejected for hosted openai_decision");
         let msg = err.to_string();

@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, bail};
 use serde_json::{Map, Value, json};
 use starness_starlark::{
-    ArtifactMode, CompiledAgentTool, TypeRegistry, instantiate_record_with_registry,
+    ArtifactMode, CompiledAgentTool, instantiate_record_with_registry,
 };
 use starlark::environment::Module;
 use starlark::eval::Evaluator;
@@ -23,7 +23,8 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 
-use crate::trace::{self, ProgressKind, ServiceScope, report_progress};
+use crate::exec_ctx::{ExecCtx, ToolRuntimeScope};
+use crate::trace::ProgressKind;
 
 static BRIDGE_TOKEN_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -54,30 +55,6 @@ except OSError:
     pass
 t.join(timeout=2.0)
 "#;
-
-/// Per-invocation Starlark tool evaluation context bound via `tokio::task_local!`.
-#[derive(Clone)]
-pub(crate) struct ToolRuntimeScope {
-    pub tools: Arc<Vec<CompiledAgentTool>>,
-    pub type_registry: Arc<TypeRegistry>,
-    pub context_record_type: Option<OwnedFrozenValue>,
-    pub ctx_snapshot: Value,
-}
-
-tokio::task_local! {
-    static TOOL_RUNTIME_SCOPE: ToolRuntimeScope;
-}
-
-pub(crate) async fn with_tool_runtime_scope<F: std::future::Future>(
-    scope: ToolRuntimeScope,
-    fut: F,
-) -> F::Output {
-    TOOL_RUNTIME_SCOPE.scope(scope, fut).await
-}
-
-pub(crate) fn current_tool_runtime_scope() -> Option<ToolRuntimeScope> {
-    TOOL_RUNTIME_SCOPE.try_with(Clone::clone).ok()
-}
 
 /// Command + arguments for launching a `stdio` MCP bridge pointing at a [`TurnMcpServer`].
 #[derive(Debug, Clone)]
@@ -133,7 +110,7 @@ struct ServerContext {
     ordered_tools: Vec<CompiledAgentTool>,
     tools_by_name: HashMap<String, CompiledAgentTool>,
     runtime_scope: ToolRuntimeScope,
-    trace_scope: Option<ServiceScope>,
+    exec: ExecCtx,
     token: String,
     state: Mutex<TurnState>,
 }
@@ -153,7 +130,7 @@ impl Drop for TurnMcpServer {
 
 impl TurnMcpServer {
     /// Starts an ephemeral turn MCP server if `input` declares non-empty `tools`.
-    pub async fn start_if_configured(input: &Value) -> anyhow::Result<Option<Self>> {
+    pub async fn start_if_configured(exec: &ExecCtx, input: &Value) -> anyhow::Result<Option<Self>> {
         let Some(tool_refs) = input.get("tools").and_then(Value::as_array) else {
             return Ok(None);
         };
@@ -161,7 +138,7 @@ impl TurnMcpServer {
             return Ok(None);
         }
 
-        let runtime_scope = current_tool_runtime_scope().ok_or_else(|| {
+        let runtime_scope = exec.tool_runtime().cloned().ok_or_else(|| {
             anyhow::anyhow!(
                 "`invoke_agent` declared MCP `tools`, but no compiled Starlark tool scope is active"
             )
@@ -215,13 +192,12 @@ impl TurnMcpServer {
         let token = format!("sc-{}-{nanos:x}-{seq}", std::process::id());
 
         let launch_spec = resolve_bridge_launch_spec(&local_addr.to_string(), &token);
-        let trace_scope = trace::current_scope();
 
         let server_ctx = Arc::new(ServerContext {
             ordered_tools,
             tools_by_name,
             runtime_scope,
-            trace_scope,
+            exec: exec.clone(),
             token,
             state: Mutex::new(TurnState {
                 artifacts: initial_artifacts,
@@ -234,15 +210,7 @@ impl TurnMcpServer {
             while let Ok((stream, _peer)) = listener.accept().await {
                 let conn_ctx = Arc::clone(&accept_ctx);
                 tokio::spawn(async move {
-                    let fut = handle_bridge_connection(stream, Arc::clone(&conn_ctx));
-                    match conn_ctx.trace_scope.clone() {
-                        Some(scope) => {
-                            let _ = trace::with_async_scope(scope, fut).await;
-                        }
-                        None => {
-                            let _ = fut.await;
-                        }
-                    }
+                    let _ = handle_bridge_connection(stream, conn_ctx).await;
                 });
             }
         });
@@ -550,7 +518,8 @@ fn dispatch_mcp_jsonrpc(msg: &Value, ctx: &ServerContext) -> Option<Value> {
 fn execute_mcp_tool_call(tool_name: &str, args: &Value, ctx: &ServerContext) -> Value {
     let Some(tool) = ctx.tools_by_name.get(tool_name) else {
         let msg = format!("Unknown tool `{tool_name}`.");
-        report_progress(ProgressKind::ToolCall, format!("mcp `{tool_name}` -> {msg}"));
+        ctx.exec
+            .report_progress(ProgressKind::ToolCall, format!("mcp `{tool_name}` -> {msg}"));
         return mcp_tool_text_result(msg, true);
     };
 
@@ -570,7 +539,7 @@ fn execute_mcp_tool_call(tool_name: &str, args: &Value, ctx: &ServerContext) -> 
             &ctx.runtime_scope,
         ) {
             Ok(text) => {
-                report_progress(
+                ctx.exec.report_progress(
                     ProgressKind::ToolCall,
                     format!("mcp read `{name}` -> ok ({} bytes)", text.len()),
                 );
@@ -578,7 +547,7 @@ fn execute_mcp_tool_call(tool_name: &str, args: &Value, ctx: &ServerContext) -> 
             }
             Err(err) => {
                 let msg = format!("Read tool `{name}` failed: {err:#}");
-                report_progress(
+                ctx.exec.report_progress(
                     ProgressKind::ToolCall,
                     format!("mcp read `{name}` -> error: {msg}"),
                 );
@@ -604,7 +573,7 @@ fn execute_mcp_tool_call(tool_name: &str, args: &Value, ctx: &ServerContext) -> 
                     let msg = format!(
                         "Artifact `{name}` has `mode = \"once\"` and was already submitted in this turn."
                     );
-                    report_progress(
+                    ctx.exec.report_progress(
                         ProgressKind::ToolCall,
                         format!("mcp artifact `{name}` rejected: {msg}"),
                     );
@@ -639,7 +608,7 @@ fn execute_mcp_tool_call(tool_name: &str, args: &Value, ctx: &ServerContext) -> 
                             }
                         }
                     }
-                    report_progress(
+                    ctx.exec.report_progress(
                         ProgressKind::Artifact,
                         json!({
                             "tool": name,
@@ -652,7 +621,7 @@ fn execute_mcp_tool_call(tool_name: &str, args: &Value, ctx: &ServerContext) -> 
                 }
                 Err(err) => {
                     let msg = format!("Validation failed for `{name}`: {err:#}");
-                    report_progress(
+                    ctx.exec.report_progress(
                         ProgressKind::ToolCall,
                         format!("mcp artifact `{name}` rejected: {msg}"),
                     );
@@ -837,13 +806,18 @@ pub async fn run_stdio_bridge(addr: &str, token: &str) -> anyhow::Result<()> {
 // ============================================================================
 
 /// Executes a deterministic MCP `tools/call` invocation declared via `invoke_mcp(...)`.
-pub async fn execute_mcp_client_call(_ctx: Value, input: Value) -> anyhow::Result<Value> {
-    let mut scrubber = crate::builtins::secrets::SecretScrubber::new();
-    let res = execute_mcp_client_call_inner(&input, &mut scrubber).await;
+pub async fn execute_mcp_client_call(
+    exec: &ExecCtx,
+    _ctx: Value,
+    input: Value,
+) -> anyhow::Result<Value> {
+    let mut scrubber = crate::builtins::secrets::SecretScrubber::with_exec(exec);
+    let res = execute_mcp_client_call_inner(exec, &input, &mut scrubber).await;
     scrubber.scrub_result(res)
 }
 
 async fn execute_mcp_client_call_inner(
+    exec: &ExecCtx,
     input: &Value,
     scrubber: &mut crate::builtins::secrets::SecretScrubber,
 ) -> anyhow::Result<Value> {
@@ -888,7 +862,7 @@ async fn execute_mcp_client_call_inner(
         .and_then(Value::as_bool)
         .unwrap_or(true);
 
-    report_progress(
+    exec.report_progress(
         ProgressKind::ToolCall,
         format!("mcp `{server_id}.{tool_name}` starting ({transport})"),
     );
@@ -901,7 +875,7 @@ async fn execute_mcp_client_call_inner(
             )?;
             tokio::time::timeout(
                 std::time::Duration::from_millis(timeout_ms),
-                call_stdio_mcp_server(server, &resolved_envs, tool_name, &resolved_args),
+                call_stdio_mcp_server(exec, server, &resolved_envs, tool_name, &resolved_args),
             )
             .await
             .map_err(|_| {
@@ -918,6 +892,7 @@ async fn execute_mcp_client_call_inner(
             tokio::time::timeout(
                 std::time::Duration::from_millis(timeout_ms),
                 call_http_mcp_server(
+                    exec,
                     server,
                     &resolved_headers,
                     tool_name,
@@ -944,7 +919,7 @@ async fn execute_mcp_client_call_inner(
             .as_str()
             .filter(|s| !s.is_empty())
             .unwrap_or("MCP tool returned `isError: true`");
-        report_progress(
+        exec.report_progress(
             ProgressKind::ToolCall,
             format!("mcp `{server_id}.{tool_name}` -> error: {err_text}"),
         );
@@ -952,7 +927,7 @@ async fn execute_mcp_client_call_inner(
             bail!("MCP tool `{server_id}.{tool_name}` failed: {err_text}");
         }
     } else {
-        report_progress(
+        exec.report_progress(
             ProgressKind::ToolCall,
             format!("mcp `{server_id}.{tool_name}` -> ok"),
         );
@@ -961,8 +936,10 @@ async fn execute_mcp_client_call_inner(
     Ok(normalized)
 }
 
-#[derive(Clone, Default)]
-struct StarnessMcpClientHandler;
+#[derive(Clone)]
+struct StarnessMcpClientHandler {
+    exec: ExecCtx,
+}
 
 impl rmcp::ClientHandler for StarnessMcpClientHandler {
     fn get_info(&self) -> rmcp::model::ClientConfig {
@@ -977,12 +954,13 @@ impl rmcp::ClientHandler for StarnessMcpClientHandler {
         _context: rmcp::service::NotificationContext<rmcp::RoleClient>,
     ) {
         if let Ok(encoded) = serde_json::to_string(&params) {
-            report_progress(ProgressKind::Log, encoded);
+            self.exec.report_progress(ProgressKind::Log, encoded);
         }
     }
 }
 
 async fn call_stdio_mcp_server(
+    exec: &ExecCtx,
     server: &Map<String, Value>,
     resolved_envs: &indexmap::IndexMap<String, secrecy::SecretString>,
     tool_name: &str,
@@ -1026,7 +1004,7 @@ async fn call_stdio_mcp_server(
     let transport = TokioChildProcess::new(cmd)
         .with_context(|| format!("failed to spawn MCP server `{command_prog}`"))?;
 
-    let client = StarnessMcpClientHandler
+    let client = StarnessMcpClientHandler { exec: exec.clone() }
         .serve(transport)
         .await
         .with_context(|| format!("MCP stdio handshake failed for `{command_prog}`"))?;
@@ -1046,6 +1024,7 @@ async fn call_stdio_mcp_server(
 }
 
 async fn call_http_mcp_server(
+    exec: &ExecCtx,
     server: &Map<String, Value>,
     custom_headers: &indexmap::IndexMap<String, secrecy::SecretString>,
     tool_name: &str,
@@ -1095,11 +1074,11 @@ async fn call_http_mcp_server(
         params = params.with_arguments(arg_map.clone());
     }
 
-    let active_machine = trace::current_scope().map(|s| s.hub.machine_id().to_owned());
+    let active_machine = exec.machine_id();
     let oauth_opt = if has_explicit_auth {
         None
     } else {
-        crate::mcp_auth::maybe_build_oauth_manager(url, active_machine.as_deref()).await?
+        crate::mcp_auth::maybe_build_oauth_manager(url, active_machine).await?
     };
 
     let call_res = if let Some((auth_manager, access_token)) = oauth_opt {
@@ -1108,7 +1087,7 @@ async fn call_http_mcp_server(
         }
         let auth_client = AuthClient::new(reqwest_client, auth_manager);
         let transport = StreamableHttpClientTransport::with_client(auth_client, config);
-        let client = StarnessMcpClientHandler
+        let client = StarnessMcpClientHandler { exec: exec.clone() }
             .serve(transport)
             .await
             .with_context(|| format!("HTTP MCP (OAuth) handshake failed for `{url}`"))?;
@@ -1120,7 +1099,7 @@ async fn call_http_mcp_server(
         res
     } else {
         let transport = StreamableHttpClientTransport::with_client(reqwest_client, config);
-        let client = StarnessMcpClientHandler
+        let client = StarnessMcpClientHandler { exec: exec.clone() }
             .serve(transport)
             .await
             .with_context(|| format!("HTTP MCP handshake failed for `{url}`"))?;

@@ -894,7 +894,12 @@ async fn evaluate_grader(
                 }),
             };
             let input = build_decide_grader_input(provider, evidence, question, *threshold);
-            match crate::builtins::decide::execute_decision(Value::Null, input).await {
+            match crate::builtins::decide::execute_decision(
+                &crate::exec_ctx::ExecCtx::empty(),
+                Value::Null,
+                input,
+            )
+            .await {
                 Ok(out) => score_decide_grader_output(name, *weight, &out),
                 Err(e) => GraderOutcome {
                     name: name.clone(),
@@ -953,7 +958,12 @@ async fn evaluate_grader(
             if let Some(sys) = system {
                 input.insert("system".to_owned(), json!(sys));
             }
-            match crate::builtins::llm::execute_llm(Value::Null, Value::Object(input)).await {
+            match crate::builtins::llm::execute_llm(
+                &crate::exec_ctx::ExecCtx::empty(),
+                Value::Null,
+                Value::Object(input),
+            )
+            .await {
                 Ok(out) => {
                     let structured = out.get("structured").unwrap_or(&Value::Null);
                     let score = structured
@@ -1453,7 +1463,9 @@ suite = eval_suite(
             &EvalRunOptions {
                 output_dir: Some(tmp.clone()),
                 callbacks_factory: Some(Arc::new(|| {
-                    HostCallbacks::new().on_async_service("flaky_decide", |_ctx, _input| async {
+                    HostCallbacks::new().on_async_service(
+                        "flaky_decide",
+                        |_exec, _ctx, _input| async {
                         Err(anyhow::anyhow!("HTTP 404 Not Found"))
                     })
                 })),

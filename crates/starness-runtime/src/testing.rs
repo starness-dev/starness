@@ -16,20 +16,19 @@ use starlark::environment::Module;
 use starlark::eval::Evaluator;
 use starlark::values::structs::AllocStruct;
 use starlark::values::{Heap, OwnedFrozenValue, Value as StarlarkValue};
-use starness_ir::{BudgetDef, SECRET_MARKER_KEY, StateId, StateNodeDef, StatePath};
+use starness_ir::{BudgetDef, BuiltinService, SECRET_MARKER_KEY, StateId, StateNodeDef, StatePath};
 use starness_starlark::{
-    AcpStubOutput, ArtifactMode, BUILTIN_ACP_SERVICE, BUILTIN_BATCH_SERVICE,
-    BUILTIN_DECIDE_SERVICE, BUILTIN_EXEC_SERVICE, BUILTIN_HTTP_SERVICE, BUILTIN_LLM_SERVICE,
-    BUILTIN_MCP_SERVICE, BUILTIN_STATECHART_SERVICE, CompiledAgentTool, CompiledChart,
-    CompiledTestSuite, DecideStubOutput, DecisionAnswerVal, ExecStubOutput, Expectation,
-    HttpStubOutput, INVOKE_STATECHART_REF_KEY,
-    InvokeKind, LlmStubOutput, McpStubOutput, ScenarioSpec, ScenarioStep, StateChartStubOutput,
-    StubError, StubKey, StubPayload, StubPlan, StubResult, StubSpec, ToolCallVal, alloc_plain_json,
-    with_active_type_registry,
+    AcpStubOutput, ArtifactMode, CompiledAgentTool, CompiledChart, CompiledTestSuite,
+    DecideStubOutput, DecisionAnswerVal, ExecStubOutput, Expectation, HttpStubOutput,
+    INVOKE_STATECHART_REF_KEY, InvokeKind, LlmStubOutput, McpStubOutput, ScenarioSpec,
+    ScenarioStep, StateChartStubOutput, StubError, StubKey, StubPayload, StubPlan, StubResult,
+    StubSpec, ToolCallVal, alloc_plain_json, with_active_type_registry,
 };
 
-use crate::builtins::mcp::{ToolRuntimeScope, eval_and_validate_artifact};
-use crate::trace::{TraceEvent, TraceHub, current_scope};
+use crate::builtins::mcp::eval_and_validate_artifact;
+use crate::driver::{EffectDriver, EffectFuture};
+use crate::exec_ctx::{ExecCtx, ToolRuntimeScope};
+use crate::trace::TraceEvent;
 use crate::{HostCallbacks, StarnessSyncRunner, eval_final_state_output, merge_context_patch};
 
 /// Recorded invocation stored in [`StubInvoker`]'s append-only execution log.
@@ -504,8 +503,13 @@ impl StubInvoker {
     // Built-in Domain Adapters (Production-Faithful Output & Error Routing)
     // -----------------------------------------------------------------------
 
-    fn handle_decide(&self, _ctx: &JsonValue, input: &JsonValue) -> anyhow::Result<JsonValue> {
-        let (state, invoke_id) = current_invoke_meta("decide");
+    fn handle_decide(
+        &self,
+        exec: &ExecCtx,
+        _ctx: &JsonValue,
+        input: &JsonValue,
+    ) -> anyhow::Result<JsonValue> {
+        let (state, invoke_id) = invoke_meta_from_exec(exec, "decide");
         let provider = input
             .get("provider")
             .and_then(|p| p.get("provider").and_then(JsonValue::as_str))
@@ -581,8 +585,13 @@ impl StubInvoker {
         }))
     }
 
-    fn handle_llm(&self, _ctx: &JsonValue, input: &JsonValue) -> anyhow::Result<JsonValue> {
-        let (state, invoke_id) = current_invoke_meta("llm");
+    fn handle_llm(
+        &self,
+        exec: &ExecCtx,
+        _ctx: &JsonValue,
+        input: &JsonValue,
+    ) -> anyhow::Result<JsonValue> {
+        let (state, invoke_id) = invoke_meta_from_exec(exec, "llm");
         let model = input
             .get("model")
             .and_then(|m| {
@@ -610,7 +619,7 @@ impl StubInvoker {
             })
             .unwrap_or_default();
 
-        crate::trace::check_budget_before_invoke()?;
+        exec.check_budget_before_invoke()?;
 
         let req = InvocationRequest::Llm {
             model: model.clone(),
@@ -683,7 +692,7 @@ impl StubInvoker {
             &token_usage,
         );
         if !token_usage.is_zero() || llm.reported_cost_usd.is_some() {
-            crate::trace::report_usage(crate::usage::UsageSample {
+            exec.report_usage(crate::usage::UsageSample {
                 provider: "stub".to_owned(),
                 model: model.clone(),
                 billing: resolved.effective_billing,
@@ -725,8 +734,13 @@ impl StubInvoker {
         }))
     }
 
-    fn handle_acp(&self, ctx: &JsonValue, input: &JsonValue) -> anyhow::Result<JsonValue> {
-        let (state, invoke_id) = current_invoke_meta("acp");
+    fn handle_acp(
+        &self,
+        exec: &ExecCtx,
+        ctx: &JsonValue,
+        input: &JsonValue,
+    ) -> anyhow::Result<JsonValue> {
+        let (state, invoke_id) = invoke_meta_from_exec(exec, "acp");
         let agent = input.get("agent").and_then(JsonValue::as_object);
         let agent_id = agent
             .and_then(|a| a.get("id"))
@@ -882,11 +896,12 @@ impl StubInvoker {
 
     fn handle_exec(
         &self,
+        exec: &ExecCtx,
         _ctx: &JsonValue,
         input: &JsonValue,
         batch_item_id: Option<&str>,
     ) -> anyhow::Result<JsonValue> {
-        let (state, invoke_id) = current_invoke_meta("exec");
+        let (state, invoke_id) = invoke_meta_from_exec(exec, "exec");
         let (cmd, cwd, env_keys, check) = if let Some(arr) = input.as_array() {
             let cmd = arr
                 .iter()
@@ -952,11 +967,12 @@ impl StubInvoker {
 
     fn handle_mcp(
         &self,
+        exec: &ExecCtx,
         _ctx: &JsonValue,
         input: &JsonValue,
         batch_item_id: Option<&str>,
     ) -> anyhow::Result<JsonValue> {
-        let (state, invoke_id) = current_invoke_meta("mcp");
+        let (state, invoke_id) = invoke_meta_from_exec(exec, "mcp");
         let server = input
             .get("server")
             .and_then(|s| s.get("id").and_then(JsonValue::as_str))
@@ -1008,11 +1024,12 @@ impl StubInvoker {
 
     fn handle_http(
         &self,
+        exec: &ExecCtx,
         _ctx: &JsonValue,
         input: &JsonValue,
         batch_item_id: Option<&str>,
     ) -> anyhow::Result<JsonValue> {
-        let (state, invoke_id) = current_invoke_meta("http");
+        let (state, invoke_id) = invoke_meta_from_exec(exec, "http");
         let method = input
             .get("method")
             .and_then(JsonValue::as_str)
@@ -1081,11 +1098,12 @@ impl StubInvoker {
 
     fn handle_statechart(
         &self,
+        exec: &ExecCtx,
         _ctx: &JsonValue,
         input: &JsonValue,
         batch_item_id: Option<&str>,
     ) -> anyhow::Result<JsonValue> {
-        let (state, invoke_id) = current_invoke_meta("statechart");
+        let (state, invoke_id) = invoke_meta_from_exec(exec, "statechart");
         let chart_slot = input
             .get("chart")
             .and_then(JsonValue::as_u64)
@@ -1154,21 +1172,16 @@ impl StubInvoker {
                 child_callbacks = child_callbacks.with_budget(call_budget);
             }
 
-            let child_hub = match current_scope() {
-                Some(svc_scope) => TraceHub::child_scope(
-                    &svc_scope.hub,
-                    run_chart.ir.id.clone(),
-                    svc_scope.meta.invoke_id.clone(),
-                    crate::trace_action_labels(&run_chart),
-                ),
-                None => crate::new_trace_hub(&run_chart),
-            };
+            let parent_ref = exec
+                .trace_hub()
+                .zip(exec.invoke_meta())
+                .map(|(hub, meta)| (hub, meta.invoke_id.as_str()));
             let started = std::time::Instant::now();
             let clock = crate::engine::SimulatedClock::new();
-            let runner = StarnessSyncRunner::start_with_hub_and_clock(
+            let runner = StarnessSyncRunner::start_with_parent_and_clock(
                 &run_chart,
                 child_callbacks,
-                Arc::clone(&child_hub),
+                parent_ref,
                 Arc::new(clock.clone()),
                 Some(clock),
             )
@@ -1185,7 +1198,7 @@ impl StubInvoker {
             let final_ctx = runner.context().clone();
             let evaluated_output = eval_final_state_output(&run_chart, &final_state, &final_ctx)
                 .map_err(|e| anyhow::anyhow!("child statechart `{chart_id}` output failed: {e}"))?;
-            let usage_report = child_hub.usage_tracker().report();
+            let usage_report = runner.trace_hub().usage_tracker().report();
             let duration_ms = started.elapsed().as_millis() as u64;
             return Ok(json!({
                 "statechart": run_chart.ir.id,
@@ -1219,7 +1232,7 @@ impl StubInvoker {
                 cost_source: starness_ir::CostSource::ProviderReported,
             };
             child_tracker.record("stub_statechart", &st.final_state, "statechart", sample.clone());
-            crate::trace::report_usage(sample)?;
+            exec.report_usage(sample)?;
         }
 
         Ok(json!({
@@ -1232,7 +1245,12 @@ impl StubInvoker {
         }))
     }
 
-    fn handle_batch(&self, ctx: &JsonValue, input: &JsonValue) -> anyhow::Result<JsonValue> {
+    fn handle_batch(
+        &self,
+        exec: &ExecCtx,
+        ctx: &JsonValue,
+        input: &JsonValue,
+    ) -> anyhow::Result<JsonValue> {
         let raw_items = input
             .get("items")
             .and_then(JsonValue::as_array)
@@ -1276,10 +1294,10 @@ impl StubInvoker {
                 });
 
             let res = match kind.as_str() {
-                "exec" => self.handle_exec(ctx, &spec, Some(&id)),
-                "http" => self.handle_http(ctx, &spec, Some(&id)),
-                "mcp" => self.handle_mcp(ctx, &spec, Some(&id)),
-                "statechart" => self.handle_statechart(ctx, &spec, Some(&id)),
+                "exec" => self.handle_exec(exec, ctx, &spec, Some(&id)),
+                "http" => self.handle_http(exec, ctx, &spec, Some(&id)),
+                "mcp" => self.handle_mcp(exec, ctx, &spec, Some(&id)),
+                "statechart" => self.handle_statechart(exec, ctx, &spec, Some(&id)),
                 other => Err(anyhow::anyhow!("unsupported batch item kind `{other}`")),
             };
 
@@ -1321,9 +1339,43 @@ impl StubInvoker {
     }
 }
 
-fn current_invoke_meta(fallback_state: &str) -> (String, Option<String>) {
-    match current_scope() {
-        Some(scope) => (scope.meta.state, Some(scope.meta.invoke_id)),
+impl EffectDriver for StubInvoker {
+    fn execute_sync(
+        &self,
+        service: BuiltinService,
+        exec: &ExecCtx,
+        ctx: &JsonValue,
+        input: &JsonValue,
+    ) -> Option<anyhow::Result<JsonValue>> {
+        Some(match service {
+            BuiltinService::Decide => self.handle_decide(exec, ctx, input),
+            BuiltinService::Llm => self.handle_llm(exec, ctx, input),
+            BuiltinService::Acp => self.handle_acp(exec, ctx, input),
+            BuiltinService::Exec => self.handle_exec(exec, ctx, input, None),
+            BuiltinService::Mcp => self.handle_mcp(exec, ctx, input, None),
+            BuiltinService::Http => self.handle_http(exec, ctx, input, None),
+            BuiltinService::Batch => self.handle_batch(exec, ctx, input),
+            BuiltinService::Statechart => self.handle_statechart(exec, ctx, input, None),
+        })
+    }
+
+    fn execute_async<'a>(
+        &'a self,
+        service: BuiltinService,
+        exec: ExecCtx,
+        ctx: JsonValue,
+        input: JsonValue,
+    ) -> EffectFuture<'a> {
+        let res = self
+            .execute_sync(service, &exec, &ctx, &input)
+            .expect("StubInvoker supports synchronous dispatch for all built-in services");
+        Box::pin(async move { res })
+    }
+}
+
+fn invoke_meta_from_exec(exec: &ExecCtx, fallback_state: &str) -> (String, Option<String>) {
+    match exec.invoke_meta() {
+        Some(meta) => (meta.state.clone(), Some(meta.invoke_id.clone())),
         None => (fallback_state.to_owned(), None),
     }
 }
@@ -1986,40 +2038,7 @@ pub fn run_scenario(suite: &CompiledTestSuite, scenario: &ScenarioSpec) -> Scena
 }
 
 fn build_stubbed_callbacks(invoker: &Arc<StubInvoker>) -> HostCallbacks {
-    let i_decide = Arc::clone(invoker);
-    let i_llm = Arc::clone(invoker);
-    let i_acp = Arc::clone(invoker);
-    let i_exec = Arc::clone(invoker);
-    let i_mcp = Arc::clone(invoker);
-    let i_http = Arc::clone(invoker);
-    let i_batch = Arc::clone(invoker);
-    let i_statechart = Arc::clone(invoker);
-
-    HostCallbacks::new()
-        .on_sync_service(BUILTIN_DECIDE_SERVICE, move |ctx, inp| {
-            i_decide.handle_decide(ctx, inp)
-        })
-        .on_sync_service(BUILTIN_LLM_SERVICE, move |ctx, inp| {
-            i_llm.handle_llm(ctx, inp)
-        })
-        .on_sync_service(BUILTIN_ACP_SERVICE, move |ctx, inp| {
-            i_acp.handle_acp(ctx, inp)
-        })
-        .on_sync_service(BUILTIN_EXEC_SERVICE, move |ctx, inp| {
-            i_exec.handle_exec(ctx, inp, None)
-        })
-        .on_sync_service(BUILTIN_MCP_SERVICE, move |ctx, inp| {
-            i_mcp.handle_mcp(ctx, inp, None)
-        })
-        .on_sync_service(BUILTIN_HTTP_SERVICE, move |ctx, inp| {
-            i_http.handle_http(ctx, inp, None)
-        })
-        .on_sync_service(BUILTIN_BATCH_SERVICE, move |ctx, inp| {
-            i_batch.handle_batch(ctx, inp)
-        })
-        .on_sync_service(BUILTIN_STATECHART_SERVICE, move |ctx, inp| {
-            i_statechart.handle_statechart(ctx, inp, None)
-        })
+    HostCallbacks::new().with_effect_driver_arc(Arc::clone(invoker) as Arc<dyn EffectDriver>)
 }
 
 fn count_transitions(runner: &StarnessSyncRunner) -> usize {

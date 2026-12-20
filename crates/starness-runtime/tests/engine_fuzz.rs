@@ -669,14 +669,14 @@ chart = statechart(
         let sf = Arc::clone(&sync_fail);
         let af = Arc::clone(&async_fail);
 
-        let sync_cb = HostCallbacks::new().on_sync_service("JOB", move |_ctx, _inp| {
+        let sync_cb = HostCallbacks::new().on_sync_service("JOB", move |_exec, _ctx, _inp| {
             if sf.load(Ordering::SeqCst) {
                 anyhow::bail!("job boom")
             } else {
                 Ok(json!({"ok": true}))
             }
         });
-        let async_cb = HostCallbacks::new().on_async_service("JOB", move |_ctx, _inp| {
+        let async_cb = HostCallbacks::new().on_async_service("JOB", move |_exec, _ctx, _inp| {
             let f = af.load(Ordering::SeqCst);
             async move {
                 if f {
@@ -1270,14 +1270,14 @@ proptest! {
         let sf = Arc::clone(&sync_fail);
         let af = Arc::clone(&async_fail);
 
-        let sync_cb = HostCallbacks::new().on_sync_service("SVC", move |_ctx, _inp| {
+        let sync_cb = HostCallbacks::new().on_sync_service("SVC", move |_exec, _ctx, _inp| {
             if sf.load(Ordering::SeqCst) {
                 anyhow::bail!("svc err")
             } else {
                 Ok(json!({"ok": true}))
             }
         });
-        let async_cb = HostCallbacks::new().on_async_service("SVC", move |_ctx, _inp| {
+        let async_cb = HostCallbacks::new().on_async_service("SVC", move |_exec, _ctx, _inp| {
             let f = af.load(Ordering::SeqCst);
             async move {
                 if f {

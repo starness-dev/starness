@@ -6,51 +6,22 @@
 //! `HostCallbacks` (built-in drivers & secret resolver), and automatic `kill_on_drop` cancellation
 //! when the invoking parent state exits.
 
-use std::collections::HashMap;
-use std::future::Future;
 use std::sync::Arc;
 use std::time::Instant;
+
 
 use anyhow::{Context as _, bail};
 use serde_json::{Map, Value, json};
 use starness_ir::{BudgetDef, find_secret_marker_path};
 use starness_starlark::{CompiledChart, INVOKE_STATECHART_REF_KEY};
 
-use crate::engine::{ActorMailbox, ChildMailboxEntry, ChildMailboxMap};
-use crate::trace::{self, ProgressKind, TraceHub};
-use crate::{HostCallbacks, StarnessActor, eval_final_state_output, merge_context_patch};
+use crate::engine::{ChildMailboxEntry, ChildMailboxMap};
+use crate::exec_ctx::ExecCtx;
+use crate::trace::ProgressKind;
+use crate::{StarnessActor, eval_final_state_output, merge_context_patch};
 
 /// Hard safety ceiling on nested `invoke_statechart` recursion depth.
 pub const MAX_STATECHART_NESTING_DEPTH: u32 = 32;
-
-/// Task-local execution context propagated from `build_machine_logic_traced` into
-/// `builtins/statechart.rs` and `builtins/batch.rs` (`invoke_all` with `statechart_spec`).
-#[derive(Clone)]
-pub(crate) struct StateChartRuntimeScope {
-    pub child_charts: Arc<Vec<Option<Arc<CompiledChart>>>>,
-    pub child_charts_by_id: Arc<HashMap<String, Arc<CompiledChart>>>,
-    pub callbacks: Arc<HostCallbacks>,
-    pub nesting_depth: u32,
-    pub parent_mailbox: Option<ActorMailbox>,
-    pub parent_children: ChildMailboxMap,
-    pub invoke_id: String,
-    pub auto_forward: bool,
-}
-
-tokio::task_local! {
-    static STATECHART_RUNTIME_SCOPE: StateChartRuntimeScope;
-}
-
-pub(crate) async fn with_statechart_runtime_scope<F: Future>(
-    scope: StateChartRuntimeScope,
-    fut: F,
-) -> F::Output {
-    STATECHART_RUNTIME_SCOPE.scope(scope, fut).await
-}
-
-pub(crate) fn current_statechart_runtime_scope() -> Option<StateChartRuntimeScope> {
-    STATECHART_RUNTIME_SCOPE.try_with(Clone::clone).ok()
-}
 
 /// RAII guard that immediately stops the spawned child [`StarnessActor`] if the parent's
 /// async invoke future is dropped (e.g. `INTERRUPT`, `CANCEL`, `after` timeout, or parent
@@ -100,8 +71,12 @@ impl Drop for ChildActorDropGuard {
 }
 
 /// Executes a child `StateChart` in-process from `invoke_statechart(...)` or `invoke_all` (`statechart_spec`).
-pub async fn execute_statechart(_ctx: Value, input: Value) -> anyhow::Result<Value> {
-    let scope = current_statechart_runtime_scope().ok_or_else(|| {
+pub async fn execute_statechart(
+    exec: &ExecCtx,
+    _ctx: Value,
+    input: Value,
+) -> anyhow::Result<Value> {
+    let scope = exec.statechart_runtime().ok_or_else(|| {
         anyhow::anyhow!(
             "missing StateChartRuntimeScope (ensure the parent statechart is running via StarnessActor)"
         )
@@ -173,32 +148,21 @@ pub async fn execute_statechart(_ctx: Value, input: Value) -> anyhow::Result<Val
         child_callbacks = child_callbacks.with_budget(call_budget);
     }
 
-    // Build child TraceHub linked to the parent's TraceHub (shared seq/history/subscribers +
-    // parent UsageTracker roll-up).
-    let parent_service_scope = trace::current_scope();
-    let child_hub = match &parent_service_scope {
-        Some(svc_scope) => {
-            trace::report_progress(
+    let parent_ref = exec
+        .trace_hub()
+        .zip(exec.invoke_meta())
+        .map(|(hub, meta)| {
+            exec.report_progress(
                 ProgressKind::Log,
                 format!("starting child statechart `{}`", run_chart.ir.id),
             );
-            TraceHub::child_scope(
-                &svc_scope.hub,
-                run_chart.ir.id.clone(),
-                svc_scope.meta.invoke_id.clone(),
-                crate::trace_action_labels(&run_chart),
-            )
-        }
-        None => crate::new_trace_hub(&run_chart),
-    };
-
+            (hub, meta.invoke_id.as_str())
+        });
     let started = Instant::now();
-
-    // Spawn child actor inside nested depth scope, guarded by RAII drop cancellation.
-    let actor = StarnessActor::spawn_with_hub_depth_and_parent(
+    let actor = StarnessActor::spawn_with_parent_and_depth(
         &run_chart,
         child_callbacks,
-        Arc::clone(&child_hub),
+        parent_ref,
         next_depth,
         scope.parent_mailbox.clone(),
     )
@@ -247,8 +211,8 @@ pub async fn execute_statechart(_ctx: Value, input: Value) -> anyhow::Result<Val
             )
         })?;
 
-    if parent_service_scope.is_some() {
-        trace::report_progress(
+    if parent_ref.is_some() {
+        exec.report_progress(
             ProgressKind::Log,
             format!(
                 "child statechart `{}` finished in `{final_state}`",
@@ -257,7 +221,7 @@ pub async fn execute_statechart(_ctx: Value, input: Value) -> anyhow::Result<Val
         );
     }
 
-    let usage_report = child_hub.usage_tracker().report();
+    let usage_report = finished_actor.trace_hub().usage_tracker().report();
     let duration_ms = started.elapsed().as_millis() as u64;
 
     Ok(json!({
@@ -280,7 +244,6 @@ mod tests {
     use starness_starlark::{InMemoryResolver, compile_with_resolver};
 
     use crate::atif::{AtifExportMeta, trace_records_to_atif};
-    use crate::trace::report_usage;
     use crate::usage::UsageSample;
     use crate::{HostCallbacks, StarnessActor};
 
@@ -521,8 +484,8 @@ chart = statechart(
         }
 
         let callbacks = HostCallbacks::with_builtins()
-            .on_async_service("charge_usage", |_ctx, _inp| async move {
-                report_usage(UsageSample {
+            .on_async_service("charge_usage", |exec, _ctx, _inp| async move {
+                exec.report_usage(UsageSample {
                     provider: "test".to_owned(),
                     model: "test-model".to_owned(),
                     billing: BillingMode::Api,
@@ -540,7 +503,7 @@ chart = statechart(
                 })?;
                 Ok(json!({"charged": true}))
             })
-            .on_async_service("hang_forever", move |_ctx, _inp| {
+            .on_async_service("hang_forever", move |_exec, _ctx, _inp| {
                 let flag = std::sync::Arc::clone(&dropped_flag_cb);
                 async move {
                     let _guard = FlagOnDrop(flag);
@@ -660,7 +623,7 @@ chart = statechart(
 
         let callbacks = HostCallbacks::with_builtins().on_async_service(
             "meter_call",
-            |_ctx, inp| async move {
+            |exec, _ctx, inp| async move {
                 let label = inp
                     .get("label")
                     .and_then(|v| v.as_str())
@@ -668,7 +631,7 @@ chart = statechart(
                     .to_owned();
                 if label == "a" {
                     tokio::time::sleep(Duration::from_millis(5)).await;
-                    report_usage(UsageSample {
+                    exec.report_usage(UsageSample {
                         provider: "test".to_owned(),
                         model: "model-a".to_owned(),
                         billing: BillingMode::Api,
@@ -685,7 +648,7 @@ chart = statechart(
                         cost_source: CostSource::ProviderReported,
                     })?;
                 } else {
-                    report_usage(UsageSample {
+                    exec.report_usage(UsageSample {
                         provider: "test".to_owned(),
                         model: "model-b".to_owned(),
                         billing: BillingMode::Api,

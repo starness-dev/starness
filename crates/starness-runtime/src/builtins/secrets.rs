@@ -11,7 +11,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 use starness_ir::SECRET_MARKER_KEY;
 
-use crate::trace::register_scope_redaction;
+use crate::exec_ctx::ExecCtx;
 
 /// Default OS keychain service namespace used when `secret(..., source = "keychain")` omits `service`.
 pub const DEFAULT_KEYCHAIN_SERVICE: &str = "starness";
@@ -97,6 +97,7 @@ pub fn redact_secret_descriptors(val: &Value) -> Value {
 pub struct SecretScrubber {
     /// `(raw_secret_value, "<secret:NAME>")`, kept ordered longest-first.
     entries: Vec<(SecretString, String)>,
+    exec: Option<ExecCtx>,
 }
 
 impl SecretScrubber {
@@ -104,14 +105,29 @@ impl SecretScrubber {
         Self::default()
     }
 
-    /// Registers a resolved raw secret value under `name` (`<secret:name>`) both locally and in
-    /// any active [`ServiceScope`](crate::trace::ServiceScope) trace context.
+    /// Creates a scrubber wired to `exec` so resolved secrets register redactions and
+    /// scope OS keychain lookups to `exec.machine_id()`.
+    pub fn with_exec(exec: &ExecCtx) -> Self {
+        Self {
+            entries: Vec::new(),
+            exec: Some(exec.clone()),
+        }
+    }
+
+    fn machine_id(&self) -> Option<&str> {
+        self.exec.as_ref().and_then(ExecCtx::machine_id)
+    }
+
+    /// Registers a resolved raw secret value under `name` (`<secret:name>`) both locally and on
+    /// the attached [`ExecCtx`] if present.
     pub fn register(&mut self, name: &str, raw_secret: &SecretString) {
         if raw_secret.expose_secret().is_empty() {
             return;
         }
         let placeholder = format!("<secret:{name}>");
-        register_scope_redaction(raw_secret.clone(), &placeholder);
+        if let Some(exec) = &self.exec {
+            exec.register_secret_redaction(raw_secret.clone(), &placeholder);
+        }
         if self
             .entries
             .iter()
@@ -333,10 +349,8 @@ pub fn resolve_secret_descriptor(
                 } else {
                     desc.service.trim()
                 };
-                let active_machine =
-                    crate::trace::current_scope().map(|s| s.hub.machine_id().to_owned());
-                if let Ok(Some(sec)) =
-                    keychain_get_scoped(service, name, active_machine.as_deref())
+                let active_machine = scrubber.machine_id();
+                if let Ok(Some(sec)) = keychain_get_scoped(service, name, active_machine)
                 {
                     Some(sec)
                 } else if desc.optional {
@@ -375,8 +389,8 @@ pub fn resolve_secret_descriptor(
             } else {
                 desc.service.trim()
             };
-            let active_machine = crate::trace::current_scope().map(|s| s.hub.machine_id().to_owned());
-            match keychain_get_scoped(service, name, active_machine.as_deref())? {
+            let active_machine = scrubber.machine_id();
+            match keychain_get_scoped(service, name, active_machine)? {
                 Some(sec) => Some(sec),
                 None if desc.optional => None,
                 None => {

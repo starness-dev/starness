@@ -2495,7 +2495,7 @@ fn build_cli_callbacks(
             continue;
         }
         let label = service_name.clone();
-        callbacks = callbacks.on_sync_service(service_name, move |_ctx, input| {
+        callbacks = callbacks.on_sync_service(service_name, move |_exec, _ctx, input| {
             say!("  -> service `{label}` invoked (input={input})");
             Ok(serde_json::json!({}))
         });
