@@ -3,10 +3,10 @@
 //! When an `invoke_agent(...)` state declares `tools = [...]`, the runtime spins up an isolated,
 //! turn-scoped local listener backed by the compiled Starlark `CompiledAgentTool` definitions and
 //! the machine's state-entry context snapshot. Subprocess agents connect via a lightweight `stdio`
-//! MCP bridge (`starness mcp-bridge --addr ... --token ...`, with a stdlib Python fallback when
-//! `starness-runtime` is embedded outside `starness-cli`).
+//! MCP bridge (`starness mcp-bridge --addr ...` with `STARNESS_MCP_BRIDGE_TOKEN` in env, and a
+//! stdlib Python fallback when `starness-runtime` is embedded outside `starness-cli`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -28,6 +28,7 @@ use crate::trace::ProgressKind;
 
 static BRIDGE_TOKEN_SEQ: AtomicU64 = AtomicU64::new(1);
 
+pub const MCP_BRIDGE_TOKEN_ENV: &str = "STARNESS_MCP_BRIDGE_TOKEN";
 const HANDSHAKE_TOKEN_KEY: &str = "__starness_bridge_token__";
 const DEFAULT_MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 
@@ -35,8 +36,9 @@ const DEFAULT_MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 /// embedded in a host binary (such as `cargo test -p starness-runtime`) where the `starness`
 /// CLI executable is not available on disk.
 const PYTHON_STDIO_RELAY: &str = r#"
-import json, socket, sys, threading
-addr, token = sys.argv[1], sys.argv[2]
+import json, os, socket, sys, threading
+addr = sys.argv[1]
+token = os.environ["STARNESS_MCP_BRIDGE_TOKEN"]
 host, port = addr.rsplit(":", 1)
 sock = socket.create_connection((host, int(port)))
 sock.sendall((json.dumps({"__starness_bridge_token__": token}) + "\n").encode("utf-8"))
@@ -56,47 +58,65 @@ except OSError:
 t.join(timeout=2.0)
 "#;
 
-/// Command + arguments for launching a `stdio` MCP bridge pointing at a [`TurnMcpServer`].
+/// Command + arguments + environment for launching a `stdio` MCP bridge pointing at a [`TurnMcpServer`].
 #[derive(Debug, Clone)]
 pub struct BridgeLaunchSpec {
     pub command: String,
     pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
 }
 
 impl BridgeLaunchSpec {
     /// Formats an ACP v1 `session/new` `mcpServers` entry (`McpServerStdio`).
     pub fn to_acp_mcp_server(&self) -> Value {
+        let env_entries: Vec<Value> = self
+            .env
+            .iter()
+            .map(|(k, v)| json!({ "name": k, "value": v }))
+            .collect();
         json!({
             "name": "starness",
             "command": self.command,
             "args": self.args,
-            "env": [],
+            "env": env_entries,
         })
     }
 
-    /// Formats a Claude CLI `--mcp-config` inline JSON string.
+    /// Formats a Claude CLI `--mcp-config` inline JSON string referencing env vars by placeholder
+    /// so secret tokens stay out of process `argv` (callers must also pass `self.env` to the child).
     pub fn to_claude_mcp_config_json(&self) -> String {
+        let env_refs: BTreeMap<&str, String> = self
+            .env
+            .keys()
+            .map(|k| (k.as_str(), format!("${{{k}}}")))
+            .collect();
         json!({
             "mcpServers": {
                 "starness": {
                     "type": "stdio",
                     "command": self.command,
                     "args": self.args,
+                    "env": env_refs,
                 }
             }
         })
         .to_string()
     }
 
-    /// Formats Codex CLI `-c mcp_servers.starness...` override flags.
+    /// Formats Codex CLI `-c mcp_servers.starness...` override flags, forwarding env vars by name
+    /// so secret tokens stay out of process `argv` (callers must also pass `self.env` to the child).
     pub fn to_codex_cli_args(&self) -> Vec<String> {
         let cmd_lit = serde_json::to_string(&self.command).unwrap_or_default();
         let args_lit = serde_json::to_string(&self.args).unwrap_or_else(|_| "[]".to_owned());
+        let env_keys: Vec<&str> = self.env.keys().map(String::as_str).collect();
+        let env_vars_lit = serde_json::to_string(&env_keys).unwrap_or_else(|_| "[]".to_owned());
         vec![
             "-c".to_owned(),
             format!("mcp_servers.starness.command={cmd_lit}"),
             "-c".to_owned(),
             format!("mcp_servers.starness.args={args_lit}"),
+            "-c".to_owned(),
+            format!("mcp_servers.starness.env_vars={env_vars_lit}"),
         ]
     }
 }
@@ -293,6 +313,9 @@ impl TurnMcpServer {
 }
 
 fn resolve_bridge_launch_spec(addr: &str, token: &str) -> BridgeLaunchSpec {
+    let mut env = BTreeMap::new();
+    env.insert(MCP_BRIDGE_TOKEN_ENV.to_owned(), token.to_owned());
+
     if let Ok(explicit) = std::env::var("STARNESS_MCP_BRIDGE_BIN") {
         let trimmed = explicit.trim();
         if !trimmed.is_empty() {
@@ -302,9 +325,8 @@ fn resolve_bridge_launch_spec(addr: &str, token: &str) -> BridgeLaunchSpec {
                     "mcp-bridge".to_owned(),
                     "--addr".to_owned(),
                     addr.to_owned(),
-                    "--token".to_owned(),
-                    token.to_owned(),
                 ],
+                env,
             };
         }
     }
@@ -316,9 +338,8 @@ fn resolve_bridge_launch_spec(addr: &str, token: &str) -> BridgeLaunchSpec {
                 "mcp-bridge".to_owned(),
                 "--addr".to_owned(),
                 addr.to_owned(),
-                "--token".to_owned(),
-                token.to_owned(),
             ],
+            env,
         };
     }
 
@@ -329,8 +350,8 @@ fn resolve_bridge_launch_spec(addr: &str, token: &str) -> BridgeLaunchSpec {
             "-c".to_owned(),
             PYTHON_STDIO_RELAY.to_owned(),
             addr.to_owned(),
-            token.to_owned(),
         ],
+        env,
     }
 }
 
@@ -750,7 +771,7 @@ fn mcp_tool_text_result(text: String, is_error: bool) -> Value {
     })
 }
 
-/// Runs the `starness mcp-bridge --addr <ADDR> --token <TOKEN>` stdio <-> TCP relay.
+/// Runs the `starness mcp-bridge --addr <ADDR>` stdio <-> TCP relay using `STARNESS_MCP_BRIDGE_TOKEN`.
 pub async fn run_stdio_bridge(addr: &str, token: &str) -> anyhow::Result<()> {
     let stream = TcpStream::connect(addr)
         .await
@@ -1212,13 +1233,22 @@ chart = statechart(
             .expect("bridge should start when tools configured");
 
         // Extract bound TCP address and handshake token from the bridge launch spec.
-        let args = &server.launch_spec().args;
-        let (addr, token) = if let Some(addr_pos) = args.iter().position(|a| a == "--addr") {
-            let tok_pos = args.iter().position(|a| a == "--token").expect("--token arg");
-            (args[addr_pos + 1].clone(), args[tok_pos + 1].clone())
+        let spec = server.launch_spec();
+        let token = spec
+            .env
+            .get(MCP_BRIDGE_TOKEN_ENV)
+            .cloned()
+            .expect("bridge token in env");
+        assert!(
+            !spec.args.iter().any(|a| a == "--token" || a.contains(&token)),
+            "bridge token leaked into process args: {:?}",
+            spec.args
+        );
+        let args = &spec.args;
+        let addr = if let Some(addr_pos) = args.iter().position(|a| a == "--addr") {
+            args[addr_pos + 1].clone()
         } else {
-            let len = args.len();
-            (args[len - 2].clone(), args[len - 1].clone())
+            args.last().expect("relay addr arg").clone()
         };
 
         // Connect over TCP from a client task, crossing the `tokio::spawn` boundary in `handle_bridge_connection`.
@@ -1298,5 +1328,157 @@ chart = statechart(
 
         let artifacts = server.finalize().expect("required artifact should be collected");
         assert!(artifacts.contains_key("submit_note"));
+    }
+
+    #[test]
+    fn bridge_launch_spec_keeps_token_out_of_process_args_and_configs() {
+        let token = "sc-secret-token-xyz";
+        let spec = resolve_bridge_launch_spec("127.0.0.1:4321", token);
+
+        assert_eq!(
+            spec.env.get(MCP_BRIDGE_TOKEN_ENV).map(String::as_str),
+            Some(token)
+        );
+        assert!(
+            !spec.args.iter().any(|a| a == "--token" || a.contains(token)),
+            "raw token must never appear in args: {:?}",
+            spec.args
+        );
+
+        let claude_cfg = spec.to_claude_mcp_config_json();
+        assert!(!claude_cfg.contains(token), "raw token leaked in Claude config: {claude_cfg}");
+        assert!(claude_cfg.contains("${STARNESS_MCP_BRIDGE_TOKEN}"));
+
+        let codex_args = spec.to_codex_cli_args();
+        assert!(
+            !codex_args.iter().any(|a| a.contains(token)),
+            "raw token leaked in Codex args: {codex_args:?}"
+        );
+        assert!(
+            codex_args
+                .iter()
+                .any(|a| a == "mcp_servers.starness.env_vars=[\"STARNESS_MCP_BRIDGE_TOKEN\"]")
+        );
+
+        let acp_srv = spec.to_acp_mcp_server();
+        assert_eq!(
+            acp_srv["env"],
+            json!([{ "name": MCP_BRIDGE_TOKEN_ENV, "value": token }])
+        );
+        assert!(
+            !acp_srv["args"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| a.as_str().is_some_and(|s| s == "--token" || s.contains(token)))
+        );
+    }
+
+    #[tokio::test]
+    async fn turn_mcp_server_rejects_wrong_bridge_token_and_accepts_python_relay_env() {
+        let src = r#"
+load("@starness/acp", "acp_agent", "artifact_tool", "invoke_agent")
+Note = record(text = str)
+S = state_space("work", "done")
+chart = statechart(
+    id = "mcp_token_auth_test",
+    initial = S.work,
+    states = {
+        S.work: state(
+            invoke = invoke_agent(
+                agent = acp_agent(id = "a", command = "mock-acp"),
+                prompt = "hi",
+                tools = [artifact_tool("submit_note", schema = Note, required = True)],
+                on_done = S.done,
+            ),
+        ),
+        S.done: final_state(),
+    },
+)
+"#;
+        let chart = starness_starlark::compile_starlark_str("mcp_token_auth_test.star", src, None)
+            .expect("compile chart");
+        let hub = Arc::new(crate::trace::TraceHub::new("mcp_token_auth_test", HashMap::new()));
+        let scope = ToolRuntimeScope {
+            tools: Arc::new(chart.tools.clone()),
+            type_registry: Arc::new(chart.type_registry.clone()),
+            context_record_type: chart.context_record_type.clone(),
+            ctx_snapshot: chart.ir.context.clone(),
+        };
+        let exec = ExecCtx::new(Some(Arc::clone(&hub)), None).with_tools(Some(scope));
+        let server = TurnMcpServer::start_if_configured(&exec, &json!({ "tools": [0] }))
+            .await
+            .expect("start mcp server")
+            .expect("some server");
+
+        let spec = server.launch_spec();
+        let addr = if let Some(pos) = spec.args.iter().position(|a| a == "--addr") {
+            spec.args[pos + 1].clone()
+        } else {
+            spec.args.last().expect("addr arg").clone()
+        };
+
+        // 1. Wrong token handshake must be rejected with no tool response.
+        let bad_stream = TcpStream::connect(&addr).await.expect("connect");
+        let (read_half, mut write_half) = bad_stream.into_split();
+        let mut reader = BufReader::new(read_half);
+        write_json_line(
+            &mut write_half,
+            &json!({ HANDSHAKE_TOKEN_KEY: "wrong-token" }),
+        )
+        .await
+        .expect("write bad handshake");
+        let _ = write_json_line(
+            &mut write_half,
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+        )
+        .await;
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).await.unwrap_or(0);
+        assert_eq!(n, 0, "expected closed stream on bad token, got: {line}");
+
+        // 2. Python stdio relay with STARNESS_MCP_BRIDGE_TOKEN env var succeeds end-to-end.
+        let has_python = std::process::Command::new("python3")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if has_python {
+            let token = spec
+                .env
+                .get(MCP_BRIDGE_TOKEN_ENV)
+                .expect("bridge token in env")
+                .clone();
+            let mut child = tokio::process::Command::new("python3")
+                .arg("-c")
+                .arg(PYTHON_STDIO_RELAY)
+                .arg(&addr)
+                .env(MCP_BRIDGE_TOKEN_ENV, &token)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .expect("spawn python relay");
+            let mut stdin = child.stdin.take().unwrap();
+            let mut stdout = BufReader::new(child.stdout.take().unwrap());
+            let req = json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "submit_note", "arguments": {"text": "via-relay"}}
+            });
+            stdin
+                .write_all(format!("{req}\n").as_bytes())
+                .await
+                .expect("write rpc");
+            stdin.flush().await.expect("flush rpc");
+            let mut resp_line = String::new();
+            stdout.read_line(&mut resp_line).await.expect("read rpc");
+            let resp: Value = serde_json::from_str(resp_line.trim()).expect("parse rpc");
+            assert_eq!(resp["result"]["isError"], false, "unexpected relay resp: {resp}");
+            drop(stdin);
+            let _ = child.wait().await;
+
+            let artifacts = server.finalize().expect("artifact collected via relay");
+            assert!(artifacts.contains_key("submit_note"));
+        }
     }
 }

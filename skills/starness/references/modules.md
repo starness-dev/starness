@@ -123,16 +123,17 @@ invoke_llm(
         assign = lambda ctx, ev: update(ctx, error = str(ev.get("error", "LLM request failed"))),
     ),
 )
-# 3. After executing the tool in S.acting, append `tool_result(ctx.pending_call, ev["output"])`
-#    (passing the ToolCall preserves BOTH `call_id` and `fn_name` for OpenAI, Anthropic, and Gemini).
-#    For parallel tool calls, batch them with `tool_results_msg([tool_result(c, out), ...])`.
+# 3. After executing the tool in S.acting, append `tool_result(ctx.pending_call, ev["output"], is_error=...)`
+#    (passing the ToolCall preserves BOTH `call_id` and `fn_name` for OpenAI, Anthropic, and Gemini;
+#     `is_error = True` records a typed tool failure on `LlmMessage`).
+#    For parallel tool calls, batch them with `tool_results_msg([tool_result(c, out, is_error=...), ...])`.
 ```
 
 ---
 
 ## 3. `@starness/acp` — Orchestrating Existing Coding Harnesses
 
-**When & Why:** Use when a state needs deep, multi-step repository exploration, file editing, or autonomous debugging — delegating to **Claude Code** (`claude_agent`), **Codex** (`codex_agent`), **Antigravity** (`agy_agent`), or any ACP v1 agent (`acp_agent`).
+**When & Why:** Use when a state needs deep, multi-step repository exploration, file editing, or autonomous debugging — delegating to **Claude Code** (`claude_agent`), **Codex** (`codex_agent`), **Antigravity** (`agy_agent`), or any ACP v1 agent (`acp_agent`, supporting `permission_mode = "auto_approve" | "read_only" | "deny_all"`).
 
 **Typed Handoffs via Turn-Scoped MCP Tools:** Give the agent `read_tool(...)`s (pure Starlark queries over `ctx`) and `artifact_tool(...)`s (validated against a Starlark `record(...)` schema with optional `validate = fn`). If `required = True`, the turn cannot succeed until the agent submits a valid artifact, which you extract cleanly with `artifact(ev, "tool_name", RecordType)` or `artifact_list(ev, "tool_name", RecordType)`.
 

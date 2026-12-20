@@ -100,7 +100,7 @@ Store conversation history in your `record` context as `messages = field(list[Ll
 | `has_tool_calls` | `has_tool_calls(ev) -> bool` | Guard helper: returns `True` if the assistant requested at least one tool call. |
 | `llm_tool_call` | `llm_tool_call(ev) -> ToolCall \| None` | Returns the first requested `ToolCall` (or `None`). |
 | `llm_tool_calls` | `llm_tool_calls(ev) -> list[ToolCall]` | Returns all requested `ToolCall`s for parallel execution (e.g. with `invoke_all`). |
-| `tool_result` | `tool_result(call_or_id, content, *, fn_name=None, cache=None) -> LlmMessage` | Build a tool result message. Pass the `ToolCall` record directly so both `call_id` and `fn_name` are preserved across OpenAI, Anthropic, and Gemini. |
+| `tool_result` | `tool_result(call_or_id, content, *, fn_name=None, is_error=False, cache=None) -> LlmMessage` | Build a tool result message. Pass the `ToolCall` record directly so both `call_id` and `fn_name` are preserved across OpenAI, Anthropic, and Gemini. Set `is_error=True` to record a typed tool failure instead of relying on payload keys. |
 | `tool_results_msg` | `tool_results_msg(results: list[LlmMessage], *, cache=None) -> LlmMessage` | Batch multiple `tool_result(...)` records into a single turn message after parallel tool execution. |
 
 ---
@@ -111,6 +111,19 @@ Store conversation history in your `record` context as `messages = field(list[Ll
 | :--- | :--- | :--- |
 | `llm_text` | `llm_text(ev) -> str` | Extract the assistant's text reply from an `on_done` event (empty string if the turn only emitted tool calls). |
 | `llm_structured` | `llm_structured(ev, RecordType) -> Record` | Validate and rehydrate the structured JSON response into a typed Starlark `Record` matching `schema = RecordType`. |
+
+---
+
+## Canonical Message Wire Shape
+
+`ev["output"]["message"]` (and persisted `ctx.messages` entries built via `assistant_msg(ev)`) use Starness's canonical `{ "role", "parts": [...] }` JSON schema rather than raw upstream provider blobs. Each entry in `parts` is an externally tagged snake_case object:
+
+- `{"text": {"text": "..."}}` — visible message text.
+- `{"thought": {"text": "...", "signature": "..."}}` — reasoning text and/or optional signature.
+- `{"tool_call": {"call_id": "...", "name": "...", "arguments": {...}, "thought_signatures": [...]}}` — tool invocation request.
+- `{"tool_result": {"call_id": "...", "name": "...", "content": ..., "is_error": false}}` — correlated tool response with explicit `is_error`.
+- `{"binary": {"content_type": "...", "name": "...", "data_url_or_ref": "..."}}` — URL or base64 data URL attachment.
+- `{"custom": {"provider": "...", "model_name": "...", "data": {...}}}` — opaque provider-specific blocks (such as Anthropic `redacted_thinking` and OpenRouter `reasoning_details`) preserved losslessly across turns without leaking into displayed chat text.
 
 ---
 
@@ -175,7 +188,7 @@ invoke_llm(
 ## Common Questions & Gotchas
 
 - **Why use `assistant_msg(ev)` instead of `assistant_msg(llm_text(ev))`?**
-  Passing `ev` preserves the raw provider message (tool call IDs, reasoning blocks, and thought signatures). If you only pass `llm_text(ev)`, tool call turns lose their tool-use blocks and the next provider request will fail when you append `tool_result(...)`.
+  Passing `ev` preserves the canonical structured message parts (tool call IDs, reasoning blocks, thought signatures, and provider-opaque thinking blocks such as Anthropic `redacted_thinking` and OpenRouter `reasoning_details`). If you only pass `llm_text(ev)`, tool call turns lose their tool-use blocks and the next provider request will fail when you append `tool_result(...)`.
 - **How do I let users override the model at runtime?**
   Store `model = field(str, "claude-haiku-5-5")` on your `Ctx` record and pass `model = lambda ctx: ctx.model` to `invoke_llm`. Callers can then run `starness run my.star --context '{"model":"gpt-6-luna"}'`.
 - **What happens if a user interrupts (`INTERRUPT`) mid-stream?**

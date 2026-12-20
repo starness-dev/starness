@@ -703,6 +703,24 @@ impl StubInvoker {
             })?;
         }
 
+        let mut msg_parts = Vec::new();
+        if !text.is_empty() || llm.tool_calls.is_empty() {
+            msg_parts.push(starness_ir::ContentPart::Text { text: text.clone() });
+        }
+        for tc in &llm.tool_calls {
+            msg_parts.push(starness_ir::ContentPart::ToolCall {
+                call_id: tc.id.clone(),
+                name: tc.name.clone(),
+                arguments: tc.args.clone(),
+                thought_signatures: None,
+            });
+        }
+        let canonical_msg = serde_json::to_value(starness_ir::CanonicalMessage {
+            role: starness_ir::MessageRole::Assistant,
+            parts: msg_parts,
+        })
+        .unwrap_or_else(|_| json!({ "role": "assistant", "parts": [] }));
+
         Ok(json!({
             "model": model,
             "provider": "stub",
@@ -711,12 +729,7 @@ impl StubInvoker {
             "reasoning": JsonValue::Null,
             "stop_reason": if tool_calls_json.is_empty() { "stop" } else { "tool_calls" },
             "tool_calls": tool_calls_json,
-            "message": {
-                "__starness_llm_msg__": {
-                    "role": "Assistant",
-                    "content": [{ "Text": text }],
-                }
-            },
+            "message": canonical_msg,
             "usage": {
                 "prompt_tokens": token_usage.input_tokens,
                 "completion_tokens": token_usage.output_tokens,
@@ -3260,5 +3273,91 @@ tests = suite(
             "expected context init failure, got {:?}",
             bad.failures
         );
+    }
+
+    #[test]
+    fn stub_llm_emits_canonical_message_parts_without_legacy_envelope() {
+        let machine_src = r#"
+load("@starness/llm", "LlmMessage", "assistant_msg", "has_tool_calls", "invoke_llm", "llm_model", "llm_tool_call", "tool_def", "tool_result")
+BashArgs = record(cmd = str)
+Ctx = record(messages = field(list[LlmMessage], []))
+S = state_space("ask", "done")
+chart = statechart(
+    id = "stub_llm_canon",
+    initial = S.ask,
+    context = Ctx(),
+    states = {
+        S.ask: state(
+            invoke = invoke_llm(
+                model = llm_model("gpt-6-luna"),
+                messages = lambda ctx: ctx.messages if len(ctx.messages) > 0 else [{"role": "user", "text": "go"}],
+                tools = [tool_def("bash", schema = BashArgs)],
+                on_done = [
+                    outcome(
+                        guard = lambda _ctx, ev: has_tool_calls(ev),
+                        target = S.done,
+                        assign = lambda ctx, ev: update(
+                            ctx,
+                            messages = ctx.messages + [
+                                assistant_msg(ev),
+                                tool_result(llm_tool_call(ev), {"stderr": "boom"}, is_error = True),
+                            ],
+                        ),
+                    ),
+                    outcome(target = S.done),
+                ],
+            ),
+        ),
+        S.done: final_state(),
+    },
+)
+"#;
+        let test_src = r#"
+load("@starness/test", "assert_context_where", "assert_terminal", "scenario", "stub_llm", "suite")
+load("machine.star", "S", "chart")
+tests = suite(
+    machine = chart,
+    scenarios = [
+        scenario(
+            name = "canonical_parts",
+            stubs = [
+                stub_llm(
+                    S.ask,
+                    text = "Running bash",
+                    tool_calls = [{"id": "c1", "name": "bash", "args": {"cmd": "false"}}],
+                ),
+            ],
+            expect = [
+                assert_terminal(S.done),
+                assert_context_where(
+                    lambda ctx: (
+                        len(ctx.messages) == 2
+                        and ctx.messages[0].raw != None
+                        and "parts" in ctx.messages[0].raw
+                        and "$starness_llm_msg" not in ctx.messages[0].raw
+                        and ctx.messages[0].raw["parts"][1]["tool_call"]["call_id"] == "c1"
+                        and ctx.messages[1].is_error == True
+                    ),
+                    label = "stub_llm emits canonical parts without $starness_llm_msg",
+                ),
+            ],
+        ),
+    ],
+)
+"#;
+        let resolver = starness_starlark::InMemoryResolver::new(HashMap::from([(
+            "machine.star".to_owned(),
+            machine_src.to_owned(),
+        )]));
+        let compiled = starness_starlark::compile_test_suite_with_resolver(
+            "stub_llm_canon_test.star",
+            test_src,
+            None,
+            &resolver,
+        )
+        .expect("stub_llm_canon_test compiles");
+        let report = run_test_suite(&compiled, None);
+        assert_eq!(report.passed, 1, "report: {report:#?}");
+        assert_eq!(report.failed, 0, "report: {report:#?}");
     }
 }

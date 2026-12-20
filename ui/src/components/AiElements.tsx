@@ -115,94 +115,37 @@ export interface NormalizedMessage {
   callId?: string;
 }
 
-function extractGenaiParts(content: unknown): {
-  text: string[];
-  reasoning: string[];
-  toolCalls: NormalizedToolCall[];
-  attachments: string[];
-} {
-  const text: string[] = [];
-  const reasoning: string[] = [];
-  const toolCalls: NormalizedToolCall[] = [];
-  const attachments: string[] = [];
-
-  if (typeof content === "string") {
-    if (content) text.push(content);
-    return { text, reasoning, toolCalls, attachments };
-  }
-
-  const parts = Array.isArray(content) ? content : [];
-  for (const part of parts) {
-    if (typeof part === "string") {
-      if (part) text.push(part);
-      continue;
-    }
-    if (!part || typeof part !== "object") continue;
-    const obj = part as Record<string, unknown>;
-    if (typeof obj.Text === "string") {
-      text.push(obj.Text);
-    } else if (typeof obj.Thought === "string") {
-      reasoning.push(obj.Thought);
-    } else if (typeof obj.Reasoning === "string") {
-      reasoning.push(obj.Reasoning);
-    } else if (typeof obj.ReasoningContent === "string") {
-      reasoning.push(obj.ReasoningContent);
-    } else if (obj.ToolCall && typeof obj.ToolCall === "object") {
-      const tc = obj.ToolCall as Record<string, unknown>;
-      toolCalls.push({
-        id: tc.call_id ? String(tc.call_id) : undefined,
-        name: String(tc.fn_name ?? tc.name ?? "tool"),
-        status: "ok",
-        arguments: tc.fn_arguments ?? tc.arguments ?? tc.args,
-      });
-    } else if (obj.Binary && typeof obj.Binary === "object") {
-      const bin = obj.Binary as Record<string, unknown>;
-      const label =
-        (typeof bin.name === "string" && bin.name) ||
-        (typeof bin.content_type === "string" && bin.content_type) ||
-        "attachment";
-      attachments.push(label);
-    } else if (typeof obj.text === "string") {
-      text.push(obj.text);
-    }
-  }
-  return { text, reasoning, toolCalls, attachments };
-}
-
 /**
- * Normalizes `@starness/llm` (`$starness_llm_msg`, `user_msg`, `assistant_msg`,
- * `tool_result`, `tool_results_msg`) and plain chat dicts, merging `role: "tool"`
- * results back into their matching `call_id` on the preceding assistant message.
+ * Normalizes canonical `{ role, parts }` conversation messages (and plain
+ * `LlmMessage` dicts/records), correlating `tool` results strictly by exact
+ * `call_id` with explicit `is_error`.
  */
 export function normalizeMessages(raw: unknown): NormalizedMessage[] {
   if (!Array.isArray(raw)) return [];
   const out: NormalizedMessage[] = [];
 
+  const toRole = (rawRole: unknown): NormalizedMessage["role"] => {
+    const roleRaw = String(rawRole ?? "assistant").toLowerCase();
+    if (roleRaw === "user") return "user";
+    if (roleRaw === "system") return "system";
+    if (roleRaw === "tool") return "tool";
+    return "assistant";
+  };
+
   const attachToolResult = (
     callId: string | undefined,
-    toolName: string | undefined,
     content: unknown,
+    isError: boolean,
   ): boolean => {
-    const isErr =
-      content != null &&
-      typeof content === "object" &&
-      !Array.isArray(content) &&
-      "error" in (content as Record<string, unknown>);
-    const errorStr = isErr
-      ? String((content as Record<string, unknown>).error)
-      : undefined;
-
+    if (!callId) return false;
+    const errorStr = isError ? formatValue(content) : undefined;
     for (let i = out.length - 1; i >= 0; i--) {
       if (out[i].role !== "assistant") continue;
-      const match = out[i].toolCalls.find(
-        (tc) =>
-          (callId && tc.id && tc.id === callId) ||
-          (!callId && toolName && tc.name === toolName && tc.output === undefined),
-      );
+      const match = out[i].toolCalls.find((tc) => tc.id === callId);
       if (match) {
-        match.output = isErr ? undefined : content;
+        match.output = isError ? undefined : content;
         match.error = errorStr;
-        match.status = isErr ? "error" : "ok";
+        match.status = isError ? "error" : "ok";
         return true;
       }
     }
@@ -213,52 +156,99 @@ export function normalizeMessages(raw: unknown): NormalizedMessage[] {
     if (!item || typeof item !== "object") continue;
     const obj = item as Record<string, unknown>;
 
-    // Unwrap @starness/llm lossless `$starness_llm_msg` envelope or typed `LlmMessage.raw`
-    const lossless =
-      (obj.$starness_llm_msg && typeof obj.$starness_llm_msg === "object"
-        ? (obj.$starness_llm_msg as Record<string, unknown>)
-        : null) ??
-      (obj.raw && typeof obj.raw === "object" ? (obj.raw as Record<string, unknown>) : null);
-    if (lossless) {
-      const inner = lossless;
-      const roleRaw = String(inner.role ?? "assistant").toLowerCase();
-      const role =
-        roleRaw === "user"
-          ? "user"
-          : roleRaw === "system"
-            ? "system"
-            : roleRaw === "tool"
-              ? "tool"
-              : "assistant";
-      const extracted = extractGenaiParts(inner.content);
-      out.push({
-        role,
-        text: extracted.text.join("\n"),
-        reasoning: extracted.reasoning.length > 0 ? extracted.reasoning.join("\n") : undefined,
-        toolCalls: extracted.toolCalls,
-        attachments: extracted.attachments.length > 0 ? extracted.attachments : undefined,
-      });
+    const canonical = Array.isArray(obj.parts)
+      ? obj
+      : obj.raw &&
+          typeof obj.raw === "object" &&
+          Array.isArray((obj.raw as Record<string, unknown>).parts)
+        ? (obj.raw as Record<string, unknown>)
+        : null;
+
+    if (canonical) {
+      const role = toRole(canonical.role);
+      const parts = canonical.parts as unknown[];
+      const text: string[] = [];
+      const reasoning: string[] = [];
+      const toolCalls: NormalizedToolCall[] = [];
+      const attachments: string[] = [];
+      const standaloneResults: NormalizedMessage[] = [];
+      let attachedAny = false;
+
+      for (const part of parts) {
+        if (!part || typeof part !== "object") continue;
+        const p = part as Record<string, unknown>;
+        if (p.text && typeof p.text === "object") {
+          const t = (p.text as Record<string, unknown>).text;
+          if (typeof t === "string" && t) text.push(t);
+        } else if (p.thought && typeof p.thought === "object") {
+          const t = (p.thought as Record<string, unknown>).text;
+          if (typeof t === "string" && t) reasoning.push(t);
+        } else if (p.tool_call && typeof p.tool_call === "object") {
+          const tc = p.tool_call as Record<string, unknown>;
+          toolCalls.push({
+            id: typeof tc.call_id === "string" && tc.call_id ? tc.call_id : undefined,
+            name: String(tc.name ?? "tool"),
+            status: "pending",
+            arguments: tc.arguments,
+          });
+        } else if (p.tool_result && typeof p.tool_result === "object") {
+          const tr = p.tool_result as Record<string, unknown>;
+          const cid = typeof tr.call_id === "string" && tr.call_id ? tr.call_id : undefined;
+          const isErr = Boolean(tr.is_error);
+          if (attachToolResult(cid, tr.content, isErr)) {
+            attachedAny = true;
+          } else {
+            standaloneResults.push({
+              role: "tool",
+              text: formatValue(tr.content),
+              toolCalls: [],
+              toolName: typeof tr.name === "string" ? tr.name : undefined,
+              callId: cid,
+            });
+          }
+        } else if (p.binary && typeof p.binary === "object") {
+          const bin = p.binary as Record<string, unknown>;
+          const label =
+            (typeof bin.name === "string" && bin.name) ||
+            (typeof bin.content_type === "string" && bin.content_type) ||
+            "attachment";
+          attachments.push(label);
+        }
+      }
+
+      const hasPrimary =
+        text.length > 0 ||
+        reasoning.length > 0 ||
+        toolCalls.length > 0 ||
+        attachments.length > 0;
+      if (hasPrimary || (!attachedAny && standaloneResults.length === 0)) {
+        out.push({
+          role,
+          text: text.join("\n"),
+          reasoning: reasoning.length > 0 ? reasoning.join("\n") : undefined,
+          toolCalls,
+          attachments: attachments.length > 0 ? attachments : undefined,
+        });
+      }
+      out.push(...standaloneResults);
       continue;
     }
 
-    const roleRaw = String(obj.role ?? "assistant").toLowerCase();
-    const role: NormalizedMessage["role"] =
-      roleRaw === "user"
-        ? "user"
-        : roleRaw === "system"
-          ? "system"
-          : roleRaw === "tool"
-            ? "tool"
-            : "assistant";
+    const role = toRole(obj.role);
 
-    // Handle tool_results_msg({ role: "tool", results: [...] })
     if (role === "tool" && Array.isArray(obj.results)) {
       for (const res of obj.results) {
         if (!res || typeof res !== "object") continue;
         const r = res as Record<string, unknown>;
-        const cid = r.call_id ? String(r.call_id) : undefined;
-        const tname = String(r.fn_name ?? r.name ?? "tool");
-        if (!attachToolResult(cid, tname, r.content)) {
+        const cid = typeof r.call_id === "string" && r.call_id ? r.call_id : undefined;
+        const tname =
+          typeof r.fn_name === "string"
+            ? r.fn_name
+            : typeof r.name === "string"
+              ? r.name
+              : "tool";
+        const isErr = Boolean(r.is_error);
+        if (!attachToolResult(cid, r.content, isErr)) {
           out.push({
             role: "tool",
             text: formatValue(r.content),
@@ -271,12 +261,17 @@ export function normalizeMessages(raw: unknown): NormalizedMessage[] {
       continue;
     }
 
-    // Handle single tool_result(...)
     if (role === "tool") {
-      const cid = obj.call_id ? String(obj.call_id) : undefined;
-      const tname = String(obj.fn_name ?? obj.name ?? "tool");
+      const cid = typeof obj.call_id === "string" && obj.call_id ? obj.call_id : undefined;
+      const tname =
+        typeof obj.fn_name === "string"
+          ? obj.fn_name
+          : typeof obj.name === "string"
+            ? obj.name
+            : "tool";
       const content = obj.content ?? obj.text;
-      if (!attachToolResult(cid, tname, content)) {
+      const isErr = Boolean(obj.is_error);
+      if (!attachToolResult(cid, content, isErr)) {
         out.push({
           role: "tool",
           text: formatValue(content),
@@ -312,7 +307,7 @@ export function normalizeMessages(raw: unknown): NormalizedMessage[] {
       toolCalls.push({
         id: tc.id ? String(tc.id) : tc.call_id ? String(tc.call_id) : undefined,
         name: String(tc.name ?? tc.fn_name ?? "tool"),
-        status: normalizeToolStatus(tc.status ?? "ok"),
+        status: normalizeToolStatus(tc.status ?? (tc.is_error ? "error" : "ok")),
         arguments: tc.arguments ?? tc.args ?? tc.fn_arguments,
         output: tc.output ?? tc.result,
         error: tc.error != null ? String(tc.error) : undefined,

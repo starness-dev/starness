@@ -346,6 +346,7 @@ def acp_agent(
     args: list[str] = [],
     model: str = "",
     protocol: AgentProtocol | str = "ACP",
+    permission_mode: str = "",
     cwd: str | None = None,
     env: dict[str, str | Secret] = {},
     config: dict[str, str] = {},
@@ -360,6 +361,9 @@ def acp_agent(
     if timeout_ms <= 0:
         fail("acp_agent `timeout_ms` must be > 0")
     proto_str = protocol.value if type(protocol) == "enum" else str(protocol)
+    merged_cfg = dict(config)
+    if permission_mode != "":
+        merged_cfg["permission_mode"] = permission_mode
     return AcpAgent(
         id = id,
         protocol = proto_str,
@@ -368,7 +372,7 @@ def acp_agent(
         model = model,
         cwd = cwd,
         env = env,
-        config = config,
+        config = merged_cfg,
         timeout_ms = timeout_ms,
         billing = _normalize_billing(billing),
         pricing = pricing,
@@ -1191,6 +1195,7 @@ LlmMessage = record(
     fn_name = field(str | None, None),
     content = field(typing.Any, None),
     results = field(list | None, None),
+    is_error = field(bool, False),
     cache = field(str | None, None),
     raw = field(dict | None, None),
 )
@@ -1325,6 +1330,15 @@ def user_msg(
         cache = _normalize_cache(cache),
     )
 
+def _text_from_parts(parts: list) -> str:
+    chunks = []
+    for part in parts:
+        if type(part) == "dict" and "text" in part and type(part["text"]) == "dict":
+            t = part["text"].get("text")
+            if type(t) == "string":
+                chunks.append(t)
+    return "".join(chunks)
+
 def assistant_msg(
     event_or_text,
     *,
@@ -1340,22 +1354,21 @@ def assistant_msg(
     if type(event_or_text) == "dict":
         out = event_or_text.get("output") if "output" in event_or_text else event_or_text
         if type(out) == "dict":
-            if "$starness_llm_msg" in out:
-                raw_inner = out["$starness_llm_msg"]
+            if "parts" in out and type(out["parts"]) == "list":
                 return LlmMessage(
-                    role = "assistant",
-                    text = str(out.get("text", "")),
+                    role = str(out.get("role", "assistant")),
+                    text = _text_from_parts(out["parts"]),
                     cache = cache_str if cache_str != None else out.get("cache"),
-                    raw = raw_inner if type(raw_inner) == "dict" else None,
+                    raw = out,
                 )
             if "message" in out and type(out["message"]) == "dict":
                 inner_msg = out["message"]
-                raw_inner = inner_msg.get("$starness_llm_msg")
+                raw_inner = inner_msg if "parts" in inner_msg and type(inner_msg["parts"]) == "list" else None
                 return LlmMessage(
                     role = "assistant",
                     text = str(out.get("text", "")),
                     cache = cache_str if cache_str != None else inner_msg.get("cache"),
-                    raw = raw_inner if type(raw_inner) == "dict" else None,
+                    raw = raw_inner,
                 )
             if "text" in out:
                 return LlmMessage(
@@ -1376,6 +1389,7 @@ def tool_result(
     content,
     *,
     fn_name: str | None = None,
+    is_error: bool = False,
     cache: CachePolicy | str | None = None,
 ) -> LlmMessage:
     call_id = ""
@@ -1399,6 +1413,7 @@ def tool_result(
         call_id = call_id,
         fn_name = resolved_fn,
         content = content,
+        is_error = bool(is_error),
         cache = _normalize_cache(cache),
     )
 

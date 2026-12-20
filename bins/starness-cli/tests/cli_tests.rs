@@ -397,7 +397,12 @@ for raw in sys.stdin:
         # Verify the CLI passed its own native `starness mcp-bridge` binary!
         assert os.path.basename(srv["command"]).startswith("starness"), f"expected native starness binary, got {srv}"
         assert srv["args"][0] == "mcp-bridge", f"unexpected args: {srv}"
-        mcp_proc = subprocess.Popen([srv["command"]] + srv["args"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        assert "--token" not in srv["args"], f"token leaked into args: {srv}"
+        bridge_env = os.environ.copy()
+        for entry in srv.get("env", []):
+            bridge_env[entry["name"]] = entry["value"]
+        assert "STARNESS_MCP_BRIDGE_TOKEN" in bridge_env, f"missing bridge token env: {srv}"
+        mcp_proc = subprocess.Popen([srv["command"]] + srv["args"], env=bridge_env, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         mcp_rpc(mcp_proc, 1, "initialize", {"protocolVersion": "2024-11-05"})
         send_acp({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": "cli-sess-1"}})
     elif m == "session/prompt":
@@ -4726,4 +4731,65 @@ chart = statechart(
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mcp_bridge_fails_closed_without_or_with_wrong_token_env() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::process::Stdio;
+
+    // 1. Missing STARNESS_MCP_BRIDGE_TOKEN must exit non-zero immediately.
+    let missing = Command::new(bin_path())
+        .args(["mcp-bridge", "--addr", "127.0.0.1:1"])
+        .env_remove("STARNESS_MCP_BRIDGE_TOKEN")
+        .output()
+        .expect("run mcp-bridge without token");
+    assert!(
+        !missing.status.success(),
+        "mcp-bridge must fail closed without STARNESS_MCP_BRIDGE_TOKEN"
+    );
+    let stderr = String::from_utf8_lossy(&missing.stderr);
+    assert!(
+        stderr.contains("STARNESS_MCP_BRIDGE_TOKEN"),
+        "expected missing env var message, got:\n{stderr}"
+    );
+
+    // 2. Wrong STARNESS_MCP_BRIDGE_TOKEN must be rejected by server handshake and return no tools.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock bridge server");
+    let addr = listener.local_addr().expect("local addr");
+    let server = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().expect("accept bridge");
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("read handshake");
+        let handshake: serde_json::Value =
+            serde_json::from_str(line.trim()).expect("parse handshake");
+        assert_eq!(handshake["__starness_bridge_token__"], "bad-secret");
+        // Reject by closing immediately without replying.
+    });
+
+    let mut child = Command::new(bin_path())
+        .args(["mcp-bridge", "--addr", &addr.to_string()])
+        .env("STARNESS_MCP_BRIDGE_TOKEN", "bad-secret")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn mcp-bridge with wrong token");
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/list"}}"#
+        )
+        .expect("write tools/list");
+    }
+    let output = child.wait_with_output().expect("wait mcp-bridge");
+    server.join().expect("server thread");
+    assert!(
+        output.stdout.is_empty(),
+        "expected no tool response on rejected handshake, got: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
 }

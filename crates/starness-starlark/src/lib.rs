@@ -2017,4 +2017,65 @@ chart = machine(
         assert_eq!(by_name.get("one_or_two"), Some(&CallableArity::OneOrTwo));
         assert!(compiled.callables.iter().all(|c| !c.name.contains("<function")));
     }
+
+    #[test]
+    fn wave4a_stdlib_helpers_handle_canonical_messages_is_error_and_permission_mode_immutably() {
+        let src = r#"
+load("@starness/llm", "ToolCall", "assistant_msg", "tool_result", "tool_results_msg")
+load("@starness/acp", "acp_agent")
+
+canonical_ev = {
+    "role": "assistant",
+    "parts": [
+        {"thought": {"text": "internal thought", "signature": "sig_1"}},
+        {"custom": {"provider": "anthropic", "model_name": "claude-haiku-5-5", "data": {"type": "redacted_thinking", "data": "secret_blob"}}},
+        {"text": {"text": "Hello "}},
+        {"text": {"text": "world!"}},
+    ],
+}
+m_direct = assistant_msg(canonical_ev)
+m_wrapped = assistant_msg({"output": {"text": "fallback", "message": canonical_ev}})
+
+tc = ToolCall(id = "call_1", name = "bash", args = {"cmd": "ls"})
+tr_default = tool_result(tc, {"stdout": "ok"})
+tr_err = tool_result(tc, {"stderr": "boom"}, is_error = True)
+tr_batch = tool_results_msg([tr_default, tr_err])
+
+orig_cfg = {"trace": "1"}
+agent = acp_agent(
+    id = "ro_agent",
+    command = "mock-acp",
+    permission_mode = "read_only",
+    config = orig_cfg,
+)
+
+S = state_space("done")
+chart = machine(
+    id = "wave4a_stdlib_test",
+    initial = S.done,
+    context = {
+        "direct_text": m_direct.text,
+        "direct_has_raw": m_direct.raw != None,
+        "wrapped_has_raw": m_wrapped.raw != None,
+        "default_is_error": tr_default.is_error,
+        "err_is_error": tr_err.is_error,
+        "batch_len": len(tr_batch.results),
+        "orig_cfg_has_perm": "permission_mode" in orig_cfg,
+        "agent_perm": agent.config["permission_mode"],
+    },
+    states = { S.done: final_state() },
+)
+"#;
+        let compiled = compile_starlark_str("wave4a_stdlib_test.star", src, None)
+            .expect("wave4a_stdlib_test.star should compile");
+        let ctx = &compiled.ir.context;
+        assert_eq!(ctx["direct_text"], serde_json::json!("Hello world!"));
+        assert_eq!(ctx["direct_has_raw"], serde_json::json!(true));
+        assert_eq!(ctx["wrapped_has_raw"], serde_json::json!(true));
+        assert_eq!(ctx["default_is_error"], serde_json::json!(false));
+        assert_eq!(ctx["err_is_error"], serde_json::json!(true));
+        assert_eq!(ctx["batch_len"], serde_json::json!(2));
+        assert_eq!(ctx["orig_cfg_has_perm"], serde_json::json!(false));
+        assert_eq!(ctx["agent_perm"], serde_json::json!("read_only"));
+    }
 }

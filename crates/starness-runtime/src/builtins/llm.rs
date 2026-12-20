@@ -11,13 +11,14 @@ use std::time::Duration;
 
 use anyhow::{Context, bail};
 use futures::StreamExt;
-use genai::Client;
+use genai::adapter::AdapterKind;
 use genai::chat::{
-    Binary, CacheControl, ChatMessage, ChatOptions, ChatRequest, ChatResponseFormat,
-    ChatStreamEvent, ContentPart, JsonSpec, MessageContent, MessageOptions, ReasoningEffort,
-    StopReason, Tool, ToolCall, ToolChoice, ToolResponse, Usage,
+    Binary, BinarySource, CacheControl, ChatMessage, ChatOptions, ChatRequest, ChatResponseFormat,
+    ChatRole, ChatStreamEvent, ContentPart, CustomPart, JsonSpec, MessageContent, MessageOptions,
+    ReasoningEffort, StopReason, Tool, ToolCall, ToolChoice, ToolResponse, Usage,
 };
 use genai::resolver::{AuthData, Endpoint};
+use genai::{Client, ModelIden};
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
 
@@ -32,10 +33,195 @@ use crate::pricing::{
 use crate::exec_ctx::ExecCtx;
 use crate::trace::ProgressKind;
 use crate::usage::UsageSample;
-use starness_ir::{BillingMode, ModelPricing, TokenUsage};
+use starness_ir::{
+    BillingMode, CanonicalMessage, ContentPart as IrContentPart, MessageRole, ModelPricing,
+    TokenUsage,
+};
 
-/// Wrapper key for lossless round-tripping of serialized `genai::chat::ChatMessage`s in Starlark context.
-const LLM_MSG_ENVELOPE_KEY: &str = "$starness_llm_msg";
+fn adapter_kind_to_wire(kind: AdapterKind) -> String {
+    match kind {
+        AdapterKind::Custom(n) => format!("genai_{n}"),
+        other => other.as_lower_str().to_owned(),
+    }
+}
+
+fn adapter_kind_from_wire(raw: &str) -> Option<AdapterKind> {
+    AdapterKind::from_lower_str(&raw.trim().to_ascii_lowercase())
+}
+
+/// Converts a `genai` [`ChatMessage`] into Starness's canonical [`CanonicalMessage`].
+///
+/// Preserves [`ContentPart::Custom`] blocks losslessly along with their `model_iden`
+/// (`AdapterKind::as_lower_str` or `genai_<n>` plus `model_name`) so downstream adapters can gate
+/// provider-specific blocks such as Anthropic `redacted_thinking` and OpenRouter `reasoning_details`.
+/// Because `genai::chat::ToolResponse` carries no error flag, decoded tool results default to
+/// `is_error: false`.
+pub fn genai_to_canonical(msg: &ChatMessage) -> CanonicalMessage {
+    let role = match msg.role {
+        ChatRole::System => MessageRole::System,
+        ChatRole::User => MessageRole::User,
+        ChatRole::Assistant => MessageRole::Assistant,
+        ChatRole::Tool => MessageRole::Tool,
+    };
+    let mut parts = Vec::with_capacity(msg.content.len());
+    for part in msg.content.iter() {
+        match part {
+            ContentPart::Text(text) => parts.push(IrContentPart::Text { text: text.clone() }),
+            ContentPart::ReasoningContent(text) => parts.push(IrContentPart::Thought {
+                text: text.clone(),
+                signature: None,
+            }),
+            ContentPart::ThoughtSignature(sig) => parts.push(IrContentPart::Thought {
+                text: String::new(),
+                signature: Some(sig.clone()),
+            }),
+            ContentPart::ToolCall(tc) => parts.push(IrContentPart::ToolCall {
+                call_id: tc.call_id.clone(),
+                name: tc.fn_name.clone(),
+                arguments: tc.fn_arguments.clone(),
+                thought_signatures: tc.thought_signatures.clone(),
+            }),
+            ContentPart::ToolResponse(tr) => parts.push(IrContentPart::ToolResult {
+                call_id: tr.call_id.clone(),
+                name: tr.fn_name.clone(),
+                content: Value::String(tr.content.clone()),
+                is_error: false,
+            }),
+            ContentPart::Binary(bin) => {
+                let data_url_or_ref = match &bin.source {
+                    BinarySource::Url(url) => url.clone(),
+                    BinarySource::Base64(b64) => format!("data:{};base64,{b64}", bin.content_type),
+                };
+                parts.push(IrContentPart::Binary {
+                    content_type: bin.content_type.clone(),
+                    name: bin.name.clone(),
+                    data_url_or_ref,
+                });
+            }
+            ContentPart::Custom(custom) => {
+                let (provider, model_name) = match &custom.model_iden {
+                    Some(iden) => (
+                        Some(adapter_kind_to_wire(iden.adapter_kind)),
+                        Some(iden.model_name.to_string()),
+                    ),
+                    None => (None, None),
+                };
+                parts.push(IrContentPart::Custom {
+                    provider,
+                    model_name,
+                    data: custom.data.clone(),
+                });
+            }
+        }
+    }
+    CanonicalMessage { role, parts }
+}
+
+fn format_tool_result_for_genai(content: &Value, is_error: bool) -> String {
+    if is_error {
+        let already_marked = content
+            .as_object()
+            .is_some_and(|obj| obj.contains_key("error") || obj.contains_key("is_error"));
+        if !already_marked {
+            return serde_json::to_string(&json!({
+                "is_error": true,
+                "error": content,
+            }))
+            .unwrap_or_else(|_| content.to_string());
+        }
+    }
+    match content {
+        Value::String(s) => s.clone(),
+        other => serde_json::to_string(other).unwrap_or_else(|_| other.to_string()),
+    }
+}
+
+/// Converts a canonical [`CanonicalMessage`] back into a `genai` [`ChatMessage`].
+///
+/// Restores `CustomPart.model_iden` when both `provider` (recognized by `AdapterKind::from_lower_str`)
+/// and `model_name` are present, and omits `Custom` parts whose `provider` cannot be reconstructed
+/// so `genai` does not treat `model_iden: None` as a wildcard across providers. When
+/// `ToolResult.is_error` is `true`, wraps payloads that lack an `error`/`is_error` key.
+pub fn canonical_to_genai(msg: &CanonicalMessage) -> ChatMessage {
+    let role = match msg.role {
+        MessageRole::System => ChatRole::System,
+        MessageRole::User => ChatRole::User,
+        MessageRole::Assistant => ChatRole::Assistant,
+        MessageRole::Tool => ChatRole::Tool,
+    };
+    let mut parts = Vec::with_capacity(msg.parts.len());
+    for part in &msg.parts {
+        match part {
+            IrContentPart::Text { text } => parts.push(ContentPart::Text(text.clone())),
+            IrContentPart::Thought { text, signature } => {
+                if let Some(sig) = signature {
+                    parts.push(ContentPart::ThoughtSignature(sig.clone()));
+                }
+                if !text.is_empty() {
+                    parts.push(ContentPart::ReasoningContent(text.clone()));
+                }
+            }
+            IrContentPart::ToolCall {
+                call_id,
+                name,
+                arguments,
+                thought_signatures,
+            } => parts.push(ContentPart::ToolCall(ToolCall {
+                call_id: call_id.clone(),
+                fn_name: name.clone(),
+                fn_arguments: arguments.clone(),
+                thought_signatures: thought_signatures.clone(),
+            })),
+            IrContentPart::ToolResult {
+                call_id,
+                name,
+                content,
+                is_error,
+            } => {
+                let content_str = format_tool_result_for_genai(content, *is_error);
+                let mut tr = ToolResponse::new(call_id.clone(), content_str);
+                if let Some(n) = name.as_deref().filter(|s| !s.is_empty()) {
+                    tr = tr.with_fn_name(n);
+                }
+                parts.push(ContentPart::ToolResponse(tr));
+            }
+            IrContentPart::Binary {
+                content_type,
+                name,
+                data_url_or_ref,
+            } => {
+                let binary = if let Some(b64) = data_url_or_ref
+                    .strip_prefix("data:")
+                    .and_then(|rest| rest.split_once(";base64,").map(|(_, data)| data))
+                {
+                    Binary::from_base64(content_type.clone(), b64.to_owned(), name.clone())
+                } else {
+                    Binary::from_url(content_type.clone(), data_url_or_ref.clone(), name.clone())
+                };
+                parts.push(ContentPart::Binary(binary));
+            }
+            IrContentPart::Custom {
+                provider,
+                model_name,
+                data,
+            } => {
+                let model_iden = provider
+                    .as_deref()
+                    .and_then(adapter_kind_from_wire)
+                    .zip(model_name.as_deref())
+                    .map(|(kind, model)| ModelIden::new(kind, model));
+                if provider.is_some() && model_iden.is_none() {
+                    continue;
+                }
+                parts.push(ContentPart::Custom(CustomPart {
+                    model_iden,
+                    data: data.clone(),
+                }));
+            }
+        }
+    }
+    ChatMessage::new(role, MessageContent::from_parts(parts))
+}
 
 fn shared_genai_client() -> anyhow::Result<&'static Client> {
     static CLIENT: OnceLock<Result<Client, String>> = OnceLock::new();
@@ -304,10 +490,9 @@ async fn execute_llm_inner(
         })
         .collect();
 
-    let message_envelope = json!({
-        (LLM_MSG_ENVELOPE_KEY): serde_json::to_value(&outcome.assistant_message)
-            .context("failed serializing assistant ChatMessage for round-tripping")?,
-    });
+    let canonical_message = genai_to_canonical(&outcome.assistant_message);
+    let message_envelope = serde_json::to_value(&canonical_message)
+        .context("failed serializing canonical assistant message for round-tripping")?;
 
     let prompt_tokens = u64::try_from(outcome.usage.prompt_tokens.unwrap_or(0).max(0)).unwrap_or(0);
     let completion_tokens =
@@ -648,15 +833,16 @@ fn parse_chat_message(raw: &Value) -> anyhow::Result<ChatMessage> {
 
     let cache_opt = parse_optional_cache(obj.get("cache"))?;
 
-    // Lossless round-tripped `genai::chat::ChatMessage` produced by `assistant_msg(ev)`
-    // (either legacy `$starness_llm_msg` dict envelope or typed `LlmMessage.raw`).
-    if let Some(native_val) = obj
-        .get(LLM_MSG_ENVELOPE_KEY)
-        .or_else(|| obj.get("raw"))
-        .filter(|v| v.is_object())
-    {
-        let mut msg: ChatMessage = serde_json::from_value(native_val.clone())
-            .context("failed deserializing round-tripped `$starness_llm_msg`")?;
+    let canonical_val = if obj.get("parts").is_some_and(Value::is_array) {
+        Some(raw)
+    } else {
+        obj.get("raw")
+            .filter(|v| v.get("parts").is_some_and(Value::is_array))
+    };
+    if let Some(native_val) = canonical_val {
+        let canonical: CanonicalMessage = serde_json::from_value(native_val.clone())
+            .context("failed deserializing canonical conversation message")?;
+        let mut msg = canonical_to_genai(&canonical);
         if let Some(cache) = cache_opt {
             msg = msg.with_options(MessageOptions::from(cache));
         }
@@ -755,10 +941,11 @@ fn parse_single_tool_response(raw: &Value) -> anyhow::Result<ToolResponse> {
     let content_val = obj
         .get("content")
         .ok_or_else(|| anyhow::anyhow!("tool_result missing `content`"))?;
-    let content_str = match content_val {
-        Value::String(s) => s.clone(),
-        other => serde_json::to_string(other).unwrap_or_else(|_| other.to_string()),
-    };
+    let is_error = obj
+        .get("is_error")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let content_str = format_tool_result_for_genai(content_val, is_error);
     let mut tr = ToolResponse::new(call_id, content_str);
     if let Some(fn_name) = obj
         .get("fn_name")
@@ -1023,6 +1210,144 @@ mod tests {
     }
 
     #[test]
+    fn round_trips_canonical_message_with_genai_adapter() {
+        let original = ChatMessage::assistant(MessageContent::from_parts(vec![
+            ContentPart::ThoughtSignature("sig_turn_1".to_owned()),
+            ContentPart::ReasoningContent("Checking two files in parallel".to_owned()),
+            ContentPart::Text("Calling read_file twice.".to_owned()),
+            ContentPart::ToolCall(ToolCall {
+                call_id: "call_1".to_owned(),
+                fn_name: "read_file".to_owned(),
+                fn_arguments: json!({"path": "a.rs"}),
+                thought_signatures: Some(vec!["sig_tc_1".to_owned()]),
+            }),
+            ContentPart::ToolCall(ToolCall {
+                call_id: "call_2".to_owned(),
+                fn_name: "read_file".to_owned(),
+                fn_arguments: json!({"path": "b.rs"}),
+                thought_signatures: None,
+            }),
+            ContentPart::from_binary_base64("image/png", "iVBORw0KGgo=", Some("shot.png".to_owned())),
+            ContentPart::from_binary_url("image/jpeg", "https://example.com/a.jpg", None),
+            ContentPart::Custom(CustomPart {
+                model_iden: Some(ModelIden::new(AdapterKind::Anthropic, "claude-haiku-5-5")),
+                data: json!({"type": "redacted_thinking", "data": "enc_blob_123"}),
+            }),
+            ContentPart::Custom(CustomPart {
+                model_iden: Some(ModelIden::new(AdapterKind::OpenRouter, "gpt-6-luna")),
+                data: json!({"type": "reasoning.encrypted", "data": "enc_or_456", "index": 0}),
+            }),
+            ContentPart::Custom(CustomPart {
+                model_iden: None,
+                data: json!({"type": "opaque_no_iden", "payload": 42}),
+            }),
+            ContentPart::Custom(CustomPart {
+                model_iden: Some(ModelIden::new(AdapterKind::Custom(2), "local-model")),
+                data: json!({"type": "custom_adapter", "ok": true}),
+            }),
+        ]));
+
+        let canonical = genai_to_canonical(&original);
+        assert_eq!(canonical.role, MessageRole::Assistant);
+        assert_eq!(canonical.parts.len(), 11);
+        assert_eq!(canonical.tool_calls().len(), 2);
+        assert_eq!(canonical.text(), "Calling read_file twice.");
+
+        let serialized = serde_json::to_value(&canonical).expect("serialize canonical");
+        let deserialized: CanonicalMessage =
+            serde_json::from_value(serialized).expect("deserialize canonical");
+        assert_eq!(deserialized, canonical);
+
+        let restored = canonical_to_genai(&deserialized);
+        assert_eq!(restored.content.len(), 11);
+        assert_eq!(restored.content.tool_calls().len(), 2);
+        assert_eq!(restored.content.tool_calls()[0].call_id, "call_1");
+        assert_eq!(
+            restored.content.tool_calls()[0].thought_signatures.as_deref(),
+            Some(&["sig_tc_1".to_owned()][..])
+        );
+        assert_eq!(restored.content.tool_calls()[1].call_id, "call_2");
+        assert_eq!(restored.content.texts(), vec!["Calling read_file twice."]);
+
+        let custom_parts: Vec<&CustomPart> = restored
+            .content
+            .iter()
+            .filter_map(|part| match part {
+                ContentPart::Custom(custom) => Some(custom),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(custom_parts.len(), 4);
+        assert_eq!(
+            custom_parts[0].model_iden,
+            Some(ModelIden::new(AdapterKind::Anthropic, "claude-haiku-5-5"))
+        );
+        assert_eq!(
+            custom_parts[0].data,
+            json!({"type": "redacted_thinking", "data": "enc_blob_123"})
+        );
+        assert_eq!(
+            custom_parts[1].model_iden,
+            Some(ModelIden::new(AdapterKind::OpenRouter, "gpt-6-luna"))
+        );
+        assert_eq!(
+            custom_parts[1].data,
+            json!({"type": "reasoning.encrypted", "data": "enc_or_456", "index": 0})
+        );
+        assert_eq!(custom_parts[2].model_iden, None);
+        assert_eq!(
+            custom_parts[2].data,
+            json!({"type": "opaque_no_iden", "payload": 42})
+        );
+        assert_eq!(
+            custom_parts[3].model_iden,
+            Some(ModelIden::new(AdapterKind::Custom(2), "local-model"))
+        );
+        assert_eq!(
+            custom_parts[3].data,
+            json!({"type": "custom_adapter", "ok": true})
+        );
+
+        let edge_msg = CanonicalMessage {
+            role: MessageRole::Assistant,
+            parts: vec![
+                IrContentPart::Custom {
+                    provider: Some("unknown_future_provider".to_owned()),
+                    model_name: Some("m1".to_owned()),
+                    data: json!({"type": "opaque"}),
+                },
+                IrContentPart::ToolResult {
+                    call_id: "c_err".to_owned(),
+                    name: Some("bash".to_owned()),
+                    content: json!("permission denied"),
+                    is_error: true,
+                },
+            ],
+        };
+        let edge_genai = canonical_to_genai(&edge_msg);
+        assert_eq!(edge_genai.content.len(), 1);
+        let tr = edge_genai.content.tool_responses();
+        assert_eq!(tr.len(), 1);
+        let parsed: Value = serde_json::from_str(&tr[0].content).expect("json error wrapper");
+        assert_eq!(parsed, json!({"is_error": true, "error": "permission denied"}));
+
+        let tool_canonical = CanonicalMessage {
+            role: MessageRole::Tool,
+            parts: vec![IrContentPart::ToolResult {
+                call_id: "call_1".to_owned(),
+                name: Some("read_file".to_owned()),
+                content: json!({"stderr": "missing"}),
+                is_error: true,
+            }],
+        };
+        let tool_genai = canonical_to_genai(&tool_canonical);
+        assert_eq!(tool_genai.role, ChatRole::Tool);
+        let back = genai_to_canonical(&tool_genai);
+        assert_eq!(back.tool_results()[0].call_id, "call_1");
+        assert_eq!(back.tool_results()[0].name.as_deref(), Some("read_file"));
+    }
+
+    #[test]
     fn round_trips_thought_signatures_attachments_and_cache_control() {
         let tc = ToolCall {
             call_id: "call_1".to_owned(),
@@ -1034,8 +1359,9 @@ mod tests {
             vec![tc],
             vec!["sig_abc_123".to_owned()],
         );
+        let canonical = genai_to_canonical(&native_msg);
         let envelope = json!({
-            (LLM_MSG_ENVELOPE_KEY): serde_json::to_value(&native_msg).unwrap(),
+            "raw": serde_json::to_value(&canonical).unwrap(),
             "cache": "1h",
         });
 
@@ -1181,7 +1507,8 @@ mod tests {
         assert_eq!(out["usage"]["prompt_tokens"], 42);
         assert_eq!(out["usage"]["completion_tokens"], 12);
         assert_eq!(out["usage"]["total_tokens"], 54);
-        assert!(out["message"][LLM_MSG_ENVELOPE_KEY].is_object());
+        assert_eq!(out["message"]["role"], "assistant");
+        assert!(out["message"]["parts"].is_array());
 
         let mut non_stream_input = input;
         non_stream_input["stream"] = json!(false);
@@ -1334,9 +1661,720 @@ mod tests {
         )
         .await
         .expect("turn 2 final reply");
+        assert!(turn1["message"].get("$starness_llm_msg").is_none());
+        assert!(turn1["message"].get("parts").and_then(Value::as_array).is_some());
         assert_eq!(turn2["text"], "The command printed: hi from bash");
         assert_eq!(turn2["tool_calls"], json!([]));
 
         server.await.unwrap();
+    }
+
+    #[test]
+    fn parse_chat_message_handles_canonical_variants_cache_and_errors() {
+        let canonical = json!({
+            "role": "assistant",
+            "parts": [
+                {"thought": {"text": "Deep reasoning", "signature": "sig_both"}},
+                {"text": {"text": "Answer"}},
+                {"custom": {"provider": "unknown_provider", "model_name": "m1", "data": {"k": 1}}},
+                {"custom": {"provider": "anthropic", "data": {"k": 2}}}
+            ],
+            "cache": "1h"
+        });
+        let msg = parse_chat_message(&canonical).expect("direct canonical message should parse");
+        assert_eq!(msg.role, ChatRole::Assistant);
+        assert!(msg.options.is_some());
+
+        let parts: Vec<&ContentPart> = msg.content.iter().collect();
+        assert_eq!(parts.len(), 3);
+        assert!(matches!(parts[0], ContentPart::ThoughtSignature(s) if s == "sig_both"));
+        assert!(matches!(parts[1], ContentPart::ReasoningContent(r) if r == "Deep reasoning"));
+        assert!(matches!(parts[2], ContentPart::Text(t) if t == "Answer"));
+
+        let wrapped = json!({
+            "role": "assistant",
+            "raw": {
+                "role": "assistant",
+                "parts": [{"text": {"text": "Wrapped"}}]
+            },
+            "cache": "5m"
+        });
+        let wrapped_msg = parse_chat_message(&wrapped).expect("wrapped canonical raw");
+        assert!(wrapped_msg.options.is_some());
+        assert_eq!(wrapped_msg.content.texts(), vec!["Wrapped"]);
+
+        let malformed = json!({
+            "role": "assistant",
+            "parts": [{"not_a_real_part": {}}]
+        });
+        assert!(
+            parse_chat_message(&malformed).is_err(),
+            "malformed canonical parts must error instead of silently falling through"
+        );
+    }
+
+    #[test]
+    fn parse_chat_message_survives_arbitrary_json_without_panicking() {
+        use proptest::prelude::*;
+
+        let leaf = prop_oneof![
+            Just(Value::Null),
+            any::<bool>().prop_map(Value::Bool),
+            (-100i64..=100i64).prop_map(|n| json!(n)),
+            "[a-z_]{0,12}".prop_map(Value::String),
+        ];
+        let arb_val = leaf.prop_recursive(3, 20, 4, |inner| {
+            prop_oneof![
+                prop::collection::vec(inner.clone(), 0..4).prop_map(Value::Array),
+                prop::collection::btree_map(
+                    prop_oneof![
+                        Just("role".to_owned()),
+                        Just("parts".to_owned()),
+                        Just("raw".to_owned()),
+                        Just("text".to_owned()),
+                        Just("cache".to_owned()),
+                        Just("attachments".to_owned()),
+                        Just("results".to_owned()),
+                        "[a-z]{1,6}",
+                    ],
+                    inner,
+                    0..4
+                )
+                .prop_map(|m| Value::Object(m.into_iter().collect())),
+            ]
+        });
+
+        let mut runner = proptest::test_runner::TestRunner::new(
+            proptest::test_runner::Config::with_cases(128),
+        );
+        runner
+            .run(&arb_val, |val| {
+                let _ = parse_chat_message(&val);
+                Ok(())
+            })
+            .expect("parse_chat_message must never panic on arbitrary JSON");
+    }
+
+    async fn read_http_request_body(sock: &mut tokio::net::TcpStream) -> String {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let header_end = loop {
+            let n = sock.read(&mut chunk).await.expect("read http request");
+            assert!(n > 0, "unexpected EOF reading HTTP request headers");
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let headers = String::from_utf8_lossy(&buf[..header_end]);
+        let content_len = headers
+            .lines()
+            .find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                k.eq_ignore_ascii_case("content-length")
+                    .then(|| v.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        while buf.len() < header_end + content_len {
+            let n = sock.read(&mut chunk).await.expect("read http body");
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        String::from_utf8_lossy(&buf[header_end..header_end + content_len]).into_owned()
+    }
+
+    async fn send_http_response(
+        sock: &mut tokio::net::TcpStream,
+        content_type: &str,
+        body: &str,
+    ) {
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        sock.write_all(resp.as_bytes()).await.unwrap();
+        let _ = sock.shutdown().await;
+    }
+
+    fn read_file_tool_schema() -> Value {
+        json!([{
+            "name": "read_file",
+            "description": "Read a file",
+            "schema": {
+                "name": "ReadFileArgs",
+                "schema": {
+                    "type": "object",
+                    "properties": {"path": {"type": "string"}},
+                    "required": ["path"],
+                    "additionalProperties": false
+                }
+            }
+        }])
+    }
+
+    #[tokio::test]
+    async fn anthropic_interleaved_thinking_redacted_and_tool_use_round_trips_stream_and_non_stream() {
+        let mut replayed_contents: Vec<Value> = Vec::new();
+        for stream_mode in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            let server = tokio::spawn(async move {
+                // Turn 1: interleaved thinking + redacted_thinking + thinking + tool_use
+                let (mut sock1, _) = listener.accept().await.unwrap();
+                let _ = read_http_request_body(&mut sock1).await;
+                if stream_mode {
+                    let sse = [
+                        json!({
+                            "type": "message_start",
+                            "message": {
+                                "id": "msg_1",
+                                "type": "message",
+                                "role": "assistant",
+                                "model": "claude-haiku-5-5",
+                                "content": [],
+                                "usage": {"input_tokens": 12, "output_tokens": 1}
+                            }
+                        }),
+                        json!({
+                            "type": "content_block_start",
+                            "index": 0,
+                            "content_block": {"type": "thinking", "thinking": "", "signature": ""}
+                        }),
+                        json!({
+                            "type": "content_block_delta",
+                            "index": 0,
+                            "delta": {"type": "thinking_delta", "thinking": "Step 1"}
+                        }),
+                        json!({
+                            "type": "content_block_delta",
+                            "index": 0,
+                            "delta": {"type": "signature_delta", "signature": "sig-1"}
+                        }),
+                        json!({"type": "content_block_stop", "index": 0}),
+                        json!({
+                            "type": "content_block_start",
+                            "index": 1,
+                            "content_block": {"type": "redacted_thinking", "data": "enc-redacted-1"}
+                        }),
+                        json!({"type": "content_block_stop", "index": 1}),
+                        json!({
+                            "type": "content_block_start",
+                            "index": 2,
+                            "content_block": {"type": "thinking", "thinking": "", "signature": ""}
+                        }),
+                        json!({
+                            "type": "content_block_delta",
+                            "index": 2,
+                            "delta": {"type": "thinking_delta", "thinking": "Step 2"}
+                        }),
+                        json!({
+                            "type": "content_block_delta",
+                            "index": 2,
+                            "delta": {"type": "signature_delta", "signature": "sig-2"}
+                        }),
+                        json!({"type": "content_block_stop", "index": 2}),
+                        json!({
+                            "type": "content_block_start",
+                            "index": 3,
+                            "content_block": {"type": "tool_use", "id": "toolu_1", "name": "read_file", "input": {}}
+                        }),
+                        json!({
+                            "type": "content_block_delta",
+                            "index": 3,
+                            "delta": {"type": "input_json_delta", "partial_json": "{\"path\":\"a.rs\"}"}
+                        }),
+                        json!({"type": "content_block_stop", "index": 3}),
+                        json!({
+                            "type": "message_delta",
+                            "delta": {"stop_reason": "tool_use"},
+                            "usage": {"output_tokens": 20}
+                        }),
+                        json!({"type": "message_stop"}),
+                    ]
+                    .iter()
+                    .map(|ev| format!("event: {}\ndata: {ev}\n\n", ev["type"].as_str().unwrap()))
+                    .collect::<String>();
+                    send_http_response(&mut sock1, "text/event-stream", &sse).await;
+                } else {
+                    let body1 = json!({
+                        "id": "msg_1",
+                        "type": "message",
+                        "role": "assistant",
+                        "model": "claude-haiku-5-5",
+                        "content": [
+                            {"type": "thinking", "thinking": "Step 1", "signature": "sig-1"},
+                            {"type": "redacted_thinking", "data": "enc-redacted-1"},
+                            {"type": "thinking", "thinking": "Step 2", "signature": "sig-2"},
+                            {"type": "tool_use", "id": "toolu_1", "name": "read_file", "input": {"path": "a.rs"}}
+                        ],
+                        "stop_reason": "tool_use",
+                        "usage": {"input_tokens": 12, "output_tokens": 20}
+                    })
+                    .to_string();
+                    send_http_response(&mut sock1, "application/json", &body1).await;
+                }
+
+                // Turn 2: capture outbound Anthropic JSON request body
+                let (mut sock2, _) = listener.accept().await.unwrap();
+                let req2_body = read_http_request_body(&mut sock2).await;
+                let req2_json: Value = serde_json::from_str(&req2_body).expect("parse turn 2 body");
+                let body2 = json!({
+                    "id": "msg_2",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": "claude-haiku-5-5",
+                    "content": [{"type": "text", "text": "Done reading."}],
+                    "stop_reason": "end_turn",
+                    "usage": {"input_tokens": 30, "output_tokens": 5}
+                })
+                .to_string();
+                send_http_response(&mut sock2, "application/json", &body2).await;
+                req2_json
+            });
+
+            let secret_file = std::env::temp_dir().join(format!(
+                "starness_llm_anth_key_{}_{}",
+                std::process::id(),
+                stream_mode
+            ));
+            std::fs::write(&secret_file, "sk-ant-test-key").unwrap();
+            let model_cfg = json!({
+                "model": "anthropic::claude-haiku-5-5",
+                "endpoint": format!("http://{addr}/v1"),
+                "api_key": {
+                    "$starness_secret": {
+                        "source": "file",
+                        "name": secret_file.to_string_lossy(),
+                        "prefix": "",
+                        "optional": false
+                    }
+                }
+            });
+
+            let turn1 = execute_llm(
+                &ExecCtx::empty(),
+                json!({}),
+                json!({
+                    "model": model_cfg,
+                    "messages": [{"role": "user", "text": "Read a.rs"}],
+                    "tools": read_file_tool_schema(),
+                    "stream": stream_mode,
+                    "timeout_ms": 10000
+                }),
+            )
+            .await
+            .expect("anthropic turn 1");
+
+            assert!(turn1["message"].get("$starness_llm_msg").is_none());
+            assert!(
+                !turn1["text"].as_str().unwrap_or("").contains("enc-redacted-1"),
+                "opaque redacted_thinking leaked into text (stream={stream_mode}): {turn1}"
+            );
+            let parts = turn1["message"]["parts"].as_array().expect("canonical parts");
+            assert!(
+                parts.iter().any(|p| p
+                    .get("custom")
+                    .and_then(|c| c.get("data"))
+                    .and_then(|d| d.get("type"))
+                    .and_then(Value::as_str)
+                    == Some("redacted_thinking")),
+                "missing redacted_thinking custom part (stream={stream_mode}): {turn1}"
+            );
+
+            // Round-trip canonical message through JSON text persistence.
+            let persisted_str = serde_json::to_string(&turn1["message"]).unwrap();
+            let rehydrated_msg: Value = serde_json::from_str(&persisted_str).unwrap();
+
+            let turn2 = execute_llm(
+                &ExecCtx::empty(),
+                json!({}),
+                json!({
+                    "model": model_cfg,
+                    "messages": [
+                        {"role": "user", "text": "Read a.rs"},
+                        rehydrated_msg,
+                        {
+                            "role": "tool",
+                            "call_id": "toolu_1",
+                            "fn_name": "read_file",
+                            "content": {"contents": "fn main() {}"}
+                        }
+                    ],
+                    "tools": read_file_tool_schema(),
+                    "stream": false,
+                    "timeout_ms": 10000
+                }),
+            )
+            .await
+            .expect("anthropic turn 2");
+            let _ = std::fs::remove_file(&secret_file);
+            assert_eq!(turn2["text"], "Done reading.");
+
+            let req2_json = server.await.unwrap();
+            let assistant_content = req2_json["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["role"] == "assistant")
+                .expect("assistant message in turn 2")["content"]
+                .clone();
+            assert_eq!(
+                assistant_content,
+                json!([
+                    {"type": "thinking", "thinking": "Step 1", "signature": "sig-1"},
+                    {"type": "redacted_thinking", "data": "enc-redacted-1"},
+                    {"type": "thinking", "thinking": "Step 2", "signature": "sig-2"},
+                    {"type": "tool_use", "id": "toolu_1", "name": "read_file", "input": {"path": "a.rs"}}
+                ]),
+                "stream={stream_mode}: {req2_json}"
+            );
+            replayed_contents.push(assistant_content);
+        }
+        assert_eq!(replayed_contents[0], replayed_contents[1]);
+    }
+
+    #[tokio::test]
+    async fn openrouter_reasoning_details_echoes_on_openrouter_and_is_isolated_from_other_adapters() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let expected_details = json!([
+            {"type": "reasoning.text", "text": "Read first.", "signature": "sig-or-1", "format": "anthropic-claude-v1", "index": 0},
+            {"type": "reasoning.encrypted", "data": "opaque-or-bytes", "format": "openai-responses-v1", "index": 1}
+        ]);
+        let expected_details_srv = expected_details.clone();
+
+        let server = tokio::spawn(async move {
+            // Turn 1: OpenRouter returns reasoning_details + tool_calls
+            let (mut sock1, _) = listener.accept().await.unwrap();
+            let _ = read_http_request_body(&mut sock1).await;
+            let body1 = json!({
+                "id": "gen-or-1",
+                "model": "anthropic/claude-haiku-5-5",
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+                "choices": [{
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "reasoning": "Read first.",
+                        "reasoning_details": expected_details_srv,
+                        "tool_calls": [{
+                            "id": "call_or_1",
+                            "type": "function",
+                            "function": {"name": "read_file", "arguments": "{\"path\":\"/runbook\"}"}
+                        }]
+                    }
+                }]
+            })
+            .to_string();
+            send_http_response(&mut sock1, "application/json", &body1).await;
+
+            // Turn 2a: OpenRouter continuation
+            let (mut sock2a, _) = listener.accept().await.unwrap();
+            let req2a: Value = serde_json::from_str(&read_http_request_body(&mut sock2a).await).unwrap();
+            let body2 = json!({
+                "id": "gen-or-2",
+                "model": "anthropic/claude-haiku-5-5",
+                "usage": {"prompt_tokens": 20, "completion_tokens": 4, "total_tokens": 24},
+                "choices": [{
+                    "finish_reason": "stop",
+                    "message": {"role": "assistant", "content": "ok"}
+                }]
+            })
+            .to_string();
+            send_http_response(&mut sock2a, "application/json", &body2).await;
+
+            // Turn 2b: plain OpenAI continuation (must NOT echo OpenRouter reasoning_details)
+            let (mut sock2b, _) = listener.accept().await.unwrap();
+            let req2b: Value = serde_json::from_str(&read_http_request_body(&mut sock2b).await).unwrap();
+            send_http_response(&mut sock2b, "application/json", &body2).await;
+
+            (req2a, req2b)
+        });
+
+        let secret_file = std::env::temp_dir().join(format!(
+            "starness_llm_or_key_{}",
+            std::process::id()
+        ));
+        std::fs::write(&secret_file, "sk-or-test-key").unwrap();
+        let secret_spec = json!({
+            "$starness_secret": {
+                "source": "file",
+                "name": secret_file.to_string_lossy(),
+                "prefix": "",
+                "optional": false
+            }
+        });
+        let or_model = json!({
+            "model": "open_router::anthropic/claude-haiku-5-5",
+            "endpoint": format!("http://{addr}/v1"),
+            "api_key": secret_spec,
+        });
+        let oai_model = json!({
+            "model": "openai::gpt-4o-mini",
+            "endpoint": format!("http://{addr}/v1"),
+            "api_key": secret_spec,
+        });
+
+        let turn1 = execute_llm(
+            &ExecCtx::empty(),
+            json!({}),
+            json!({
+                "model": or_model,
+                "messages": [{"role": "user", "text": "Inspect runbook"}],
+                "tools": read_file_tool_schema(),
+                "stream": false,
+                "timeout_ms": 10000
+            }),
+        )
+        .await
+        .expect("openrouter turn 1");
+
+        let custom_providers: Vec<&str> = turn1["message"]["parts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p.get("custom")?.get("provider")?.as_str())
+            .collect();
+        assert_eq!(custom_providers, vec!["open_router", "open_router"]);
+
+        let history = json!([
+            {"role": "user", "text": "Inspect runbook"},
+            turn1["message"].clone(),
+            {
+                "role": "tool",
+                "call_id": "call_or_1",
+                "fn_name": "read_file",
+                "content": {"contents": "runbook"}
+            }
+        ]);
+
+        let _ = execute_llm(
+            &ExecCtx::empty(),
+            json!({}),
+            json!({
+                "model": or_model,
+                "messages": history,
+                "tools": read_file_tool_schema(),
+                "stream": false,
+                "timeout_ms": 10000
+            }),
+        )
+        .await
+        .expect("openrouter turn 2a");
+
+        let _ = execute_llm(
+            &ExecCtx::empty(),
+            json!({}),
+            json!({
+                "model": oai_model,
+                "messages": history,
+                "tools": read_file_tool_schema(),
+                "stream": false,
+                "timeout_ms": 10000
+            }),
+        )
+        .await
+        .expect("openai turn 2b");
+        let _ = std::fs::remove_file(&secret_file);
+
+        let (req2a, req2b) = server.await.unwrap();
+        let or_asst = req2a["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["role"] == "assistant")
+            .expect("openrouter assistant turn");
+        assert_eq!(
+            or_asst["reasoning_details"], expected_details,
+            "OpenRouter must echo reasoning_details verbatim: {req2a}"
+        );
+
+        let oai_asst = req2b["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["role"] == "assistant")
+            .expect("openai assistant turn");
+        assert!(
+            oai_asst.get("reasoning_details").is_none(),
+            "OpenRouter reasoning_details must not leak to plain OpenAI adapter: {req2b}"
+        );
+    }
+
+    #[tokio::test]
+    async fn gemini_streamed_thoughts_and_thought_signatures_round_trip_with_tool_calls() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            // Turn 1: Gemini SSE with two thought chunks + signed functionCall
+            let (mut sock1, _) = listener.accept().await.unwrap();
+            let _ = read_http_request_body(&mut sock1).await;
+            let frame1 = json!({
+                "candidates": [{
+                    "content": {
+                        "role": "model",
+                        "parts": [
+                            {"text": "First thought. ", "thought": true},
+                            {"text": "Second thought.", "thought": true}
+                        ]
+                    },
+                    "index": 0
+                }],
+                "usageMetadata": {"promptTokenCount": 3, "candidatesTokenCount": 2, "totalTokenCount": 5}
+            });
+            let frame2 = json!({
+                "candidates": [{
+                    "content": {
+                        "role": "model",
+                        "parts": [
+                            {
+                                "functionCall": {"name": "read_file", "args": {"path": "/a"}, "id": "call_a"},
+                                "thoughtSignature": "sig-gem-a"
+                            }
+                        ]
+                    },
+                    "finishReason": "STOP",
+                    "index": 0
+                }],
+                "usageMetadata": {"promptTokenCount": 3, "candidatesTokenCount": 5, "totalTokenCount": 8}
+            });
+            let sse = format!("data: {frame1}\n\ndata: {frame2}\n\n");
+            send_http_response(&mut sock1, "text/event-stream", &sse).await;
+
+            // Turn 2: capture outbound Gemini JSON request body
+            let (mut sock2, _) = listener.accept().await.unwrap();
+            let req2: Value = serde_json::from_str(&read_http_request_body(&mut sock2).await).unwrap();
+            let body2 = json!({
+                "candidates": [{
+                    "content": {"role": "model", "parts": [{"text": "Read complete."}]},
+                    "finishReason": "STOP",
+                    "index": 0
+                }],
+                "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 3, "totalTokenCount": 13}
+            })
+            .to_string();
+            send_http_response(&mut sock2, "application/json", &body2).await;
+            req2
+        });
+
+        let secret_file = std::env::temp_dir().join(format!(
+            "starness_llm_gem_key_{}",
+            std::process::id()
+        ));
+        std::fs::write(&secret_file, "test-gemini-key").unwrap();
+        let model_cfg = json!({
+            "model": "gemini::gemini-2.5-flash",
+            "endpoint": format!("http://{addr}/v1beta/"),
+            "api_key": {
+                "$starness_secret": {
+                    "source": "file",
+                    "name": secret_file.to_string_lossy(),
+                    "prefix": "",
+                    "optional": false
+                }
+            }
+        });
+
+        let hub = std::sync::Arc::new(crate::trace::TraceHub::new(
+            "gemini_wire_test",
+            std::collections::HashMap::new(),
+        ));
+        let meta = crate::exec_ctx::InvokeMeta {
+            invoke_id: "gem-1".to_owned(),
+            state: "ask".to_owned(),
+            src: "llm".to_owned(),
+            branch_name: None,
+            ordinal: 0,
+        };
+        let exec = ExecCtx::new(Some(std::sync::Arc::clone(&hub)), Some(meta));
+        let turn1 = execute_llm(
+            &exec,
+            json!({}),
+            json!({
+                "model": model_cfg,
+                "messages": [{"role": "user", "text": "Read /a"}],
+                "tools": read_file_tool_schema(),
+                "stream": true,
+                "timeout_ms": 10000
+            }),
+        )
+        .await
+        .expect("gemini turn 1");
+
+        let has_thought_progress = hub.history().iter().any(|rec| {
+            matches!(
+                rec.event,
+                crate::trace::TraceEvent::ServiceProgress {
+                    stream: ProgressKind::AgentThought,
+                    ..
+                }
+            )
+        });
+        assert!(has_thought_progress, "expected AgentThought progress events");
+
+        let parts = turn1["message"]["parts"].as_array().expect("canonical parts");
+        assert!(
+            parts.iter().any(|p| p
+                .get("tool_call")
+                .and_then(|tc| tc.get("thought_signatures"))
+                .and_then(Value::as_array)
+                .is_some_and(|sigs| sigs.iter().any(|s| s == "sig-gem-a"))),
+            "missing Gemini thought_signature on tool_call: {turn1}"
+        );
+
+        let turn2 = execute_llm(
+            &ExecCtx::empty(),
+            json!({}),
+            json!({
+                "model": model_cfg,
+                "messages": [
+                    {"role": "user", "text": "Read /a"},
+                    turn1["message"].clone(),
+                    {
+                        "role": "tool",
+                        "call_id": "call_a",
+                        "fn_name": "read_file",
+                        "content": {"ok": true}
+                    }
+                ],
+                "tools": read_file_tool_schema(),
+                "stream": false,
+                "timeout_ms": 10000
+            }),
+        )
+        .await
+        .expect("gemini turn 2");
+        let _ = std::fs::remove_file(&secret_file);
+        assert_eq!(turn2["text"], "Read complete.");
+
+        let req2 = server.await.unwrap();
+        let contents = req2["contents"].as_array().expect("Gemini contents");
+        let model_parts = contents
+            .iter()
+            .find(|c| c["role"] == "model")
+            .expect("model turn")["parts"]
+            .as_array()
+            .expect("model parts");
+        let fc_part = model_parts
+            .iter()
+            .find(|p| p.get("functionCall").is_some())
+            .expect("functionCall part");
+        assert_eq!(
+            fc_part["thoughtSignature"], "sig-gem-a",
+            "expected preserved Gemini thoughtSignature: {req2}"
+        );
+        let fr_part = contents
+            .iter()
+            .filter(|c| c["role"] == "user")
+            .flat_map(|c| c["parts"].as_array().into_iter().flatten())
+            .find(|p| p.get("functionResponse").is_some())
+            .expect("functionResponse part");
+        assert_eq!(fr_part["functionResponse"]["name"], "read_file");
     }
 }
