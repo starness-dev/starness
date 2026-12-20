@@ -14,6 +14,7 @@ pub mod mcp_server;
 pub mod pricing;
 pub mod scxml;
 pub mod serve;
+pub mod serve_auth;
 pub mod store;
 pub mod testing;
 pub mod timer_scheduler;
@@ -66,6 +67,10 @@ pub use timer_scheduler::{
 pub use serve::{
     PersistedChartState, ServeDefinition, ServeOptions, bind_serve_listener,
     record_compound_history, serve_charts_http,
+};
+pub use serve_auth::{
+    AuthAction, AuthError, AuthIdentity, AuthRequest, BearerTokenAuthenticator,
+    ServeAuthenticator, is_loopback_bind_addr,
 };
 pub use blob_store::{
     BlobRef, ObjectBlobStore, StoredBlobMeta, default_blob_root_for_db, sanitize_upload_filename,

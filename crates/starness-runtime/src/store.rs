@@ -226,6 +226,21 @@ pub trait InstanceStore: Send + Sync + std::fmt::Debug {
     /// Deletes all indexed blob metadata rows for `(machine_id, instance_id)`, returning the count deleted.
     fn delete_blobs_for_instance(&self, machine_id: &str, instance_id: &str)
     -> anyhow::Result<usize>;
+
+    /// Atomically checks that `(machine_id, instance_id)` exists, queues every associated blob
+    /// `object_key` in the durable outbox, and deletes the instance (cascading its metadata,
+    /// traces, and usage). Returns `Ok(None)` when the instance does not exist.
+    fn purge_instance_and_queue_blob_deletes(
+        &self,
+        machine_id: &str,
+        instance_id: &str,
+    ) -> anyhow::Result<Option<Vec<String>>>;
+
+    /// Lists up to `limit` queued blob object keys awaiting deletion from `ObjectStore`.
+    fn list_pending_blob_deletes(&self, limit: usize) -> anyhow::Result<Vec<String>>;
+
+    /// Removes a successfully deleted (or already-missing) `object_key` from the delete outbox.
+    fn ack_pending_blob_delete(&self, object_key: &str) -> anyhow::Result<()>;
 }
 
 /// Thread-safe SQLite store backing `starness serve` (`:memory:` by default, or WAL file on disk).
@@ -345,7 +360,12 @@ impl SqliteStore {
                  ON instance_blobs (machine_id, instance_id, created_at_ms, blob_id);
 
              CREATE INDEX IF NOT EXISTS idx_instance_blobs_sha256
-                 ON instance_blobs (machine_id, instance_id, sha256);",
+                 ON instance_blobs (machine_id, instance_id, sha256);
+
+             CREATE TABLE IF NOT EXISTS pending_blob_deletes (
+                 object_key   TEXT PRIMARY KEY,
+                 queued_at_ms INTEGER NOT NULL
+             );",
         )
         .context("failed initializing SQLite schema")?;
 
@@ -1008,6 +1028,95 @@ impl SqliteStore {
         )?;
         Ok(deleted)
     }
+
+    /// Atomically verifies `(machine_id, instance_id)` exists, queues every associated
+    /// `instance_blobs.object_key` into `pending_blob_deletes`, and deletes the instance
+    /// row (cascading `instance_blobs`, `trace_events`, and `instance_usage`).
+    pub fn purge_instance_and_queue_blob_deletes(
+        &self,
+        machine_id: &str,
+        instance_id: &str,
+    ) -> anyhow::Result<Option<Vec<String>>> {
+        let queued_at_ms = i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis(),
+        )
+        .unwrap_or(i64::MAX);
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+
+        let exists: Option<i32> = tx
+            .query_row(
+                "SELECT 1 FROM instances WHERE machine_id = ?1 AND instance_id = ?2",
+                params![machine_id, instance_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if exists.is_none() {
+            return Ok(None);
+        }
+
+        let keys: Vec<String> = {
+            let mut stmt = tx.prepare_cached(
+                "SELECT object_key FROM instance_blobs
+                  WHERE machine_id = ?1 AND instance_id = ?2
+                  ORDER BY created_at_ms ASC, blob_id ASC",
+            )?;
+            let rows = stmt.query_map(params![machine_id, instance_id], |row| row.get(0))?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            out
+        };
+
+        if !keys.is_empty() {
+            let mut insert_outbox = tx.prepare_cached(
+                "INSERT OR IGNORE INTO pending_blob_deletes (object_key, queued_at_ms)
+                 VALUES (?1, ?2)",
+            )?;
+            for key in &keys {
+                insert_outbox.execute(params![key, queued_at_ms])?;
+            }
+        }
+
+        tx.execute(
+            "DELETE FROM instances WHERE machine_id = ?1 AND instance_id = ?2",
+            params![machine_id, instance_id],
+        )?;
+        tx.commit()?;
+        Ok(Some(keys))
+    }
+
+    /// Lists up to `limit` queued blob object keys ordered oldest first.
+    pub fn list_pending_blob_deletes(&self, limit: usize) -> anyhow::Result<Vec<String>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare_cached(
+            "SELECT object_key FROM pending_blob_deletes
+              ORDER BY queued_at_ms ASC, object_key ASC
+              LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![i64::try_from(limit).unwrap_or(1000)], |row| {
+            row.get(0)
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Acknowledges deletion of `object_key`, removing it from `pending_blob_deletes`.
+    pub fn ack_pending_blob_delete(&self, object_key: &str) -> anyhow::Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "DELETE FROM pending_blob_deletes WHERE object_key = ?1",
+            params![object_key],
+        )?;
+        Ok(())
+    }
 }
 
 impl InstanceStore for SqliteStore {
@@ -1162,6 +1271,22 @@ impl InstanceStore for SqliteStore {
         instance_id: &str,
     ) -> anyhow::Result<usize> {
         Self::delete_blobs_for_instance(self, machine_id, instance_id)
+    }
+
+    fn purge_instance_and_queue_blob_deletes(
+        &self,
+        machine_id: &str,
+        instance_id: &str,
+    ) -> anyhow::Result<Option<Vec<String>>> {
+        Self::purge_instance_and_queue_blob_deletes(self, machine_id, instance_id)
+    }
+
+    fn list_pending_blob_deletes(&self, limit: usize) -> anyhow::Result<Vec<String>> {
+        Self::list_pending_blob_deletes(self, limit)
+    }
+
+    fn ack_pending_blob_delete(&self, object_key: &str) -> anyhow::Result<()> {
+        Self::ack_pending_blob_delete(self, object_key)
     }
 }
 
@@ -1651,5 +1776,106 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+    }
+
+    #[test]
+    fn sqlite_store_atomic_purge_queues_and_acks_pending_blob_deletes() {
+        let store = SqliteStore::open(":memory:").expect("open :memory:");
+
+        // Missing instance returns Ok(None) and queues nothing.
+        assert_eq!(
+            store
+                .purge_instance_and_queue_blob_deletes("docs", "missing")
+                .unwrap(),
+            None
+        );
+        assert!(store.list_pending_blob_deletes(100).unwrap().is_empty());
+
+        let snap = |id: &str| InstanceSnapshot {
+            machine: "docs".into(),
+            id: id.into(),
+            status: InstanceStatus::Cancelled,
+            done: false,
+            active_states: vec!["idle".into()],
+            history: HashMap::new(),
+            deep_history: HashMap::new(),
+            pending_timers: Vec::new(),
+            pending_raises: Vec::new(),
+            next_wake_at_epoch_ms: None,
+            context: json!({}),
+            output: Value::Null,
+            error: None,
+            created_at_ms: 100,
+            updated_at_ms: 100,
+        };
+        store.insert_new_instance(&snap("i1")).unwrap();
+        store.insert_new_instance(&snap("i2")).unwrap();
+
+        let make_blob = |inst: &str, id: &str, created_at_ms: u64| StoredBlobMeta {
+            machine_id: "docs".into(),
+            instance_id: inst.into(),
+            object_key: format!("docs/{inst}/{id}"),
+            created_at_ms,
+            blob_ref: BlobRef {
+                blob_id: id.into(),
+                sha256: "bb".repeat(32),
+                name: format!("{id}.bin"),
+                mime: "application/octet-stream".into(),
+                size: 5,
+                path: None,
+            },
+        };
+        store.insert_blob(&make_blob("i1", "b1", 10)).unwrap();
+        store.insert_blob(&make_blob("i1", "b2", 20)).unwrap();
+        store.insert_blob(&make_blob("i2", "b3", 30)).unwrap();
+
+        store
+            .insert_trace_records(
+                "docs",
+                "i1",
+                &[TraceRecord {
+                    seq: 1,
+                    t_ms: 0,
+                    machine: "docs".into(),
+                    instance_id: Some("i1".into()),
+                    parent_invoke_id: None,
+                    machine_path: None,
+                    event: TraceEvent::Started {
+                        states: vec!["idle".into()],
+                        actions: vec![],
+                        context: json!({}),
+                        status: "running".into(),
+                    },
+                }],
+            )
+            .unwrap();
+
+        let queued = store
+            .purge_instance_and_queue_blob_deletes("docs", "i1")
+            .unwrap()
+            .expect("instance existed");
+        assert_eq!(queued, vec!["docs/i1/b1", "docs/i1/b2"]);
+
+        // Instance and cascaded rows are gone; sibling i2 is untouched.
+        assert!(store.get_instance("docs", "i1").unwrap().is_none());
+        assert!(store.list_blobs("docs", "i1").unwrap().is_empty());
+        assert_eq!(store.max_trace_seq("docs", "i1").unwrap(), 0);
+        assert!(store.get_instance("docs", "i2").unwrap().is_some());
+        assert_eq!(store.list_blobs("docs", "i2").unwrap().len(), 1);
+
+        // Outbox holds i1's keys until explicitly acknowledged.
+        assert_eq!(
+            store.list_pending_blob_deletes(100).unwrap(),
+            vec!["docs/i1/b1", "docs/i1/b2"]
+        );
+        assert_eq!(store.list_pending_blob_deletes(1).unwrap().len(), 1);
+
+        store.ack_pending_blob_delete("docs/i1/b1").unwrap();
+        assert_eq!(
+            store.list_pending_blob_deletes(100).unwrap(),
+            vec!["docs/i1/b2"]
+        );
+        store.ack_pending_blob_delete("docs/i1/b2").unwrap();
+        assert!(store.list_pending_blob_deletes(100).unwrap().is_empty());
     }
 }
