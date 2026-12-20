@@ -1418,7 +1418,7 @@ fn collect_static_invoke_details(effect: &EffectSpec, details: &mut BTreeSet<Str
         EffectSpec::Statechart { chart_id, .. } => {
             push_non_empty(details, Some(chart_id.as_str()));
         }
-        EffectSpec::Batch { .. } | EffectSpec::Custom { .. } => {}
+        EffectSpec::Batch { .. } | EffectSpec::Clock { .. } | EffectSpec::Custom { .. } => {}
     }
 }
 
