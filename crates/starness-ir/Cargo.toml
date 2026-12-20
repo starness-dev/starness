@@ -8,7 +8,11 @@ repository.workspace = true
 readme.workspace = true
 
 [dependencies]
+content_inspector.workspace = true
 indexmap.workspace = true
+infer.workspace = true
+mime.workspace = true
+mime_guess.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 strsim.workspace = true

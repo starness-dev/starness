@@ -20,7 +20,7 @@ pub use effect::{
     BuiltinService, CallableId, ChildChartId, EffectSpec, EmitPayload, ServiceRef, ToolId,
     ValueExpr,
 };
-pub use media::{BlobRef, MediaKind, classify_content_type, infer_mime_from_filename};
+pub use media::{MediaKind, classify_content_type, detect_mime, infer_mime_from_filename};
 pub use schema::{EventDef, MachineSchema, NamedTypeSchema, RecordFieldShape, TypeShape};
 pub use secret::{CredentialScope, DEFAULT_KEYCHAIN_SERVICE, SecretRef, SecretSource};
 pub use state_path::StatePath;

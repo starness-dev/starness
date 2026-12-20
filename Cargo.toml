@@ -34,12 +34,18 @@ allocative = "0.3"
 async-trait = "0.1"
 base64 = "0.23"
 bytes = "1"
+content_inspector = "0.2"
 decision-rs = { version = "0.7.0", default-features = false, features = ["retry", "rustls-tls"] }
 dupe = "0.9"
 futures = { version = "0.3", default-features = false, features = ["std"] }
 genai = { version = "0.7.5", default-features = false, features = ["rustls-tls"] }
+hex = "0.4"
 http = "1"
 http-body-util = "0.1"
+infer = "0.22"
+mime = "0.3.18"
+mime_guess = "2.0.5"
+object_store = "0.14"
 rmcp = { version = "3.11.0", features = [
     "auth",
     "server",
