@@ -8,7 +8,7 @@ use base64::Engine as _;
 use reqwest::{Client, Method};
 use secrecy::ExposeSecret;
 use serde_json::{Map, Value, json};
-use starness_ir::{MediaKind, classify_content_type};
+use starness_ir::{MediaKind, classify_content_type, detect_mime};
 
 use crate::builtins::secrets::{
     SecretScrubber, resolve_secret_string_map, resolve_secret_template, resolve_secrets_in_value,
@@ -152,6 +152,21 @@ async fn execute_http_request_inner(
     Ok(out)
 }
 
+fn encode_binary(bytes: &[u8]) -> (MediaKind, Value, Option<String>) {
+    (
+        MediaKind::Binary,
+        Value::Null,
+        Some(base64::engine::general_purpose::STANDARD.encode(bytes)),
+    )
+}
+
+fn decode_text_or_binary(bytes: &[u8]) -> (MediaKind, Value, Option<String>) {
+    match String::from_utf8(bytes.to_vec()) {
+        Ok(text) => (MediaKind::Text, Value::String(text), None),
+        Err(_) => encode_binary(bytes),
+    }
+}
+
 fn decode_http_body(bytes: &[u8], content_type: Option<&str>) -> (MediaKind, Value, Option<String>) {
     if bytes.is_empty() {
         return (MediaKind::Empty, Value::Null, None);
@@ -160,45 +175,35 @@ fn decode_http_body(bytes: &[u8], content_type: Option<&str>) -> (MediaKind, Val
     match classify_content_type(content_type) {
         Some(MediaKind::Json) => match serde_json::from_slice::<Value>(bytes) {
             Ok(val) => (MediaKind::Json, val, None),
-            Err(_) => match String::from_utf8(bytes.to_vec()) {
-                Ok(text) => (MediaKind::Text, Value::String(text), None),
-                Err(_) => (
-                    MediaKind::Binary,
-                    Value::Null,
-                    Some(base64::engine::general_purpose::STANDARD.encode(bytes)),
-                ),
-            },
+            Err(_) => decode_text_or_binary(bytes),
         },
-        Some(MediaKind::Text) => match String::from_utf8(bytes.to_vec()) {
-            Ok(text) => (MediaKind::Text, Value::String(text), None),
-            Err(_) => (
-                MediaKind::Binary,
-                Value::Null,
-                Some(base64::engine::general_purpose::STANDARD.encode(bytes)),
-            ),
-        },
-        Some(MediaKind::Binary) => (
-            MediaKind::Binary,
-            Value::Null,
-            Some(base64::engine::general_purpose::STANDARD.encode(bytes)),
-        ),
-        Some(MediaKind::Empty) | None => match String::from_utf8(bytes.to_vec()) {
-            Ok(text) => {
-                let trimmed = text.trim();
-                if (trimmed.starts_with('{') || trimmed.starts_with('['))
-                    && let Ok(val) = serde_json::from_str::<Value>(trimmed)
-                {
-                    (MediaKind::Json, val, None)
-                } else {
-                    (MediaKind::Text, Value::String(text), None)
+        Some(MediaKind::Text) => decode_text_or_binary(bytes),
+        Some(MediaKind::Binary) => encode_binary(bytes),
+        Some(MediaKind::Empty) | None => {
+            let sniffed = detect_mime(None, content_type, bytes);
+            match classify_content_type(Some(&sniffed)) {
+                Some(MediaKind::Binary) => encode_binary(bytes),
+                Some(MediaKind::Json) => match serde_json::from_slice::<Value>(bytes) {
+                    Ok(val) => (MediaKind::Json, val, None),
+                    Err(_) => decode_text_or_binary(bytes),
+                },
+                Some(MediaKind::Text) | Some(MediaKind::Empty) | None => {
+                    match String::from_utf8(bytes.to_vec()) {
+                        Ok(text) => {
+                            let trimmed = text.trim();
+                            if (trimmed.starts_with('{') || trimmed.starts_with('['))
+                                && let Ok(val) = serde_json::from_str::<Value>(trimmed)
+                            {
+                                (MediaKind::Json, val, None)
+                            } else {
+                                (MediaKind::Text, Value::String(text), None)
+                            }
+                        }
+                        Err(_) => encode_binary(bytes),
+                    }
                 }
             }
-            Err(_) => (
-                MediaKind::Binary,
-                Value::Null,
-                Some(base64::engine::general_purpose::STANDARD.encode(bytes)),
-            ),
-        },
+        }
     }
 }
 
@@ -503,5 +508,55 @@ mod tests {
         assert_eq!(empty["media_kind"], "empty");
         assert!(empty["body"].is_null());
         assert!(empty.get("body_base64").is_none());
+
+        // Binary PNG with missing Content-Type must be sniffed as binary, never corrupted as UTF-8.
+        let no_ct_png = serve_once(None, png_bytes.clone()).await;
+        assert_eq!(no_ct_png["media_kind"], "binary", "{no_ct_png}");
+        assert!(no_ct_png["body"].is_null());
+        let no_ct_decoded = base64::engine::general_purpose::STANDARD
+            .decode(no_ct_png["body_base64"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(no_ct_decoded, png_bytes);
+
+        // PDF bytes are valid UTF-8, so sniffing prevents corrupting them into MediaKind::Text.
+        let pdf_bytes = b"%PDF-1.7\n1 0 obj\n<<>>\nendobj\n".to_vec();
+        let no_ct_pdf = serve_once(None, pdf_bytes.clone()).await;
+        assert_eq!(no_ct_pdf["media_kind"], "binary", "{no_ct_pdf}");
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(no_ct_pdf["body_base64"].as_str().unwrap())
+                .unwrap(),
+            pdf_bytes
+        );
+
+        // JSON with `+json` suffix and charset parameter parses as JSON.
+        let problem_json = serve_once(
+            Some("Application/Problem+JSON; charset=utf-8"),
+            br#"{"title":"boom","status":502}"#.to_vec(),
+        )
+        .await;
+        assert_eq!(problem_json["media_kind"], "json");
+        assert_eq!(problem_json["body"], json!({ "title": "boom", "status": 502 }));
+
+        // Malformed Content-Type falls back cleanly to sniffing.
+        let malformed_text = serve_once(Some(";;;invalid"), b"42".to_vec()).await;
+        assert_eq!(malformed_text["media_kind"], "text");
+        assert_eq!(malformed_text["body"], json!("42"));
+
+        let malformed_png = serve_once(Some("text/"), png_bytes.clone()).await;
+        assert_eq!(malformed_png["media_kind"], "binary");
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(malformed_png["body_base64"].as_str().unwrap())
+                .unwrap(),
+            png_bytes
+        );
+
+        // Missing Content-Type on UTF-8 scalar text stays text (not coerced to JSON number/bool).
+        for raw in ["42", "true", "null"] {
+            let resp = serve_once(None, raw.as_bytes().to_vec()).await;
+            assert_eq!(resp["media_kind"], "text", "raw={raw}: {resp}");
+            assert_eq!(resp["body"], Value::String(raw.to_owned()));
+        }
     }
 }

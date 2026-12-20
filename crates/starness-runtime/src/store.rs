@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::TraceRecord;
+use crate::blob_store::{BlobRef, StoredBlobMeta};
 use crate::engine::{PersistedRaise, PersistedTimer};
 
 /// Lifecycle state of a hosted statechart instance.
@@ -171,6 +172,32 @@ pub trait InstanceStore: Send + Sync + std::fmt::Debug {
         machine_id: &str,
         instance_id: &str,
     ) -> anyhow::Result<crate::UsageReport>;
+
+    /// Inserts indexed metadata for a stored blob belonging to `(machine_id, instance_id)`.
+    fn insert_blob(&self, record: &StoredBlobMeta) -> anyhow::Result<()>;
+
+    /// Fetches indexed metadata for `(machine_id, instance_id, blob_id)`, or `None` when absent.
+    fn get_blob(
+        &self,
+        machine_id: &str,
+        instance_id: &str,
+        blob_id: &str,
+    ) -> anyhow::Result<Option<StoredBlobMeta>>;
+
+    /// Lists indexed blob metadata for `(machine_id, instance_id)`, ordered by `(created_at_ms, blob_id)`.
+    fn list_blobs(&self, machine_id: &str, instance_id: &str) -> anyhow::Result<Vec<StoredBlobMeta>>;
+
+    /// Deletes one indexed blob metadata row, returning `true` if a row existed.
+    fn delete_blob(
+        &self,
+        machine_id: &str,
+        instance_id: &str,
+        blob_id: &str,
+    ) -> anyhow::Result<bool>;
+
+    /// Deletes all indexed blob metadata rows for `(machine_id, instance_id)`, returning the count deleted.
+    fn delete_blobs_for_instance(&self, machine_id: &str, instance_id: &str)
+    -> anyhow::Result<usize>;
 }
 
 /// Thread-safe SQLite store backing `starness serve` (`:memory:` by default, or WAL file on disk).
@@ -267,7 +294,29 @@ impl SqliteStore {
                  FOREIGN KEY (machine_id, instance_id)
                      REFERENCES instances (machine_id, instance_id)
                      ON DELETE CASCADE
-             );",
+             );
+
+             CREATE TABLE IF NOT EXISTS instance_blobs (
+                 machine_id    TEXT NOT NULL,
+                 instance_id   TEXT NOT NULL,
+                 blob_id       TEXT NOT NULL,
+                 object_key    TEXT NOT NULL,
+                 sha256        TEXT NOT NULL,
+                 name          TEXT NOT NULL,
+                 mime          TEXT NOT NULL,
+                 size          INTEGER NOT NULL,
+                 created_at_ms INTEGER NOT NULL,
+                 PRIMARY KEY (machine_id, instance_id, blob_id),
+                 FOREIGN KEY (machine_id, instance_id)
+                     REFERENCES instances (machine_id, instance_id)
+                     ON DELETE CASCADE
+             );
+
+             CREATE INDEX IF NOT EXISTS idx_instance_blobs_lookup
+                 ON instance_blobs (machine_id, instance_id, created_at_ms, blob_id);
+
+             CREATE INDEX IF NOT EXISTS idx_instance_blobs_sha256
+                 ON instance_blobs (machine_id, instance_id, sha256);",
         )
         .context("failed initializing SQLite schema")?;
 
@@ -651,6 +700,96 @@ impl SqliteStore {
             .map(|snap| snap.report)
             .unwrap_or_default())
     }
+
+    /// Inserts indexed metadata for a stored blob in `instance_blobs`.
+    pub fn insert_blob(&self, record: &StoredBlobMeta) -> anyhow::Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO instance_blobs (
+                machine_id, instance_id, blob_id, object_key, sha256, name, mime, size, created_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                record.machine_id,
+                record.instance_id,
+                record.blob_ref.blob_id,
+                record.object_key,
+                record.blob_ref.sha256,
+                record.blob_ref.name,
+                record.blob_ref.mime,
+                i64::try_from(record.blob_ref.size).unwrap_or(i64::MAX),
+                i64::try_from(record.created_at_ms).unwrap_or(i64::MAX),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Fetches indexed metadata for `(machine_id, instance_id, blob_id)`.
+    pub fn get_blob(
+        &self,
+        machine_id: &str,
+        instance_id: &str,
+        blob_id: &str,
+    ) -> anyhow::Result<Option<StoredBlobMeta>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare_cached(
+            "SELECT machine_id, instance_id, blob_id, object_key, sha256, name, mime, size, created_at_ms
+               FROM instance_blobs
+              WHERE machine_id = ?1 AND instance_id = ?2 AND blob_id = ?3",
+        )?;
+        stmt.query_row(params![machine_id, instance_id, blob_id], row_to_blob_meta)
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// Lists indexed blob metadata for `(machine_id, instance_id)`, ordered by `(created_at_ms, blob_id)`.
+    pub fn list_blobs(
+        &self,
+        machine_id: &str,
+        instance_id: &str,
+    ) -> anyhow::Result<Vec<StoredBlobMeta>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare_cached(
+            "SELECT machine_id, instance_id, blob_id, object_key, sha256, name, mime, size, created_at_ms
+               FROM instance_blobs
+              WHERE machine_id = ?1 AND instance_id = ?2
+              ORDER BY created_at_ms ASC, blob_id ASC",
+        )?;
+        let rows = stmt.query_map(params![machine_id, instance_id], row_to_blob_meta)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Deletes one indexed blob metadata row, returning `true` if it existed.
+    pub fn delete_blob(
+        &self,
+        machine_id: &str,
+        instance_id: &str,
+        blob_id: &str,
+    ) -> anyhow::Result<bool> {
+        let conn = self.lock();
+        let deleted = conn.execute(
+            "DELETE FROM instance_blobs WHERE machine_id = ?1 AND instance_id = ?2 AND blob_id = ?3",
+            params![machine_id, instance_id, blob_id],
+        )?;
+        Ok(deleted > 0)
+    }
+
+    /// Deletes all indexed blob metadata rows for `(machine_id, instance_id)`.
+    pub fn delete_blobs_for_instance(
+        &self,
+        machine_id: &str,
+        instance_id: &str,
+    ) -> anyhow::Result<usize> {
+        let conn = self.lock();
+        let deleted = conn.execute(
+            "DELETE FROM instance_blobs WHERE machine_id = ?1 AND instance_id = ?2",
+            params![machine_id, instance_id],
+        )?;
+        Ok(deleted)
+    }
 }
 
 impl InstanceStore for SqliteStore {
@@ -754,6 +893,40 @@ impl InstanceStore for SqliteStore {
     ) -> anyhow::Result<crate::UsageReport> {
         Self::load_instance_usage(self, machine_id, instance_id)
     }
+
+    fn insert_blob(&self, record: &StoredBlobMeta) -> anyhow::Result<()> {
+        Self::insert_blob(self, record)
+    }
+
+    fn get_blob(
+        &self,
+        machine_id: &str,
+        instance_id: &str,
+        blob_id: &str,
+    ) -> anyhow::Result<Option<StoredBlobMeta>> {
+        Self::get_blob(self, machine_id, instance_id, blob_id)
+    }
+
+    fn list_blobs(&self, machine_id: &str, instance_id: &str) -> anyhow::Result<Vec<StoredBlobMeta>> {
+        Self::list_blobs(self, machine_id, instance_id)
+    }
+
+    fn delete_blob(
+        &self,
+        machine_id: &str,
+        instance_id: &str,
+        blob_id: &str,
+    ) -> anyhow::Result<bool> {
+        Self::delete_blob(self, machine_id, instance_id, blob_id)
+    }
+
+    fn delete_blobs_for_instance(
+        &self,
+        machine_id: &str,
+        instance_id: &str,
+    ) -> anyhow::Result<usize> {
+        Self::delete_blobs_for_instance(self, machine_id, instance_id)
+    }
 }
 
 fn trace_event_kind(ev: &crate::TraceEvent) -> &'static str {
@@ -814,6 +987,33 @@ fn row_to_snapshot(row: &rusqlite::Row<'_>) -> rusqlite::Result<InstanceSnapshot
         error,
         created_at_ms: u64::try_from(created_i64).unwrap_or(0),
         updated_at_ms: u64::try_from(updated_i64).unwrap_or(0),
+    })
+}
+
+fn row_to_blob_meta(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredBlobMeta> {
+    let machine_id: String = row.get(0)?;
+    let instance_id: String = row.get(1)?;
+    let blob_id: String = row.get(2)?;
+    let object_key: String = row.get(3)?;
+    let sha256: String = row.get(4)?;
+    let name: String = row.get(5)?;
+    let mime: String = row.get(6)?;
+    let size_i64: i64 = row.get(7)?;
+    let created_i64: i64 = row.get(8)?;
+
+    Ok(StoredBlobMeta {
+        machine_id,
+        instance_id,
+        object_key,
+        created_at_ms: u64::try_from(created_i64).unwrap_or(0),
+        blob_ref: BlobRef {
+            blob_id,
+            sha256,
+            name,
+            mime,
+            size: u64::try_from(size_i64).unwrap_or(0),
+            path: None,
+        },
     })
 }
 
@@ -974,5 +1174,87 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn sqlite_store_indexes_instance_blobs_enforces_fk_and_cascades_delete() {
+        let store = SqliteStore::open(":memory:").expect("open :memory:");
+
+        let orphan = StoredBlobMeta {
+            machine_id: "docs".into(),
+            instance_id: "missing".into(),
+            object_key: "docs/missing/b0".into(),
+            created_at_ms: 100,
+            blob_ref: BlobRef {
+                blob_id: "b0".into(),
+                sha256: "00".repeat(32),
+                name: "orphan.bin".into(),
+                mime: "application/octet-stream".into(),
+                size: 1,
+                path: None,
+            },
+        };
+        assert!(
+            store.insert_blob(&orphan).is_err(),
+            "FK constraint must reject blob for missing parent instance"
+        );
+
+        let snap = InstanceSnapshot {
+            machine: "docs".into(),
+            id: "i1".into(),
+            status: InstanceStatus::Waiting,
+            done: false,
+            active_states: vec!["idle".into()],
+            history: HashMap::new(),
+            deep_history: HashMap::new(),
+            pending_timers: Vec::new(),
+            pending_raises: Vec::new(),
+            context: json!({}),
+            output: Value::Null,
+            error: None,
+            created_at_ms: 100,
+            updated_at_ms: 100,
+        };
+        store.insert_new_instance(&snap).unwrap();
+
+        let make_blob = |id: &str, created_at_ms: u64| StoredBlobMeta {
+            machine_id: "docs".into(),
+            instance_id: "i1".into(),
+            object_key: format!("docs/i1/{id}"),
+            created_at_ms,
+            blob_ref: BlobRef {
+                blob_id: id.into(),
+                sha256: "aa".repeat(32),
+                name: format!("{id}.png"),
+                mime: "image/png".into(),
+                size: 10,
+                path: None,
+            },
+        };
+
+        let b_late = make_blob("b_late", 300);
+        let b_tie_b = make_blob("b_tie_b", 200);
+        let b_tie_a = make_blob("b_tie_a", 200);
+        let b_early = make_blob("b_early", 100);
+        store.insert_blob(&b_late).unwrap();
+        store.insert_blob(&b_tie_b).unwrap();
+        store.insert_blob(&b_tie_a).unwrap();
+        store.insert_blob(&b_early).unwrap();
+
+        let listed = store.list_blobs("docs", "i1").unwrap();
+        let ids: Vec<&str> = listed.iter().map(|b| b.blob_ref.blob_id.as_str()).collect();
+        assert_eq!(ids, vec!["b_early", "b_tie_a", "b_tie_b", "b_late"]);
+
+        assert_eq!(store.get_blob("docs", "i1", "b_tie_a").unwrap(), Some(b_tie_a));
+        assert!(store.get_blob("other", "i1", "b_tie_a").unwrap().is_none());
+
+        assert!(store.delete_blob("docs", "i1", "b_late").unwrap());
+        assert!(!store.delete_blob("docs", "i1", "b_late").unwrap());
+        assert_eq!(store.list_blobs("docs", "i1").unwrap().len(), 3);
+
+        // Deleting parent instance must cascade to instance_blobs.
+        assert!(store.delete_instance("docs", "i1").unwrap());
+        assert!(store.list_blobs("docs", "i1").unwrap().is_empty());
+        assert!(store.get_blob("docs", "i1", "b_early").unwrap().is_none());
     }
 }

@@ -11,7 +11,7 @@
 //! - `GET /machines/:machine/instances/:id` — inspect an instance snapshot
 //! - `POST /machines/:machine/instances/:id/events` (and `/events/:event`) — route an event to an instance
 //! - `POST /machines/:machine/instances/:id/files` — upload a file attachment for an instance (`X-Filename`, raw bytes)
-//! - `GET /machines/:machine/instances/:id/files` — list uploaded [`starness_ir::BlobRef`] handles for an instance
+//! - `GET /machines/:machine/instances/:id/files` — list uploaded [`crate::BlobRef`] handles for an instance
 //! - `GET /machines/:machine/instances/:id/files/:blob_id` — download raw bytes for a stored blob
 //! - `POST /machines/:machine/instances/:id/cancel` — cancel a running/waiting instance
 //! - `DELETE /machines/:machine/instances/:id` — cancel instance (or delete from store & blob store with `?purge=true`)
@@ -33,7 +33,7 @@ use rmcp::transport::streamable_http_server::StreamableHttpService;
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use starness_ir::{MachineDef, StateId, UiViewSheet, infer_mime_from_filename};
+use starness_ir::{MachineDef, StateId, UiViewSheet};
 use starness_starlark::CompiledChart;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -47,8 +47,7 @@ use crate::mcp_server::{
     wait_actor_until_settled,
 };
 use crate::blob_store::{
-    BlobStore, LocalDirBlobStore, MemoryBlobStore, default_blob_root_for_db,
-    sanitize_upload_filename,
+    ObjectBlobStore, default_blob_root_for_db, sanitize_upload_filename,
 };
 use crate::store::{InstanceSnapshot, InstanceStatus, InstanceStore, SqliteStore};
 use crate::{
@@ -111,9 +110,10 @@ pub struct ServeOptions {
     pub default_budget: Option<starness_ir::BudgetOverride>,
     /// Optional custom instance persistence store (defaults to `SqliteStore::open(&self.db)`).
     pub instance_store: Option<Arc<dyn InstanceStore>>,
-    /// Optional custom blob storage backend (defaults to `MemoryBlobStore` for `:memory:` or
-    /// `LocalDirBlobStore` beside `self.db` for file-backed databases).
-    pub blob_store: Option<Arc<dyn BlobStore>>,
+    /// Optional custom `object_store::ObjectStore` backend for raw blob bytes (defaults to
+    /// `object_store::memory::InMemory` for `:memory:` or `object_store::local::LocalFileSystem`
+    /// beside `self.db` for file-backed databases).
+    pub object_store: Option<Arc<dyn object_store::ObjectStore>>,
 }
 
 impl Default for ServeOptions {
@@ -124,7 +124,7 @@ impl Default for ServeOptions {
             shutdown: None,
             default_budget: None,
             instance_store: None,
-            blob_store: None,
+            object_store: None,
         }
     }
 }
@@ -163,7 +163,7 @@ struct McpEndpoints {
 struct ServerState {
     machines: IndexMap<String, Arc<RegisteredMachine>>,
     store: Arc<dyn InstanceStore>,
-    blob_store: Arc<dyn BlobStore>,
+    blob_store: Arc<ObjectBlobStore>,
     live_instances: Mutex<HashMap<(String, String), Arc<LiveInstance>>>,
     create_lock: AsyncMutex<()>,
     next_id_counter: AtomicU64,
@@ -350,12 +350,15 @@ pub async fn serve_charts_http(
         Some(custom) => custom,
         None => Arc::new(SqliteStore::open(&options.db)?),
     };
-    let blob_store: Arc<dyn BlobStore> = match options.blob_store {
-        Some(custom) => custom,
-        None if store.target() == ":memory:" => Arc::new(MemoryBlobStore::new()),
-        None => Arc::new(LocalDirBlobStore::new(default_blob_root_for_db(
-            store.target(),
-        ))),
+    let blob_store = match options.object_store {
+        Some(custom) => Arc::new(ObjectBlobStore::new(Arc::clone(&store), custom)),
+        None if store.target() == ":memory:" => {
+            Arc::new(ObjectBlobStore::in_memory(Arc::clone(&store)))
+        }
+        None => Arc::new(ObjectBlobStore::local_dir(
+            Arc::clone(&store),
+            default_blob_root_for_db(store.target()),
+        )?),
     };
     let shutdown = options
         .shutdown
@@ -1300,18 +1303,15 @@ async fn handle_http_connection(
                 .find(|(k, _)| k == "x-filename")
                 .map(|(_, v)| percent_decode(v))
                 .unwrap_or_else(|| "upload.bin".to_owned());
-            let safe_name = sanitize_upload_filename(&raw_name);
             let raw_ct = raw_headers
                 .iter()
                 .rev()
                 .find(|(k, _)| k == "content-type")
-                .map(|(_, v)| v.split(';').next().unwrap_or("").trim().to_ascii_lowercase())
-                .filter(|v| !v.is_empty() && v != "application/octet-stream");
-            let mime = raw_ct.unwrap_or_else(|| infer_mime_from_filename(&safe_name).to_owned());
+                .map(|(_, v)| v.as_str());
 
             let blob_ref = state
                 .blob_store
-                .put(machine_id, instance_id, &safe_name, &mime, &body_bytes)
+                .put(machine_id, instance_id, &raw_name, raw_ct, &body_bytes)
                 .await?;
 
             write_json_response(
@@ -1368,34 +1368,39 @@ async fn handle_http_connection(
                 )
                 .await;
             }
-            let Some(meta) = state
-                .blob_store
-                .metadata(machine_id, instance_id, blob_id)
-                .await?
-            else {
-                return write_not_found(
-                    &mut write_half,
-                    format!("blob `{blob_id}` not found for `{machine_id}/{instance_id}`"),
-                )
-                .await;
-            };
-            let Some(bytes) = state
+            let (meta, bytes) = match state
                 .blob_store
                 .get(machine_id, instance_id, blob_id)
-                .await?
-            else {
-                return write_not_found(
-                    &mut write_half,
-                    format!("blob `{blob_id}` payload missing for `{machine_id}/{instance_id}`"),
-                )
-                .await;
+                .await
+            {
+                Ok(Some(pair)) => pair,
+                Ok(None) => {
+                    return write_not_found(
+                        &mut write_half,
+                        format!("blob `{blob_id}` not found for `{machine_id}/{instance_id}`"),
+                    )
+                    .await;
+                }
+                Err(err) => {
+                    return write_json_response(
+                        &mut write_half,
+                        "500 Internal Server Error",
+                        &json!({ "error": format!("{err:#}") }),
+                    )
+                    .await;
+                }
             };
             let disposition = format_content_disposition(&meta.name);
+            let etag = format!("\"{}\"", meta.sha256);
             write_bytes_response_with_headers(
                 &mut write_half,
                 "200 OK",
                 &meta.mime,
-                &[("Content-Disposition", disposition.as_str())],
+                &[
+                    ("Content-Disposition", disposition.as_str()),
+                    ("ETag", etag.as_str()),
+                    ("X-Content-Type-Options", "nosniff"),
+                ],
                 &bytes,
             )
             .await?;
@@ -1433,11 +1438,12 @@ async fn handle_http_connection(
                 live.actor.trace_hub().close();
 
                 if purge {
-                    state.store.delete_instance(machine_id, instance_id)?;
+                    // Delete raw objects BEFORE SQLite ON DELETE CASCADE removes metadata rows.
                     let _ = state
                         .blob_store
                         .delete_for_instance(machine_id, instance_id)
                         .await?;
+                    state.store.delete_instance(machine_id, instance_id)?;
                     return write_json_response(
                         &mut write_half,
                         "200 OK",
@@ -1466,11 +1472,12 @@ async fn handle_http_connection(
             };
 
             if purge {
-                state.store.delete_instance(machine_id, instance_id)?;
+                // Delete raw objects BEFORE SQLite ON DELETE CASCADE removes metadata rows.
                 let _ = state
                     .blob_store
                     .delete_for_instance(machine_id, instance_id)
                     .await?;
+                state.store.delete_instance(machine_id, instance_id)?;
                 return write_json_response(
                     &mut write_half,
                     "200 OK",
@@ -3286,20 +3293,23 @@ chart = statechart(
             "POST",
             "/machines/m1/instances/shared-id/files",
             &[
-                ("X-Filename", "../../evil/pic.png"),
-                ("Content-Type", "application/octet-stream"),
+                ("X-Filename", "../../evil/notes.txt"),
+                ("Content-Type", "text/plain"),
             ],
             m1_bytes,
         )
         .await;
         assert_eq!(st1, 201);
-        let b1: starness_ir::BlobRef = serde_json::from_slice(&b1_raw).unwrap();
-        assert_eq!(b1.name, "pic.png");
+        let b1_json: serde_json::Value = serde_json::from_slice(&b1_raw).unwrap();
+        assert!(
+            b1_json.get("path").is_none(),
+            "Option A omits BlobRef.path consistently: {b1_json}"
+        );
+        let b1: crate::BlobRef = serde_json::from_value(b1_json).unwrap();
+        assert_eq!(b1.name, "notes.txt");
         assert_eq!(b1.mime, "image/png");
         assert_eq!(b1.size, m1_bytes.len() as u64);
         assert_eq!(b1.sha256, crate::sha256_hex(m1_bytes));
-        let b1_path = std::path::PathBuf::from(b1.path.as_deref().expect("local path present"));
-        assert!(b1_path.starts_with(&blob_root));
 
         let (st2, _, b2_raw) = send_http_bytes(
             addr1,
@@ -3310,7 +3320,8 @@ chart = statechart(
         )
         .await;
         assert_eq!(st2, 201);
-        let b2: starness_ir::BlobRef = serde_json::from_slice(&b2_raw).unwrap();
+        let b2: crate::BlobRef = serde_json::from_slice(&b2_raw).unwrap();
+        assert_eq!(b2.mime, "application/octet-stream");
 
         shutdown1.notify_waiters();
         task1.await.unwrap().unwrap();
@@ -3327,18 +3338,18 @@ chart = statechart(
         )
         .await;
         assert_eq!(st1b, 201);
-        let b1b: starness_ir::BlobRef = serde_json::from_slice(&b1b_raw).unwrap();
+        let b1b: crate::BlobRef = serde_json::from_slice(&b1b_raw).unwrap();
         assert_ne!(b1.blob_id, b1b.blob_id);
 
         let (lst_st, _, lst_raw) =
             send_http_bytes(addr2, "GET", "/machines/m1/instances/shared-id/files", &[], &[]).await;
         assert_eq!(lst_st, 200);
-        let m1_list: Vec<starness_ir::BlobRef> = serde_json::from_slice(&lst_raw).unwrap();
+        let m1_list: Vec<crate::BlobRef> = serde_json::from_slice(&lst_raw).unwrap();
         assert_eq!(m1_list.len(), 2);
         assert!(m1_list.iter().any(|b| b.blob_id == b1.blob_id));
         assert!(m1_list.iter().any(|b| b.blob_id == b1b.blob_id));
 
-        // Byte-for-byte download preserves Content-Type and Content-Disposition.
+        // Byte-for-byte download preserves Content-Type, Content-Disposition, ETag, and nosniff.
         let (dl_st, dl_hdrs, dl_body) = send_http_bytes(
             addr2,
             "GET",
@@ -3353,7 +3364,18 @@ chart = statechart(
         assert!(
             dl_hdrs
                 .iter()
-                .any(|(k, v)| k == "content-disposition" && v.contains("filename=\"pic.png\""))
+                .any(|(k, v)| k == "content-disposition" && v.contains("filename=\"notes.txt\""))
+        );
+        let expected_etag = format!("\"{}\"", b1.sha256);
+        assert!(
+            dl_hdrs.iter().any(|(k, v)| k == "etag" && v == &expected_etag),
+            "missing ETag {expected_etag}: {dl_hdrs:?}"
+        );
+        assert!(
+            dl_hdrs
+                .iter()
+                .any(|(k, v)| k == "x-content-type-options" && v == "nosniff"),
+            "missing X-Content-Type-Options: nosniff: {dl_hdrs:?}"
         );
 
         // Cross-machine lookup must 404.
@@ -3367,7 +3389,8 @@ chart = statechart(
         .await;
         assert_eq!(cross_st, 404);
 
-        // Purging m1/shared-id must leave m2/shared-id intact.
+        // Purging m1/shared-id must delete BOTH DB metadata rows AND local ObjectStore files,
+        // while leaving m2/shared-id intact.
         let (del_st, _, _) = send_http_bytes(
             addr2,
             "DELETE",
@@ -3377,7 +3400,17 @@ chart = statechart(
         )
         .await;
         assert_eq!(del_st, 200);
-        assert!(!b1_path.exists());
+        let local_obj = object_store::local::LocalFileSystem::new_with_prefix(&blob_root).unwrap();
+        let remaining_keys: Vec<_> = {
+            use futures::TryStreamExt as _;
+            use object_store::ObjectStore as _;
+            local_obj.list(None).try_collect().await.unwrap()
+        };
+        assert_eq!(
+            remaining_keys.len(),
+            1,
+            "expected only m2's blob object to remain: {remaining_keys:?}"
+        );
 
         let (m2_dl_st, _, m2_dl_body) = send_http_bytes(
             addr2,
@@ -3400,10 +3433,15 @@ chart = statechart(
     }
 
     #[tokio::test]
-    async fn serve_supports_custom_memory_blob_store_with_omitted_path() {
+    async fn serve_supports_custom_object_store_detects_tampering_and_purges_objects() {
+        use futures::TryStreamExt as _;
+        use object_store::ObjectStoreExt as _;
+
         let (listener, addr) = bind_serve_listener("127.0.0.1:0").await.unwrap();
         let shutdown = Arc::new(Notify::new());
-        let mem_blobs = Arc::new(MemoryBlobStore::new());
+        let mem_objects: Arc<dyn object_store::ObjectStore> =
+            Arc::new(object_store::memory::InMemory::new());
+        let store: Arc<dyn InstanceStore> = Arc::new(SqliteStore::open(":memory:").unwrap());
         let defs = vec![ServeDefinition {
             chart: simple_wait_chart("mem_m"),
             callbacks: HostCallbacks::default(),
@@ -3413,7 +3451,8 @@ chart = statechart(
             bind_addr: addr.to_string(),
             db: ":memory:".to_owned(),
             shutdown: Some(Arc::clone(&shutdown)),
-            blob_store: Some(Arc::clone(&mem_blobs) as Arc<dyn BlobStore>),
+            instance_store: Some(Arc::clone(&store)),
+            object_store: Some(Arc::clone(&mem_objects)),
             ..ServeOptions::default()
         };
         let task = tokio::spawn(serve_charts_http(defs, listener, opts));
@@ -3428,21 +3467,23 @@ chart = statechart(
         .await;
         assert_eq!(st, 201);
 
-        let payload = b"in-memory-blob-\xff\xfe";
+        let payload = b"\x89PNG\r\n\x1a\nin-memory-blob-\xff\xfe";
         let (up_st, _, up_body) = send_http_bytes(
             addr,
             "POST",
             "/machines/mem_m/instances/i1/files",
-            &[("X-Filename", "data.bin"), ("Content-Type", "application/octet-stream")],
+            &[("X-Filename", "spoofed.txt"), ("Content-Type", "text/plain")],
             payload,
         )
         .await;
         assert_eq!(up_st, 201);
         let uploaded: serde_json::Value = serde_json::from_slice(&up_body).unwrap();
-        assert!(uploaded.get("path").is_none(), "MemoryBlobStore omits path: {uploaded}");
+        assert!(uploaded.get("path").is_none(), "ObjectBlobStore omits path: {uploaded}");
+        assert_eq!(uploaded["mime"], "image/png");
         let blob_id = uploaded["blob_id"].as_str().unwrap();
+        let sha256 = uploaded["sha256"].as_str().unwrap();
 
-        let (dl_st, _, dl_body) = send_http_bytes(
+        let (dl_st, dl_hdrs, dl_body) = send_http_bytes(
             addr,
             "GET",
             &format!("/machines/mem_m/instances/i1/files/{blob_id}"),
@@ -3452,7 +3493,40 @@ chart = statechart(
         .await;
         assert_eq!(dl_st, 200);
         assert_eq!(dl_body, payload);
+        assert!(dl_hdrs.iter().any(|(k, v)| k == "content-type" && v == "image/png"));
+        assert!(dl_hdrs.iter().any(|(k, v)| k == "etag" && v == &format!("\"{sha256}\"")));
+        assert!(
+            dl_hdrs
+                .iter()
+                .any(|(k, v)| k == "x-content-type-options" && v == "nosniff")
+        );
 
+        // Tamper directly with raw bytes in ObjectStore; GET must return 500 rather than serving corrupt bytes.
+        let meta = store.get_blob("mem_m", "i1", blob_id).unwrap().unwrap();
+        let key = object_store::path::Path::parse(&meta.object_key).unwrap();
+        mem_objects
+            .put(&key, object_store::PutPayload::from_bytes(Bytes::from_static(b"corrupted!")))
+            .await
+            .unwrap();
+        let (bad_st, _, bad_body) = send_http_bytes(
+            addr,
+            "GET",
+            &format!("/machines/mem_m/instances/i1/files/{blob_id}"),
+            &[],
+            &[],
+        )
+        .await;
+        assert_eq!(bad_st, 500);
+        let bad_json: serde_json::Value = serde_json::from_slice(&bad_body).unwrap();
+        assert!(
+            bad_json["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("integrity mismatch"),
+            "expected integrity mismatch error: {bad_json}"
+        );
+
+        // Purge deletes both DB metadata rows and underlying ObjectStore objects.
         let (del_st, _, _) = send_http_bytes(
             addr,
             "DELETE",
@@ -3462,7 +3536,12 @@ chart = statechart(
         )
         .await;
         assert_eq!(del_st, 200);
-        assert!(mem_blobs.list("mem_m", "i1").await.unwrap().is_empty());
+        assert!(store.list_blobs("mem_m", "i1").unwrap().is_empty());
+        let remaining: Vec<_> = mem_objects.list(None).try_collect().await.unwrap();
+        assert!(
+            remaining.is_empty(),
+            "expected ObjectStore to be empty after purge: {remaining:?}"
+        );
 
         shutdown.notify_waiters();
         task.await.unwrap().unwrap();
