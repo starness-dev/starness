@@ -7,7 +7,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use strsim::{damerau_levenshtein, jaro_winkler};
 
-use crate::{IrValidationError, StateId, WidgetKind};
+use crate::{IrValidationError, StateId};
 
 /// 1-based source location captured from a Starlark file or definition.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -184,7 +184,6 @@ impl IrValidationError {
             Self::UnreachableState { .. } => "unreachable-state",
             Self::SecretInContext { .. } => "secret-taint",
             Self::UnknownUiState { .. } => "unknown-ui-state",
-            Self::UnknownUiWidget { .. } => "unknown-ui-widget",
             Self::UnknownUiEvent { .. } => "unknown-ui-event",
             Self::InvalidBudget { .. } => "invalid-budget",
             Self::StateChartInvokeCycle { .. } => "statechart-invoke-cycle",
@@ -272,23 +271,6 @@ impl IrValidationError {
                 } else {
                     Some(format!(
                         "declare `{state}` in the statechart or update the UI view-sheet key"
-                    ))
-                }
-            }
-            Self::UnknownUiWidget { widget, .. } => {
-                if let Some(suggestion) = did_you_mean(
-                    widget.as_str(),
-                    WidgetKind::all().iter().map(WidgetKind::as_str),
-                ) {
-                    Some(format!("did you mean widget `{suggestion}`?"))
-                } else {
-                    Some(format!(
-                        "replace `{widget}` with a canonical widget kind ({})",
-                        WidgetKind::all()
-                            .iter()
-                            .map(WidgetKind::as_str)
-                            .collect::<Vec<_>>()
-                            .join(", ")
                     ))
                 }
             }

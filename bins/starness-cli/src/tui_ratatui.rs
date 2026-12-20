@@ -30,7 +30,7 @@ use ratatui::widgets::{
 };
 use ratatui::{Frame, Terminal};
 use serde_json::{Map, Value, json};
-use starness_ir::{MachineDef, StateId, StateKind, StateNodeDef, StatePath, UiViewSheet, WidgetKind};
+use starness_ir::{MachineDef, StateId, StateKind, StateNodeDef, StatePath, UiViewSheet};
 use starness_runtime::{
     ProgressKind, StarnessActor, TraceEvent, TraceRecord, active_states_have_autonomous_work,
 };
@@ -3800,11 +3800,7 @@ fn collect_spec_nodes(
     let Some(elem) = elements.get(elem_id) else {
         return;
     };
-    let Some(widget_kind) = elem
-        .get("type")
-        .and_then(Value::as_str)
-        .and_then(WidgetKind::from_str_name)
-    else {
+    let Some(widget_type) = elem.get("type").and_then(Value::as_str) else {
         return;
     };
     let props = elem
@@ -3813,9 +3809,9 @@ fn collect_spec_nodes(
         .cloned()
         .unwrap_or_default();
 
-    match widget_kind {
-        WidgetKind::Stack => {}
-        WidgetKind::Card => {
+    match widget_type {
+        "Stack" => {}
+        "Card" => {
             if let Some(title) = props.get("title").and_then(Value::as_str)
                 && !title.is_empty()
             {
@@ -3824,7 +3820,7 @@ fn collect_spec_nodes(
                 });
             }
         }
-        WidgetKind::Badge => {
+        "Badge" => {
             display.push(DisplayItem {
                 kind: DisplayKind::Badge(
                     resolve_str(props.get("label"), draft_state),
@@ -3836,7 +3832,7 @@ fn collect_spec_nodes(
                 ),
             });
         }
-        WidgetKind::Alert => {
+        "Alert" => {
             display.push(DisplayItem {
                 kind: DisplayKind::Alert {
                     title: props
@@ -3853,7 +3849,7 @@ fn collect_spec_nodes(
                 },
             });
         }
-        WidgetKind::KeyValue => {
+        "KeyValue" => {
             let items = resolve_val(props.get("items"), draft_state);
             let mut entries = Vec::new();
             if let Some(map) = items.as_object() {
@@ -3878,7 +3874,7 @@ fn collect_spec_nodes(
                 },
             });
         }
-        WidgetKind::Table => {
+        "Table" => {
             let columns = props
                 .get("columns")
                 .and_then(Value::as_array)
@@ -3915,7 +3911,7 @@ fn collect_spec_nodes(
                 selected_row: 0,
             });
         }
-        WidgetKind::Markdown => {
+        "Markdown" => {
             display.push(DisplayItem {
                 kind: DisplayKind::Markdown {
                     title: props
@@ -3926,7 +3922,7 @@ fn collect_spec_nodes(
                 },
             });
         }
-        WidgetKind::TaskList => {
+        "TaskList" => {
             let raw_tasks = resolve_val(props.get("tasks"), draft_state);
             let tasks = parse_tui_tasks(&raw_tasks);
             display.push(DisplayItem {
@@ -3939,7 +3935,7 @@ fn collect_spec_nodes(
                 },
             });
         }
-        WidgetKind::Conversation => {
+        "Conversation" => {
             let raw_msgs = resolve_val(props.get("messages"), draft_state);
             let messages = parse_tui_messages(&raw_msgs);
             widgets.push(FocusWidget::Conversation {
@@ -3956,7 +3952,7 @@ fn collect_spec_nodes(
                 scroll: usize::MAX,
             });
         }
-        WidgetKind::PromptInput => {
+        "PromptInput" => {
             if let Some(submit_event) = props.get("submit_event").and_then(Value::as_str) {
                 widgets.push(FocusWidget::PromptInput {
                     label: props
@@ -4003,7 +3999,7 @@ fn collect_spec_nodes(
                 });
             }
         }
-        WidgetKind::ToolCall => {
+        "ToolCall" => {
             let name = resolve_str(props.get("name"), draft_state);
             let error_val = props.get("error").map(|v| resolve_val(Some(v), draft_state));
             let error = error_val.and_then(|v| {
@@ -4038,7 +4034,7 @@ fn collect_spec_nodes(
                 expanded,
             });
         }
-        WidgetKind::Reasoning => {
+        "Reasoning" => {
             let title = props
                 .get("title")
                 .and_then(Value::as_str)
@@ -4075,7 +4071,7 @@ fn collect_spec_nodes(
                 expanded,
             });
         }
-        WidgetKind::Terminal => {
+        "Terminal" => {
             let title = props
                 .get("title")
                 .and_then(Value::as_str)
@@ -4105,7 +4101,7 @@ fn collect_spec_nodes(
                 scroll: 0,
             });
         }
-        WidgetKind::TextInput | WidgetKind::Textarea => {
+        "TextInput" | "Textarea" => {
             if let Some(bind) = props.get("bind").and_then(Value::as_str) {
                 widgets.push(FocusWidget::TextInput {
                     label: props
@@ -4117,7 +4113,7 @@ fn collect_spec_nodes(
                 });
             }
         }
-        WidgetKind::Select => {
+        "Select" => {
             if let Some(bind) = props.get("bind").and_then(Value::as_str) {
                 let options = props
                     .get("options")
@@ -4140,7 +4136,7 @@ fn collect_spec_nodes(
                 });
             }
         }
-        WidgetKind::MultiSelect => {
+        "MultiSelect" => {
             if let Some(bind) = props.get("bind").and_then(Value::as_str) {
                 let options = props
                     .get("options")
@@ -4176,7 +4172,7 @@ fn collect_spec_nodes(
                 });
             }
         }
-        WidgetKind::Button => {
+        "Button" => {
             if let Some(ev) = props.get("event").and_then(Value::as_str) {
                 let shortcut = props
                     .get("shortcut")
@@ -4211,7 +4207,7 @@ fn collect_spec_nodes(
                 });
             }
         }
-        WidgetKind::Confirm => {
+        "Confirm" => {
             if let Some(title) = props.get("title").and_then(Value::as_str)
                 && !title.is_empty()
             {
@@ -4264,7 +4260,7 @@ fn collect_spec_nodes(
                 });
             }
         }
-        WidgetKind::MarkdownReview => {
+        "MarkdownReview" => {
             let comments_path = props
                 .get("comments_path")
                 .and_then(Value::as_str)
@@ -4303,7 +4299,7 @@ fn collect_spec_nodes(
                 selected_line: 0,
             });
         }
-        WidgetKind::DiffReview => {
+        "DiffReview" => {
             let comments_path = props
                 .get("comments_path")
                 .and_then(Value::as_str)
@@ -4342,6 +4338,7 @@ fn collect_spec_nodes(
                 selected_line: 0,
             });
         }
+        _ => {}
     }
 
     if let Some(children) = elem.get("children").and_then(Value::as_array) {

@@ -6,7 +6,6 @@ pub mod model;
 pub mod schema;
 pub mod secret;
 pub mod state_path;
-pub mod ui;
 pub mod usage;
 pub use conversation::{
     CanonicalMessage, ContentPart, MessageRole, NormalizedMessage, NormalizedToolCall,
@@ -25,7 +24,6 @@ pub use media::{MediaKind, classify_content_type, detect_mime, infer_mime_from_f
 pub use schema::{EventDef, MachineSchema, NamedTypeSchema, RecordFieldShape, TypeShape};
 pub use secret::{CredentialScope, DEFAULT_KEYCHAIN_SERVICE, SecretRef, SecretSource};
 pub use state_path::StatePath;
-pub use ui::{DiffSide, ReviewAnchor, ReviewComment, WidgetKind};
 pub use usage::{
     BUDGET_EXCEEDED_EVENT, BUDGET_WARNING_EVENT, BillingMode, BudgetDef, BudgetExceededAction,
     BudgetOverride, CostSource, ModelPricing, ResolvedBilling, TokenUsage, UsageCost, UsageTotals,
@@ -765,13 +763,6 @@ pub enum IrValidationError {
 
     #[error("UI view-sheet for machine `{machine}` references undeclared state `{state}`")]
     UnknownUiState { machine: String, state: StateId },
-
-    #[error("UI view on state `{state}` references unknown widget `{widget}` in element `{element_id}`")]
-    UnknownUiWidget {
-        state: String,
-        element_id: String,
-        widget: String,
-    },
 
     #[error("UI view on state `{state}` references unhandled or forbidden event `{event}` (allowed: {})", format_allowed_ui_events(.allowed))]
     UnknownUiEvent {
@@ -1904,16 +1895,6 @@ impl UiViewSheet {
                 .span
                 .clone()
                 .or_else(|| ir.span.clone());
-            for (element_id, widget) in collect_unknown_ui_widgets(ui_val) {
-                push_err(
-                    IrValidationError::UnknownUiWidget {
-                        state: state_id.as_str().to_owned(),
-                        element_id,
-                        widget,
-                    },
-                    state_span.clone(),
-                );
-            }
             let ui_events = collect_ui_spec_events(ui_val);
             if !ui_events.is_empty() {
                 let allowed = MachineDef::allowed_events_from_graph(idx, &graph);
@@ -1933,17 +1914,6 @@ impl UiViewSheet {
         }
 
         for (tag, ui_val) in &self.tag_views {
-            let unknown_widgets = collect_unknown_ui_widgets(ui_val);
-            for (element_id, widget) in unknown_widgets {
-                push_err(
-                    IrValidationError::UnknownUiWidget {
-                        state: format!("tag:{tag}"),
-                        element_id,
-                        widget,
-                    },
-                    ir.span.clone(),
-                );
-            }
             let ui_events = collect_ui_spec_events(ui_val);
             if ui_events.is_empty() {
                 continue;
@@ -2008,24 +1978,10 @@ fn format_allowed_ui_events(allowed: &[String]) -> String {
     }
 }
 
-/// Collects `(element_id, widget_type)` pairs whose `type` is not a canonical [`WidgetKind`].
-pub fn collect_unknown_ui_widgets(ui_val: &serde_json::Value) -> Vec<(String, String)> {
-    let mut unknown = Vec::new();
-    let Some(elements) = ui_val.get("elements").and_then(serde_json::Value::as_object) else {
-        return unknown;
-    };
-    for (element_id, elem) in elements {
-        let Some(raw_type) = elem.get("type").and_then(serde_json::Value::as_str) else {
-            continue;
-        };
-        if WidgetKind::from_str_name(raw_type).is_none() {
-            unknown.push((element_id.clone(), raw_type.to_owned()));
-        }
-    }
-    unknown
-}
-
 /// Collects all static event names declared by interactive elements inside a `json-render` UI spec.
+///
+/// Kept widget-type-agnostic so external and dynamic catalogs can introduce custom widgets freely:
+/// extracts any string prop named `event` or ending in `_event`, plus `on.*.params.event`.
 pub fn collect_ui_spec_events(ui_val: &serde_json::Value) -> Vec<String> {
     let mut events = Vec::new();
     let mut seen = HashSet::new();
@@ -2041,14 +1997,11 @@ pub fn collect_ui_spec_events(ui_val: &serde_json::Value) -> Vec<String> {
     };
 
     for elem in elements.values() {
-        if let Some(props) = elem.get("props").and_then(serde_json::Value::as_object)
-            && let Some(kind) = elem
-                .get("type")
-                .and_then(serde_json::Value::as_str)
-                .and_then(WidgetKind::from_str_name)
-        {
-            for key in kind.event_prop_names() {
-                if let Some(ev) = props.get(*key).and_then(serde_json::Value::as_str) {
+        if let Some(props) = elem.get("props").and_then(serde_json::Value::as_object) {
+            for (key, val) in props {
+                if (key == "event" || key.ends_with("_event"))
+                    && let Some(ev) = val.as_str()
+                {
                     push_event(ev);
                 }
             }
@@ -2841,15 +2794,18 @@ mod tests {
         .unwrap();
         assert_eq!(valid_confirm.validate_against(&machine), Ok(()));
 
-        let bad_sheet = UiViewSheet::from_json_str(
+        let custom_widget_sheet = UiViewSheet::from_json_str(
             r#"{
                 "machine": "deploy_flow",
                 "views": {
                     "confirming": {
                         "root": "root",
                         "elements": {
-                            "root": { "type": "Stack", "props": {}, "children": ["w", "c"] },
-                            "w": { "type": "Buton", "props": { "label": "Oops" } },
+                            "root": { "type": "Stack", "props": {}, "children": ["chart", "c"] },
+                            "chart": {
+                                "type": "CustomChart",
+                                "props": { "select_event": "CONFIRM" }
+                            },
                             "c": {
                                 "type": "Confirm",
                                 "props": {
@@ -2864,25 +2820,12 @@ mod tests {
             }"#,
         )
         .unwrap();
-        let diags = bad_sheet
+        let diags = custom_widget_sheet
             .validate_against_spanned(&machine)
-            .expect_err("expected unknown widget and event diagnostics");
-        let widget_diag = diags
-            .iter()
-            .find(|d| d.code() == "unknown-ui-widget")
-            .expect("missing unknown-ui-widget diagnostic");
-        assert!(
-            widget_diag
-                .help
-                .as_deref()
-                .is_some_and(|h| h.contains("Button")),
-            "expected Button suggestion, got: {:?}",
-            widget_diag.help
-        );
-        let event_diag = diags
-            .iter()
-            .find(|d| d.code() == "unknown-ui-event")
-            .expect("missing unknown-ui-event diagnostic");
+            .expect_err("expected unknown event diagnostic only");
+        assert_eq!(diags.len(), 1, "unexpected diagnostics: {diags:?}");
+        let event_diag = &diags[0];
+        assert_eq!(event_diag.code(), "unknown-ui-event");
         assert_eq!(
             event_diag.error,
             IrValidationError::UnknownUiEvent {
@@ -2898,6 +2841,54 @@ mod tests {
                 .is_some_and(|h| h.contains("CONFIRM")),
             "expected CONFIRM suggestion, got: {:?}",
             event_diag.help
+        );
+
+        let valid_custom_widget = UiViewSheet::from_json_str(
+            r#"{
+                "machine": "deploy_flow",
+                "views": {
+                    "confirming": {
+                        "root": "chart",
+                        "elements": {
+                            "chart": {
+                                "type": "CustomChart",
+                                "props": { "select_event": "CONFIRM" }
+                            }
+                        }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(valid_custom_widget.validate_against(&machine), Ok(()));
+
+        let bad_custom_event = UiViewSheet::from_json_str(
+            r#"{
+                "machine": "deploy_flow",
+                "views": {
+                    "confirming": {
+                        "root": "chart",
+                        "elements": {
+                            "chart": {
+                                "type": "CustomChart",
+                                "props": { "select_event": "PICKED" }
+                            }
+                        }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let custom_diags = bad_custom_event
+            .validate_against_spanned(&machine)
+            .expect_err("expected unknown event for custom widget");
+        assert_eq!(
+            custom_diags[0].error,
+            IrValidationError::UnknownUiEvent {
+                state: StateId::from("confirming"),
+                event: "PICKED".to_owned(),
+                allowed: vec!["CONFIRM".to_owned(), "CANCEL".to_owned()],
+            }
         );
     }
 
@@ -3100,11 +3091,6 @@ mod tests {
             IrValidationError::UnreachableState { state: "s".into(), initial: "i".into() },
             IrValidationError::SecretInContext { path: "context.k".into() },
             IrValidationError::UnknownUiState { machine: "m".into(), state: "s".into() },
-            IrValidationError::UnknownUiWidget {
-                state: "s".into(),
-                element_id: "el".into(),
-                widget: "Buton".into(),
-            },
             IrValidationError::UnknownUiEvent { state: "s".into(), event: "E".into(), allowed: vec!["A".into()] },
             IrValidationError::InvalidBudget { reason: "r".into() },
             IrValidationError::StateChartInvokeCycle { cycle: vec!["a".into(), "a".into()] },
@@ -3116,7 +3102,7 @@ mod tests {
             assert!(!code.is_empty());
             assert!(seen.insert(code), "duplicate error code `{code}`");
         }
-        assert_eq!(seen.len(), 15);
+        assert_eq!(seen.len(), 14);
     }
 
     #[test]

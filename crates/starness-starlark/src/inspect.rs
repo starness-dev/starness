@@ -1222,17 +1222,13 @@ fn collect_child_statecharts_info(
 }
 
 fn explicit_human_gate(node: &StateNodeDef) -> Option<bool> {
-    if let Some(meta) = node.meta.as_ref().and_then(JsonValue::as_object) {
-        if let Some(flag) = meta
+    if let Some(meta) = node.meta.as_ref().and_then(JsonValue::as_object)
+        && let Some(flag) = meta
             .get("human_gate")
             .or_else(|| meta.get("hitl"))
             .and_then(JsonValue::as_bool)
-        {
-            return Some(flag);
-        }
-        if meta.get("ui").is_some() {
-            return Some(true);
-        }
+    {
+        return Some(flag);
     }
     if node.tags.iter().any(|t| {
         matches!(
