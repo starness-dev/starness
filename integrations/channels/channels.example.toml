@@ -7,6 +7,8 @@
 [server]
 url = "http://127.0.0.1:8080"
 machine = "starness_claw"
+# Optional bearer token for protected `starness serve` endpoints (or pass --auth-token / STARNESS_SERVE_TOKEN)
+# auth_token = "keychain:STARNESS_SERVE_TOKEN"
 
 [routing]
 message_event = "MESSAGE"
@@ -16,8 +18,9 @@ reply_fields = ["reply", "reply_text", "last_reply"]
 # Optional: restrict outbound replies to specific state names (empty = any transition updating reply_fields)
 reply_states = []
 typing_indicators = true
-slash_commands = true
 thread_sessions = true
+# Optional bridge-local JSON file (written atomically with 0600 permissions) for restart cursor resume
+# state_path = "./bridge-state.json"
 
 [channels.telegram]
 enabled = false
