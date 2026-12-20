@@ -1183,6 +1183,7 @@ LlmAttachment = record(
     path = field(str | None, None),
     base64 = field(str | None, None),
     url = field(str | None, None),
+    blob_id = field(str | None, None),
     mime = field(str | None, None),
     name = field(str | None, None),
 )
@@ -1255,14 +1256,22 @@ def attachment(
     path: str | None = None,
     base64: str | None = None,
     url: str | None = None,
+    blob_id: str | None = None,
     mime: str | None = None,
     name: str | None = None,
 ) -> LlmAttachment:
-    sources = (1 if path != None else 0) + (1 if base64 != None else 0) + (1 if url != None else 0)
+    sources = (
+        (1 if path != None else 0)
+        + (1 if base64 != None else 0)
+        + (1 if url != None else 0)
+        + (1 if blob_id != None else 0)
+    )
     if sources != 1:
-        fail("attachment requires exactly one of `path`, `base64`, or `url`")
+        fail("attachment requires exactly one of `path`, `base64`, `url`, or `blob_id`")
     if path != None and path == "":
         fail("attachment `path` must not be empty")
+    if blob_id != None and blob_id == "":
+        fail("attachment `blob_id` must not be empty")
     if base64 != None:
         if base64 == "":
             fail("attachment `base64` must not be empty")
@@ -1277,6 +1286,7 @@ def attachment(
         path = path,
         base64 = base64,
         url = url,
+        blob_id = blob_id,
         mime = mime,
         name = name,
     )
@@ -1290,12 +1300,15 @@ def attachments_from(items: list) -> list[LlmAttachment]:
             path = item.get("path")
             b64 = item.get("base64")
             url = item.get("url")
+            blob_id = item.get("blob_id")
             mime = item.get("mime")
             name = item.get("name")
             mime_str = str(mime) if mime != None and str(mime) != "" else None
             name_str = str(name) if name != None and str(name) != "" else None
             if path != None and str(path) != "":
                 out.append(attachment(path = str(path), mime = mime_str, name = name_str))
+            elif blob_id != None and str(blob_id) != "":
+                out.append(attachment(blob_id = str(blob_id), mime = mime_str, name = name_str))
             elif b64 != None and str(b64) != "":
                 out.append(attachment(base64 = str(b64), mime = mime_str, name = name_str))
             elif url != None and str(url) != "":

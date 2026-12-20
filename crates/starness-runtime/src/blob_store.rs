@@ -66,10 +66,22 @@ pub fn sanitize_upload_filename(raw: &str) -> String {
         .collect();
     let trimmed = cleaned.trim_matches('.');
     if trimmed.is_empty() {
-        "upload.bin".to_owned()
-    } else {
-        trimmed.chars().take(180).collect()
+        return "upload.bin".to_owned();
     }
+    const MAX_LEN: usize = 180;
+    if trimmed.chars().count() <= MAX_LEN {
+        return trimmed.to_owned();
+    }
+    if let Some((stem, ext)) = trimmed.rsplit_once('.')
+        && !ext.is_empty()
+        && ext.chars().count() <= 16
+        && !stem.is_empty()
+    {
+        let keep_stem = MAX_LEN.saturating_sub(ext.chars().count() + 1).max(1);
+        let prefix: String = stem.chars().take(keep_stem).collect();
+        return format!("{prefix}.{ext}");
+    }
+    trimmed.chars().take(MAX_LEN).collect()
 }
 
 /// Lowercase SHA-256 hex digest of `bytes`.
@@ -93,6 +105,8 @@ fn scoped_segment(raw: &str, fallback: &str) -> String {
     let is_safe = !raw.is_empty()
         && raw != "."
         && raw != ".."
+        && raw.len() <= 128
+        && !raw.starts_with("e_")
         && raw
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
@@ -110,12 +124,12 @@ fn scoped_segment(raw: &str, fallback: &str) -> String {
         })
         .collect();
     let prefix = if sanitized.is_empty() {
-        fallback
+        fallback.to_owned()
     } else {
-        &sanitized
+        sanitized.chars().take(64).collect()
     };
     let hash = sha256_hex(raw.as_bytes());
-    format!("{prefix}-{}", &hash[..12])
+    format!("e_{prefix}_{}", &hash[..16])
 }
 
 fn build_object_key(machine_id: &str, instance_id: &str, blob_id: &str) -> ObjectPath {
@@ -447,7 +461,19 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r2.name, "file.png");
-        assert_eq!(r2.mime, "image/png");
+        assert_eq!(r2.mime, "text/plain");
+
+        // >180-char filename preserves its extension.
+        let long_name = format!("{}.docx", "a".repeat(220));
+        let sanitized_long = sanitize_upload_filename(&long_name);
+        assert!(sanitized_long.ends_with(".docx"), "got {sanitized_long}");
+        assert!(sanitized_long.chars().count() <= 180);
+
+        // scoped_segment caps long IDs and separates escaped IDs from literal safe IDs.
+        let escaped = scoped_segment("a/b", "m");
+        let literal = scoped_segment(&escaped, "m");
+        assert_ne!(escaped, literal);
+        assert!(scoped_segment(&"x".repeat(300), "m").len() <= 128);
 
         assert_eq!(blobs.metadata("m1", "shared-id", &r1.blob_id).await.unwrap(), Some(r1.clone()));
         assert!(blobs.metadata("m1", "shared-id", &r2.blob_id).await.unwrap().is_none());

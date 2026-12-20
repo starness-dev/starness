@@ -105,11 +105,7 @@ fn is_specific_zip_container(mime_type: &str) -> bool {
 }
 
 fn is_specific_xml_markup(mime_type: &str) -> bool {
-    mime_type.ends_with("+xml")
-        || matches!(
-            mime_type,
-            "image/svg+xml" | "application/xhtml+xml" | "text/html"
-        )
+    mime_type.ends_with("+xml") || mime_type == "image/svg+xml" || mime_type == "application/xhtml+xml"
 }
 
 fn is_text_like(mime_type: &str) -> bool {
@@ -145,7 +141,7 @@ pub fn detect_mime(
         {
             return specific.to_owned();
         }
-        if matches!(sniffed, "text/xml" | "application/xml" | "text/html")
+        if matches!(sniffed, "text/xml" | "application/xml")
             && let Some(specific) = declared
                 .as_deref()
                 .filter(|m| is_specific_xml_markup(m))
@@ -161,7 +157,13 @@ pub fn detect_mime(
     } else {
         Some(content_inspector::inspect(bytes))
     };
-    let is_binary = inspected.is_some_and(content_inspector::ContentType::is_binary);
+    let is_binary = inspected.is_some_and(|ct| {
+        ct.is_binary()
+            || (matches!(
+                ct,
+                content_inspector::ContentType::UTF_8 | content_inspector::ContentType::UTF_8_BOM
+            ) && std::str::from_utf8(bytes).is_err())
+    });
 
     if let Some(decl) = declared {
         if is_binary && is_text_like(&decl) {
@@ -174,10 +176,13 @@ pub fn detect_mime(
         if is_binary && is_text_like(ext) {
             return OCTET_STREAM.to_owned();
         }
+        if !is_binary && !bytes.is_empty() && !is_text_like(ext) {
+            return "text/plain".to_owned();
+        }
         return ext.to_owned();
     }
 
-    if inspected.is_some_and(content_inspector::ContentType::is_text) {
+    if !is_binary && inspected.is_some_and(content_inspector::ContentType::is_text) {
         "text/plain".to_owned()
     } else {
         OCTET_STREAM.to_owned()
@@ -190,6 +195,25 @@ mod tests {
 
     #[test]
     fn classify_content_type_handles_json_text_binary_missing_and_malformed() {
+        // XML/HTML cross-reclassification guards.
+        assert_eq!(
+            detect_mime(Some("x.html"), None, b"<?xml version=\"1.0\"?><doc/>"),
+            "text/xml"
+        );
+        assert_eq!(
+            detect_mime(None, Some("image/svg+xml"), b"<!DOCTYPE html><html><body>hi</body></html>"),
+            "text/html"
+        );
+        // Plain text with binary extension must not be promoted to image/png.
+        assert_eq!(
+            detect_mime(Some("notes.png"), None, b"plain text payload"),
+            "text/plain"
+        );
+        // Invalid UTF-8 bytes without early NUL or BOM must classify as octet-stream.
+        assert_eq!(
+            detect_mime(None, None, &[0x80, 0x81, 0x82, b'a']),
+            "application/octet-stream"
+        );
         assert_eq!(classify_content_type(None), None);
         assert_eq!(classify_content_type(Some("")), None);
         assert_eq!(classify_content_type(Some("   ; charset=utf-8")), None);

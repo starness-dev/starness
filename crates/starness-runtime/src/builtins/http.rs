@@ -123,10 +123,7 @@ async fn execute_http_request_inner(
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
 
-    let bytes = response
-        .bytes()
-        .await
-        .context("failed reading HTTP response body")?;
+    let bytes = read_response_bytes_capped(response, DEFAULT_MAX_HTTP_RESPONSE_BYTES).await?;
 
     exec.report_progress(
         ProgressKind::Http,
@@ -148,6 +145,31 @@ async fn execute_http_request_inner(
         && let Some(obj) = out.as_object_mut()
     {
         obj.insert("body_base64".to_owned(), Value::String(b64));
+    }
+    Ok(out)
+}
+
+const DEFAULT_MAX_HTTP_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
+async fn read_response_bytes_capped(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> anyhow::Result<Vec<u8>> {
+    if let Some(len) = response.content_length()
+        && len > max_bytes as u64
+    {
+        bail!("HTTP response body ({len} bytes) exceeds limit of {max_bytes} bytes");
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .context("failed reading HTTP response body")?
+    {
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            bail!("HTTP response body exceeds limit of {max_bytes} bytes");
+        }
+        out.extend_from_slice(&chunk);
     }
     Ok(out)
 }
@@ -177,7 +199,16 @@ fn decode_http_body(bytes: &[u8], content_type: Option<&str>) -> (MediaKind, Val
             Ok(val) => (MediaKind::Json, val, None),
             Err(_) => decode_text_or_binary(bytes),
         },
-        Some(MediaKind::Text) => decode_text_or_binary(bytes),
+        Some(MediaKind::Text) => {
+            let sniffed = detect_mime(None, content_type, bytes);
+            if matches!(classify_content_type(Some(&sniffed)), Some(MediaKind::Binary))
+                || bytes.contains(&0)
+            {
+                encode_binary(bytes)
+            } else {
+                decode_text_or_binary(bytes)
+            }
+        }
         Some(MediaKind::Binary) => encode_binary(bytes),
         Some(MediaKind::Empty) | None => {
             let sniffed = detect_mime(None, content_type, bytes);
@@ -558,5 +589,16 @@ mod tests {
             assert_eq!(resp["media_kind"], "text", "raw={raw}: {resp}");
             assert_eq!(resp["body"], Value::String(raw.to_owned()));
         }
+
+        // WASM magic bytes disguised as text/plain must decode as binary.
+        let wasm = b"\x00asm\x01\x00\x00\x00".to_vec();
+        let wasm_resp = serve_once(Some("text/plain"), wasm.clone()).await;
+        assert_eq!(wasm_resp["media_kind"], "binary");
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(wasm_resp["body_base64"].as_str().unwrap())
+                .unwrap(),
+            wasm
+        );
     }
 }

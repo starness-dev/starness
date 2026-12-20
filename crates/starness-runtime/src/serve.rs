@@ -563,21 +563,31 @@ async fn spawn_or_rehydrate_instance(
             let usage_snapshot = server
                 .store
                 .load_instance_usage_snapshot(&machine_id, &instance_id)?;
+            let actor_callbacks = reg
+                .callbacks
+                .clone()
+                .with_blob_store(Arc::clone(&server.blob_store));
             StarnessActor::spawn_instance_from_snapshot(
                 &chart,
-                reg.callbacks.clone(),
+                actor_callbacks,
                 instance_id.clone(),
                 base_seq,
                 snap,
                 usage_snapshot,
             )?
         }
-        None => StarnessActor::spawn_instance(
-            &chart,
-            reg.callbacks.clone(),
-            instance_id.clone(),
-            base_seq,
-        )?,
+        None => {
+            let actor_callbacks = reg
+                .callbacks
+                .clone()
+                .with_blob_store(Arc::clone(&server.blob_store));
+            StarnessActor::spawn_instance(
+                &chart,
+                actor_callbacks,
+                instance_id.clone(),
+                base_seq,
+            )?
+        }
     };
     let mut trace_rx = actor.subscribe_traces();
 
@@ -1309,10 +1319,22 @@ async fn handle_http_connection(
                 .find(|(k, _)| k == "content-type")
                 .map(|(_, v)| v.as_str());
 
-            let blob_ref = state
+            let blob_ref = match state
                 .blob_store
                 .put(machine_id, instance_id, &raw_name, raw_ct, &body_bytes)
-                .await?;
+                .await
+            {
+                Ok(b) => b,
+                Err(err) => {
+                    eprintln!("blob put failed for `{machine_id}/{instance_id}`: {err:#}");
+                    return write_json_response(
+                        &mut write_half,
+                        "500 Internal Server Error",
+                        &json!({ "error": "failed storing uploaded file" }),
+                    )
+                    .await;
+                }
+            };
 
             write_json_response(
                 &mut write_half,
@@ -1343,7 +1365,18 @@ async fn handle_http_connection(
                 )
                 .await;
             }
-            let blobs = state.blob_store.list(machine_id, instance_id).await?;
+            let blobs = match state.blob_store.list(machine_id, instance_id).await {
+                Ok(list) => list,
+                Err(err) => {
+                    eprintln!("blob list failed for `{machine_id}/{instance_id}`: {err:#}");
+                    return write_json_response(
+                        &mut write_half,
+                        "500 Internal Server Error",
+                        &json!({ "error": "failed listing stored files" }),
+                    )
+                    .await;
+                }
+            };
             write_json_response(&mut write_half, "200 OK", &serde_json::to_value(&blobs)?).await?;
         }
 
@@ -1743,10 +1776,33 @@ async fn write_bytes_response_with_headers<W: AsyncWriteExt + Unpin>(
 }
 
 fn format_content_disposition(filename: &str) -> String {
-    let safe = sanitize_upload_filename(filename)
+    let clean = sanitize_upload_filename(filename);
+    let ascii_fallback: String = clean
+        .chars()
+        .map(|c| {
+            if c.is_ascii() && !c.is_ascii_control() {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let safe_ascii = ascii_fallback
         .replace('\\', "\\\\")
         .replace('"', "\\\"");
-    format!("attachment; filename=\"{safe}\"")
+    if clean.is_ascii() {
+        format!("attachment; filename=\"{safe_ascii}\"")
+    } else {
+        let mut encoded = String::with_capacity(clean.len() * 2);
+        for b in clean.bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                encoded.push(b as char);
+            } else {
+                encoded.push_str(&format!("%{b:02X}"));
+            }
+        }
+        format!("attachment; filename=\"{safe_ascii}\"; filename*=UTF-8''{encoded}")
+    }
 }
 
 /// Enriches an [`InstanceSnapshot`] JSON object with active `allowed_events` and resolved `ui` spec.

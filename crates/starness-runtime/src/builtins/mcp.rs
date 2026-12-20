@@ -1145,16 +1145,20 @@ fn normalize_mcp_call_result(tool_name: &str, result: &Value) -> Value {
         .unwrap_or(Value::Null);
 
     let mut text_parts = Vec::new();
+    let mut text_content = Vec::with_capacity(content.len());
     let mut media_parts = Vec::new();
-    for item in &content {
+    for item in content {
         if let Some(t) = item.get("text").and_then(Value::as_str) {
-            text_parts.push(t);
+            text_parts.push(t.to_owned());
+            text_content.push(item);
         } else if item
             .get("type")
             .and_then(Value::as_str)
             .is_some_and(|kind| kind != "text")
         {
-            media_parts.push(item.clone());
+            media_parts.push(item);
+        } else {
+            text_content.push(item);
         }
     }
     let joined_text = text_parts.join("\n");
@@ -1178,7 +1182,7 @@ fn normalize_mcp_call_result(tool_name: &str, result: &Value) -> Value {
         "is_error": is_error,
         "text": joined_text,
         "data": data,
-        "content": content,
+        "content": text_content,
         "media_parts": media_parts,
         "structured_content": structured,
     })
@@ -1532,5 +1536,10 @@ chart = statechart(
         let norm = normalize_mcp_call_result("inspect", &mixed);
         assert_eq!(norm["data"], json!({ "status": "ok", "count": 2 }));
         assert_eq!(norm["media_parts"], json!([image_part, resource_part]));
+        assert_eq!(
+            norm["content"].as_array().unwrap().len(),
+            1,
+            "media items should not be duplicated across content and media_parts"
+        );
     }
 }

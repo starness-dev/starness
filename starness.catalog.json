@@ -3246,6 +3246,12 @@
                             "null"
                           ]
                         },
+                        "blob_id": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
                         "mime": {
                           "type": [
                             "string",
@@ -3540,6 +3546,12 @@
                           ]
                         },
                         "url": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "blob_id": {
                           "type": [
                             "string",
                             "null"
@@ -3872,6 +3884,12 @@
                             "null"
                           ]
                         },
+                        "blob_id": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
                         "mime": {
                           "type": [
                             "string",
@@ -3989,6 +4007,12 @@
                           ]
                         },
                         "url": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "blob_id": {
                           "type": [
                             "string",
                             "null"
