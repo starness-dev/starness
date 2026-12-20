@@ -3,10 +3,14 @@
 > **Authoring `.star` workflows?** Read [`skills/starness/SKILL.md`](skills/starness/SKILL.md) (and its `references/`). Do not duplicate DSL docs here.
 
 ## Workspace Crates
-- `crates/starness-ir` — Pure Rust statechart IR and static graph verifier (`MachineDef::validate`).
+- `crates/starness-ir` — Pure Rust statechart IR, media sniffing (`media.rs`), and static graph verifier (`MachineDef::validate`).
 - `crates/starness-starlark` — Starlark 0.14 DSL, static typechecker, multi-file `load()` compiler, JSON Schema derivation, and `@starness/*` virtual modules.
-- `crates/starness-runtime` — `xstate-statemachine` compiler, `StarnessSyncRunner` / `StarnessActor`, SQLite HTTP/SSE `serve` daemon, `TraceHub`, Mermaid exporter, and built-in drivers (`http`, `exec`, `mcp`, `acp`, `decide`, `llm`, `secrets`).
+- `crates/starness-runtime` — `xstate-statemachine` compiler, `StarnessSyncRunner` / `StarnessActor`, `InstanceStore`, `ObjectBlobStore`, `BlobRef`, `ServeAuthenticator`, SQLite HTTP/SSE `serve` daemon, `TraceHub`, Mermaid exporter, and built-in drivers (`http`, `exec`, `mcp`, `acp`, `decide`, `llm`, `secrets`).
 - `bins/starness-cli` (`starness`) — CLI (`check`, `test`, `eval`, `diagram`, `run`, `serve`, `secrets`, `auth`, `acp`, `mcp`, `lsp`) and E2E integration tests.
+
+## Architecture Guides (Progressive Disclosure)
+- [`architecture/storage-and-media.md`](architecture/storage-and-media.md) — Read when modifying `blob_store.rs`, `store.rs` (`instance_blobs` / `pending_blob_deletes`), `starness_ir::media`, or `http.rs`/`mcp.rs` response decoding.
+- [`architecture/serve-security.md`](architecture/serve-security.md) — Read when modifying `serve.rs`, `serve_auth.rs`, CORS headers, `/files/:blob_id` downloads, instance purge lifecycle, `Commands::Serve` flags, or Web Studio auth in `ui/src/api.ts`.
 
 ## Verification Checklist
 Run before committing Rust or example changes:

@@ -232,6 +232,8 @@ starness secrets set OPENAI_API_KEY
 starness run -i examples/01_chat_harness.star --ui examples/01_chat_harness.ui.json
 
 # Or serve with SQLite WAL persistence + embedded Web UI at http://127.0.0.1:8080/ui
+# Supports pluggable InstanceStore + object_store backends, bearer auth (--auth-token / STARNESS_SERVE_TOKEN),
+# strict same-origin CORS default (--cors-origin), and instance-scoped /files attachments.
 starness serve examples/01_chat_harness.star --ui examples/01_chat_harness.ui.json --bind 127.0.0.1:8080 --db starness.db
 
 # Run all deterministic offline @starness/test suites (zero API keys required)

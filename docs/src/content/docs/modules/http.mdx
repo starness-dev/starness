@@ -66,8 +66,14 @@ In `on_done` guards and `assign` reducers, `ev["output"]` is a dict containing:
 | `status` | `int` | HTTP status code (e.g. `200`, `201`). |
 | `ok` | `bool` | `True` for 2xx status codes. |
 | `headers` | `dict[str, str]` | Response headers (lowercase keys). |
-| `body` | `str` | Raw response body as UTF-8 text. |
-| `json` | `any \| None` | Parsed JSON body when the response is valid JSON (`None` otherwise). |
+| `content_type` | `str \| None` | Raw response `Content-Type` header when present. |
+| `media_kind` | `str` | Classified body representation: `"empty"`, `"json"`, `"text"`, or `"binary"`. |
+| `body` | `any \| str \| None` | Decoded JSON value for `"json"`, UTF-8 text string for `"text"`, or `None` for `"empty"` / `"binary"`. |
+| `body_base64` | `str` *(optional)* | Present only when `media_kind == "binary"` — lossless standard base64 encoding of the raw response bytes. |
+
+Response decoding is content-type-aware with magic-byte fallback:
+- Explicit JSON `Content-Type` values (including `*+json` suffixes like `application/problem+json`) parse as JSON; malformed JSON falls back to text or binary.
+- Missing or malformed `Content-Type` headers sniff magic bytes via `starness_ir::detect_mime`; binary payloads (PNG, PDF, ZIP, arbitrary non-UTF-8 bytes) stay intact in `body_base64` rather than being lossily decoded as UTF-8, while untyped UTF-8 bodies starting with `{` or `[` parse as JSON when valid.
 
 ---
 

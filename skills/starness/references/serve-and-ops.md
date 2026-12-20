@@ -81,22 +81,30 @@ curl -s -X POST http://127.0.0.1:8080/machines/coding_session_llm/instances/$ID/
 # 4. Inspect snapshot once status returns to "waiting" or "completed"
 curl -s http://127.0.0.1:8080/machines/coding_session_llm/instances/$ID | jq '{status, active_states, context}'
 
-# 5. Cancel (add ?purge=true to also delete from SQLite)
+# 5. Cancel first, then optionally purge (requires --allow-purge on server startup)
 curl -s -X DELETE "http://127.0.0.1:8080/machines/coding_session_llm/instances/$ID"
+curl -s -X DELETE "http://127.0.0.1:8080/machines/coding_session_llm/instances/$ID?purge=true"
 ```
 
+### Security & Lifecycle Flags
+- `--auth-token <TOKEN>` (`env: STARNESS_SERVE_TOKEN`) — Require `Authorization: Bearer <TOKEN>` on all protected API routes (`/health`, `/`, `/ui`, `/ui/*` stay public). Non-loopback binds fail closed unless `--auth-token` or `--insecure-no-auth` is provided.
+- `--cors-origin <ORIGIN>` *(repeatable)* — Allowlist CORS origins (empty by default = same-origin only, no `Access-Control-Allow-Origin: *`).
+- `--allow-purge` — Enable `DELETE ...?purge=true` on **terminal** instances (`cancelled`, `completed`, `failed`). Atomically queues blob object keys in `pending_blob_deletes` and drains raw bytes from `<db_stem>.blobs/` (or configured `object_store`).
+
 ### All HTTP Routes
-- `GET /ui` (or `GET /` with `Accept: text/html`) — Embedded Starness Studio (`@json-render/react` + `<MarkdownReview>` + Mermaid diagram + live SSE trace). Set `STARNESS_UI_DIR` to serve a custom local build.
-- `GET /health` — Liveness, loaded machines, live actor count, DB target.
+- `GET /ui` (or `GET /` with `Accept: text/html`) — Embedded Starness Studio (`@json-render/react` + `<MarkdownReview>` + Mermaid diagram + live SSE trace + bearer token unlock prompt). Set `STARNESS_UI_DIR` to serve a custom local build.
+- `GET /health` — Liveness, loaded machines, live actor count, DB target (public).
 - `GET /trace` — Server-wide SSE / JSONL firehose across all machines and instances.
 - `GET /machines` / `GET /machines/:machine` / `GET /machines/:machine/diagram`.
 - `POST /machines/:machine/instances` / `GET /machines/:machine/instances` (`?status=active|waiting|completed|failed|cancelled`).
 - `GET /machines/:machine/instances/:id` — Returns `InstanceSnapshot` enriched with active `ui` spec and `allowed_events`.
-- `DELETE /machines/:machine/instances/:id` (`?purge=true` also removes uploaded temp files).
+- `DELETE /machines/:machine/instances/:id` — Cancel instance. With `?purge=true` (requires `--allow-purge` and terminal status; returns `403` if disabled or `409` if non-terminal), atomically deletes DB rows and drains blob objects from `object_store`.
 - `POST /machines/:machine/instances/:id/events` / `POST /machines/:machine/instances/:id/cancel`.
 - `POST /machines/:machine/instances/:id/wake` — Idempotent on-demand wakeup for due `WallEpochMs` timers (`next_wake_at_epoch_ms` on snapshots).
 - `POST /internal/timers/tick` — Bounded sweep using server clock (`{"limit"?: 1..=1000}`, default `100`; rejects unknown fields and `limit: 0` with `400`); returns `{checked, woken, failed}`.
-- `POST /machines/:machine/instances/:id/files` — Upload a file attachment (`X-Filename`, raw bytes up to 16 MiB); returns `{path, name, mime, size}` for passing in event payloads (e.g. `PromptInput` with `allow_attachments: true`).
+- `POST /machines/:machine/instances/:id/files` — Upload a file attachment (`X-Filename`, raw bytes up to 16 MiB); stores raw bytes in `<db_stem>.blobs/` (or custom `object_store`) and returns `BlobRef` (`{blob_id, sha256, name, mime, size}`; omits internal `path`) for passing in event payloads (e.g. `PromptInput` with `allow_attachments: true`, `files_field` default `"files"`).
+- `GET /machines/:machine/instances/:id/files` — List indexed `BlobRef` handles for the instance.
+- `GET /machines/:machine/instances/:id/files/:blob_id` — Download raw blob bytes with SHA-256 verification, `ETag`, `Content-Disposition: attachment`, `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox`, and `Cache-Control: private, no-store`.
 - `GET /machines/:machine/instances/:id/trace` (SSE or `?format=jsonl`).
 
 ---
