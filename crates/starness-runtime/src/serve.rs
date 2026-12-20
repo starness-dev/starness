@@ -1769,8 +1769,9 @@ async fn handle_http_connection(
             let wants_jsonl = query_params.get("format").is_some_and(|v| v == "jsonl")
                 || accept_header.contains("application/x-ndjson");
             let after_seq = query_params
-                .get("after")
+                .get("since_seq")
                 .and_then(|s| s.parse::<u64>().ok())
+                .or_else(|| query_params.get("after").and_then(|s| s.parse::<u64>().ok()))
                 .or(last_event_id)
                 .unwrap_or(0);
             let follow = query_params
@@ -2346,13 +2347,20 @@ async fn stream_instance_trace<W: AsyncWriteExt + Unpin>(
             (Some(live), Some(notified)) => {
                 if live.trace_closed.load(Ordering::SeqCst) {
                     // Drain once more after `trace_closed` in case final records landed right before load.
-                    for (seq, json_line) in state.store.read_instance_traces_after(
-                        machine_id,
-                        instance_id,
-                        cursor_seq,
-                        256,
-                    )? {
-                        write_raw_trace_frame(writer, seq, &json_line, as_jsonl).await?;
+                    loop {
+                        let batch = state.store.read_instance_traces_after(
+                            machine_id,
+                            instance_id,
+                            cursor_seq,
+                            256,
+                        )?;
+                        if batch.is_empty() {
+                            break;
+                        }
+                        for (seq, json_line) in batch {
+                            write_raw_trace_frame(writer, seq, &json_line, as_jsonl).await?;
+                            cursor_seq = seq;
+                        }
                     }
                     break;
                 }
@@ -2364,13 +2372,20 @@ async fn stream_instance_trace<W: AsyncWriteExt + Unpin>(
             _ => {
                 // Instance is no longer live (completed, failed, cancelled, or purged).
                 // Perform one final read in case the trace task committed right after `get_live` returned `None`.
-                for (seq, json_line) in state.store.read_instance_traces_after(
-                    machine_id,
-                    instance_id,
-                    cursor_seq,
-                    256,
-                )? {
-                    write_raw_trace_frame(writer, seq, &json_line, as_jsonl).await?;
+                loop {
+                    let batch = state.store.read_instance_traces_after(
+                        machine_id,
+                        instance_id,
+                        cursor_seq,
+                        256,
+                    )?;
+                    if batch.is_empty() {
+                        break;
+                    }
+                    for (seq, json_line) in batch {
+                        write_raw_trace_frame(writer, seq, &json_line, as_jsonl).await?;
+                        cursor_seq = seq;
+                    }
                 }
                 break;
             }
@@ -4681,6 +4696,186 @@ chart = statechart(
         .await;
         assert_eq!(st_c, 200);
         assert!(scheduler.pending().is_empty());
+
+        shutdown.notify_waiters();
+        task.await.unwrap().unwrap();
+    }
+
+    async fn read_sse_events(
+        addr: SocketAddr,
+        path_and_query: &str,
+        extra_headers: &[(&str, &str)],
+    ) -> (u16, Vec<(Option<u64>, Value)>) {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let mut req = format!("GET {path_and_query} HTTP/1.1\r\nHost: {addr}\r\nAccept: text/event-stream\r\nConnection: close\r\n");
+        for (k, v) in extra_headers {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
+        req.push_str("\r\n");
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).await.unwrap();
+        let (head, body) = raw.split_once("\r\n\r\n").expect("valid HTTP response");
+        let status = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap();
+        let mut events = Vec::new();
+        let mut cur_id: Option<u64> = None;
+        let mut cur_data: Vec<String> = Vec::new();
+        for line in body.lines() {
+            let line = line.trim_end_matches('\r');
+            if line.is_empty() {
+                if !cur_data.is_empty() {
+                    let parsed: Value = serde_json::from_str(&cur_data.join("\n")).unwrap();
+                    events.push((cur_id, parsed));
+                    cur_id = None;
+                    cur_data.clear();
+                }
+            } else if let Some(rest) = line.strip_prefix("id:") {
+                cur_id = rest.trim().parse::<u64>().ok();
+            } else if let Some(rest) = line.strip_prefix("data:") {
+                cur_data.push(rest.trim_start().to_owned());
+            }
+        }
+        (status, events)
+    }
+
+    #[tokio::test]
+    async fn sse_since_seq_and_last_event_id_resume_without_gaps_or_duplicates() {
+        let src = r#"
+S = state_space("idle", "stepping", "done")
+chart = statechart(
+    id = "sse_m",
+    initial = S.idle,
+    context = {"count": 0},
+    states = {
+        S.idle: state(on = [transition(event = "PING", target = S.stepping)]),
+        S.stepping: state(on = [
+            transition(event = "PING", target = S.stepping, reenter = True),
+            transition(event = "FINISH", target = S.done),
+        ]),
+        S.done: final_state(output = {"ok": True}),
+    },
+)
+"#;
+        let chart =
+            starness_starlark::compile_starlark_str("sse_m.star", src, Some("chart")).unwrap();
+        let (listener, addr) = bind_serve_listener("127.0.0.1:0").await.unwrap();
+        let shutdown = Arc::new(Notify::new());
+        let task = tokio::spawn(serve_charts_http(
+            vec![ServeDefinition {
+                chart,
+                callbacks: HostCallbacks::default(),
+                ui_sheet: None,
+            }],
+            listener,
+            ServeOptions {
+                bind_addr: addr.to_string(),
+                db: ":memory:".to_owned(),
+                shutdown: Some(Arc::clone(&shutdown)),
+                ..ServeOptions::default()
+            },
+        ));
+
+        // Create instance via the generic instances endpoint.
+        let (st_create, created) = send_http_raw(
+            addr,
+            "POST",
+            "/machines/sse_m/instances",
+            Some(&json!({
+                "id": "inst-sse-1",
+                "idempotent": true,
+                "context": {"count": 1},
+            })),
+        )
+        .await;
+        assert_eq!(st_create, 201);
+        let inst_id = created["id"].as_str().unwrap().to_owned();
+
+        // Generate several trace records.
+        for ev in ["PING", "PING", "FINISH"] {
+            let (st_ev, _) = send_http_raw(
+                addr,
+                "POST",
+                &format!("/machines/sse_m/instances/{inst_id}/events/{ev}"),
+                None,
+            )
+            .await;
+            assert_eq!(st_ev, 200);
+        }
+
+        // Wait briefly for the async trace writer task to flush all records.
+        let (st_all, all_events) = {
+            let mut last = (0, Vec::new());
+            for _ in 0..40 {
+                last = read_sse_events(
+                    addr,
+                    &format!("/machines/sse_m/instances/{inst_id}/trace?follow=false"),
+                    &[],
+                )
+                .await;
+                if last.1.len() >= 4 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            }
+            last
+        };
+        assert_eq!(st_all, 200);
+        assert!(all_events.len() >= 4, "got events: {all_events:?}");
+        for (id_opt, rec) in &all_events {
+            assert_eq!(*id_opt, rec["seq"].as_u64(), "SSE id must match record seq");
+        }
+        let all_seqs: Vec<u64> = all_events.iter().map(|(id, _)| id.unwrap()).collect();
+        let split_seq = all_seqs[1];
+
+        // Resume via `?since_seq=` and assert exact suffix with zero duplicates or gaps.
+        let expected_tail: Vec<u64> = all_seqs.into_iter().filter(|&s| s > split_seq).collect();
+        let (st_since, since_events) = read_sse_events(
+            addr,
+            &format!(
+                "/machines/sse_m/instances/{inst_id}/trace?follow=false&since_seq={split_seq}"
+            ),
+            &[],
+        )
+        .await;
+        assert_eq!(st_since, 200);
+        let since_seqs: Vec<u64> = since_events.iter().map(|(id, _)| id.unwrap()).collect();
+        assert_eq!(since_seqs, expected_tail);
+
+        // Resume via `Last-Event-ID` header.
+        let (st_hdr, hdr_events) = read_sse_events(
+            addr,
+            &format!("/machines/sse_m/instances/{inst_id}/trace?follow=false"),
+            &[("Last-Event-ID", &split_seq.to_string())],
+        )
+        .await;
+        assert_eq!(st_hdr, 200);
+        let hdr_seqs: Vec<u64> = hdr_events.iter().map(|(id, _)| id.unwrap()).collect();
+        assert_eq!(hdr_seqs, expected_tail);
+
+        // `?since_seq=` takes precedence over `Last-Event-ID`.
+        let higher_seq = expected_tail[0];
+        let (st_prec, prec_events) = read_sse_events(
+            addr,
+            &format!(
+                "/machines/sse_m/instances/{inst_id}/trace?follow=false&since_seq={higher_seq}"
+            ),
+            &[("Last-Event-ID", "0")],
+        )
+        .await;
+        assert_eq!(st_prec, 200);
+        let prec_seqs: Vec<u64> = prec_events.iter().map(|(id, _)| id.unwrap()).collect();
+        assert_eq!(
+            prec_seqs,
+            expected_tail
+                .into_iter()
+                .filter(|&s| s > higher_seq)
+                .collect::<Vec<_>>()
+        );
 
         shutdown.notify_waiters();
         task.await.unwrap().unwrap();
