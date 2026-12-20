@@ -1422,8 +1422,16 @@ where
         if trimmed.is_empty() {
             continue;
         }
-        let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
+        let msg: Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(err) => {
+                send_jsonrpc(
+                    &mut writer,
+                    &jsonrpc_err(&Value::Null, -32700, &format!("parse error: {err}")),
+                )
+                .await?;
+                continue;
+            }
         };
 
         let Some(method) = msg.get("method").and_then(Value::as_str) else {
