@@ -1800,4 +1800,179 @@ chart = statechart(
             "expected preserved multi-turn history in output:\n{text}"
         );
     }
+
+    #[tokio::test]
+    async fn multi_turn_acp_agent_over_duplex_streams_handles_init_turns_and_cancel() {
+        let src = r#"
+Ctx = record(
+    turns = field(int, 0),
+    history = field(str, ""),
+    result = field(str, ""),
+)
+S = state_space("ready", "waiting", "done")
+
+def handle_prompt(ctx: Ctx, ev: dict) -> Ctx:
+    text = ev["text"]
+    next_turns = ctx.turns + 1
+    next_hist = text if ctx.history == "" else ctx.history + ";" + text
+    return update(ctx, turns = next_turns, history = next_hist, result = str(next_turns) + ":" + next_hist)
+
+chart = statechart(
+    id = "duplex_agent",
+    initial = S.ready,
+    context = Ctx(),
+    states = {
+        S.ready: state(
+            on = [
+                transition(
+                    event = "PROMPT",
+                    guard = lambda _ctx, ev: ev["text"] == "slow",
+                    target = S.waiting,
+                ),
+                transition(event = "PROMPT", target = S.ready, assign = handle_prompt),
+                transition(event = "CLOSE", target = S.done),
+            ],
+        ),
+        S.waiting: state(
+            after = [after(delay = 30000, target = S.ready)],
+        ),
+        S.done: final_state(),
+    },
+)
+"#;
+        let chart = starness_starlark::compile_starlark_str("duplex.star", src, Some("chart"))
+            .expect("duplex chart compiles");
+
+        let (client_tx, srv_rx) = tokio::io::duplex(64 * 1024);
+        let (srv_tx, client_rx) = tokio::io::duplex(64 * 1024);
+
+        let server_task = tokio::spawn(serve_chart_as_acp_agent(chart, srv_rx, srv_tx));
+
+        let mut writer = client_tx;
+        let mut reader = BufReader::new(client_rx).lines();
+
+        async fn send_line(w: &mut tokio::io::DuplexStream, v: &Value) {
+            let mut s = serde_json::to_string(v).unwrap();
+            s.push('\n');
+            w.write_all(s.as_bytes()).await.expect("write jsonrpc");
+            w.flush().await.expect("flush jsonrpc");
+        }
+
+        async fn recv_until_id(
+            lines: &mut tokio::io::Lines<BufReader<tokio::io::DuplexStream>>,
+            want_id: i64,
+        ) -> (Vec<String>, Value) {
+            let mut chunks = Vec::new();
+            loop {
+                let line = tokio::time::timeout(std::time::Duration::from_secs(5), lines.next_line())
+                    .await
+                    .expect("timed out waiting for JSON-RPC response")
+                    .expect("read error")
+                    .expect("unexpected EOF from ACP server");
+                let msg: Value = serde_json::from_str(&line).expect("valid JSON-RPC message");
+                if msg.get("id").and_then(Value::as_i64) == Some(want_id) {
+                    return (chunks, msg);
+                }
+                if msg.get("method").and_then(Value::as_str) == Some("session/update")
+                    && let Some(text) = msg
+                        .pointer("/params/update/content/text")
+                        .and_then(Value::as_str)
+                {
+                    chunks.push(text.to_owned());
+                }
+            }
+        }
+
+        // 1. initialize
+        send_line(
+            &mut writer,
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}}),
+        )
+        .await;
+        let (_, init_resp) = recv_until_id(&mut reader, 1).await;
+        assert_eq!(init_resp["result"]["protocolVersion"], 1);
+        assert_eq!(init_resp["result"]["agentInfo"]["name"], "duplex_agent");
+
+        // 2. session/new
+        send_line(
+            &mut writer,
+            &json!({"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {"cwd": "."}}),
+        )
+        .await;
+        let (_, new_resp) = recv_until_id(&mut reader, 2).await;
+        let session_id = new_resp["result"]["sessionId"]
+            .as_str()
+            .expect("sessionId string")
+            .to_owned();
+
+        // 3. session/prompt turn 1
+        send_line(
+            &mut writer,
+            &json!({
+                "jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+                "params": {"sessionId": session_id, "prompt": [{"type": "text", "text": "alpha"}]}
+            }),
+        )
+        .await;
+        let (chunks1, resp1) = recv_until_id(&mut reader, 3).await;
+        assert_eq!(resp1["result"]["stopReason"], "end_turn");
+        assert!(
+            chunks1.iter().any(|c| c.contains("1:alpha")),
+            "expected turn 1 result in chunks: {chunks1:?}"
+        );
+
+        // 4. session/prompt turn 2 on same sessionId
+        send_line(
+            &mut writer,
+            &json!({
+                "jsonrpc": "2.0", "id": 4, "method": "session/prompt",
+                "params": {"sessionId": session_id, "prompt": [{"type": "text", "text": "beta"}]}
+            }),
+        )
+        .await;
+        let (chunks2, resp2) = recv_until_id(&mut reader, 4).await;
+        assert_eq!(resp2["result"]["stopReason"], "end_turn");
+        assert!(
+            chunks2.iter().any(|c| c.contains("2:alpha;beta")),
+            "expected turn 2 accumulated state in chunks: {chunks2:?}"
+        );
+
+        // 5. Enter autonomous waiting state, then send session/cancel and verify clean cancellation.
+        send_line(
+            &mut writer,
+            &json!({
+                "jsonrpc": "2.0", "id": 5, "method": "session/prompt",
+                "params": {"sessionId": session_id, "prompt": [{"type": "text", "text": "slow"}]}
+            }),
+        )
+        .await;
+        // Wait until the server announces entering `waiting`.
+        loop {
+            let line = tokio::time::timeout(std::time::Duration::from_secs(5), reader.next_line())
+                .await
+                .expect("timed out waiting for waiting chunk")
+                .expect("read error")
+                .expect("unexpected EOF");
+            if line.contains("waiting") {
+                break;
+            }
+        }
+        send_line(
+            &mut writer,
+            &json!({
+                "jsonrpc": "2.0", "method": "session/cancel",
+                "params": {"sessionId": session_id}
+            }),
+        )
+        .await;
+        let (_, cancel_resp) = recv_until_id(&mut reader, 5).await;
+        assert_eq!(cancel_resp["result"]["stopReason"], "cancelled");
+
+        // Close client stream so server exits cleanly.
+        drop(writer);
+        server_task
+            .await
+            .expect("acp server join")
+            .expect("acp server clean exit");
+    }
 }

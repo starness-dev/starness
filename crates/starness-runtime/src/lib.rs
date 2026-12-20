@@ -4288,4 +4288,213 @@ chart = statechart(
         let msg = format!("{err:#}");
         assert!(msg.contains("secret descriptor"), "unexpected error: {msg}");
     }
+
+    #[tokio::test]
+    async fn budget_rx_biased_priority_preempts_racing_invoke_completion() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use starness_ir::{CostSource, ResolvedBilling, TokenUsage};
+
+        let src = r#"
+S = state_space("step1", "step2", "done", "stopped", "failed")
+chart = statechart(
+    id = "budget_race_test",
+    initial = S.step1,
+    budget = budget(max_cost_usd = 0.01, on_exceeded = "event"),
+    states = {
+        S.step1: state(
+            invoke = invoke(src = "trip", on_done = S.step2, on_error = S.failed),
+            on = [
+                transition(event = "starness.budget.exceeded", target = S.stopped),
+            ],
+        ),
+        S.step2: state(
+            invoke = invoke(src = "second", on_done = S.done, on_error = S.failed),
+        ),
+        S.done: final_state(),
+        S.stopped: final_state(),
+        S.failed: final_state(),
+    },
+)
+"#;
+        let chart = starness_starlark::compile_starlark_str("budget_race.star", src, Some("chart"))
+            .expect("compile budget race chart");
+
+        for iter in 0..20 {
+            let step2_calls = Arc::new(AtomicUsize::new(0));
+            let step2_for_cb = Arc::clone(&step2_calls);
+            let cbs = HostCallbacks::default()
+                .on_async_service("trip", |exec, _ctx, _inp| async move {
+                    exec.report_usage(UsageSample {
+                        provider: "openai".into(),
+                        model: "gpt-5".into(),
+                        billing: ResolvedBilling::Api,
+                        tokens: TokenUsage {
+                            input_tokens: 10,
+                            output_tokens: 5,
+                            total_tokens: 15,
+                            ..TokenUsage::default()
+                        },
+                        metered_cost_usd: Some(0.02),
+                        equivalent_cost_usd: None,
+                        cost_source: CostSource::ProviderReported,
+                    })?;
+                    Ok(json!({"tripped": true}))
+                })
+                .on_async_service("second", move |_exec, _ctx, _inp| {
+                    let counter = Arc::clone(&step2_for_cb);
+                    async move {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        Ok(json!({"ran": true}))
+                    }
+                });
+
+            let actor = StarnessActor::spawn(&chart, cbs).expect("spawn budget race actor");
+            actor.wait_done().await.expect("actor finishes");
+            assert!(
+                actor.is_in("stopped"),
+                "iter {iter}: expected budget_rx to preempt on_done and land in `stopped`, got {:?}",
+                actor.active_states()
+            );
+            assert_eq!(
+                step2_calls.load(Ordering::SeqCst),
+                0,
+                "iter {iter}: step2 service must not execute after budget event fired"
+            );
+            actor.stop().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn parallel_state_on_error_routes_unhandled_branch_failure_in_sync_and_actor() {
+        let src = r#"
+S = state_space("work", "all_ok", "branch_failed")
+chart = statechart(
+    id = "parallel_err_test",
+    initial = S.work,
+    states = {
+        S.work: parallel_state(
+            branches = {
+                "ok_lane": invoke(src = "ok_svc"),
+                "bad_lane": invoke(src = "fail_svc"),
+            },
+            on_done = S.all_ok,
+            on_error = S.branch_failed,
+        ),
+        S.all_ok: final_state(),
+        S.branch_failed: final_state(),
+    },
+)
+"#;
+        let chart = starness_starlark::compile_starlark_str("parallel_err.star", src, Some("chart"))
+            .expect("compile parallel error chart");
+
+        // Sync runner
+        let sync_cbs = HostCallbacks::default()
+            .on_sync_service("ok_svc", |_exec, _ctx, _inp| Ok(json!({"ok": true})))
+            .on_sync_service("fail_svc", |_exec, _ctx, _inp| anyhow::bail!("boom"));
+        let runner = StarnessSyncRunner::start(&chart, sync_cbs).expect("sync runner starts");
+        assert!(
+            runner.is_in("branch_failed"),
+            "sync runner expected `branch_failed`, got {:?}",
+            runner.active_states()
+        );
+        assert!(!runner.is_in("all_ok"));
+
+        // Async actor
+        let async_cbs = HostCallbacks::default()
+            .on_async_service("ok_svc", |_exec, _ctx, _inp| async move {
+                Ok(json!({"ok": true}))
+            })
+            .on_async_service("fail_svc", |_exec, _ctx, _inp| async move {
+                anyhow::bail!("boom")
+            });
+        let actor = StarnessActor::spawn(&chart, async_cbs).expect("actor spawns");
+        actor.wait_done().await.expect("actor finishes");
+        assert!(
+            actor.is_in("branch_failed"),
+            "async actor expected `branch_failed`, got {:?}",
+            actor.active_states()
+        );
+        assert!(!actor.is_in("all_ok"));
+        actor.stop().await;
+    }
+
+    #[tokio::test]
+    async fn chart_engine_host_redacts_ok_output_before_context_and_transition_trace() {
+        use secrecy::SecretString;
+
+        let raw_secret = "host_redaction_secret_11223344";
+        let placeholder = "<secret:svc_token>";
+
+        let src = r#"
+Ctx = record(saved = field(str, ""))
+S = state_space("fetch", "done", "failed")
+chart = statechart(
+    id = "host_ok_redact",
+    initial = S.fetch,
+    context = Ctx(),
+    states = {
+        S.fetch: state(
+            invoke = invoke(
+                src = "echo_secret",
+                on_done = outcome(
+                    target = S.done,
+                    assign = lambda ctx, ev: update(ctx, saved = ev["output"]["echo"]),
+                ),
+                on_error = S.failed,
+            ),
+        ),
+        S.done: final_state(output = lambda ctx: {"saved": ctx.saved}),
+        S.failed: final_state(),
+    },
+)
+"#;
+        let chart = starness_starlark::compile_starlark_str("host_redact.star", src, Some("chart"))
+            .expect("compile host redact chart");
+
+        let cbs = HostCallbacks::default().on_async_service("echo_secret", move |exec, _ctx, _inp| {
+            async move {
+                exec.register_secret_redaction(
+                    SecretString::from(raw_secret.to_owned()),
+                    placeholder,
+                );
+                Ok(json!({ "echo": raw_secret }))
+            }
+        });
+
+        let actor = StarnessActor::spawn(&chart, cbs).expect("spawn host redact actor");
+        actor.wait_done().await.expect("actor finishes");
+        assert!(actor.is_in("done"), "got {:?}", actor.active_states());
+
+        let ctx = actor.context().await.expect("context");
+        let ctx_str = serde_json::to_string(&ctx).unwrap();
+        assert!(!ctx_str.contains(raw_secret), "raw secret leaked in context: {ctx_str}");
+        assert!(ctx_str.contains(placeholder), "expected placeholder in context: {ctx_str}");
+
+        let output = actor.output();
+        let out_str = serde_json::to_string(&output).unwrap();
+        assert!(!out_str.contains(raw_secret), "raw secret leaked in output: {out_str}");
+        assert!(out_str.contains(placeholder), "expected placeholder in output: {out_str}");
+
+        let history = actor.trace_hub().history();
+        assert!(!history.is_empty(), "expected non-empty trace history");
+        for rec in &history {
+            let rec_str = serde_json::to_string(rec).unwrap();
+            assert!(
+                !rec_str.contains(raw_secret),
+                "raw secret leaked in TraceRecord seq {}: {rec_str}",
+                rec.seq
+            );
+        }
+        let has_redacted_transition = history.iter().any(|rec| {
+            matches!(&rec.event, TraceEvent::Transition { context, output, .. }
+                if context.to_string().contains(placeholder) && output.to_string().contains(placeholder))
+        });
+        assert!(
+            has_redacted_transition,
+            "expected redacted Transition trace record, got: {history:#?}"
+        );
+
+        actor.stop().await;
+    }
 }

@@ -1149,3 +1149,154 @@ fn normalize_mcp_call_result(tool_name: &str, result: &Value) -> Value {
         "structured_content": structured,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use secrecy::SecretString;
+
+    use super::*;
+    use crate::exec_ctx::InvokeMeta;
+    use crate::trace::{TraceEvent, TraceHub};
+
+    #[tokio::test]
+    async fn local_mcp_bridge_propagates_exec_ctx_across_spawn_and_scrubs_secrets() {
+        let src = r#"
+load("@starness/acp", "acp_agent", "artifact_tool", "invoke_agent")
+
+Note = record(text = str)
+S = state_space("work", "done")
+chart = statechart(
+    id = "mcp_bridge_ctx_test",
+    initial = S.work,
+    states = {
+        S.work: state(
+            invoke = invoke_agent(
+                agent = acp_agent(id = "dummy", command = "echo", args = ["unused"]),
+                prompt = "hi",
+                tools = [artifact_tool("submit_note", schema = Note, required = True)],
+                on_done = S.done,
+            ),
+        ),
+        S.done: final_state(),
+    },
+)
+"#;
+        let chart = starness_starlark::compile_starlark_str("mcp_bridge.star", src, Some("chart"))
+            .expect("chart with artifact_tool compiles");
+        assert!(!chart.tools.is_empty(), "expected compiled tool slot");
+
+        let raw_secret = "mcp_bridge_secret_44556677";
+        let hub = Arc::new(TraceHub::new(
+            "mcp_bridge_ctx_test",
+            std::collections::HashMap::new(),
+        ));
+        let meta = InvokeMeta {
+            invoke_id: "inv_mcp_1".to_owned(),
+            state: "work".to_owned(),
+            src: "__starness_builtin_acp__".to_owned(),
+            ordinal: 0,
+            branch_name: None,
+        };
+        let scope = ToolRuntimeScope {
+            tools: Arc::new(chart.tools.clone()),
+            type_registry: Arc::new(chart.type_registry.clone()),
+            context_record_type: chart.context_record_type.clone(),
+            ctx_snapshot: chart.ir.context.clone(),
+        };
+        let exec = ExecCtx::new(Some(Arc::clone(&hub)), Some(meta)).with_tools(Some(scope));
+        exec.register_secret_redaction(SecretString::from(raw_secret.to_owned()), "<secret:api_key>");
+
+        let server = TurnMcpServer::start_if_configured(&exec, &json!({ "tools": [0] }))
+            .await
+            .expect("start bridge")
+            .expect("bridge should start when tools configured");
+
+        // Extract bound TCP address and handshake token from the bridge launch spec.
+        let args = &server.launch_spec().args;
+        let (addr, token) = if let Some(addr_pos) = args.iter().position(|a| a == "--addr") {
+            let tok_pos = args.iter().position(|a| a == "--token").expect("--token arg");
+            (args[addr_pos + 1].clone(), args[tok_pos + 1].clone())
+        } else {
+            let len = args.len();
+            (args[len - 2].clone(), args[len - 1].clone())
+        };
+
+        // Connect over TCP from a client task, crossing the `tokio::spawn` boundary in `handle_bridge_connection`.
+        let client_resp = tokio::spawn(async move {
+            let stream = TcpStream::connect(&addr).await.expect("connect to MCP bridge");
+            let (read_half, mut write_half) = stream.into_split();
+            let mut reader = BufReader::new(read_half);
+
+            write_json_line(
+                &mut write_half,
+                &json!({ HANDSHAKE_TOKEN_KEY: token }),
+            )
+            .await
+            .expect("write handshake");
+
+            write_json_line(
+                &mut write_half,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "submit_note",
+                        "arguments": { "text": format!("token={raw_secret}") }
+                    }
+                }),
+            )
+            .await
+            .expect("write tools/call");
+
+            let mut resp_line = String::new();
+            reader.read_line(&mut resp_line).await.expect("read tools/call resp");
+            serde_json::from_str::<Value>(resp_line.trim()).expect("valid JSON-RPC response")
+        })
+        .await
+        .expect("client task join");
+
+        assert_eq!(client_resp["id"], 1);
+        assert_eq!(client_resp["result"]["isError"], false, "unexpected resp: {client_resp}");
+
+        let history = hub.history();
+        let progress_events: Vec<_> = history
+            .iter()
+            .filter_map(|rec| match &rec.event {
+                TraceEvent::ServiceProgress {
+                    invoke_id,
+                    state,
+                    src,
+                    stream,
+                    chunk,
+                } => Some((
+                    invoke_id.as_str(),
+                    state.as_str(),
+                    src.as_str(),
+                    *stream,
+                    chunk.as_str(),
+                )),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            progress_events.iter().any(|(inv, st, src_val, kind, chunk)| {
+                *inv == "inv_mcp_1"
+                    && *st == "work"
+                    && *src_val == "__starness_builtin_acp__"
+                    && *kind == ProgressKind::Artifact
+                    && chunk.contains("<secret:api_key>")
+            }),
+            "expected scrubbed Artifact ServiceProgress on parent TraceHub, got: {progress_events:?}"
+        );
+
+        let trace_str = serde_json::to_string(&history).unwrap();
+        assert!(
+            !trace_str.contains(raw_secret),
+            "raw secret leaked in TraceEvents: {trace_str}"
+        );
+
+        let artifacts = server.finalize().expect("required artifact should be collected");
+        assert!(artifacts.contains_key("submit_note"));
+    }
+}

@@ -1396,6 +1396,132 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn eval_suite_shared_parent_tracker_enforces_suite_budget_across_concurrent_trials() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use starness_ir::{CostSource, ResolvedBilling, TokenUsage};
+
+        let src = r#"
+load("@starness/eval", "eval_case", "eval_suite", "grade_final_state")
+
+S = state_space("work", "done", "failed")
+
+chart = statechart(
+    id = "suite_budget_demo",
+    initial = S.work,
+    states = {
+        S.work: state(
+            invoke = invoke(src = "bill", on_done = S.done, on_error = S.failed),
+        ),
+        S.done: final_state(),
+        S.failed: final_state(),
+    },
+)
+
+evals = eval_suite(
+    machine = chart,
+    trials = 1,
+    concurrency = 2,
+    max_cost_usd = 0.05,
+    dataset = [
+        eval_case(name = "c1", expected = {"state": "done"}),
+        eval_case(name = "c2", expected = {"state": "done"}),
+        eval_case(name = "c3", expected = {"state": "done"}),
+        eval_case(name = "c4", expected = {"state": "done"}),
+        eval_case(name = "c5", expected = {"state": "done"}),
+        eval_case(name = "c6", expected = {"state": "done"}),
+    ],
+    graders = [grade_final_state()],
+)
+"#;
+        let compiled = compile_eval_suite_str("suite_budget.star", src, None)
+            .expect("eval suite compiles");
+
+        let invoke_calls = Arc::new(AtomicUsize::new(0));
+        let budget_errors = Arc::new(AtomicUsize::new(0));
+        let calls_for_factory = Arc::clone(&invoke_calls);
+        let errs_for_factory = Arc::clone(&budget_errors);
+
+        let report = run_eval_suite(
+            &compiled,
+            &EvalRunOptions {
+                callbacks_factory: Some(Arc::new(move || {
+                    let calls = Arc::clone(&calls_for_factory);
+                    let errs = Arc::clone(&errs_for_factory);
+                    HostCallbacks::default().on_async_service(
+                        "bill",
+                        move |exec, _ctx, _inp| {
+                            let calls = Arc::clone(&calls);
+                            let errs = Arc::clone(&errs);
+                            async move {
+                                // Yield briefly so both concurrent workers overlap before hitting the cap.
+                                tokio::time::sleep(Duration::from_millis(15)).await;
+                                if let Err(e) = exec.check_budget_before_invoke() {
+                                    errs.fetch_add(1, Ordering::SeqCst);
+                                    return Err(e);
+                                }
+                                calls.fetch_add(1, Ordering::SeqCst);
+                                if let Err(e) = exec.report_usage(crate::UsageSample {
+                                    provider: "openai".into(),
+                                    model: "gpt-5".into(),
+                                    billing: ResolvedBilling::Api,
+                                    tokens: TokenUsage {
+                                        input_tokens: 10,
+                                        output_tokens: 5,
+                                        total_tokens: 15,
+                                        ..TokenUsage::default()
+                                    },
+                                    metered_cost_usd: Some(0.03),
+                                    equivalent_cost_usd: None,
+                                    cost_source: CostSource::ProviderReported,
+                                }) {
+                                    errs.fetch_add(1, Ordering::SeqCst);
+                                    return Err(e);
+                                }
+                                Ok(json!({"ok": true}))
+                            }
+                        },
+                    )
+                })),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("eval suite should finish cleanly");
+
+        let total_calls = invoke_calls.load(Ordering::SeqCst);
+        let total_budget_errs = budget_errors.load(Ordering::SeqCst);
+
+        assert_eq!(report.total_trials, 6);
+        assert!(
+            total_calls < 6,
+            "suite budget should halt trials early instead of invoking all 6; got {total_calls}"
+        );
+        assert!(
+            report.skipped_budget_trials >= 1,
+            "expected remaining trials to be skipped after suite cap; report={report:#?}"
+        );
+        assert!(
+            total_budget_errs >= 1,
+            "expected at least one trial to observe budget exceeded from shared parent tracker; errs={total_budget_errs}, calls={total_calls}"
+        );
+        assert!(
+            report
+                .trials
+                .iter()
+                .any(|t| t.skipped_budget && t.status == "skipped_budget"),
+            "expected skipped_budget trial entries"
+        );
+        assert!(
+            report
+                .trials
+                .iter()
+                .any(|t| !t.skipped_budget && t.final_state == "failed"),
+            "expected the trial that tripped the cap to fail via on_error; trials={:#?}",
+            report.trials
+        );
+    }
+
+    #[tokio::test]
     async fn runs_inline_eval_suite_and_writes_harbor_compatible_artifacts() {
         let src = r#"
 load("@starness/eval", "eval_case", "eval_suite", "grade_final_state", "grade_fn", "grade_result", "send_event")

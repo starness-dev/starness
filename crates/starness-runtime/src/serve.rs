@@ -2428,4 +2428,258 @@ chart = statechart(
         assert!(actor.trace_hub().usage_tracker().check_before_invoke().is_err());
         actor.stop().await;
     }
+
+    async fn send_http_raw(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+    ) -> (u16, Value) {
+        let mut stream = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("connect to serve listener");
+        let payload = body
+            .map(|v| serde_json::to_string(v).expect("serialize request body"))
+            .unwrap_or_default();
+        let req = if payload.is_empty() {
+            format!(
+                "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+            )
+        } else {
+            format!(
+                "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                payload.len()
+            )
+        };
+        stream
+            .write_all(req.as_bytes())
+            .await
+            .expect("write HTTP request");
+        let mut buf = Vec::new();
+        stream
+            .read_to_end(&mut buf)
+            .await
+            .expect("read HTTP response");
+        let raw = String::from_utf8(buf).expect("utf8 HTTP response");
+        let (head, body_str) = raw
+            .split_once("\r\n\r\n")
+            .expect("HTTP response header/body separator");
+        let status_line = head.lines().next().expect("HTTP status line");
+        let status: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .expect("HTTP status code");
+        let parsed: Value = serde_json::from_str(body_str)
+            .unwrap_or_else(|e| panic!("invalid JSON body ({e}): {body_str}"));
+        (status, parsed)
+    }
+
+    #[tokio::test]
+    async fn http_usage_persists_across_restarts_and_completed_instance() {
+        use std::time::Duration;
+        use starness_ir::{CostSource, ResolvedBilling, TokenUsage};
+
+        let src = r#"
+S = state_space("step1", "waiting", "step2", "done", "failed")
+chart = statechart(
+    id = "usage_e2e",
+    initial = S.step1,
+    budget = budget(max_cost_usd = 0.05, on_exceeded = "fail"),
+    states = {
+        S.step1: state(
+            invoke = invoke(
+                src = "bill",
+                on_done = S.waiting,
+                on_error = S.failed,
+            ),
+        ),
+        S.waiting: state(
+            on = [transition(event = "NEXT", target = S.step2)],
+        ),
+        S.step2: state(
+            invoke = invoke(
+                src = "bill",
+                on_done = S.done,
+                on_error = S.failed,
+            ),
+        ),
+        S.done: final_state(),
+        S.failed: final_state(),
+    },
+)
+"#;
+        let chart = starness_starlark::compile_starlark_str("usage_e2e.star", src, Some("chart"))
+            .expect("compile usage_e2e chart");
+
+        let make_callbacks = || {
+            HostCallbacks::default().on_async_service("bill", |exec, _ctx, _inp| async move {
+                exec.report_usage(crate::UsageSample {
+                    provider: "openai".into(),
+                    model: "gpt-5".into(),
+                    billing: ResolvedBilling::Api,
+                    tokens: TokenUsage {
+                        input_tokens: 10,
+                        output_tokens: 5,
+                        total_tokens: 15,
+                        ..TokenUsage::default()
+                    },
+                    metered_cost_usd: Some(0.04),
+                    equivalent_cost_usd: None,
+                    cost_source: CostSource::ProviderReported,
+                })?;
+                Ok(json!({"ok": true}))
+            })
+        };
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let db_path = std::env::temp_dir().join(format!(
+            "starness_serve_usage_e2e_{}_{nanos}.sqlite",
+            std::process::id()
+        ));
+        let db_str = db_path.to_string_lossy().into_owned();
+
+        let boot = |db: String, chart: CompiledChart, cbs: HostCallbacks| async move {
+            let (listener, addr) = bind_serve_listener("127.0.0.1:0")
+                .await
+                .expect("bind serve listener");
+            let shutdown = Arc::new(Notify::new());
+            let task = tokio::spawn(serve_charts_http(
+                vec![ServeDefinition {
+                    chart,
+                    callbacks: cbs,
+                    ui_sheet: None,
+                }],
+                listener,
+                ServeOptions {
+                    bind_addr: addr.to_string(),
+                    db,
+                    shutdown: Some(Arc::clone(&shutdown)),
+                    default_budget: None,
+                },
+            ));
+            (addr, shutdown, task)
+        };
+
+        // Server 1: create inst-1, wait for `waiting`, inspect live `/usage`.
+        let (addr1, shutdown1, task1) = boot(db_str.clone(), chart.clone(), make_callbacks()).await;
+        let (st, created) = send_http_raw(
+            addr1,
+            "POST",
+            "/machines/usage_e2e/instances",
+            Some(&json!({"id": "inst-1"})),
+        )
+        .await;
+        assert!(st == 200 || st == 201, "create failed ({st}): {created}");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let (gst, inst) =
+                send_http_raw(addr1, "GET", "/machines/usage_e2e/instances/inst-1", None).await;
+            assert_eq!(gst, 200, "get instance failed: {inst}");
+            if inst["status"] == "waiting"
+                || inst["state_ids"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|s| s == "usage_e2e.waiting" || s == "waiting"))
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for `waiting` state; last snapshot: {inst}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let (ust1, usage1) = send_http_raw(
+            addr1,
+            "GET",
+            "/machines/usage_e2e/instances/inst-1/usage",
+            None,
+        )
+        .await;
+        assert_eq!(ust1, 200, "usage1 failed: {usage1}");
+        assert_eq!(usage1["totals"]["calls"], 1);
+        assert!(
+            (usage1["totals"]["metered_cost_usd"].as_f64().unwrap() - 0.04).abs() < 1e-9,
+            "unexpected usage1 cost: {usage1}"
+        );
+        assert_eq!(usage1["budget_exceeded"], false);
+
+        shutdown1.notify_waiters();
+        task1.await.expect("server 1 join").expect("server 1 exit");
+
+        // Server 2: rehydrate inst-1 from SQLite and verify budget did not reset.
+        let (addr2, shutdown2, task2) = boot(db_str.clone(), chart.clone(), make_callbacks()).await;
+        let (ust2, usage2) = send_http_raw(
+            addr2,
+            "GET",
+            "/machines/usage_e2e/instances/inst-1/usage",
+            None,
+        )
+        .await;
+        assert_eq!(ust2, 200, "usage2 failed: {usage2}");
+        assert_eq!(usage2["totals"]["calls"], 1);
+        assert!(
+            (usage2["totals"]["metered_cost_usd"].as_f64().unwrap() - 0.04).abs() < 1e-9,
+            "unexpected usage2 cost after restart: {usage2}"
+        );
+        assert_eq!(usage2["budget_exceeded"], false);
+
+        // Send NEXT so step2 records another $0.04 (crossing $0.05 cap) and terminates.
+        let (est, ev_resp) = send_http_raw(
+            addr2,
+            "POST",
+            "/machines/usage_e2e/instances/inst-1/events/NEXT",
+            None,
+        )
+        .await;
+        assert_eq!(est, 200, "send NEXT failed: {ev_resp}");
+
+        let deadline2 = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let (gst, inst) =
+                send_http_raw(addr2, "GET", "/machines/usage_e2e/instances/inst-1", None).await;
+            assert_eq!(gst, 200, "get instance failed: {inst}");
+            let status = inst["status"].as_str().unwrap_or("");
+            if status == "completed" || status == "failed" || status == "done" {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline2,
+                "timed out waiting for terminal status; last snapshot: {inst}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        shutdown2.notify_waiters();
+        task2.await.expect("server 2 join").expect("server 2 exit");
+
+        // Server 3: fresh server where completed instance is NOT live in RAM (`store.load_instance_usage`).
+        let (addr3, shutdown3, task3) = boot(db_str.clone(), chart, make_callbacks()).await;
+        let (ust3, usage3) = send_http_raw(
+            addr3,
+            "GET",
+            "/machines/usage_e2e/instances/inst-1/usage",
+            None,
+        )
+        .await;
+        assert_eq!(ust3, 200, "usage3 failed: {usage3}");
+        assert_eq!(usage3["totals"]["calls"], 2, "unexpected usage3: {usage3}");
+        assert!(
+            (usage3["totals"]["metered_cost_usd"].as_f64().unwrap() - 0.08).abs() < 1e-9,
+            "unexpected usage3 cost: {usage3}"
+        );
+        assert_eq!(usage3["budget_exceeded"], true, "unexpected usage3: {usage3}");
+
+        shutdown3.notify_waiters();
+        task3.await.expect("server 3 join").expect("server 3 exit");
+
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(format!("{db_str}-wal"));
+        let _ = std::fs::remove_file(format!("{db_str}-shm"));
+    }
 }

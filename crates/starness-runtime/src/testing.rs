@@ -3005,4 +3005,138 @@ chart = statechart(
         assert_eq!(log.len(), 1);
         assert_eq!(log[0].branch.as_deref(), Some("lint"));
     }
+
+    #[test]
+    fn sync_test_runner_supports_typed_launch_input_and_on_final() {
+        let child_src = r#"
+ChildInput = record(
+    item = str,
+    approve = field(bool, True),
+)
+ChildCtx = record(
+    label = str,
+    approved = bool,
+)
+ChildOut = record(summary = str)
+S = state_space("check", "approved", "rejected")
+chart = statechart(
+    id = "typed_child_sync",
+    input = ChildInput,
+    context = lambda inp: ChildCtx(label = "item:" + inp.item, approved = inp.approve),
+    initial = S.check,
+    states = {
+        S.check: state(
+            always = [
+                outcome(target = S.approved, guard = lambda ctx, _ev: ctx.approved),
+                outcome(target = S.rejected),
+            ],
+        ),
+        S.approved: final_state(output = lambda ctx: ChildOut(summary = "ok:" + ctx.label)),
+        S.rejected: final_state(output = lambda ctx: ChildOut(summary = "no:" + ctx.label)),
+    },
+)
+"#;
+        let parent_src = r#"
+load("child.star", "ChildInput", "ChildOut", ChildS = "S", child_chart = "chart")
+ParentCtx = record(
+    approve = field(bool, False),
+    branch = field(str, ""),
+    summary = field(str, ""),
+)
+S = state_space("run_child", "ok", "nope", "failed")
+chart = statechart(
+    id = "typed_parent_sync",
+    initial = S.run_child,
+    context = ParentCtx(),
+    states = {
+        S.run_child: state(
+            invoke = invoke_statechart(
+                id = "check_child",
+                chart = child_chart,
+                input = lambda ctx: ChildInput(item = "widget", approve = ctx.approve),
+                on_final = {
+                    ChildS.approved: outcome(
+                        target = S.ok,
+                        assign = lambda ctx, ev: update(
+                            ctx,
+                            branch = "approved",
+                            summary = statechart_output(ev, ChildOut).summary,
+                        ),
+                    ),
+                    ChildS.rejected: outcome(
+                        target = S.nope,
+                        assign = lambda ctx, ev: update(
+                            ctx,
+                            branch = "rejected",
+                            summary = statechart_output(ev, ChildOut).summary,
+                        ),
+                    ),
+                },
+                on_error = S.failed,
+            ),
+        ),
+        S.ok: final_state(),
+        S.nope: final_state(),
+        S.failed: final_state(),
+    },
+)
+"#;
+        let test_src = r#"
+load("parent.star", "chart", "S")
+load(
+    "@starness/test",
+    "assert_context",
+    "assert_terminal",
+    "scenario",
+    "stub_statechart",
+    "suite",
+)
+
+tests = suite(
+    machine = chart,
+    scenarios = [
+        scenario(
+            name = "child_approved_routes_to_ok",
+            context = {"approve": True},
+            stubs = [
+                stub_statechart(S.run_child, real_statechart = True, stubs = []),
+            ],
+            expect = [
+                assert_terminal(S.ok),
+                assert_context(branch = "approved", summary = "ok:item:widget"),
+            ],
+        ),
+        scenario(
+            name = "child_rejected_routes_to_nope",
+            context = {"approve": False},
+            stubs = [
+                stub_statechart(S.run_child, real_statechart = True, stubs = []),
+            ],
+            expect = [
+                assert_terminal(S.nope),
+                assert_context(branch = "rejected", summary = "no:item:widget"),
+            ],
+        ),
+    ],
+)
+"#;
+        let resolver = starness_starlark::InMemoryResolver::new(HashMap::from([
+            ("child.star".to_owned(), child_src.to_owned()),
+            ("parent.star".to_owned(), parent_src.to_owned()),
+        ]));
+        let compiled = starness_starlark::compile_test_suite_with_resolver(
+            "typed_child_test.star",
+            test_src,
+            None,
+            &resolver,
+        )
+        .expect("typed parent/child test suite compiles");
+        let report = run_test_suite(&compiled, None);
+        assert!(
+            report.all_passed(),
+            "expected both on_final scenarios to pass, got: {report:#?}"
+        );
+        assert_eq!(report.passed, 2);
+        assert_eq!(report.failed, 0);
+    }
 }
