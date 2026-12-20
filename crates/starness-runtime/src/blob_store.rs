@@ -357,6 +357,54 @@ impl ObjectBlobStore {
         self.instance_store
             .delete_blobs_for_instance(machine_id, instance_id)
     }
+
+    /// Drains queued object keys from the durable `pending_blob_deletes` outbox in batches.
+    ///
+    /// Treats `object_store::Error::NotFound` as success and acknowledges a key in
+    /// [`InstanceStore`] only after the raw object delete succeeds. Permanently invalid object
+    /// keys are logged and acknowledged so they cannot head-of-line block valid entries. Keys
+    /// whose deletion fails transiently remain in the outbox for retry.
+    pub async fn drain_pending_deletes(&self) -> anyhow::Result<usize> {
+        const BATCH_SIZE: usize = 1000;
+        let mut total_drained = 0usize;
+        loop {
+            let keys = self.instance_store.list_pending_blob_deletes(BATCH_SIZE)?;
+            if keys.is_empty() {
+                break;
+            }
+            let batch_len = keys.len();
+            let mut batch_progressed = 0usize;
+            for raw_key in keys {
+                let key = match ObjectPath::parse(&raw_key) {
+                    Ok(k) => k,
+                    Err(err) => {
+                        eprintln!(
+                            "[blob_store] quarantining invalid queued object key in pending_blob_deletes `{raw_key}`: {err}"
+                        );
+                        self.instance_store.ack_pending_blob_delete(&raw_key)?;
+                        batch_progressed += 1;
+                        continue;
+                    }
+                };
+                match self.object_store.delete(&key).await {
+                    Ok(()) | Err(object_store::Error::NotFound { .. }) => {
+                        self.instance_store.ack_pending_blob_delete(&raw_key)?;
+                        total_drained += 1;
+                        batch_progressed += 1;
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "[blob_store] transient failure deleting queued blob `{raw_key}`: {err}"
+                        );
+                    }
+                }
+            }
+            if batch_len < BATCH_SIZE || batch_progressed == 0 {
+                break;
+            }
+        }
+        Ok(total_drained)
+    }
 }
 
 #[cfg(test)]
@@ -726,5 +774,156 @@ mod tests {
         };
         let path_json = serde_json::to_value(&with_path).expect("serialize with path");
         assert_eq!(path_json["path"], "/tmp/blobs/abc123-doc.pdf");
+    }
+
+    #[derive(Debug)]
+    struct FlakyDeleteObjectStore {
+        inner: Arc<dyn ObjectStore>,
+        fail_deletes: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl std::fmt::Display for FlakyDeleteObjectStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "FlakyDeleteObjectStore({})", self.inner)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for FlakyDeleteObjectStore {
+        async fn put_opts(
+            &self,
+            location: &ObjectPath,
+            payload: PutPayload,
+            opts: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &ObjectPath,
+            opts: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &ObjectPath,
+            options: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            self.inner.get_opts(location, options).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<'static, object_store::Result<ObjectPath>>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<ObjectPath>> {
+            use futures::StreamExt as _;
+            let inner = Arc::clone(&self.inner);
+            let fail = Arc::clone(&self.fail_deletes);
+            locations
+                .then(move |res| {
+                    let inner = Arc::clone(&inner);
+                    let fail = Arc::clone(&fail);
+                    async move {
+                        let loc = res?;
+                        if fail.load(std::sync::atomic::Ordering::SeqCst) {
+                            return Err(object_store::Error::Generic {
+                                store: "flaky",
+                                source: Box::new(std::io::Error::other(
+                                    "simulated transient S3 error",
+                                )),
+                            });
+                        }
+                        inner.delete(&loc).await?;
+                        Ok(loc)
+                    }
+                })
+                .boxed()
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&ObjectPath>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&ObjectPath>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &ObjectPath,
+            to: &ObjectPath,
+            options: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    #[tokio::test]
+    async fn drain_pending_deletes_retries_transient_failures_and_acks_not_found() {
+        let store: Arc<dyn InstanceStore> = Arc::new(SqliteStore::open(":memory:").unwrap());
+        seed_instance(store.as_ref(), "m1", "i1");
+
+        let mem: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let fail_flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let obj: Arc<dyn ObjectStore> = Arc::new(FlakyDeleteObjectStore {
+            inner: Arc::clone(&mem),
+            fail_deletes: Arc::clone(&fail_flag),
+        });
+        let blobs = ObjectBlobStore::new(Arc::clone(&store), obj);
+
+        let b1 = blobs
+            .put("m1", "i1", "a.bin", None, b"payload-a")
+            .await
+            .unwrap();
+        let b2 = blobs
+            .put("m1", "i1", "b.bin", None, b"payload-b")
+            .await
+            .unwrap();
+
+        // Remove b2's raw object beforehand to confirm NotFound is treated as success.
+        let b2_key = ObjectPath::parse(
+            &store
+                .get_blob("m1", "i1", &b2.blob_id)
+                .unwrap()
+                .unwrap()
+                .object_key,
+        )
+        .unwrap();
+        mem.delete(&b2_key).await.unwrap();
+
+        let mut snap = store.get_instance("m1", "i1").unwrap().unwrap();
+        snap.status = crate::InstanceStatus::Completed;
+        snap.done = true;
+        store.upsert_instance(&snap).unwrap();
+
+        let queued = match store
+            .purge_instance_and_queue_blob_deletes("m1", "i1")
+            .unwrap()
+        {
+            crate::store::PurgeOutcome::Purged(keys) => keys,
+            other => panic!("expected Purged, got {other:?}"),
+        };
+        assert_eq!(queued.len(), 2);
+        assert!(b1.blob_id != b2.blob_id);
+
+        // First drain fails transiently; both keys stay queued and raw object still exists.
+        assert_eq!(blobs.drain_pending_deletes().await.unwrap(), 0);
+        assert_eq!(store.list_pending_blob_deletes(100).unwrap().len(), 2);
+        assert_eq!(list_all_object_keys(&mem).await.len(), 1);
+
+        // Flip healthy: second drain deletes b1, treats b2 as NotFound success, clears outbox.
+        fail_flag.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(blobs.drain_pending_deletes().await.unwrap(), 2);
+        assert!(store.list_pending_blob_deletes(100).unwrap().is_empty());
+        assert!(list_all_object_keys(&mem).await.is_empty());
     }
 }

@@ -62,7 +62,7 @@ Starness statically validates every view name, state target, and dispatched even
 
 - **20 built-in widgets**: `Stack`, `Card`, `Markdown`, `Alert`, `KeyValue`, `Table`, `Badge`, `TextInput`, `Textarea`, `Select`, `MultiSelect`, `Button`, `MarkdownReview`, `DiffReview`, plus AI widgets (`Conversation`, `PromptInput`, `ToolCall`, `Reasoning`, `TaskList`, `Terminal`).
 - **Canonical `Conversation` rendering**: Reads `{ "role", "parts": [...] }` canonical messages, pairs `tool_call` / `tool_result` strictly by `call_id`, displays errors via explicit `is_error`, and hides opaque `custom` provider blocks.
-- **Drag-and-drop file attachments**: Set `"allow_attachments": true` on `PromptInput` — works via native drag-and-drop/file picker in the Web UI and bracketed-paste drag-and-drop in macOS/Linux terminals.
+- **Drag-and-drop file attachments**: Set `"allow_attachments": true` on `PromptInput` (configure the event payload key with `"files_field"`, default `"files"`). Works via native drag-and-drop/file picker in the Web UI (uploading to `POST .../files` and attaching `BlobRef` handles with `{blob_id, sha256, name, mime, size}`) and bracketed-paste drag-and-drop in macOS/Linux terminals. Both Web UI and TUI verify MIME types using magic-byte sniffing (`starness_ir::detect_mime`) rather than trusting filenames or browser headers alone.
 - **Declarative shortcuts**: Set `"shortcut": "Esc"` on any `Button` to bind a keyboard shortcut in both the Web UI and Terminal TUI.
 - **Custom frontends & TUIs**: When you outgrow the built-in views, ignore `*.ui.json` and build custom web apps, custom TUIs, CLI tools, or desktop clients over `starness serve`'s HTTP + SSE API.
 

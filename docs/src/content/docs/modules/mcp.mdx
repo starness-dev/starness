@@ -89,10 +89,15 @@ def mcp_result(event: dict) -> McpResult
 ```
 
 Use `mcp_result(ev)` inside `on_done` guards and `assign` reducers to inspect the typed response:
-- `res.text`: Flattened text content returned by the MCP server.
-- `res.data`: Structured JSON payload if the server returned structured content (`None` otherwise).
+- `res.text`: Flattened text content returned by the MCP server (joined by `\n`).
+- `res.data`: `structured_content` when non-null; otherwise parsed JSON when trimmed `text` starts with `{` or `[`; otherwise the raw scalar string (numeric, boolean, and plain-text outputs are preserved as strings without silent coercion).
 - `res.is_error`: Whether the MCP tool reported `isError: true` (relevant when `check_tool_error = False`).
 - `res.tool`: Name of the tool that ran.
+
+The raw `ev["output"]` dict also includes:
+- `content`: Original MCP `content` array returned by the server.
+- `media_parts`: Non-text items (images, audio, embedded resources) extracted from `content`.
+- `structured_content`: Original MCP `structuredContent` payload (`None` when absent).
 
 ---
 

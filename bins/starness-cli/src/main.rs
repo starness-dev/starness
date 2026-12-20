@@ -320,6 +320,24 @@ enum Commands {
         /// Fail immediately if a metered model has no known pricing instead of warning.
         #[arg(long)]
         require_pricing: bool,
+
+        /// Bearer token required on protected API routes (`Authorization: Bearer <TOKEN>`).
+        /// Prefer setting `STARNESS_SERVE_TOKEN` over passing `--auth-token` on argv so the token
+        /// is not visible in process listings.
+        #[arg(long = "auth-token", value_name = "TOKEN")]
+        auth_token: Option<String>,
+
+        /// Explicitly allow binding without authentication on non-loopback interfaces.
+        #[arg(long = "insecure-no-auth")]
+        insecure_no_auth: bool,
+
+        /// Allowlisted CORS `Origin` header (repeatable; empty = same-origin only).
+        #[arg(long = "cors-origin", value_name = "ORIGIN")]
+        cors_origin: Vec<String>,
+
+        /// Allow `DELETE /machines/:machine/instances/:id?purge=true` on terminal instances.
+        #[arg(long = "allow-purge")]
+        allow_purge: bool,
     },
 
     /// Expose a `.star` statechart workflow over `stdio` as an Agent Client Protocol (ACP v1) agent.
@@ -686,6 +704,10 @@ fn main() -> ExitCode {
             max_tokens,
             max_cost_usd,
             require_pricing,
+            auth_token,
+            insecure_no_auth,
+            cors_origin,
+            allow_purge,
         } => {
             let cli_budget = match build_cli_budget(max_tokens, max_cost_usd, require_pricing) {
                 Ok(b) => b,
@@ -694,7 +716,26 @@ fn main() -> ExitCode {
                     return ExitCode::from(1);
                 }
             };
-            run_serve(&paths, export.as_deref(), &ui, &bind, &db, cli_budget)
+            let auth_token = match auth_token.or_else(|| std::env::var("STARNESS_SERVE_TOKEN").ok()) {
+                Some(raw) if raw.trim().is_empty() => {
+                    eprintln!("ERROR --auth-token / STARNESS_SERVE_TOKEN must not be empty");
+                    return ExitCode::from(1);
+                }
+                Some(raw) => Some(secrecy::SecretString::from(raw.trim().to_owned())),
+                None => None,
+            };
+            run_serve(
+                &paths,
+                export.as_deref(),
+                &ui,
+                &bind,
+                &db,
+                cli_budget,
+                auth_token,
+                insecure_no_auth,
+                cors_origin,
+                allow_purge,
+            )
         }
         Commands::Acp { file, export } => run_acp_server(&file, export.as_deref()),
         Commands::Mcp {
@@ -3485,6 +3526,7 @@ fn collect_star_files(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
     Ok(files)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_serve(
     paths: &[PathBuf],
     export: Option<&str>,
@@ -3492,6 +3534,10 @@ fn run_serve(
     bind: &str,
     db: &str,
     default_budget: Option<starness_ir::BudgetOverride>,
+    auth_token: Option<secrecy::SecretString>,
+    insecure_no_auth: bool,
+    cors_allowed_origins: Vec<String>,
+    allow_purge: bool,
 ) -> ExitCode {
     let star_files = match collect_star_files(paths) {
         Ok(list) => list,
@@ -3552,13 +3598,33 @@ fn run_serve(
         }
     };
 
+    let authenticator: Option<std::sync::Arc<dyn starness_runtime::ServeAuthenticator>> =
+        auth_token.map(|tok| {
+            std::sync::Arc::new(starness_runtime::BearerTokenAuthenticator::new(tok))
+                as std::sync::Arc<dyn starness_runtime::ServeAuthenticator>
+        });
     let options = ServeOptions {
         bind_addr: bind.to_owned(),
         db: db.to_owned(),
         shutdown: None,
         default_budget,
+        authenticator,
+        allow_unauthenticated_remote: insecure_no_auth,
+        cors_allowed_origins,
+        allow_purge,
         ..ServeOptions::default()
     };
+
+    if !starness_runtime::is_loopback_bind_addr(&options.bind_addr)
+        && options.authenticator.is_none()
+        && !options.allow_unauthenticated_remote
+    {
+        eprintln!(
+            "ERROR refusing to bind unauthenticated server to non-loopback address `{}`: set STARNESS_SERVE_TOKEN / --auth-token (or pass --insecure-no-auth behind a trusted proxy/Tailscale)",
+            options.bind_addr
+        );
+        return ExitCode::from(1);
+    }
 
     rt.block_on(async move {
         let (listener, local_addr) = match bind_serve_listener(&options.bind_addr).await {

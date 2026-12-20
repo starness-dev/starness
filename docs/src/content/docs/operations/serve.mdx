@@ -12,26 +12,43 @@ starness serve examples/01_chat_harness.star \
   --db starness.db
 ```
 
-With `--db starness.db`, waiting and active instances survive restarts and automatically rehydrate on startup.
+With `--db starness.db`, waiting and active instances survive restarts and automatically rehydrate on startup. Uploaded blob bytes are stored separately via `object_store` under `<db_stem>.blobs/` by default (or `InMemory` for `:memory:`), while metadata is indexed in SQLite (`instance_blobs`).
+
+## CLI Flags & Security Defaults
+
+- `--auth-token <TOKEN>` (`env: STARNESS_SERVE_TOKEN`; prefer the environment variable so tokens stay out of `ps` listings) — Require `Authorization: Bearer <TOKEN>` on all protected API routes (`/machines*`, `/trace`, `/internal/timers/tick`, `/mcp`, `/machines/:machine/mcp`). Public routes (`GET /`, `GET /health`, `GET /ui`, `GET /ui/*`) remain accessible without a token; when auth is enabled, unauthenticated `GET /health` returns only `{"ok": true}`.
+- `--insecure-no-auth` — Explicitly allow binding without authentication on non-loopback interfaces (for deployments behind a trusted proxy or private network). Without either `--auth-token` or `--insecure-no-auth`, non-loopback binds fail closed on startup.
+- `--cors-origin <ORIGIN>` *(repeatable)* — Allowlist CORS `Origin` values. Defaults to empty (same-origin only; no `Access-Control-Allow-Origin` header is emitted). When an origin is allowlisted, `Vary: Origin` is emitted and `OPTIONS` preflight allows `Authorization`.
+- `--allow-purge` — Enable `DELETE /machines/:machine/instances/:id?purge=true` on **terminal** instances (`cancelled`, `completed`, or `failed`). Disabled by default (`403 Forbidden`).
+
+For programmatic embedding in Rust, `ServeOptions` exposes:
+- `instance_store: Option<Arc<dyn InstanceStore>>` (defaults to `SqliteStore::open(&db)`)
+- `object_store: Option<Arc<dyn object_store::ObjectStore>>` (defaults to `InMemory` or `LocalFileSystem` at `<db_stem>.blobs/`)
+- `authenticator: Option<Arc<dyn ServeAuthenticator>>` (built-in `BearerTokenAuthenticator` or custom RBAC hook)
+- `allow_unauthenticated_remote: bool` (default `false`)
+- `cors_allowed_origins: Vec<String>` (default empty)
+- `allow_purge: bool` (default `false`)
 
 ## HTTP & SSE API
 
 | Route | Purpose |
 | :--- | :--- |
-| `GET /ui` | Embedded Starness Web UI (`@json-render/react` + live Mermaid diagram + SSE trace inspector) |
-| `GET /health` | Daemon liveness, loaded machines, active actor count, DB target |
+| `GET /ui` | Embedded Starness Web UI (`@json-render/react` + live Mermaid diagram + SSE trace inspector + bearer token unlock prompt) |
+| `GET /health` | Daemon liveness (returns full machine/DB/live details when unauthenticated loopback or authenticated; `{"ok": true}` to unauthenticated callers when auth is enabled) |
 | `GET /trace` | Server-wide SSE / JSONL firehose across all machines and instances |
 | `GET /machines` | List registered machines & instance counts |
 | `GET /machines/:machine/diagram` | Rendered Mermaid `stateDiagram-v2` |
 | `POST /machines/:machine/instances` | Create & start an instance (`{"id"?, "context"?, "idempotent"?}`) |
 | `GET /machines/:machine/instances/:id` | Current `InstanceSnapshot` (enriched with active `ui` and `allowed_events`) |
 | `POST /machines/:machine/instances/:id/events` | Dispatch an event (non-blocking; returns updated snapshot immediately) |
-| `POST /machines/:machine/instances/:id/files` | Upload an attachment (`X-Filename`, raw bytes up to 16 MiB); returns `{path, name, mime, size}` |
+| `POST /machines/:machine/instances/:id/files` | Upload an attachment (`X-Filename`, raw bytes up to 16 MiB); returns `BlobRef` (`{blob_id, sha256, name, mime, size}`; omits internal `path`) |
+| `GET /machines/:machine/instances/:id/files` | List indexed `BlobRef` handles scoped to `(machine, id)` |
+| `GET /machines/:machine/instances/:id/files/:blob_id` | Download raw blob bytes with SHA-256 verification, `ETag`, `Content-Disposition: attachment`, `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox`, and `Cache-Control: private, no-store` |
 | `GET /machines/:machine/instances/:id/trace` | Per-instance SSE stream (`text/event-stream`, or `?format=jsonl`). Supports `?after=<seq>` (precedence over `Last-Event-ID`; returns `400` on invalid integer) and stays open for parked non-terminal instances until woken, completed, cancelled, or purged. |
 | `GET /machines/:machine/instances/:id/usage` | Token counts, USD cost breakdown, and remaining budget for the instance |
 | `POST /machines/:machine/instances/:id/wake` | Idempotently rehydrate a sleeping instance and fire due `WallEpochMs` timers; returns `{woke, instance?, status?, next_wake_at_epoch_ms}` |
 | `POST /internal/timers/tick` | Bounded sweep waking due sleeping instances using the server clock (`{"limit"?: 1..=1000}`, default `100`); returns `{checked, woken, failed}` |
-| `DELETE /machines/:machine/instances/:id` | Cancel an instance (`?purge=true` also deletes from SQLite & removes uploaded temp files) |
+| `DELETE /machines/:machine/instances/:id` | Cancel an instance. With `?purge=true` (requires `--allow-purge` and a terminal status), atomically queues blob object keys in `pending_blob_deletes`, deletes DB rows, and drains raw objects via `object_store` (retried automatically on restart) |
 
 ## Scale-to-Zero Timers
 

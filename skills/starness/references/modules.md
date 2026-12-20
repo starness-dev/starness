@@ -183,7 +183,7 @@ invoke_mcp(
     tool = "get_issue",
     arguments = lambda ctx: {"id": ctx.issue_id},
     check_tool_error = True,
-    on_done = ...,  # ev["output"] -> {"text": str, "data": Any, "is_error": bool}
+    on_done = ...,  # ev["output"] -> {"tool": str, "is_error": bool, "text": str, "data": Any, "content": list, "media_parts": list, "structured_content": Any} (scalar strings stay strings in `data`)
     on_error = S.failed,
 )
 ```
@@ -204,7 +204,7 @@ invoke_http(
         json = {"status": "ok"},
         timeout_ms = 15000,
     ),
-    on_done = ...,  # ev["output"] -> {"status": int, "ok": bool, "headers": dict, "body": str, "json": Any}
+    on_done = ...,  # ev["output"] -> {"status": int, "ok": bool, "headers": dict, "content_type": str|None, "media_kind": "empty"|"json"|"text"|"binary", "body": Any, "body_base64"?: str}
     on_error = S.failed,
 )
 ```
