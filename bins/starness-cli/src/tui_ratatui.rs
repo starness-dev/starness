@@ -4787,7 +4787,16 @@ fn tui_attachment_from_path(path: &std::path::Path) -> Option<TuiAttachment> {
         .and_then(|s| s.to_str())
         .unwrap_or("attachment")
         .to_owned();
-    let mime = starness_ir::infer_mime_from_filename(&name).to_owned();
+    let sample = std::fs::File::open(&abs)
+        .ok()
+        .map(|file| {
+            use std::io::Read as _;
+            let mut buf = Vec::new();
+            let _ = file.take(8192).read_to_end(&mut buf);
+            buf
+        })
+        .unwrap_or_default();
+    let mime = starness_ir::detect_mime(Some(&name), None, &sample);
     Some(TuiAttachment {
         path: abs.to_string_lossy().into_owned(),
         name,
@@ -5894,5 +5903,22 @@ chart = machine(
             "expected two-ok output: {:?}",
             msgs[0].tool_calls[1].output
         );
+    }
+
+    #[test]
+    fn tui_attachment_from_path_sniffs_magic_bytes_over_misleading_extension() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("starness_tui_sniff_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let misnamed = tmp_dir.join("misnamed.txt");
+        let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+        std::fs::write(&misnamed, png).unwrap();
+
+        let att = tui_attachment_from_path(&misnamed).expect("attachment");
+        assert_eq!(att.name, "misnamed.txt");
+        assert_eq!(att.mime, "image/png");
+        assert_eq!(att.size, png.len() as u64);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
