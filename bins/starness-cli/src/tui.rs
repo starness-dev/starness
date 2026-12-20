@@ -166,7 +166,7 @@ fn run_ui_spec_prompt<R: BufRead, W: Write>(
         draft_state = json!({});
     }
     let mut actions: Vec<ActionChoice> = Vec::new();
-    let mut review_elem: Option<Value> = None;
+    let mut review_elems: Vec<Value> = Vec::new();
 
     writeln!(
         writer,
@@ -178,20 +178,28 @@ fn run_ui_spec_prompt<R: BufRead, W: Write>(
         elements,
         &mut draft_state,
         &mut actions,
-        &mut review_elem,
+        &mut review_elems,
         0,
         reader,
         writer,
     )?;
 
-    if let Some(review_props) = review_elem {
-        return run_markdown_review_loop(
-            &review_props,
-            &mut draft_state,
-            &actions,
-            reader,
-            writer,
-        );
+    if !review_elems.is_empty() {
+        for (idx, review_props) in review_elems.iter().enumerate() {
+            if review_elems.len() > 1 {
+                writeln!(writer, "\n--- Review {}/{} ---", idx + 1, review_elems.len())?;
+            }
+            let decision = run_markdown_review_loop(
+                review_props,
+                &mut draft_state,
+                &actions,
+                reader,
+                writer,
+            )?;
+            if matches!(decision, InteractiveDecision::Quit | InteractiveDecision::Dispatch { .. }) {
+                return Ok(decision);
+            }
+        }
     }
 
     if actions.is_empty() {
@@ -246,7 +254,7 @@ fn render_element_tree<R: BufRead, W: Write>(
     elements: &Map<String, Value>,
     draft_state: &mut Value,
     actions: &mut Vec<ActionChoice>,
-    review_elem: &mut Option<Value>,
+    review_elems: &mut Vec<Value>,
     depth: usize,
     reader: &mut R,
     writer: &mut W,
@@ -379,6 +387,40 @@ fn render_element_tree<R: BufRead, W: Write>(
                 });
             }
         }
+        "Confirm" => {
+            if let Some(title) = props.get("title").and_then(Value::as_str)
+                && !title.is_empty()
+            {
+                writeln!(writer, "{pad}-- {title} --")?;
+            }
+            if let Some(msg) = props.get("message").and_then(Value::as_str)
+                && !msg.is_empty()
+            {
+                writeln!(writer, "{pad}{msg}")?;
+            }
+            if let Some(cancel_ev) = props.get("cancel_event").and_then(Value::as_str) {
+                actions.push(ActionChoice {
+                    label: props
+                        .get("cancel_label")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Cancel")
+                        .to_owned(),
+                    event: cancel_ev.to_owned(),
+                    payload: Map::new(),
+                });
+            }
+            if let Some(confirm_ev) = props.get("confirm_event").and_then(Value::as_str) {
+                actions.push(ActionChoice {
+                    label: props
+                        .get("confirm_label")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Confirm")
+                        .to_owned(),
+                    event: confirm_ev.to_owned(),
+                    payload: Map::new(),
+                });
+            }
+        }
         "PromptInput" => {
             if let Some(ev) = props.get("submit_event").and_then(Value::as_str) {
                 let label = props
@@ -389,10 +431,10 @@ fn render_element_tree<R: BufRead, W: Write>(
                     .get("field_name")
                     .and_then(Value::as_str)
                     .unwrap_or("text");
-                eprint!("{label}: ");
-                let _ = std::io::stderr().flush();
+                write!(writer, "{pad}{label}: ")?;
+                writer.flush()?;
                 let mut line = String::new();
-                if std::io::stdin().read_line(&mut line).is_ok() {
+                if reader.read_line(&mut line)? > 0 {
                     let trimmed = line.trim();
                     if !trimmed.is_empty() {
                         let mut payload = Map::new();
@@ -411,7 +453,7 @@ fn render_element_tree<R: BufRead, W: Write>(
             }
         }
         "MarkdownReview" => {
-            *review_elem = Some(Value::Object(props));
+            review_elems.push(Value::Object(props));
         }
         _ => {}
     }
@@ -424,7 +466,7 @@ fn render_element_tree<R: BufRead, W: Write>(
                     elements,
                     draft_state,
                     actions,
-                    review_elem,
+                    review_elems,
                     depth + usize::from(kind == "Card"),
                     reader,
                     writer,
@@ -842,6 +884,138 @@ chart = machine(
             InteractiveDecision::Dispatch {
                 event_type: "APPROVE".to_owned(),
                 payload: json!({ "reviewer": "donnie" }),
+            }
+        );
+    }
+
+    #[test]
+    fn tui_prompt_input_uses_injected_reader_and_writer() {
+        let src = r#"
+S = state_space("chat", "done")
+chart = machine(
+    id = "prompt_io_test",
+    initial = S.chat,
+    states = {
+        S.chat: state(
+            on = [transition(event = "PROMPT", target = S.done)],
+        ),
+        S.done: final_state(),
+    },
+)
+"#;
+        let ui_sheet = UiViewSheet::from_json_str(
+            r#"{
+                "machine": "prompt_io_test",
+                "views": {
+                    "chat": {
+                        "root": "p",
+                        "elements": {
+                            "p": {
+                                "type": "PromptInput",
+                                "props": {
+                                    "label": "Ask agent",
+                                    "field_name": "message",
+                                    "submit_event": "PROMPT",
+                                    "submit_label": "Send"
+                                }
+                            }
+                        }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let compiled = compile_starlark_str("prompt_io_test.star", src, None).unwrap();
+        assert_eq!(ui_sheet.validate_against(&compiled.ir), Ok(()));
+
+        let mut input = Cursor::new("Hello from injected reader\n1\n");
+        let mut output = Vec::new();
+        let decision = prompt_interactive_event(
+            &compiled.ir,
+            Some(&ui_sheet),
+            &["chat".to_owned()],
+            &compiled.ir.context,
+            &mut input,
+            &mut output,
+        )
+        .unwrap();
+
+        let rendered = String::from_utf8(output).unwrap();
+        assert!(rendered.contains("Ask agent: "), "rendered:\n{rendered}");
+        assert_eq!(
+            decision,
+            InteractiveDecision::Dispatch {
+                event_type: "PROMPT".to_owned(),
+                payload: json!({ "message": "Hello from injected reader" }),
+            }
+        );
+    }
+
+    #[test]
+    fn tui_confirm_widget_renders_and_dispatches_confirm_or_cancel() {
+        let src = r#"
+S = state_space("gate", "done")
+chart = machine(
+    id = "confirm_test",
+    initial = S.gate,
+    states = {
+        S.gate: state(
+            on = [
+                transition(event = "CONFIRM", target = S.done),
+                transition(event = "CANCEL", target = S.done),
+            ],
+        ),
+        S.done: final_state(),
+    },
+)
+"#;
+        let ui_sheet = UiViewSheet::from_json_str(
+            r#"{
+                "machine": "confirm_test",
+                "views": {
+                    "gate": {
+                        "root": "c",
+                        "elements": {
+                            "c": {
+                                "type": "Confirm",
+                                "props": {
+                                    "title": "Deploy release?",
+                                    "message": "Affects production.",
+                                    "confirm_event": "CONFIRM",
+                                    "cancel_event": "CANCEL",
+                                    "confirm_label": "Ship",
+                                    "cancel_label": "Hold"
+                                }
+                            }
+                        }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let compiled = compile_starlark_str("confirm_test.star", src, None).unwrap();
+        assert_eq!(ui_sheet.validate_against(&compiled.ir), Ok(()));
+
+        let mut input = Cursor::new("2\n");
+        let mut output = Vec::new();
+        let decision = prompt_interactive_event(
+            &compiled.ir,
+            Some(&ui_sheet),
+            &["gate".to_owned()],
+            &compiled.ir.context,
+            &mut input,
+            &mut output,
+        )
+        .unwrap();
+
+        let rendered = String::from_utf8(output).unwrap();
+        assert!(rendered.contains("Deploy release?"));
+        assert!(rendered.contains("Affects production."));
+        assert_eq!(
+            decision,
+            InteractiveDecision::Dispatch {
+                event_type: "CONFIRM".to_owned(),
+                payload: Value::Null,
             }
         );
     }

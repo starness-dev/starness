@@ -1221,6 +1221,26 @@ fn collect_child_statecharts_info(
     }
 }
 
+fn explicit_human_gate(node: &StateNodeDef) -> Option<bool> {
+    if let Some(meta) = node.meta.as_ref().and_then(JsonValue::as_object)
+        && let Some(flag) = meta
+            .get("human_gate")
+            .or_else(|| meta.get("hitl"))
+            .and_then(JsonValue::as_bool)
+    {
+        return Some(flag);
+    }
+    if node.tags.iter().any(|t| {
+        matches!(
+            t.as_str(),
+            "human-in-the-loop" | "human_gate" | "hitl"
+        )
+    }) {
+        return Some(true);
+    }
+    None
+}
+
 fn walk_ir_states(
     states: &IndexMap<StateId, StateNodeDef>,
     stats: &mut StateStats,
@@ -1229,14 +1249,34 @@ fn walk_ir_states(
     cap_map: &mut CapabilityAcc,
     ir_secrets: &mut Vec<SecretRequirement>,
 ) {
+    walk_ir_states_inner(states, stats, events, has_hitl, cap_map, ir_secrets, None);
+}
+
+fn walk_ir_states_inner(
+    states: &IndexMap<StateId, StateNodeDef>,
+    stats: &mut StateStats,
+    events: &mut BTreeSet<String>,
+    has_hitl: &mut bool,
+    cap_map: &mut CapabilityAcc,
+    ir_secrets: &mut Vec<SecretRequirement>,
+    inherited_human_gate: Option<bool>,
+) {
     for (id, node) in states {
         stats.total += 1;
         stats.ids.push(id.as_str().to_owned());
 
+        let node_gate = explicit_human_gate(node);
+        let effective_gate = node_gate.or(inherited_human_gate);
+        if node_gate == Some(true) {
+            *has_hitl = true;
+        }
         let child_states: Option<&IndexMap<StateId, StateNodeDef>> = match &node.kind {
             StateKind::Atomic(body) => {
                 stats.atomic += 1;
-                if body.invoke.is_empty() && !body.on.is_empty() {
+                if effective_gate.is_none()
+                    && body.invoke.is_empty()
+                    && !body.on.is_empty()
+                {
                     *has_hitl = true;
                 }
                 None
@@ -1284,7 +1324,20 @@ fn walk_ir_states(
         }
 
         if let Some(children) = child_states {
-            walk_ir_states(children, stats, events, has_hitl, cap_map, ir_secrets);
+            let child_inherited = if node_gate == Some(false) {
+                Some(false)
+            } else {
+                inherited_human_gate
+            };
+            walk_ir_states_inner(
+                children,
+                stats,
+                events,
+                has_hitl,
+                cap_map,
+                ir_secrets,
+                child_inherited,
+            );
         }
     }
 }

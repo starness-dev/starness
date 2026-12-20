@@ -30,15 +30,22 @@ export const starnessCatalog = defineCatalog(schema, {
     KeyValue: {
       props: z.object({
         title: z.string().optional(),
-        items: z.unknown(),
+        items: z.union([
+          z.record(z.string(), z.unknown()),
+          z.array(z.tuple([z.string(), z.unknown()])),
+          z.object({ $state: z.string() }),
+        ]),
       }),
       description: "Key-value metadata grid.",
     },
     Table: {
       props: z.object({
         title: z.string().optional(),
-        columns: z.array(z.string()),
-        rows: z.unknown(),
+        columns: z.array(z.string()).min(1),
+        rows: z.union([
+          z.array(z.union([z.array(z.unknown()), z.record(z.string(), z.unknown())])),
+          z.object({ $state: z.string() }),
+        ]),
       }),
       description: "Structured tabular data display.",
     },
@@ -60,7 +67,7 @@ export const starnessCatalog = defineCatalog(schema, {
     TextInput: {
       props: z.object({
         label: z.string(),
-        bind: z.string(),
+        bind: z.string().startsWith("/"),
         value: z.unknown().optional(),
         placeholder: z.string().optional(),
         required: z.boolean().optional(),
@@ -70,10 +77,10 @@ export const starnessCatalog = defineCatalog(schema, {
     Textarea: {
       props: z.object({
         label: z.string(),
-        bind: z.string(),
+        bind: z.string().startsWith("/"),
         value: z.unknown().optional(),
         placeholder: z.string().optional(),
-        rows: z.number().optional(),
+        rows: z.number().int().positive().optional(),
         required: z.boolean().optional(),
       }),
       description: "Multi-line text area bound to a JSON Pointer path.",
@@ -81,9 +88,9 @@ export const starnessCatalog = defineCatalog(schema, {
     Select: {
       props: z.object({
         label: z.string(),
-        bind: z.string(),
+        bind: z.string().startsWith("/"),
         value: z.unknown().optional(),
-        options: z.array(z.string()),
+        options: z.array(z.string()).min(1),
         required: z.boolean().optional(),
       }),
       description: "Dropdown select input bound to a JSON Pointer path.",
@@ -91,15 +98,17 @@ export const starnessCatalog = defineCatalog(schema, {
     MultiSelect: {
       props: z.object({
         label: z.string(),
-        bind: z.string(),
+        bind: z.string().startsWith("/"),
         value: z.unknown().optional(),
-        options: z.array(
-          z.object({
-            id: z.string(),
-            label: z.string(),
-            description: z.string().optional(),
-          }),
-        ),
+        options: z
+          .array(
+            z.object({
+              id: z.string(),
+              label: z.string(),
+              description: z.string().optional(),
+            }),
+          )
+          .min(1),
       }),
       description: "Checklist of toggleable options bound to a list of IDs.",
     },
@@ -110,8 +119,22 @@ export const starnessCatalog = defineCatalog(schema, {
         payload: z.record(z.string(), z.unknown()).optional(),
         variant: z.enum(["primary", "secondary", "danger", "ghost"]).optional(),
         shortcut: z.string().optional(),
+        fields: z.array(z.string()).optional(),
       }),
-      description: "Interactive button dispatching a Starness statechart event, with optional keyboard shortcut (e.g. 'Esc').",
+      description: "Interactive button dispatching a Starness statechart event, with optional keyboard shortcut (e.g. 'Esc') and draft field scoping.",
+    },
+    Confirm: {
+      props: z.object({
+        title: z.string(),
+        message: z.string().optional(),
+        confirm_event: z.string(),
+        cancel_event: z.string(),
+        confirm_label: z.string().optional(),
+        cancel_label: z.string().optional(),
+        variant: z.enum(["primary", "danger"]).optional(),
+        fields: z.array(z.string()).optional(),
+      }),
+      description: "Explicit confirmation gate dispatching confirm_event or cancel_event.",
     },
     MarkdownReview: {
       props: z.object({
@@ -213,6 +236,8 @@ export const starnessCatalog = defineCatalog(schema, {
       params: z.object({
         event: z.string(),
         payload: z.record(z.string(), z.unknown()).optional(),
+        fields: z.array(z.string()).optional(),
+        omit_drafts: z.array(z.string()).optional(),
       }),
       description: "Dispatch an event to the active Starness statechart instance.",
     },

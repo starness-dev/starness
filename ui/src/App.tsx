@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { JSONUIProvider, Renderer, createStateStore } from "@json-render/react";
+import { JSONUIProvider, Renderer } from "@json-render/react";
 import {
   Braces,
   GitBranch,
@@ -25,6 +25,7 @@ import {
   uploadInstanceFile,
 } from "./api";
 import { starnessRegistry } from "./registry";
+import { createLayeredStateStore, deepMergePayload } from "./lib/layeredStore";
 import { MermaidDiagram } from "./components/MermaidDiagram";
 import { FallbackEventForm } from "./components/FallbackEventForm";
 import {
@@ -57,8 +58,9 @@ export function App() {
   const [showNewForm, setShowNewForm] = useState(false);
 
   const traceEndRef = useRef<HTMLDivElement | null>(null);
-  const stateStoreRef = useRef(createStateStore({}));
+  const stateStoreRef = useRef(createLayeredStateStore({}));
   const lastInstanceIdRef = useRef<string>("");
+  const lastActiveStatesRef = useRef<string>("");
   const lastUiKeyRef = useRef<string>("");
 
   const refreshMachines = useCallback(async () => {
@@ -93,18 +95,17 @@ export function App() {
     try {
       const snap = await getInstance(machineId, instanceId);
       setSnapshot(snap);
-      const nextKey = `${snap.id}:${snap.active_states.join(",")}:${snap.updated_at_ms}`;
-      if (lastInstanceIdRef.current !== snap.id) {
+      const statesKey = snap.active_states.join(",");
+      const nextKey = `${snap.id}:${statesKey}:${snap.updated_at_ms}`;
+      const prevStatesKey = lastActiveStatesRef.current;
+      if (lastInstanceIdRef.current !== snap.id || prevStatesKey !== statesKey) {
         lastInstanceIdRef.current = snap.id;
+        lastActiveStatesRef.current = statesKey;
         lastUiKeyRef.current = nextKey;
-        stateStoreRef.current = createStateStore({ ...(snap.context ?? {}) });
+        stateStoreRef.current.reset(snap.context);
       } else if (lastUiKeyRef.current !== nextKey) {
         lastUiKeyRef.current = nextKey;
-        const updates: Record<string, unknown> = {};
-        for (const [k, v] of Object.entries(snap.context ?? {})) {
-          updates[`/${k}`] = v;
-        }
-        stateStoreRef.current.update(updates);
+        stateStoreRef.current.setServerContext(snap.context);
       }
       setError(null);
     } catch (e) {
@@ -167,23 +168,39 @@ export function App() {
       await refreshInstances(selectedMachine);
       setSelectedInstanceId(created.id);
       setSnapshot(created);
-      stateStoreRef.current = createStateStore({ ...(created.context ?? {}) });
+      lastInstanceIdRef.current = created.id;
+      lastActiveStatesRef.current = created.active_states.join(",");
+      lastUiKeyRef.current = `${created.id}:${created.active_states.join(",")}:${created.updated_at_ms}`;
+      stateStoreRef.current.reset(created.context);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     }
   };
 
   const handleDispatchEvent = useCallback(
-    async (eventType: string, payload?: Record<string, unknown>) => {
+    async (
+      eventType: string,
+      payload?: Record<string, unknown>,
+      dispatchedFields?: string[],
+    ) => {
       if (!selectedMachine || !selectedInstanceId) return;
       try {
         const updated = await sendEvent(selectedMachine, selectedInstanceId, eventType, payload);
         setSnapshot(updated);
-        const updates: Record<string, unknown> = {};
-        for (const [k, v] of Object.entries(updated.context ?? {})) {
-          updates[`/${k}`] = v;
+        const nextStatesKey = updated.active_states.join(",");
+        const statesChanged = lastActiveStatesRef.current !== nextStatesKey;
+        lastActiveStatesRef.current = nextStatesKey;
+        lastUiKeyRef.current = `${updated.id}:${nextStatesKey}:${updated.updated_at_ms}`;
+        if (statesChanged) {
+          stateStoreRef.current.reset(updated.context);
+        } else {
+          stateStoreRef.current.setServerContext(updated.context);
+          if (Array.isArray(dispatchedFields)) {
+            stateStoreRef.current.clearDraftPaths(dispatchedFields);
+          } else {
+            stateStoreRef.current.clearDrafts();
+          }
         }
-        stateStoreRef.current.update(updates);
         await refreshInstances(selectedMachine);
       } catch (e) {
         setError(e instanceof Error ? e.message : String(e));
@@ -436,19 +453,21 @@ export function App() {
                                 params.payload && typeof params.payload === "object"
                                   ? (params.payload as Record<string, unknown>)
                                   : {};
-                              const liveState = stateStoreRef.current.getSnapshot();
-                              const mergedPayload: Record<string, unknown> = {
-                                ...explicitPayload,
-                              };
-                              for (const [k, v] of Object.entries(liveState)) {
-                                if (
-                                  !(k in mergedPayload) &&
-                                  JSON.stringify(snapshot.context?.[k]) !== JSON.stringify(v)
-                                ) {
-                                  mergedPayload[k] = v;
-                                }
-                              }
-                              await handleDispatchEvent(evName, mergedPayload);
+                              const fields = Array.isArray(params.fields)
+                                ? params.fields.map(String)
+                                : undefined;
+                              const omitDrafts = Array.isArray(params.omit_drafts)
+                                ? params.omit_drafts.map(String)
+                                : undefined;
+                              const draftPayload = stateStoreRef.current.getDraftPayload(
+                                fields,
+                                omitDrafts,
+                              );
+                              const mergedPayload = deepMergePayload(
+                                draftPayload,
+                                explicitPayload,
+                              );
+                              await handleDispatchEvent(evName, mergedPayload, fields);
                             },
                           }}
                         >

@@ -2,10 +2,12 @@ import { useMemo, useState } from "react";
 import { useActions, useStateStore } from "@json-render/react";
 import { Check, FileCode, MessageSquarePlus, RotateCcw, Sparkles, Trash2 } from "lucide-react";
 
+export type DiffSide = "old" | "new" | "context";
+
 export interface DiffComment {
   file: string;
   line: number;
-  side?: "add" | "del" | "ctx";
+  side: DiffSide | "add" | "del" | "ctx";
   quote: string;
   comment: string;
 }
@@ -13,15 +15,18 @@ export interface DiffComment {
 export interface DiffAgentNote {
   file?: string;
   line?: number;
+  side?: DiffSide | "add" | "del" | "ctx";
   severity?: string;
   note?: string;
   text?: string;
 }
 
-interface DiffLine {
+export interface DiffLine {
   kind: "add" | "del" | "ctx" | "hunk";
+  side: DiffSide | "hunk";
   file: string;
-  lineNum: number;
+  oldLine: number | null;
+  newLine: number | null;
   text: string;
 }
 
@@ -30,10 +35,24 @@ interface DiffFileBlock {
   lines: DiffLine[];
 }
 
-function parseUnifiedDiff(raw: string): DiffFileBlock[] {
+function normalizeDiffSide(raw?: string): DiffSide {
+  if (raw === "old" || raw === "del") return "old";
+  if (raw === "new" || raw === "add") return "new";
+  return "context";
+}
+
+function lineNumberForSide(dl: DiffLine): number | null {
+  if (dl.side === "old") return dl.oldLine;
+  if (dl.side === "new") return dl.newLine;
+  if (dl.side === "context") return dl.newLine ?? dl.oldLine;
+  return null;
+}
+
+export function parseUnifiedDiff(raw: string): DiffFileBlock[] {
   const blocks: DiffFileBlock[] = [];
   let currentFile = "patch";
   let currentLines: DiffLine[] = [];
+  let oldLineNum = 0;
   let newLineNum = 0;
 
   const flush = () => {
@@ -44,14 +63,39 @@ function parseUnifiedDiff(raw: string): DiffFileBlock[] {
   };
 
   for (const line of raw.split(/\r?\n/)) {
+    if (line.startsWith("\\ No newline at end of file")) {
+      continue;
+    }
     if (line.startsWith("diff --git ")) {
       flush();
-      const parts = line.split(" ");
-      currentFile = (parts[3] ?? parts[2] ?? "patch").replace(/^b\//, "");
+      const m = /^diff --git a\/.+ b\/(.+)$/.exec(line);
+      currentFile = m ? m[1] : (line.slice("diff --git ".length).split(" ")[1] ?? "patch").replace(/^b\//, "");
+      continue;
+    }
+    if (
+      line.startsWith("new file mode ") ||
+      line.startsWith("deleted file mode ") ||
+      line.startsWith("old mode ") ||
+      line.startsWith("new mode ") ||
+      line.startsWith("similarity index ") ||
+      line.startsWith("dissimilarity index ") ||
+      line.startsWith("rename from ") ||
+      line.startsWith("rename to ") ||
+      line.startsWith("copy from ") ||
+      line.startsWith("copy to ") ||
+      line.startsWith("Binary files ")
+    ) {
+      continue;
+    }
+    if (line.startsWith("--- ")) {
+      const prevName = line.slice(4).split("\t")[0].trim().replace(/^a\//, "");
+      if (prevName && prevName !== "/dev/null") {
+        currentFile = prevName;
+      }
       continue;
     }
     if (line.startsWith("+++ ")) {
-      const nextName = line.slice(4).trim().replace(/^b\//, "");
+      const nextName = line.slice(4).split("\t")[0].trim().replace(/^b\//, "");
       if (nextName && nextName !== "/dev/null") {
         if (currentLines.length > 0 && nextName !== currentFile) {
           flush();
@@ -60,22 +104,53 @@ function parseUnifiedDiff(raw: string): DiffFileBlock[] {
       }
       continue;
     }
-    if (line.startsWith("--- ") || line.startsWith("index ")) {
+    if (line.startsWith("index ")) {
       continue;
     }
     if (line.startsWith("@@")) {
-      const match = /\+(\d+)/.exec(line);
-      newLineNum = match ? Number(match[1]) : 1;
-      currentLines.push({ kind: "hunk", file: currentFile, lineNum: newLineNum, text: line });
+      const hunkMatch = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
+      oldLineNum = hunkMatch ? Number(hunkMatch[1]) : 1;
+      newLineNum = hunkMatch ? Number(hunkMatch[2]) : 1;
+      currentLines.push({
+        kind: "hunk",
+        side: "hunk",
+        file: currentFile,
+        oldLine: null,
+        newLine: null,
+        text: line,
+      });
       continue;
     }
     if (line.startsWith("+")) {
-      currentLines.push({ kind: "add", file: currentFile, lineNum: newLineNum, text: line });
+      currentLines.push({
+        kind: "add",
+        side: "new",
+        file: currentFile,
+        oldLine: null,
+        newLine: newLineNum,
+        text: line,
+      });
       newLineNum += 1;
     } else if (line.startsWith("-")) {
-      currentLines.push({ kind: "del", file: currentFile, lineNum: newLineNum, text: line });
+      currentLines.push({
+        kind: "del",
+        side: "old",
+        file: currentFile,
+        oldLine: oldLineNum,
+        newLine: null,
+        text: line,
+      });
+      oldLineNum += 1;
     } else if (line.length > 0 || currentLines.length > 0) {
-      currentLines.push({ kind: "ctx", file: currentFile, lineNum: newLineNum, text: line });
+      currentLines.push({
+        kind: "ctx",
+        side: "context",
+        file: currentFile,
+        oldLine: oldLineNum > 0 ? oldLineNum : null,
+        newLine: newLineNum > 0 ? newLineNum : null,
+        text: line,
+      });
+      if (oldLineNum > 0) oldLineNum += 1;
       if (newLineNum > 0) newLineNum += 1;
     }
   }
@@ -112,7 +187,7 @@ export function DiffReviewView({ props }: { props: DiffReviewProps }) {
   const [draftTarget, setDraftTarget] = useState<{
     file: string;
     line: number;
-    side: "add" | "del" | "ctx";
+    side: DiffSide;
     quote: string;
   } | null>(null);
   const [draftText, setDraftText] = useState("");
@@ -147,7 +222,11 @@ export function DiffReviewView({ props }: { props: DiffReviewProps }) {
     try {
       await execute({
         action: "send_event",
-        params: { event: eventName, payload: { comments } },
+        params: {
+          event: eventName,
+          payload: { comments },
+          omit_drafts: [commentsPath],
+        },
       });
     } finally {
       setBusy(false);
@@ -205,44 +284,52 @@ export function DiffReviewView({ props }: { props: DiffReviewProps }) {
                       : dl.kind === "hunk"
                         ? "bg-sky-950/30 text-sky-300"
                         : "text-zinc-300";
+                const coordLine = lineNumberForSide(dl);
                 const lineComments =
-                  dl.kind === "hunk"
+                  dl.side === "hunk" || coordLine === null
                     ? []
                     : comments
                         .map((c, idx) => ({ c, idx }))
                         .filter(
                           ({ c }) =>
                             c.file === fb.file &&
-                            c.line === dl.lineNum &&
-                            (c.side ? c.side === dl.kind : !c.quote || c.quote === dl.text),
+                            normalizeDiffSide(c.side) === dl.side &&
+                            c.line === coordLine,
                         );
                 const lineNotes =
-                  dl.kind === "hunk"
+                  dl.side === "hunk" || coordLine === null
                     ? []
                     : agentNotes.filter(
-                        (n) => (!n.file || n.file === fb.file) && n.line === dl.lineNum,
+                        (n) =>
+                          (!n.file || n.file === fb.file) &&
+                          n.line === coordLine &&
+                          (!n.side || normalizeDiffSide(n.side) === dl.side),
                       );
                 return (
                   <div key={lIdx}>
                     <div
-                      onClick={() =>
-                        dl.kind !== "hunk" &&
-                        setDraftTarget({
-                          file: fb.file,
-                          line: dl.lineNum,
-                          side: dl.kind,
-                          quote: dl.text,
-                        })
-                      }
+                      onClick={() => {
+                        if (dl.side !== "hunk" && coordLine !== null) {
+                          setDraftTarget({
+                            file: fb.file,
+                            line: coordLine,
+                            side: dl.side,
+                            quote: dl.text,
+                          });
+                        }
+                      }}
                       className={`group flex items-center gap-3 px-4 py-0.5 hover:brightness-125 ${bg} ${
-                        dl.kind !== "hunk" ? "cursor-pointer" : ""
+                        dl.side !== "hunk" ? "cursor-pointer" : ""
                       }`}
                     >
-                      <span className="w-8 shrink-0 text-right text-[10px] text-zinc-500 select-none">
-                        {dl.kind === "hunk" ? "" : dl.lineNum}
+                      <span className="w-7 shrink-0 text-right text-[10px] text-zinc-500 select-none">
+                        {dl.side === "hunk" ? "" : (dl.oldLine ?? "")}
+                      </span>
+                      <span className="w-7 shrink-0 text-right text-[10px] text-zinc-500 select-none">
+                        {dl.side === "hunk" ? "" : (dl.newLine ?? "")}
                       </span>
                       <span className="flex-1 whitespace-pre-wrap break-all">{dl.text}</span>
-                      {dl.kind !== "hunk" && (
+                      {dl.side !== "hunk" && (
                         <MessageSquarePlus className="h-3 w-3 opacity-0 group-hover:opacity-100 text-sky-400 shrink-0" />
                       )}
                     </div>
@@ -271,13 +358,15 @@ export function DiffReviewView({ props }: { props: DiffReviewProps }) {
                       </div>
                     ))}
                     {draftTarget &&
+                      dl.side !== "hunk" &&
+                      coordLine !== null &&
                       draftTarget.file === fb.file &&
-                      draftTarget.line === dl.lineNum &&
-                      draftTarget.quote === dl.text && (
+                      draftTarget.side === dl.side &&
+                      draftTarget.line === coordLine && (
                         <div className="mx-4 my-2 rounded-lg border border-sky-500/40 bg-zinc-900 p-3 font-sans space-y-2">
                           <div className="flex items-center justify-between text-xs text-sky-300">
                             <span>
-                              Comment on {fb.file}:{dl.lineNum}
+                              Comment on {fb.file}:{coordLine} ({dl.side})
                             </span>
                             <button
                               type="button"

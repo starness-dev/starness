@@ -279,13 +279,10 @@ impl IrValidationError {
                 event,
                 allowed,
             } => {
-                if allowed != "(none)" {
-                    let allowed_candidates = allowed.split(", ").map(str::trim);
-                    if let Some(suggestion) = did_you_mean(event, allowed_candidates) {
-                        return Some(format!(
-                            "did you mean event `{suggestion}`? Otherwise add a transition for `{event}` on `{state}` (or an ancestor)"
-                        ));
-                    }
+                if let Some(suggestion) = did_you_mean(event, allowed.iter().map(String::as_str)) {
+                    return Some(format!(
+                        "did you mean event `{suggestion}`? Otherwise add a transition for `{event}` on `{state}` (or an ancestor)"
+                    ));
                 }
                 Some(format!(
                     "add a non-forbidden handler for `{event}` on `{state}` (or an ancestor), or update the UI action"

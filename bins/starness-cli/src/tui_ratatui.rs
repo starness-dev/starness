@@ -107,6 +107,7 @@ struct ActionBarItem {
     variant: String,
     payload: Map<String, Value>,
     comments_path: Option<String>,
+    fields: Option<Vec<String>>,
     show_comment_count: bool,
     shortcut: Option<String>,
 }
@@ -284,6 +285,7 @@ struct AppModel {
     ui_sheet: Option<UiViewSheet>,
     active_states: Vec<String>,
     context: Value,
+    client_drafts: Map<String, Value>,
     draft_state: Value,
     status: Status,
     output: Value,
@@ -320,6 +322,7 @@ impl AppModel {
             ui_sheet,
             active_states: Vec::new(),
             context: Value::Null,
+            client_drafts: Map::new(),
             draft_state: json!({}),
             status: Status::Running,
             output: Value::Null,
@@ -356,6 +359,32 @@ impl AppModel {
         self.status == Status::Running && active_states_have_invoke(&self.ir, &self.active_states)
     }
 
+    fn recompute_draft_state(&mut self) {
+        self.draft_state = overlay_client_drafts(&self.context, &self.client_drafts);
+    }
+
+    fn set_draft_pointer(&mut self, pointer: &str, new_val: Value) {
+        set_draft_pointer_into(
+            &mut self.client_drafts,
+            &self.context,
+            &mut self.draft_state,
+            pointer,
+            new_val,
+        );
+    }
+
+    fn clear_drafts(&mut self) {
+        if self.client_drafts.is_empty() {
+            return;
+        }
+        self.client_drafts.clear();
+        self.recompute_draft_state();
+    }
+
+    fn merge_client_drafts_payload(&self, base: &Map<String, Value>, omit_paths: &[&str]) -> Value {
+        merge_client_drafts_map(&self.client_drafts, base, None, omit_paths)
+    }
+
     fn sync_machine_state(
         &mut self,
         active_states: Vec<String>,
@@ -373,25 +402,41 @@ impl AppModel {
         self.output = output;
         self.error = error;
 
+        if states_changed {
+            self.client_drafts.clear();
+        }
         if self.last_state_key != next_key {
             self.last_state_key = next_key;
-            self.draft_state = if self.context.is_object() {
-                self.context.clone()
-            } else {
-                json!({})
-            };
+            self.recompute_draft_state();
             self.rebuild_widgets(states_changed);
         }
     }
 
     fn rebuild_widgets(&mut self, states_changed: bool) {
+        let mut saved_prompts: Vec<(String, String, Vec<TuiAttachment>)> = Vec::new();
         if !self.widgets.is_empty() {
             self.saved_focused = self.focused;
             for w in &self.widgets {
-                if let FocusWidget::Table { selected_row, .. } = w {
-                    self.saved_table_row = *selected_row;
-                } else if let FocusWidget::Conversation { scroll, .. } = w {
-                    self.saved_conversation_scroll = *scroll;
+                match w {
+                    FocusWidget::Table { selected_row, .. } => {
+                        self.saved_table_row = *selected_row;
+                    }
+                    FocusWidget::Conversation { scroll, .. } => {
+                        self.saved_conversation_scroll = *scroll;
+                    }
+                    FocusWidget::PromptInput {
+                        submit_event,
+                        buffer,
+                        attachments,
+                        ..
+                    } if !states_changed && (!buffer.is_empty() || !attachments.is_empty()) => {
+                        saved_prompts.push((
+                            submit_event.clone(),
+                            buffer.clone(),
+                            attachments.clone(),
+                        ));
+                    }
+                    _ => {}
                 }
             }
         }
@@ -420,6 +465,24 @@ impl AppModel {
                 &mut self.widgets,
                 &mut action_buttons,
             );
+        }
+        if !saved_prompts.is_empty() {
+            for w in &mut self.widgets {
+                if let FocusWidget::PromptInput {
+                    submit_event,
+                    buffer,
+                    attachments,
+                    ..
+                } = w
+                    && let Some(pos) = saved_prompts
+                        .iter()
+                        .position(|(ev, _, _)| ev == submit_event)
+                {
+                    let (_, saved_buf, saved_att) = saved_prompts.remove(pos);
+                    *buffer = saved_buf;
+                    *attachments = saved_att;
+                }
+            }
         }
         if !action_buttons.is_empty() {
             self.widgets.push(FocusWidget::ActionBar {
@@ -640,7 +703,8 @@ impl AppModel {
                         _ => false,
                     };
                     if matched {
-                        return Some((btn.event.clone(), Value::Object(btn.payload.clone())));
+                        let payload = self.merge_client_drafts_payload(&btn.payload, &[]);
+                        return Some((btn.event.clone(), payload));
                     }
                 }
             }
@@ -677,11 +741,7 @@ impl AppModel {
                 match (edit_index, text.is_empty()) {
                     (Some(idx), true) if idx < comments.len() => {
                         comments.remove(idx);
-                        set_json_pointer(
-                            &mut self.draft_state,
-                            &comments_path,
-                            Value::Array(comments),
-                        );
+                        self.set_draft_pointer(&comments_path, Value::Array(comments));
                         self.status_flash = Some(format!("Deleted comment on L{line}"));
                     }
                     (Some(idx), false) if idx < comments.len() => {
@@ -690,12 +750,14 @@ impl AppModel {
                             "heading": heading,
                             "quote": quote,
                             "comment": text,
+                            "anchor": {
+                                "markdown": {
+                                    "heading": heading,
+                                    "line": line,
+                                }
+                            },
                         });
-                        set_json_pointer(
-                            &mut self.draft_state,
-                            &comments_path,
-                            Value::Array(comments),
-                        );
+                        self.set_draft_pointer(&comments_path, Value::Array(comments));
                         self.status_flash = Some(format!("Updated comment on L{line}"));
                     }
                     (None, false) => {
@@ -704,12 +766,14 @@ impl AppModel {
                             "heading": heading,
                             "quote": quote,
                             "comment": text,
+                            "anchor": {
+                                "markdown": {
+                                    "heading": heading,
+                                    "line": line,
+                                }
+                            },
                         }));
-                        set_json_pointer(
-                            &mut self.draft_state,
-                            &comments_path,
-                            Value::Array(comments),
-                        );
+                        self.set_draft_pointer(&comments_path, Value::Array(comments));
                         self.status_flash = Some(format!("Comment attached to L{line}"));
                     }
                     _ => {}
@@ -733,46 +797,50 @@ impl AppModel {
                 match (edit_index, text.is_empty()) {
                     (Some(idx), true) if idx < comments.len() => {
                         comments.remove(idx);
-                        set_json_pointer(
-                            &mut self.draft_state,
-                            &comments_path,
-                            Value::Array(comments),
-                        );
+                        self.set_draft_pointer(&comments_path, Value::Array(comments));
                         self.status_flash = Some(format!("Deleted comment on {file}:{line}"));
                     }
                     (Some(idx), false) if idx < comments.len() => {
+                        let side = if quote.starts_with('-') {
+                            "old"
+                        } else if quote.starts_with('+') {
+                            "new"
+                        } else {
+                            "context"
+                        };
                         comments[idx] = json!({
                             "file": file,
+                            "side": side,
                             "line": line,
                             "quote": quote,
                             "comment": text,
                         });
-                        set_json_pointer(
-                            &mut self.draft_state,
-                            &comments_path,
-                            Value::Array(comments),
-                        );
+                        self.set_draft_pointer(&comments_path, Value::Array(comments));
                         self.status_flash = Some(format!("Updated comment on {file}:{line}"));
                     }
                     (None, false) => {
+                        let side = if quote.starts_with('-') {
+                            "old"
+                        } else if quote.starts_with('+') {
+                            "new"
+                        } else {
+                            "context"
+                        };
                         comments.push(json!({
                             "file": file,
+                            "side": side,
                             "line": line,
                             "quote": quote,
                             "comment": text,
                         }));
-                        set_json_pointer(
-                            &mut self.draft_state,
-                            &comments_path,
-                            Value::Array(comments),
-                        );
+                        self.set_draft_pointer(&comments_path, Value::Array(comments));
                         self.status_flash = Some(format!("Comment attached to {file}:{line}"));
                     }
                     _ => {}
                 }
             }
             InputModal::TextField { bind, buffer, .. } => {
-                set_json_pointer(&mut self.draft_state, &bind, Value::String(buffer));
+                self.set_draft_pointer(&bind, Value::String(buffer));
                 self.status_flash = Some("Field updated".to_owned());
             }
             InputModal::FallbackPayload { event, buffer } => {
@@ -986,8 +1054,7 @@ impl AppModel {
                                 comment_matches_md_line(c, ml)
                             }) {
                                 comments.remove(pos);
-                                set_json_pointer(
-                                    &mut self.draft_state,
+                                self.set_draft_pointer(
                                     &comments_path,
                                     Value::Array(comments),
                                 );
@@ -1071,8 +1138,7 @@ impl AppModel {
                                         == Some(dl.line_num as u64)
                             }) {
                                 comments.remove(pos);
-                                set_json_pointer(
-                                    &mut self.draft_state,
+                                self.set_draft_pointer(
                                     &comments_path,
                                     Value::Array(comments),
                                 );
@@ -1264,7 +1330,9 @@ impl AppModel {
                 }
                 KeyCode::Enter | KeyCode::Char(' ') => {
                     if let Some(opt) = options.get(*cursor) {
-                        set_json_pointer(
+                        set_draft_pointer_into(
+                            &mut self.client_drafts,
+                            &self.context,
                             &mut self.draft_state,
                             bind,
                             Value::String(opt.clone()),
@@ -1305,7 +1373,9 @@ impl AppModel {
                         } else {
                             current.push(opt_id.clone());
                         }
-                        set_json_pointer(
+                        set_draft_pointer_into(
+                            &mut self.client_drafts,
+                            &self.context,
                             &mut self.draft_state,
                             bind,
                             Value::Array(current.into_iter().map(Value::String).collect()),
@@ -1332,9 +1402,21 @@ impl AppModel {
                                 .and_then(Value::as_array)
                                 .cloned()
                                 .unwrap_or_default();
-                            json!({ "comments": comments })
+                            let mut base = btn.payload.clone();
+                            base.insert("comments".to_owned(), Value::Array(comments));
+                            merge_client_drafts_map(
+                                &self.client_drafts,
+                                &base,
+                                btn.fields.as_deref(),
+                                &[path.as_str()],
+                            )
                         } else {
-                            diff_draft_payload(&btn.payload, &self.context, &self.draft_state)
+                            merge_client_drafts_map(
+                                &self.client_drafts,
+                                &btn.payload,
+                                btn.fields.as_deref(),
+                                &[],
+                            )
                         };
                         return AppAction::Dispatch {
                             event_type: btn.event.clone(),
@@ -1701,6 +1783,7 @@ where
                                 if let Err(err) = res {
                                     model.status_flash = Some(format!("Dispatch error: {err}"));
                                 } else {
+                                    model.clear_drafts();
                                     let view = state_rx.borrow_and_update().clone();
                                     let ctx = actor.context().await.unwrap_or(Value::Null);
                                     model.sync_machine_state(
@@ -3756,14 +3839,17 @@ fn collect_spec_nodes(
     let Some(elem) = elements.get(elem_id) else {
         return;
     };
-    let kind = elem.get("type").and_then(Value::as_str).unwrap_or("");
+    let Some(widget_type) = elem.get("type").and_then(Value::as_str) else {
+        return;
+    };
     let props = elem
         .get("props")
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
 
-    match kind {
+    match widget_type {
+        "Stack" => {}
         "Card" => {
             if let Some(title) = props.get("title").and_then(Value::as_str)
                 && !title.is_empty()
@@ -4141,6 +4227,14 @@ fn collect_spec_nodes(
                     Some(sc) => format!("{base_label} ({sc})"),
                     None => base_label.to_owned(),
                 };
+                let fields = props
+                    .get("fields")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(str::to_owned))
+                            .collect::<Vec<_>>()
+                    });
                 action_buttons.push(ActionBarItem {
                     label,
                     event: ev.to_owned(),
@@ -4155,8 +4249,72 @@ fn collect_spec_nodes(
                         .cloned()
                         .unwrap_or_default(),
                     comments_path: None,
+                    fields,
                     show_comment_count: false,
                     shortcut,
+                });
+            }
+        }
+        "Confirm" => {
+            if let Some(title) = props.get("title").and_then(Value::as_str)
+                && !title.is_empty()
+            {
+                display.push(DisplayItem {
+                    kind: DisplayKind::Heading(title.to_owned()),
+                });
+            }
+            if let Some(message) = props.get("message").and_then(Value::as_str)
+                && !message.is_empty()
+            {
+                display.push(DisplayItem {
+                    kind: DisplayKind::Markdown {
+                        title: None,
+                        content: message.to_owned(),
+                    },
+                });
+            }
+            let confirm_fields = props
+                .get("fields")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect::<Vec<_>>()
+                });
+            if let Some(cancel_ev) = props.get("cancel_event").and_then(Value::as_str) {
+                action_buttons.push(ActionBarItem {
+                    label: props
+                        .get("cancel_label")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Cancel")
+                        .to_owned(),
+                    event: cancel_ev.to_owned(),
+                    variant: "secondary".to_owned(),
+                    payload: Map::new(),
+                    comments_path: None,
+                    fields: Some(Vec::new()),
+                    show_comment_count: false,
+                    shortcut: None,
+                });
+            }
+            if let Some(confirm_ev) = props.get("confirm_event").and_then(Value::as_str) {
+                action_buttons.push(ActionBarItem {
+                    label: props
+                        .get("confirm_label")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Confirm")
+                        .to_owned(),
+                    event: confirm_ev.to_owned(),
+                    variant: props
+                        .get("variant")
+                        .and_then(Value::as_str)
+                        .unwrap_or("primary")
+                        .to_owned(),
+                    payload: Map::new(),
+                    comments_path: None,
+                    fields: confirm_fields,
+                    show_comment_count: false,
+                    shortcut: None,
                 });
             }
         }
@@ -4182,6 +4340,7 @@ fn collect_spec_nodes(
                 variant: "success".to_owned(),
                 payload: Map::new(),
                 comments_path: Some(comments_path.clone()),
+                fields: None,
                 show_comment_count: false,
                 shortcut: None,
             });
@@ -4191,6 +4350,7 @@ fn collect_spec_nodes(
                 variant: "primary".to_owned(),
                 payload: Map::new(),
                 comments_path: Some(comments_path),
+                fields: None,
                 show_comment_count: true,
                 shortcut: None,
             });
@@ -4221,6 +4381,7 @@ fn collect_spec_nodes(
                 variant: "success".to_owned(),
                 payload: Map::new(),
                 comments_path: Some(comments_path.clone()),
+                fields: None,
                 show_comment_count: false,
                 shortcut: None,
             });
@@ -4230,6 +4391,7 @@ fn collect_spec_nodes(
                 variant: "primary".to_owned(),
                 payload: Map::new(),
                 comments_path: Some(comments_path),
+                fields: None,
                 show_comment_count: true,
                 shortcut: None,
             });
@@ -4325,7 +4487,7 @@ fn notes_for_md_line(notes: &[Value], ml: &MdLine) -> Vec<String> {
         } else {
             let nh = note.get("heading").and_then(Value::as_str);
             match nh {
-                None | Some("*") => ml.line_num == 1,
+                None | Some("*") => false,
                 Some(h) => ml.is_heading_line && h.eq_ignore_ascii_case(&ml.heading),
             }
         };
@@ -4805,24 +4967,79 @@ fn tui_attachment_from_path(path: &std::path::Path) -> Option<TuiAttachment> {
     })
 }
 
+fn unescape_json_pointer_segment(seg: &str) -> String {
+    seg.replace("~1", "/").replace("~0", "~")
+}
+
+fn normalize_json_pointer(path: &str) -> String {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed == "/" {
+        "/".to_owned()
+    } else if trimmed.starts_with('/') {
+        trimmed.to_owned()
+    } else {
+        format!("/{trimmed}")
+    }
+}
+
+fn pointer_matches_or_under(ptr: &str, target: &str) -> bool {
+    if target == "/" {
+        return true;
+    }
+    ptr == target || ptr.starts_with(&format!("{target}/"))
+}
+
 fn set_json_pointer(root: &mut Value, pointer: &str, new_val: Value) {
     let Some(stripped) = pointer.strip_prefix('/') else {
         return;
     };
-    let segments: Vec<&str> = stripped.split('/').filter(|s| !s.is_empty()).collect();
-    if segments.is_empty() {
+    let segments: Vec<String> = stripped
+        .split('/')
+        .map(unescape_json_pointer_segment)
+        .collect();
+    if segments.is_empty() || (segments.len() == 1 && segments[0].is_empty()) {
         return;
     }
     let mut cursor = root;
-    for seg in &segments[..segments.len() - 1] {
+    for idx in 0..segments.len() - 1 {
+        let seg = &segments[idx];
+        let next_is_index = segments[idx + 1].parse::<usize>().is_ok()
+            && (segments[idx + 1] == "0" || !segments[idx + 1].starts_with('0'));
+        let arr_idx_opt = if (seg == "0" || !seg.starts_with('0')) && cursor.is_array() {
+            seg.parse::<usize>().ok()
+        } else {
+            None
+        };
+        if let Some(arr_idx) = arr_idx_opt {
+            let arr = cursor.as_array_mut().unwrap();
+            while arr.len() <= arr_idx {
+                arr.push(Value::Null);
+            }
+            if arr[arr_idx].is_null() {
+                arr[arr_idx] = if next_is_index { json!([]) } else { json!({}) };
+            }
+            cursor = &mut cursor.as_array_mut().unwrap()[arr_idx];
+            continue;
+        }
         if !cursor.is_object() {
             *cursor = json!({});
         }
         cursor = cursor
             .as_object_mut()
             .unwrap()
-            .entry((*seg).to_owned())
-            .or_insert_with(|| json!({}));
+            .entry(seg.clone())
+            .or_insert_with(|| if next_is_index { json!([]) } else { json!({}) });
+    }
+    let last = &segments[segments.len() - 1];
+    if let Ok(arr_idx) = last.parse::<usize>()
+        && (last == "0" || !last.starts_with('0'))
+        && let Some(arr) = cursor.as_array_mut()
+    {
+        while arr.len() <= arr_idx {
+            arr.push(Value::Null);
+        }
+        arr[arr_idx] = new_val;
+        return;
     }
     if !cursor.is_object() {
         *cursor = json!({});
@@ -4830,28 +5047,65 @@ fn set_json_pointer(root: &mut Value, pointer: &str, new_val: Value) {
     cursor
         .as_object_mut()
         .unwrap()
-        .insert(segments[segments.len() - 1].to_owned(), new_val);
+        .insert(last.clone(), new_val);
 }
 
-fn diff_draft_payload(
-    base: &Map<String, Value>,
-    original_ctx: &Value,
-    draft_state: &Value,
-) -> Value {
-    let mut out = base.clone();
-    if let Some(draft_obj) = draft_state.as_object() {
-        let orig_obj = original_ctx.as_object();
-        for (k, v) in draft_obj {
-            if orig_obj.and_then(|o| o.get(k)) != Some(v) && !out.contains_key(k) {
-                out.insert(k.clone(), v.clone());
-            }
-        }
+fn set_draft_pointer_into(
+    client_drafts: &mut Map<String, Value>,
+    context: &Value,
+    draft_state: &mut Value,
+    pointer: &str,
+    new_val: Value,
+) {
+    if !pointer.starts_with('/') || pointer == "/" {
+        return;
     }
-    if out.is_empty() {
+    client_drafts.insert(pointer.to_owned(), new_val);
+    *draft_state = overlay_client_drafts(context, client_drafts);
+}
+
+fn merge_client_drafts_map(
+    client_drafts: &Map<String, Value>,
+    base: &Map<String, Value>,
+    fields: Option<&[String]>,
+    omit_paths: &[&str],
+) -> Value {
+    let omit_norm: Vec<String> = omit_paths.iter().map(|p| normalize_json_pointer(p)).collect();
+    let fields_norm: Option<Vec<String>> =
+        fields.map(|fs| fs.iter().map(|p| normalize_json_pointer(p)).collect());
+    let mut out_val = Value::Object(base.clone());
+    for (ptr, val) in client_drafts {
+        let norm_ptr = normalize_json_pointer(ptr);
+        if omit_norm.iter().any(|p| pointer_matches_or_under(&norm_ptr, p)) {
+            continue;
+        }
+        if let Some(allowed) = &fields_norm
+            && !allowed.iter().any(|p| pointer_matches_or_under(&norm_ptr, p))
+        {
+            continue;
+        }
+        if out_val.pointer(&norm_ptr).is_some() {
+            continue;
+        }
+        set_json_pointer(&mut out_val, &norm_ptr, val.clone());
+    }
+    if out_val.as_object().is_some_and(Map::is_empty) {
         Value::Null
     } else {
-        Value::Object(out)
+        out_val
     }
+}
+
+fn overlay_client_drafts(context: &Value, client_drafts: &Map<String, Value>) -> Value {
+    let mut out = if context.is_object() {
+        context.clone()
+    } else {
+        json!({})
+    };
+    for (ptr, val) in client_drafts {
+        set_json_pointer(&mut out, ptr, val.clone());
+    }
+    out
 }
 
 fn active_states_have_invoke(ir: &MachineDef, active_paths: &[String]) -> bool {
@@ -5920,5 +6174,179 @@ chart = machine(
         assert_eq!(att.size, png.len() as u64);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn background_server_refresh_preserves_client_drafts_and_prompt_buffer() {
+        let src = r#"
+Ctx = record(
+    note = field(str, ""),
+    status = field(str, "idle"),
+)
+S = state_space("editing", "done")
+chart = machine(
+    id = "draft_iso_test",
+    initial = S.editing,
+    context = Ctx(),
+    states = {
+        S.editing: state(
+            on = [
+                transition(event = "SUBMIT", target = S.done),
+                transition(event = "PROMPT", target = S.done),
+            ],
+        ),
+        S.done: final_state(),
+    },
+)
+"#;
+        let ui_sheet = UiViewSheet::from_json_str(
+            r#"{
+                "machine": "draft_iso_test",
+                "views": {
+                    "editing": {
+                        "root": "root",
+                        "elements": {
+                            "root": { "type": "Stack", "props": {}, "children": ["note", "prompt", "go"] },
+                            "note": { "type": "TextInput", "props": { "label": "Note", "bind": "/note" } },
+                            "prompt": { "type": "PromptInput", "props": { "label": "Prompt", "submit_event": "PROMPT" } },
+                            "go": { "type": "Button", "props": { "label": "Submit", "event": "SUBMIT", "shortcut": "s" } }
+                        }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let compiled = compile_starlark_str("draft_iso_test.star", src, None).unwrap();
+        let mut model = AppModel::new(
+            compiled.ir.clone(),
+            Some(ui_sheet),
+            vec!["editing".to_owned()],
+            json!({ "note": "", "status": "v1", "obsolete": "gone_later" }),
+        );
+
+        // User writes an explicit draft and types into PromptInput.
+        model.set_draft_pointer("/note", json!("draft in progress"));
+        let prompt_idx = model
+            .widgets
+            .iter()
+            .position(|w| matches!(w, FocusWidget::PromptInput { .. }))
+            .expect("PromptInput");
+        if let FocusWidget::PromptInput { buffer, .. } = &mut model.widgets[prompt_idx] {
+            buffer.push_str("typing reply");
+        }
+
+        // Background server refresh updates `status` and deletes `obsolete` in the same state.
+        model.sync_machine_state(
+            vec!["editing".to_owned()],
+            json!({ "note": "server value", "status": "v2" }),
+            Status::Running,
+            Value::Null,
+            None,
+        );
+
+        assert_eq!(model.draft_state["status"], "v2");
+        assert_eq!(model.draft_state["note"], "draft in progress");
+        assert!(model.draft_state.get("obsolete").is_none());
+        let prompt_after = model
+            .widgets
+            .iter()
+            .find_map(|w| match w {
+                FocusWidget::PromptInput { buffer, .. } => Some(buffer.as_str()),
+                _ => None,
+            })
+            .expect("PromptInput after refresh");
+        assert_eq!(prompt_after, "typing reply");
+
+        // Button shortcut merges client_drafts cleanly without smuggling deleted `obsolete`.
+        let matched = model
+            .match_button_shortcut(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE))
+            .expect("shortcut match");
+        assert_eq!(matched.0, "SUBMIT");
+        assert_eq!(matched.1, json!({ "note": "draft in progress" }));
+
+        // Transitioning to a different state clears drafts.
+        model.sync_machine_state(
+            vec!["done".to_owned()],
+            json!({ "note": "final", "status": "v3" }),
+            Status::Done,
+            Value::Null,
+            None,
+        );
+        assert!(model.client_drafts.is_empty());
+    }
+
+    #[test]
+    fn ratatui_confirm_widget_renders_and_dispatches_events() {
+        let src = r#"
+S = state_space("gate", "done")
+chart = machine(
+    id = "ratatui_confirm_test",
+    initial = S.gate,
+    states = {
+        S.gate: state(
+            on = [
+                transition(event = "CONFIRM", target = S.done),
+                transition(event = "CANCEL", target = S.done),
+            ],
+        ),
+        S.done: final_state(),
+    },
+)
+"#;
+        let ui_sheet = UiViewSheet::from_json_str(
+            r#"{
+                "machine": "ratatui_confirm_test",
+                "views": {
+                    "gate": {
+                        "root": "c",
+                        "elements": {
+                            "c": {
+                                "type": "Confirm",
+                                "props": {
+                                    "title": "Deploy release?",
+                                    "message": "Affects production.",
+                                    "confirm_event": "CONFIRM",
+                                    "cancel_event": "CANCEL",
+                                    "confirm_label": "Ship",
+                                    "cancel_label": "Hold"
+                                }
+                            }
+                        }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let compiled = compile_starlark_str("ratatui_confirm_test.star", src, None).unwrap();
+        assert_eq!(ui_sheet.validate_against(&compiled.ir), Ok(()));
+
+        let mut model = AppModel::new(
+            compiled.ir.clone(),
+            Some(ui_sheet),
+            vec!["gate".to_owned()],
+            json!({}),
+        );
+        let backend = TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| render_app(f, &model)).unwrap();
+        let rendered: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(rendered.contains("Deploy release?"), "rendered:\n{rendered}");
+        assert!(rendered.contains("Affects production."), "rendered:\n{rendered}");
+        assert!(rendered.contains("Hold"), "rendered:\n{rendered}");
+        assert!(rendered.contains("Ship"), "rendered:\n{rendered}");
+
+        // Move to second button ("Ship") and press Enter -> CONFIRM.
+        model.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        let act = model.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(
+            act,
+            AppAction::Dispatch { event_type, .. } if event_type == "CONFIRM"
+        ));
     }
 }
