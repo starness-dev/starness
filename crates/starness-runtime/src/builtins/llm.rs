@@ -117,11 +117,31 @@ pub fn genai_to_canonical(msg: &ChatMessage) -> CanonicalMessage {
     CanonicalMessage { role, parts }
 }
 
+fn format_tool_result_for_genai(content: &Value, is_error: bool) -> String {
+    if is_error {
+        let already_marked = content
+            .as_object()
+            .is_some_and(|obj| obj.contains_key("error") || obj.contains_key("is_error"));
+        if !already_marked {
+            return serde_json::to_string(&json!({
+                "is_error": true,
+                "error": content,
+            }))
+            .unwrap_or_else(|_| content.to_string());
+        }
+    }
+    match content {
+        Value::String(s) => s.clone(),
+        other => serde_json::to_string(other).unwrap_or_else(|_| other.to_string()),
+    }
+}
+
 /// Converts a canonical [`CanonicalMessage`] back into a `genai` [`ChatMessage`].
 ///
 /// Restores `CustomPart.model_iden` when both `provider` (recognized by `AdapterKind::from_lower_str`)
-/// and `model_name` are present, preserving `genai`'s cross-adapter gating. Because
-/// `genai::chat::ToolResponse` has no error bit, `ToolResult.is_error` is not encoded on the wire.
+/// and `model_name` are present, and omits `Custom` parts whose `provider` cannot be reconstructed
+/// so `genai` does not treat `model_iden: None` as a wildcard across providers. When
+/// `ToolResult.is_error` is `true`, wraps payloads that lack an `error`/`is_error` key.
 pub fn canonical_to_genai(msg: &CanonicalMessage) -> ChatMessage {
     let role = match msg.role {
         MessageRole::System => ChatRole::System,
@@ -156,12 +176,9 @@ pub fn canonical_to_genai(msg: &CanonicalMessage) -> ChatMessage {
                 call_id,
                 name,
                 content,
-                ..
+                is_error,
             } => {
-                let content_str = match content {
-                    Value::String(s) => s.clone(),
-                    other => serde_json::to_string(other).unwrap_or_else(|_| other.to_string()),
-                };
+                let content_str = format_tool_result_for_genai(content, *is_error);
                 let mut tr = ToolResponse::new(call_id.clone(), content_str);
                 if let Some(n) = name.as_deref().filter(|s| !s.is_empty()) {
                     tr = tr.with_fn_name(n);
@@ -193,6 +210,9 @@ pub fn canonical_to_genai(msg: &CanonicalMessage) -> ChatMessage {
                     .and_then(adapter_kind_from_wire)
                     .zip(model_name.as_deref())
                     .map(|(kind, model)| ModelIden::new(kind, model));
+                if provider.is_some() && model_iden.is_none() {
+                    continue;
+                }
                 parts.push(ContentPart::Custom(CustomPart {
                     model_iden,
                     data: data.clone(),
@@ -921,10 +941,11 @@ fn parse_single_tool_response(raw: &Value) -> anyhow::Result<ToolResponse> {
     let content_val = obj
         .get("content")
         .ok_or_else(|| anyhow::anyhow!("tool_result missing `content`"))?;
-    let content_str = match content_val {
-        Value::String(s) => s.clone(),
-        other => serde_json::to_string(other).unwrap_or_else(|_| other.to_string()),
-    };
+    let is_error = obj
+        .get("is_error")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let content_str = format_tool_result_for_genai(content_val, is_error);
     let mut tr = ToolResponse::new(call_id, content_str);
     if let Some(fn_name) = obj
         .get("fn_name")
@@ -1287,6 +1308,29 @@ mod tests {
             json!({"type": "custom_adapter", "ok": true})
         );
 
+        let edge_msg = CanonicalMessage {
+            role: MessageRole::Assistant,
+            parts: vec![
+                IrContentPart::Custom {
+                    provider: Some("unknown_future_provider".to_owned()),
+                    model_name: Some("m1".to_owned()),
+                    data: json!({"type": "opaque"}),
+                },
+                IrContentPart::ToolResult {
+                    call_id: "c_err".to_owned(),
+                    name: Some("bash".to_owned()),
+                    content: json!("permission denied"),
+                    is_error: true,
+                },
+            ],
+        };
+        let edge_genai = canonical_to_genai(&edge_msg);
+        assert_eq!(edge_genai.content.len(), 1);
+        let tr = edge_genai.content.tool_responses();
+        assert_eq!(tr.len(), 1);
+        let parsed: Value = serde_json::from_str(&tr[0].content).expect("json error wrapper");
+        assert_eq!(parsed, json!({"is_error": true, "error": "permission denied"}));
+
         let tool_canonical = CanonicalMessage {
             role: MessageRole::Tool,
             parts: vec![IrContentPart::ToolResult {
@@ -1642,18 +1686,10 @@ mod tests {
         assert!(msg.options.is_some());
 
         let parts: Vec<&ContentPart> = msg.content.iter().collect();
-        assert_eq!(parts.len(), 5);
+        assert_eq!(parts.len(), 3);
         assert!(matches!(parts[0], ContentPart::ThoughtSignature(s) if s == "sig_both"));
         assert!(matches!(parts[1], ContentPart::ReasoningContent(r) if r == "Deep reasoning"));
         assert!(matches!(parts[2], ContentPart::Text(t) if t == "Answer"));
-        assert!(matches!(
-            parts[3],
-            ContentPart::Custom(c) if c.model_iden.is_none() && c.data == json!({"k": 1})
-        ));
-        assert!(matches!(
-            parts[4],
-            ContentPart::Custom(c) if c.model_iden.is_none() && c.data == json!({"k": 2})
-        ));
 
         let wrapped = json!({
             "role": "assistant",

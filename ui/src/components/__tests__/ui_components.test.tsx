@@ -158,6 +158,36 @@ describe("ConversationView & normalizeMessages", () => {
     expect(msgs[1].reasoning).toBe("Need git status first");
     expect(msgs[1].toolCalls).toHaveLength(2);
     expect(msgs[1].toolCalls[0].name).toBe("bash");
+
+    const canonicalToolMsgs = normalizeMessages([
+      {
+        role: "assistant",
+        parts: [
+          {
+            tool_call: {
+              call_id: "call_c1",
+              name: "read_file",
+              arguments: { path: "README.md" },
+            },
+          },
+        ],
+      },
+      {
+        role: "tool",
+        parts: [
+          {
+            tool_result: {
+              call_id: "call_c1",
+              name: "read_file",
+              content: "hello",
+              is_error: false,
+            },
+          },
+        ],
+      },
+    ]);
+    expect(canonicalToolMsgs).toHaveLength(1);
+    expect(canonicalToolMsgs[0].toolCalls[0].output).toBe("hello");
     expect(msgs[1].toolCalls[0].status).toBe("error");
     expect(msgs[1].toolCalls[0].error).toBe("permission denied");
     expect(msgs[1].toolCalls[1].name).toBe("bash");

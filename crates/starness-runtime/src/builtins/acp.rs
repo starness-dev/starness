@@ -53,8 +53,19 @@ impl AcpPermissionPolicy {
             .map(str::trim)
             .filter(|s| !s.is_empty());
         match raw {
-            None => Ok(Self::AutoApprove),
             Some(mode) => Self::parse(mode),
+            None => {
+                let sandbox = agent
+                    .get("config")
+                    .and_then(|c| c.get("sandbox"))
+                    .and_then(Value::as_str)
+                    .map(str::trim);
+                if matches!(sandbox, Some("read-only" | "read_only" | "readonly")) {
+                    Ok(Self::ReadOnly)
+                } else {
+                    Ok(Self::AutoApprove)
+                }
+            }
         }
     }
 
@@ -154,7 +165,6 @@ async fn execute_acp_turn_inner(
         )
     });
     let config_map = agent.get("config").and_then(Value::as_object);
-    let permission_policy = AcpPermissionPolicy::from_agent_spec(agent)?;
     let mcp_server = TurnMcpServer::start_if_configured(exec, &input).await?;
     let bridge_spec = mcp_server.as_ref().map(|s| s.launch_spec().clone());
 
@@ -233,6 +243,7 @@ async fn execute_acp_turn_inner(
         _ => {}
     }
 
+    let permission_policy = AcpPermissionPolicy::from_agent_spec(agent)?;
     let mut cmd = Command::new(command_prog);
     cmd.args(&args)
         .current_dir(&canonical_cwd)
@@ -327,10 +338,16 @@ async fn execute_claude_cli_turn(
     if !model.is_empty() {
         cmd.arg("--model").arg(model);
     }
-    let perm_mode = config_map
+    let raw_perm_mode = config_map
         .and_then(|cfg| cfg.get("permission_mode"))
         .and_then(Value::as_str)
+        .map(str::trim)
         .unwrap_or("");
+    let perm_mode = match raw_perm_mode.to_ascii_lowercase().as_str() {
+        "read_only" | "read-only" | "readonly" => "plan",
+        "deny_all" | "deny-all" => "deny_all",
+        _ => raw_perm_mode,
+    };
 
     if let Some(spec) = bridge_spec {
         for (k, v) in &spec.env {
@@ -338,7 +355,10 @@ async fn execute_claude_cli_turn(
         }
         cmd.arg(format!("--mcp-config={}", spec.to_claude_mcp_config_json()))
             .arg("--strict-mcp-config");
-        if perm_mode == "plan" {
+        if perm_mode == "deny_all" {
+            cmd.arg("--tools=")
+                .arg("--allowedTools=mcp__starness__*");
+        } else if perm_mode == "plan" {
             // Claude CLI's `--permission-mode plan` blocks all MCP tool calls (`isError` / denied).
             // Restrict built-in tools to read-only (`Read,Glob,Grep`) while allowing `mcp__starness__*`!
             cmd.arg("--tools=Read,Glob,Grep")
@@ -349,6 +369,8 @@ async fn execute_claude_cli_turn(
                 cmd.arg("--permission-mode").arg(perm_mode);
             }
         }
+    } else if perm_mode == "deny_all" {
+        cmd.arg("--tools=");
     } else if !perm_mode.is_empty() {
         cmd.arg("--permission-mode").arg(perm_mode);
     }
@@ -461,11 +483,28 @@ async fn execute_codex_cli_turn(
     if !model.is_empty() {
         cmd.arg("-m").arg(model);
     }
-    if let Some(cfg) = config_map
-        && let Some(sandbox_mode) = cfg.get("sandbox").and_then(Value::as_str)
-        && !sandbox_mode.is_empty()
-    {
-        cmd.arg("-s").arg(sandbox_mode);
+    if let Some(cfg) = config_map {
+        let sandbox_mode = cfg
+            .get("sandbox")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                let pm = cfg
+                    .get("permission_mode")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase());
+                if matches!(
+                    pm.as_deref(),
+                    Some("read_only" | "read-only" | "readonly" | "plan")
+                ) {
+                    Some("read-only")
+                } else {
+                    None
+                }
+            });
+        if let Some(sandbox_mode) = sandbox_mode {
+            cmd.arg("-s").arg(sandbox_mode);
+        }
     }
     cmd.arg("-");
 
@@ -641,7 +680,7 @@ async fn run_acp_client_session(
                 "protocolVersion": 1,
                 "clientCapabilities": {
                     "fs": {
-                        "readTextFile": true,
+                        "readTextFile": permission_policy != AcpPermissionPolicy::DenyAll,
                         "writeTextFile": permission_policy == AcpPermissionPolicy::AutoApprove,
                     },
                     "terminal": false,
@@ -750,6 +789,9 @@ async fn run_acp_client_session(
 
     if let Some(cfg) = config_map {
         for (opt_id, opt_val) in cfg {
+            if opt_id == "permission_mode" {
+                continue;
+            }
             if let Some(val_str) = opt_val.as_str() {
                 let req_id = next_id;
                 next_id += 1;
@@ -1335,25 +1377,27 @@ fn is_read_only_permission_request(params: Option<&Value>) -> bool {
         .and_then(|tc| tc.get("kind"))
         .and_then(Value::as_str)
         .map(|s| s.trim().to_ascii_lowercase());
-    matches!(
-        kind.as_deref(),
-        Some("read" | "search" | "fetch" | "think")
-    )
+    matches!(kind.as_deref(), Some("read" | "search" | "think"))
 }
 
-fn select_permission_option<'a>(params: Option<&'a Value>, needle: &str) -> Option<&'a str> {
-    params
+fn select_permission_option<'a>(params: Option<&'a Value>, preferred_kinds: &[&str]) -> Option<&'a str> {
+    let opts = params
         .and_then(|p| p.get("options"))
-        .and_then(Value::as_array)
-        .and_then(|opts| {
-            opts.iter().find(|o| {
-                o.get("kind")
-                    .and_then(Value::as_str)
-                    .is_some_and(|k| k.to_ascii_lowercase().contains(needle))
-            })
-        })
-        .and_then(|o| o.get("optionId").or_else(|| o.get("id")))
-        .and_then(Value::as_str)
+        .and_then(Value::as_array)?;
+    for preferred in preferred_kinds {
+        if let Some(opt) = opts.iter().find(|o| {
+            o.get("kind")
+                .and_then(Value::as_str)
+                .is_some_and(|k| k.trim().eq_ignore_ascii_case(preferred))
+        }) && let Some(id) = opt
+            .get("optionId")
+            .or_else(|| opt.get("id"))
+            .and_then(Value::as_str)
+        {
+            return Some(id);
+        }
+    }
+    None
 }
 
 fn permission_outcome_response(req_id: &Value, outcome: Value) -> Value {
@@ -1444,7 +1488,7 @@ async fn handle_agent_client_request(
                 AcpPermissionPolicy::DenyAll => false,
             };
             if allow_request {
-                let option_id = select_permission_option(params, "allow").or_else(|| {
+                let option_id = select_permission_option(params, &["allow_once", "allow", "allow_always"]).or_else(|| {
                     if permission_policy == AcpPermissionPolicy::AutoApprove {
                         params
                             .and_then(|p| p.get("options"))
@@ -1463,8 +1507,8 @@ async fn handle_agent_client_request(
                 };
                 return permission_outcome_response(req_id, outcome);
             }
-            let reject_opt = select_permission_option(params, "reject")
-                .or_else(|| select_permission_option(params, "deny"));
+            let reject_opt =
+                select_permission_option(params, &["reject_once", "reject_always", "reject", "deny"]);
             let outcome = match reject_opt {
                 Some(option_id) => json!({ "outcome": "selected", "optionId": option_id }),
                 None => json!({ "outcome": "cancelled" }),
@@ -2468,7 +2512,7 @@ chart = statechart(
         assert!(is_read_only_permission_request(Some(
             &json!({"toolCall": {"kind": "Search"}})
         )));
-        assert!(is_read_only_permission_request(Some(
+        assert!(!is_read_only_permission_request(Some(
             &json!({"toolCall": {"kind": "FETCH"}})
         )));
         assert!(is_read_only_permission_request(Some(
@@ -2477,9 +2521,27 @@ chart = statechart(
         assert_eq!(
             select_permission_option(
                 Some(&json!({"options": [{"id": "opt_id_allow", "kind": "allow_once"}]})),
-                "allow"
+                &["allow_once", "allow", "allow_always"]
             ),
             Some("opt_id_allow")
+        );
+        // `disallow` must never match allow, and `allow_once` must beat `allow_always`.
+        assert_eq!(
+            select_permission_option(
+                Some(&json!({"options": [{"id": "opt_disallow", "kind": "disallow"}]})),
+                &["allow_once", "allow", "allow_always"]
+            ),
+            None
+        );
+        assert_eq!(
+            select_permission_option(
+                Some(&json!({"options": [
+                    {"id": "opt_always", "kind": "allow_always"},
+                    {"id": "opt_once", "kind": "allow_once"}
+                ]})),
+                &["allow_once", "allow", "allow_always"]
+            ),
+            Some("opt_once")
         );
         let ro_no_allow_opt = handle_agent_client_request(
             "session/request_permission",
@@ -2513,6 +2575,12 @@ chart = statechart(
         );
         agent_map.insert("config".to_owned(), json!({ "permission_mode": "bogus" }));
         assert!(AcpPermissionPolicy::from_agent_spec(&agent_map).is_err());
+
+        agent_map.insert("config".to_owned(), json!({ "sandbox": "read-only" }));
+        assert_eq!(
+            AcpPermissionPolicy::from_agent_spec(&agent_map).unwrap(),
+            AcpPermissionPolicy::ReadOnly
+        );
     }
 
     #[tokio::test]

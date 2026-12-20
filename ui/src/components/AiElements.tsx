@@ -172,6 +172,7 @@ export function normalizeMessages(raw: unknown): NormalizedMessage[] {
       const toolCalls: NormalizedToolCall[] = [];
       const attachments: string[] = [];
       const standaloneResults: NormalizedMessage[] = [];
+      let attachedAny = false;
 
       for (const part of parts) {
         if (!part || typeof part !== "object") continue;
@@ -194,7 +195,9 @@ export function normalizeMessages(raw: unknown): NormalizedMessage[] {
           const tr = p.tool_result as Record<string, unknown>;
           const cid = typeof tr.call_id === "string" && tr.call_id ? tr.call_id : undefined;
           const isErr = Boolean(tr.is_error);
-          if (!attachToolResult(cid, tr.content, isErr)) {
+          if (attachToolResult(cid, tr.content, isErr)) {
+            attachedAny = true;
+          } else {
             standaloneResults.push({
               role: "tool",
               text: formatValue(tr.content),
@@ -218,7 +221,7 @@ export function normalizeMessages(raw: unknown): NormalizedMessage[] {
         reasoning.length > 0 ||
         toolCalls.length > 0 ||
         attachments.length > 0;
-      if (hasPrimary || standaloneResults.length === 0) {
+      if (hasPrimary || (!attachedAny && standaloneResults.length === 0)) {
         out.push({
           role,
           text: text.join("\n"),

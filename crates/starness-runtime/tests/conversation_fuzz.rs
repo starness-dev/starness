@@ -282,12 +282,22 @@ proptest! {
             .collect();
         prop_assert_eq!(back_bins, orig_bins);
 
+        let is_valid_known_provider = |p: &str| {
+            matches!(
+                p,
+                "openai" | "openai_resp" | "anthropic" | "open_router" | "gemini" | "gemini_ix"
+            ) || p.starts_with("genai_")
+        };
         let orig_customs: Vec<_> = decoded
             .parts
             .iter()
             .filter_map(|p| match p {
                 ContentPart::Custom { provider, model_name, data } => {
-                    Some((provider, model_name, data))
+                    let keep = match provider.as_deref() {
+                        None => true,
+                        Some(p) => is_valid_known_provider(p) && model_name.is_some(),
+                    };
+                    keep.then_some((provider, model_name, data))
                 }
                 _ => None,
             })
@@ -307,13 +317,7 @@ proptest! {
             orig_customs.iter().zip(back_customs.iter())
         {
             prop_assert_eq!(back_d, orig_d);
-            let valid_known_pair = matches!(
-                orig_p.as_deref(),
-                Some("openai" | "openai_resp" | "anthropic" | "open_router" | "gemini" | "gemini_ix")
-            ) || orig_p
-                .as_deref()
-                .is_some_and(|p| p.starts_with("genai_"));
-            if valid_known_pair && orig_m.is_some() {
+            if orig_p.as_deref().is_some_and(is_valid_known_provider) && orig_m.is_some() {
                 prop_assert_eq!(back_p, orig_p);
                 prop_assert_eq!(back_m, orig_m);
             } else {
