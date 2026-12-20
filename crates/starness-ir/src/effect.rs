@@ -50,10 +50,11 @@ pub enum BuiltinService {
     Llm,
     Batch,
     Statechart,
+    Clock,
 }
 
 impl BuiltinService {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Http,
         Self::Exec,
         Self::Acp,
@@ -62,6 +63,7 @@ impl BuiltinService {
         Self::Llm,
         Self::Batch,
         Self::Statechart,
+        Self::Clock,
     ];
 
     pub const fn service_name(self) -> &'static str {
@@ -74,6 +76,7 @@ impl BuiltinService {
             Self::Llm => "__starness_builtin_llm__",
             Self::Batch => "__starness_builtin_batch__",
             Self::Statechart => "__starness_builtin_statechart__",
+            Self::Clock => "__starness_builtin_clock__",
         }
     }
 
@@ -87,6 +90,7 @@ impl BuiltinService {
             Self::Llm => "llm",
             Self::Batch => "batch",
             Self::Statechart => "statechart",
+            Self::Clock => "clock",
         }
     }
 
@@ -100,6 +104,7 @@ impl BuiltinService {
             Self::Llm => "@starness/llm",
             Self::Batch => "@starness/batch",
             Self::Statechart => "@starness/statechart",
+            Self::Clock => "@starness/clock",
         }
     }
 
@@ -113,6 +118,7 @@ impl BuiltinService {
             "__starness_builtin_llm__" => Some(Self::Llm),
             "__starness_builtin_batch__" => Some(Self::Batch),
             "__starness_builtin_statechart__" => Some(Self::Statechart),
+            "__starness_builtin_clock__" => Some(Self::Clock),
             _ => None,
         }
     }
@@ -415,6 +421,9 @@ pub enum EffectSpec {
         budget: Option<BudgetDef>,
         max_depth: Option<usize>,
     },
+    Clock {
+        input: ValueExpr,
+    },
     Custom {
         service: String,
         input: ValueExpr,
@@ -434,6 +443,7 @@ impl EffectSpec {
             Self::Llm { .. } => ServiceRef::Builtin(BuiltinService::Llm),
             Self::Batch { .. } => ServiceRef::Builtin(BuiltinService::Batch),
             Self::Statechart { .. } => ServiceRef::Builtin(BuiltinService::Statechart),
+            Self::Clock { .. } => ServiceRef::Builtin(BuiltinService::Clock),
             Self::Custom { service, .. } => ServiceRef::parse(service),
         }
     }
@@ -606,6 +616,7 @@ impl EffectSpec {
                     max_depth,
                 }
             }
+            BuiltinService::Clock => Self::Clock { input: expr },
         }
     }
 
@@ -732,6 +743,7 @@ impl EffectSpec {
                 }
                 ValueExpr::from_object_if_dynamic(map)
             }
+            Self::Clock { input } => input.clone(),
             Self::Custom { input, .. } => input.clone(),
         }
     }
@@ -796,6 +808,7 @@ impl EffectSpec {
             }
             Self::Batch { items, .. } => items.walk_literals(f),
             Self::Statechart { input, .. } => input.walk_literals(f),
+            Self::Clock { input } => input.walk_literals(f),
             Self::Custom { input, .. } => input.walk_literals(f),
         }
     }
@@ -860,6 +873,7 @@ impl EffectSpec {
             }
             Self::Batch { items, .. } => items.walk_callables(f),
             Self::Statechart { input, .. } => input.walk_callables(f),
+            Self::Clock { input } => input.walk_callables(f),
             Self::Custom { input, .. } => input.walk_callables(f),
         }
     }
@@ -927,6 +941,7 @@ impl EffectSpec {
             }
             Self::Batch { items, .. } => items.walk_tools(f),
             Self::Statechart { input, .. } => input.walk_tools(f),
+            Self::Clock { input } => input.walk_tools(f),
             Self::Custom { input, .. } => input.walk_tools(f),
         }
     }
@@ -994,6 +1009,7 @@ impl EffectSpec {
                 schema.walk_child_charts(f);
             }
             Self::Batch { items, .. } => items.walk_child_charts(f),
+            Self::Clock { input } => input.walk_child_charts(f),
             Self::Custom { input, .. } => input.walk_child_charts(f),
         }
     }
