@@ -50,7 +50,7 @@ pub use pricing::{
 pub use scxml::to_scxml;
 pub use engine::{
     ActorView, EngineClock, EngineLifecycle, EngineSnapshot, FatalAbort, MachineStatus, RealClock,
-    SimulatedClock, StopReason, TimerDeadline,
+    SimulatedClock, StopReason, TimerDeadline, earliest_wall_epoch_ms,
 };
 pub use serve::{
     PersistedChartState, ServeDefinition, ServeOptions, bind_serve_listener,
@@ -718,6 +718,7 @@ fn format_invoke_src_label(inv: &InvokeDef) -> String {
                 "statechart".to_owned()
             }
         }
+        EffectSpec::Clock { .. } => "clock".to_owned(),
         EffectSpec::Custom { service, .. } => service.clone(),
     }
 }
@@ -1448,6 +1449,15 @@ impl StarnessSyncRunner {
         Self::start_with_clock(chart, callbacks, Arc::new(clock.clone()), Some(clock))
     }
 
+    /// Compiles and starts a synchronous statechart interpreter with a caller-supplied [`SimulatedClock`].
+    pub fn start_with_sim_clock(
+        chart: &CompiledChart,
+        callbacks: HostCallbacks,
+        clock: SimulatedClock,
+    ) -> Result<Self, ChartRuntimeError> {
+        Self::start_with_clock(chart, callbacks, Arc::new(clock.clone()), Some(clock))
+    }
+
     /// Compiles and starts a synchronous statechart interpreter with launch input and a deterministic simulated clock.
     pub fn start_with_input(
         chart: &CompiledChart,
@@ -1553,7 +1563,8 @@ impl StarnessSyncRunner {
             callbacks,
             Some(Arc::clone(&hub)),
             0,
-        );
+        )
+        .with_clock(Arc::clone(&clock));
         let mut eng = engine::Engine::new(graph, clock);
         let (startup_report, startup_effects) = match eng.start(&host) {
             Ok(pair) => pair,
@@ -1859,6 +1870,32 @@ impl StarnessActor {
         Self::spawn_with_channel(chart, callbacks, hub, 0, None, None, sender, receiver)
     }
 
+    /// Spawns the compiled statechart onto the current Tokio runtime using a caller-supplied [`EngineClock`].
+    pub fn spawn_with_clock(
+        chart: &CompiledChart,
+        callbacks: HostCallbacks,
+        clock: Arc<dyn EngineClock>,
+    ) -> Result<Self, ChartRuntimeError> {
+        let (sender, receiver) = engine::actor_channel();
+        let hub = new_trace_hub_with_sink(chart, Some(sender.budget_event_sink()));
+        Self::spawn_with_channel_and_clock(
+            chart,
+            callbacks,
+            hub,
+            0,
+            None,
+            None,
+            clock,
+            sender,
+            receiver,
+        )
+    }
+
+    /// Fires any timers currently due according to the actor's engine clock and returns how many fired.
+    pub async fn fire_due_timers(&self) -> Result<usize, ChartRuntimeError> {
+        self.inner.fire_due_timers().await
+    }
+
     /// Spawns the compiled statechart onto the current Tokio runtime with optional launch input.
     pub fn spawn_with_input(
         chart: &CompiledChart,
@@ -2010,6 +2047,31 @@ impl StarnessActor {
         sender: engine::ActorSender,
         receiver: engine::ActorReceiver,
     ) -> Result<Self, ChartRuntimeError> {
+        Self::spawn_with_channel_and_clock(
+            chart,
+            callbacks,
+            hub,
+            nesting_depth,
+            snapshot,
+            parent_mailbox,
+            Arc::new(RealClock::new()),
+            sender,
+            receiver,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_with_channel_and_clock(
+        chart: &CompiledChart,
+        callbacks: HostCallbacks,
+        hub: Arc<TraceHub>,
+        nesting_depth: u32,
+        snapshot: Option<EngineSnapshot>,
+        parent_mailbox: Option<engine::ActorMailbox>,
+        clock: Arc<dyn EngineClock>,
+        sender: engine::ActorSender,
+        receiver: engine::ActorReceiver,
+    ) -> Result<Self, ChartRuntimeError> {
         validate_ir_for_runtime(&chart.ir)?;
         if let Some(budget) = &chart.ir.budget {
             hub.apply_budget(budget);
@@ -2025,12 +2087,14 @@ impl StarnessActor {
             Some(Arc::clone(&hub)),
             nesting_depth,
         )
-        .with_parent_mailbox(parent_mailbox);
-        let inner = engine::ActorHandle::spawn_with_channel(
+        .with_parent_mailbox(parent_mailbox)
+        .with_clock(Arc::clone(&clock));
+        let inner = engine::ActorHandle::spawn_with_channel_and_clock(
             graph,
             host,
             Arc::clone(&hub),
             snapshot,
+            clock,
             sender,
             receiver,
         )?;

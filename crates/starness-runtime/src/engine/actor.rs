@@ -28,6 +28,9 @@ enum ActorCommand {
     Snapshot {
         reply: oneshot::Sender<EngineSnapshot>,
     },
+    FireDueTimers {
+        reply: oneshot::Sender<usize>,
+    },
     Stop {
         reply: oneshot::Sender<()>,
     },
@@ -130,9 +133,30 @@ impl ActorHandle {
 
     pub(crate) fn spawn_with_channel(
         graph: Arc<IrGraph>,
+        host: ChartEngineHost,
+        trace: Arc<TraceHub>,
+        initial_snapshot: Option<EngineSnapshot>,
+        sender: ActorSender,
+        receiver: ActorReceiver,
+    ) -> Result<Self, ChartRuntimeError> {
+        let clock: Arc<dyn EngineClock> = Arc::new(RealClock::new());
+        Self::spawn_with_channel_and_clock(
+            graph,
+            host,
+            trace,
+            initial_snapshot,
+            clock,
+            sender,
+            receiver,
+        )
+    }
+
+    pub(crate) fn spawn_with_channel_and_clock(
+        graph: Arc<IrGraph>,
         mut host: ChartEngineHost,
         trace: Arc<TraceHub>,
         initial_snapshot: Option<EngineSnapshot>,
+        clock: Arc<dyn EngineClock>,
         sender: ActorSender,
         receiver: ActorReceiver,
     ) -> Result<Self, ChartRuntimeError> {
@@ -141,7 +165,7 @@ impl ActorHandle {
         host.set_self_mailbox(ActorMailbox {
             cmd_tx: cmd_tx.clone(),
         });
-        let clock: Arc<dyn EngineClock> = Arc::new(RealClock::new());
+        host.set_clock(Arc::clone(&clock));
         let mut engine = Engine::new(graph, clock);
 
         let initial_step = match &initial_snapshot {
@@ -251,6 +275,22 @@ impl ActorHandle {
             .map_err(|_| ChartRuntimeError::Execution("actor task dropped snapshot reply".to_owned()))
     }
 
+    pub async fn fire_due_timers(&self) -> Result<usize, ChartRuntimeError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if self
+            .cmd_tx
+            .send(ActorCommand::FireDueTimers { reply: reply_tx })
+            .is_err()
+        {
+            return Err(ChartRuntimeError::Execution(
+                "actor task has stopped".to_owned(),
+            ));
+        }
+        reply_rx
+            .await
+            .map_err(|_| ChartRuntimeError::Execution("actor task dropped fire_due_timers reply".to_owned()))
+    }
+
     pub async fn wait_done(&self) -> ActorView {
         let mut rx = self.view_rx.clone();
         loop {
@@ -334,6 +374,18 @@ impl ActorTask {
                         }
                         Some(ActorCommand::Snapshot { reply }) => {
                             let _ = reply.send(self.engine.snapshot());
+                        }
+                        Some(ActorCommand::FireDueTimers { reply }) => {
+                            let now = self.engine.clock().now_ms();
+                            let mut fired = 0_usize;
+                            while self.engine.status() == MachineStatus::Running {
+                                let Some(ev) = self.engine.pop_due_timer(now) else {
+                                    break;
+                                };
+                                fired += 1;
+                                let _ = self.process_event(&ev);
+                            }
+                            let _ = reply.send(fired);
                         }
                         Some(ActorCommand::Stop { reply }) => {
                             self.shutdown.cancel();

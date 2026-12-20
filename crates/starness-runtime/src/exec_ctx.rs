@@ -12,7 +12,7 @@ use starlark::values::OwnedFrozenValue;
 use tokio_util::sync::CancellationToken;
 
 use crate::HostCallbacks;
-use crate::engine::{ActorMailbox, ChildMailboxMap};
+use crate::engine::{ActorMailbox, ChildMailboxMap, EngineClock, RealClock};
 use crate::trace::{ProgressKind, TraceEvent, TraceHub};
 use crate::usage::{BudgetViolation, UsageSample, UsageTracker};
 
@@ -57,8 +57,8 @@ pub struct BlobRuntimeScope {
 }
 
 /// Explicit per-invocation capability handle carrying tracing, budget accounting,
-/// secret redaction, MCP tool evaluation, blob resolution, and child statechart runtime access.
-#[derive(Clone, Default)]
+/// secret redaction, clock, MCP tool evaluation, blob resolution, and child statechart runtime access.
+#[derive(Clone)]
 pub struct ExecCtx {
     trace_hub: Option<Arc<TraceHub>>,
     invoke_meta: Option<InvokeMeta>,
@@ -66,7 +66,14 @@ pub struct ExecCtx {
     tools: Option<ToolRuntimeScope>,
     statecharts: Option<StateChartRuntimeScope>,
     blob_scope: Option<BlobRuntimeScope>,
+    clock: Arc<dyn EngineClock>,
     cancel_token: CancellationToken,
+}
+
+impl Default for ExecCtx {
+    fn default() -> Self {
+        Self::new(None, None)
+    }
 }
 
 impl std::fmt::Debug for ExecCtx {
@@ -98,6 +105,7 @@ impl ExecCtx {
             tools: None,
             statecharts: None,
             blob_scope: None,
+            clock: Arc::new(RealClock::new()),
             cancel_token: CancellationToken::new(),
         }
     }
@@ -110,6 +118,16 @@ impl ExecCtx {
 
     pub fn blob_scope(&self) -> Option<&BlobRuntimeScope> {
         self.blob_scope.as_ref()
+    }
+
+    #[must_use]
+    pub fn with_clock(mut self, clock: Arc<dyn EngineClock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    pub fn clock(&self) -> &Arc<dyn EngineClock> {
+        &self.clock
     }
 
     #[must_use]

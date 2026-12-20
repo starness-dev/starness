@@ -50,13 +50,30 @@ impl EngineClock for RealClock {
 #[derive(Debug, Clone)]
 pub struct SimulatedClock {
     now_ms: Arc<Mutex<f64>>,
+    wall_epoch_ms: Arc<Mutex<Option<i64>>>,
 }
 
 impl SimulatedClock {
     pub fn new() -> Self {
         Self {
             now_ms: Arc::new(Mutex::new(0.0)),
+            wall_epoch_ms: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub fn with_wall_epoch_ms(epoch_ms: i64) -> Self {
+        Self {
+            now_ms: Arc::new(Mutex::new(0.0)),
+            wall_epoch_ms: Arc::new(Mutex::new(Some(epoch_ms))),
+        }
+    }
+
+    pub fn set_wall_epoch_ms(&self, epoch_ms: i64) {
+        let mut guard = self
+            .wall_epoch_ms
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(epoch_ms);
     }
 
     pub fn advance_ms(&self, delta_ms: f64) -> f64 {
@@ -66,6 +83,13 @@ impl SimulatedClock {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if delta_ms.is_finite() && delta_ms > 0.0 {
             *guard += delta_ms;
+            let mut wall_guard = self
+                .wall_epoch_ms
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(wall) = wall_guard.as_mut() {
+                *wall = wall.saturating_add(delta_ms.round() as i64);
+            }
         }
         *guard
     }
@@ -95,5 +119,12 @@ impl EngineClock for SimulatedClock {
 
     fn is_simulated(&self) -> bool {
         true
+    }
+
+    fn wall_epoch_ms(&self) -> Option<i64> {
+        *self
+            .wall_epoch_ms
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
