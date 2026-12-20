@@ -45,6 +45,15 @@ pub struct TraceMessage {
     pub payload: Value,
 }
 
+/// Normalized platform-level conversation address local to `starness-channels`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelAddress {
+    pub platform: String,
+    pub chat_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+}
+
 #[derive(Debug, Serialize)]
 struct CreateInstanceBody<'a> {
     id: &'a str,
@@ -150,14 +159,33 @@ impl StarnessClient {
         tx: mpsc::Sender<TraceMessage>,
         cancel: CancellationToken,
     ) -> Result<()> {
+        self.stream_trace_since(machine, instance_id, 0, tx, cancel)
+            .await
+    }
+
+    /// Subscribe to `GET /machines/:machine/instances/:id/trace?since_seq=<since_seq>` (SSE)
+    /// with `Last-Event-ID: <since_seq>`, parsing `id:` and `seq` frames cleanly and skipping
+    /// any boundary event with `seq <= since_seq`.
+    pub async fn stream_trace_since(
+        &self,
+        machine: &str,
+        instance_id: &str,
+        since_seq: u64,
+        tx: mpsc::Sender<TraceMessage>,
+        cancel: CancellationToken,
+    ) -> Result<()> {
         let url = format!(
-            "{}/machines/{machine}/instances/{instance_id}/trace",
+            "{}/machines/{machine}/instances/{instance_id}/trace?since_seq={since_seq}",
             self.base_url
         );
-        let resp = self
+        let mut req = self
             .http
             .get(&url)
-            .header(reqwest::header::ACCEPT, "text/event-stream")
+            .header(reqwest::header::ACCEPT, "text/event-stream");
+        if since_seq > 0 {
+            req = req.header("Last-Event-ID", since_seq.to_string());
+        }
+        let resp = req
             .send()
             .await
             .with_context(|| format!("GET `{url}` failed"))?;
@@ -171,6 +199,7 @@ impl StarnessClient {
         let mut stream = resp.bytes_stream();
         let mut buf = String::new();
         let mut data_lines: Vec<String> = Vec::new();
+        let mut event_id: Option<u64> = None;
 
         loop {
             tokio::select! {
@@ -192,12 +221,25 @@ impl StarnessClient {
                             if !data_lines.is_empty() {
                                 let payload = data_lines.join("\n");
                                 data_lines.clear();
-                                if let Ok(record) = serde_json::from_str::<TraceMessage>(&payload)
-                                    && tx.send(record).await.is_err()
-                                {
-                                    return Ok(());
+                                let sse_id = event_id.take();
+                                if let Ok(mut record) = serde_json::from_str::<TraceMessage>(&payload) {
+                                    if record.seq == 0
+                                        && let Some(id) = sse_id
+                                    {
+                                        record.seq = id;
+                                    }
+                                    if record.seq > 0 && record.seq <= since_seq {
+                                        continue;
+                                    }
+                                    if tx.send(record).await.is_err() {
+                                        return Ok(());
+                                    }
                                 }
+                            } else {
+                                event_id = None;
                             }
+                        } else if let Some(id_raw) = line.strip_prefix("id:") {
+                            event_id = id_raw.trim().parse::<u64>().ok();
                         } else if let Some(data) = line.strip_prefix("data:") {
                             data_lines.push(data.trim_start().to_string());
                         }

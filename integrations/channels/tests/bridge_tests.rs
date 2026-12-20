@@ -1,25 +1,29 @@
 use anyhow::Result;
 use async_trait::async_trait;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
+use axum::http::HeaderMap;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::stream::Stream;
+use serde::Deserialize;
 use serde_json::{Value, json};
 use starness_channels::bridge::{
-    ChannelBridge, extract_reply, inbound_to_event, normalize_reaction_emoji, session_instance_id,
+    ChannelBridge, PersistedSession, extract_reply, inbound_to_event,
+    inbound_to_event_with_routing, normalize_reaction_emoji, session_instance_id,
 };
-use starness_channels::config::ChannelsFile;
+use starness_channels::config::{ChannelsFile, RoutingConfig};
 use starness_channels::discord::{
-    is_discord_user_allowed, parse_discord_reaction, parse_discord_snowflake,
-    split_discord_message, strip_bot_mention,
+    BoundedThreadCache, is_discord_user_allowed, parse_discord_reaction, parse_discord_snowflake,
+    resolve_discord_send_target, resolve_thread_channel, split_discord_message, strip_bot_mention,
 };
 use starness_channels::registry::build_channels;
 use starness_channels::secrets::{MemorySecretResolver, resolve_secret_string};
 use starness_channels::starness_client::TraceMessage;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::sync::{Mutex, broadcast, mpsc};
 use tokio_stream::StreamExt;
@@ -326,19 +330,39 @@ listen_port = 8090
     );
 }
 
+type TraceEntry = (u64, String);
+type TraceHistoryMap = HashMap<String, Vec<TraceEntry>>;
+type TraceChannelMap = HashMap<String, broadcast::Sender<TraceEntry>>;
+type TraceRequestLog = Vec<(String, Option<u64>, Option<u64>)>;
+
 #[derive(Clone, Default)]
 struct MockServeState {
-    created_instances: Arc<Mutex<Vec<(String, Value)>>>,
+    instances: Arc<Mutex<Vec<(String, String)>>>,
     received_events: Arc<Mutex<Vec<(String, Value)>>>,
-    trace_channels: Arc<Mutex<HashMap<String, broadcast::Sender<String>>>>,
+    trace_history: Arc<Mutex<TraceHistoryMap>>,
+    trace_channels: Arc<Mutex<TraceChannelMap>>,
+    trace_requests: Arc<Mutex<TraceRequestLog>>,
+    sse_attempts: Arc<AtomicUsize>,
 }
 
 impl MockServeState {
-    async fn sender_for(&self, id: &str) -> broadcast::Sender<String> {
+    async fn sender_for(&self, id: &str) -> broadcast::Sender<(u64, String)> {
         let mut map = self.trace_channels.lock().await;
         map.entry(id.to_string())
-            .or_insert_with(|| broadcast::channel(32).0)
+            .or_insert_with(|| broadcast::channel(64).0)
             .clone()
+    }
+
+    async fn emit_trace(&self, id: &str, seq: u64, payload: Value) {
+        let json_str = payload.to_string();
+        self.trace_history
+            .lock()
+            .await
+            .entry(id.to_string())
+            .or_default()
+            .push((seq, json_str.clone()));
+        let tx = self.sender_for(id).await;
+        let _ = tx.send((seq, json_str));
     }
 }
 
@@ -346,15 +370,19 @@ async fn mock_health() -> Json<Value> {
     Json(json!({"status": "ok"}))
 }
 
-async fn mock_create_instance(
+async fn mock_ensure_instance(
     Path(machine): Path<String>,
     State(state): State<MockServeState>,
     Json(body): Json<Value>,
 ) -> Json<Value> {
-    let id = body["id"].as_str().unwrap_or("inst").to_string();
+    let id = body["id"].as_str().unwrap_or("inst-default").to_string();
+    let mut instances = state.instances.lock().await;
+    if !instances.iter().any(|(m, i)| m == &machine && i == &id) {
+        instances.push((machine, id.clone()));
+    }
+    drop(instances);
     let _ = state.sender_for(&id).await;
-    state.created_instances.lock().await.push((machine, body));
-    Json(json!({"id": id, "status": "running"}))
+    Json(json!({"id": id, "status": "waiting"}))
 }
 
 async fn mock_send_event(
@@ -367,91 +395,145 @@ async fn mock_send_event(
         .lock()
         .await
         .push((id.clone(), body.clone()));
-    let tx = state.sender_for(&id).await;
+    let _ = state.sender_for(&id).await;
 
     // Simulate a Starness workflow turn using explicit `event_emitted` events (`REACT`, `TYPING`, `REPLY`).
     let event_type = body["type"].as_str().unwrap_or("").to_string();
+    let turn_id = body["turn_id"].as_str().map(str::to_string);
     let reply = if event_type == "APPROVE" {
         "Approved and executed!".to_string()
     } else {
         format!("Echo: {}", body["text"].as_str().unwrap_or(""))
     };
-    let tx_bg = tx.clone();
+    let state_bg = state.clone();
+    let id_bg = id.clone();
     tokio::spawn(async move {
         // Give the SSE subscriber a brief moment to attach on the first turn.
         tokio::time::sleep(Duration::from_millis(30)).await;
-        let _ = tx_bg.send(
-            json!({
-                "seq": 1,
-                "kind": "event_emitted",
-                "event": "REACT",
-                "payload": {"emoji": "👀"},
-            })
-            .to_string(),
-        );
-        let _ = tx_bg.send(
-            json!({
-                "seq": 2,
-                "kind": "event_emitted",
-                "event": "TYPING",
-                "payload": {"active": true},
-            })
-            .to_string(),
-        );
-        let _ = tx_bg.send(
-            json!({
-                "seq": 3,
-                "kind": "event_emitted",
-                "event": "REPLY",
-                "payload": {"text": reply},
-            })
-            .to_string(),
-        );
+        let base_seq = if event_type == "APPROVE" { 10 } else { 1 };
+        state_bg
+            .emit_trace(
+                &id_bg,
+                base_seq,
+                json!({
+                    "seq": base_seq,
+                    "kind": "event_emitted",
+                    "event": "REACT",
+                    "payload": {"emoji": "👀", "turn_id": turn_id},
+                }),
+            )
+            .await;
+        state_bg
+            .emit_trace(
+                &id_bg,
+                base_seq + 1,
+                json!({
+                    "seq": base_seq + 1,
+                    "kind": "event_emitted",
+                    "event": "TYPING",
+                    "payload": {"active": true, "turn_id": turn_id},
+                }),
+            )
+            .await;
+        state_bg
+            .emit_trace(
+                &id_bg,
+                base_seq + 2,
+                json!({
+                    "seq": base_seq + 2,
+                    "kind": "event_emitted",
+                    "event": "REPLY",
+                    "payload": {"text": reply, "turn_id": turn_id},
+                }),
+            )
+            .await;
         if event_type == "MESSAGE" {
-            let _ = tx_bg.send(
-                json!({
-                    "seq": 4,
-                    "kind": "event_emitted",
-                    "event": "CHOICE",
-                    "payload": {
-                        "prompt": "Deploy workflow?",
-                        "options": [
-                            {"id": "approve", "label": "Approve"},
-                            {"id": "reject", "label": "Reject"}
-                        ]
-                    },
-                })
-                .to_string(),
-            );
-            let _ = tx_bg.send(
-                json!({
-                    "seq": 5,
-                    "kind": "event_emitted",
-                    "event": "CHANNEL_SEND",
-                    "payload": {
-                        "channel": "telegram",
-                        "to": "owner-tg-1",
-                        "text": "Approval needed from Slack turn"
-                    },
-                })
-                .to_string(),
-            );
+            state_bg
+                .emit_trace(
+                    &id_bg,
+                    base_seq + 3,
+                    json!({
+                        "seq": base_seq + 3,
+                        "kind": "event_emitted",
+                        "event": "CHOICE",
+                        "payload": {
+                            "prompt": "Deploy workflow?",
+                            "options": [
+                                {"id": "approve", "label": "Approve"},
+                                {"id": "reject", "label": "Reject"}
+                            ]
+                        },
+                    }),
+                )
+                .await;
+            state_bg
+                .emit_trace(
+                    &id_bg,
+                    base_seq + 4,
+                    json!({
+                        "seq": base_seq + 4,
+                        "kind": "event_emitted",
+                        "event": "CHANNEL_SEND",
+                        "payload": {
+                            "channel": "telegram",
+                            "to": "owner-tg-1",
+                            "text": "Approval needed from Slack turn"
+                        },
+                    }),
+                )
+                .await;
         }
     });
 
     Json(json!({"id": id, "status": "running"}))
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct TraceQuery {
+    since_seq: Option<u64>,
+}
+
 async fn mock_trace_sse(
     Path((_machine, id)): Path<(String, String)>,
+    Query(query): Query<TraceQuery>,
+    headers: HeaderMap,
     State(state): State<MockServeState>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let hdr_id = headers
+        .get("last-event-id")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok());
+    state
+        .trace_requests
+        .lock()
+        .await
+        .push((id.clone(), query.since_seq, hdr_id));
+    let since = query.since_seq.or(hdr_id).unwrap_or(0);
     let rx = state.sender_for(&id).await.subscribe();
-    let stream = BroadcastStream::new(rx).filter_map(|item| match item {
-        Ok(line) => Some(Ok(Event::default().data(line))),
-        Err(_) => None,
+    let replay: Vec<(u64, String)> = state
+        .trace_history
+        .lock()
+        .await
+        .get(&id)
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(seq, _)| *seq > since)
+        .collect();
+    let mut last_replayed = since;
+    for (seq, _) in &replay {
+        last_replayed = last_replayed.max(*seq);
+    }
+    let replay_stream = tokio_stream::iter(replay).map(|(seq, line)| {
+        Ok(Event::default().id(seq.to_string()).data(line))
     });
-    Sse::new(stream).keep_alive(KeepAlive::default())
+    let live_stream = BroadcastStream::new(rx).filter_map(move |item| match item {
+        Ok((seq, line)) if seq > last_replayed => {
+            Some(Ok(Event::default().id(seq.to_string()).data(line)))
+        }
+        _ => None,
+    });
+    Sse::new(replay_stream.chain(live_stream)).keep_alive(KeepAlive::default())
 }
 
 #[tokio::test]
@@ -459,7 +541,7 @@ async fn end_to_end_bridge_routes_messages_typing_and_replies() {
     let serve_state = MockServeState::default();
     let app = Router::new()
         .route("/health", get(mock_health))
-        .route("/machines/{machine}/instances", post(mock_create_instance))
+        .route("/machines/{machine}/instances", post(mock_ensure_instance))
         .route(
             "/machines/{machine}/instances/{id}/events",
             post(mock_send_event),
@@ -476,9 +558,13 @@ async fn end_to_end_bridge_routes_messages_typing_and_replies() {
         axum::serve(listener, app).await.unwrap();
     });
 
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let state_path = tmp_dir.path().join("bridge-state.json");
+
     let mut cfg = ChannelsFile::default();
     cfg.server.url = format!("http://{addr}");
     cfg.server.machine = "starness_claw".to_string();
+    cfg.routing.state_path = Some(state_path.clone());
 
     let (slack_channel, inbound_tx) = StubChannel::new("slack");
     let (telegram_channel, _tg_tx) = StubChannel::new("telegram");
@@ -559,11 +645,20 @@ async fn end_to_end_bridge_routes_messages_typing_and_replies() {
     let events = serve_state.received_events.lock().await;
     assert_eq!(events.len(), 2);
     assert_eq!(events[0].1["type"], "MESSAGE");
+    assert!(events[0].1["turn_id"].as_str().is_some());
     assert_eq!(events[0].1["channel_caps"]["name"], "slack");
     assert_eq!(events[0].1["connected_channels"], json!(["slack", "telegram"]));
     assert_eq!(events[1].1["type"], "APPROVE");
-    // Both messages in the same thread share the same Starness instance ID.
+    assert_ne!(events[0].1["turn_id"], events[1].1["turn_id"]);
+    // Both messages in the same thread share the same deterministic Starness instance ID.
     assert_eq!(events[0].0, events[1].0);
+    assert_eq!(serve_state.instances.lock().await.len(), 1);
+    let persisted: Value =
+        serde_json::from_str(&std::fs::read_to_string(&state_path).unwrap()).unwrap();
+    let cursor = persisted["sessions"][&events[0].0]["delivery_cursor"]
+        .as_u64()
+        .unwrap_or(0);
+    assert!(cursor >= 12, "expected local delivery cursor to advance, got {persisted}");
 }
 
 #[test]
@@ -682,35 +777,43 @@ async fn bridge_normalizes_discord_react_shortcode_and_survives_reaction_errors(
         State(state): State<MockServeState>,
         Json(body): Json<Value>,
     ) -> Json<Value> {
-        let tx = state.sender_for(&id).await;
+        let state_bg = state.clone();
+        let id_bg = id.clone();
         let text = body["text"].as_str().unwrap_or("").to_string();
+        let turn_id = body["turn_id"].as_str().map(str::to_string);
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(30)).await;
-            let _ = tx.send(
-                json!({
-                    "seq": 1,
-                    "kind": "event_emitted",
-                    "event": "REACT",
-                    "payload": {"emoji": ":eyes:"},
-                })
-                .to_string(),
-            );
-            let _ = tx.send(
-                json!({
-                    "seq": 2,
-                    "kind": "event_emitted",
-                    "event": "REPLY",
-                    "payload": {"text": format!("Done: {text}")},
-                })
-                .to_string(),
-            );
+            state_bg
+                .emit_trace(
+                    &id_bg,
+                    1,
+                    json!({
+                        "seq": 1,
+                        "kind": "event_emitted",
+                        "event": "REACT",
+                        "payload": {"emoji": ":eyes:", "turn_id": turn_id},
+                    }),
+                )
+                .await;
+            state_bg
+                .emit_trace(
+                    &id_bg,
+                    2,
+                    json!({
+                        "seq": 2,
+                        "kind": "event_emitted",
+                        "event": "REPLY",
+                        "payload": {"text": format!("Done: {text}"), "turn_id": turn_id},
+                    }),
+                )
+                .await;
         });
         Json(json!({"id": id, "status": "running"}))
     }
 
     let app = Router::new()
         .route("/health", get(mock_health))
-        .route("/machines/{machine}/instances", post(mock_create_instance))
+        .route("/machines/{machine}/instances", post(mock_ensure_instance))
         .route(
             "/machines/{machine}/instances/{id}/events",
             post(mock_send_event_shortcode),
@@ -772,4 +875,524 @@ async fn bridge_normalizes_discord_react_shortcode_and_survives_reaction_errors(
     let sent = stub.sent.lock().await;
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].content, "Done: check reactions");
+}
+
+#[tokio::test]
+async fn concurrent_overlapping_turns_route_by_turn_id_with_latest_fallback() {
+    let serve_state = MockServeState::default();
+
+    async fn mock_overlapping_events(
+        Path((_machine, id)): Path<(String, String)>,
+        State(state): State<MockServeState>,
+        Json(body): Json<Value>,
+    ) -> Json<Value> {
+        state
+            .received_events
+            .lock()
+            .await
+            .push((id.clone(), body.clone()));
+        let text = body["text"].as_str().unwrap_or("").to_string();
+        let turn_id = body["turn_id"].as_str().unwrap_or("").to_string();
+        let state_bg = state.clone();
+        let id_bg = id.clone();
+
+        if text == "first" {
+            tokio::spawn(async move {
+                // Wait so "second" arrives before "first" replies.
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                state_bg
+                    .emit_trace(
+                        &id_bg,
+                        1,
+                        json!({
+                            "seq": 1,
+                            "kind": "event_emitted",
+                            "event": "REACT",
+                            "payload": {"emoji": "👀", "turn_id": turn_id},
+                        }),
+                    )
+                    .await;
+                state_bg
+                    .emit_trace(
+                        &id_bg,
+                        2,
+                        json!({
+                            "seq": 2,
+                            "kind": "event_emitted",
+                            "event": "REPLY",
+                            "payload": {"text": "reply-to-first", "turn_id": turn_id},
+                        }),
+                    )
+                    .await;
+                // Outbound event omitting `turn_id` falls back to latest turn (`msg-2`).
+                state_bg
+                    .emit_trace(
+                        &id_bg,
+                        3,
+                        json!({
+                            "seq": 3,
+                            "kind": "event_emitted",
+                            "event": "REACT",
+                            "payload": {"emoji": "✅"},
+                        }),
+                    )
+                    .await;
+            });
+        }
+        Json(json!({"id": id, "status": "running"}))
+    }
+
+    let app = Router::new()
+        .route("/health", get(mock_health))
+        .route("/machines/{machine}/instances", post(mock_ensure_instance))
+        .route(
+            "/machines/{machine}/instances/{id}/events",
+            post(mock_overlapping_events),
+        )
+        .route(
+            "/machines/{machine}/instances/{id}/trace",
+            get(mock_trace_sse),
+        )
+        .with_state(serve_state);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let mut cfg = ChannelsFile::default();
+    cfg.server.url = format!("http://{addr}");
+    cfg.server.machine = "overlap_m".to_string();
+    // Disable thread session isolation so both messages share one instance.
+    cfg.routing.thread_sessions = false;
+
+    let (slack, inbound_tx) = StubChannel::new("slack");
+    let cancel = CancellationToken::new();
+    let bridge_task = tokio::spawn({
+        let c = cancel.clone();
+        let ch = slack.clone();
+        async move { ChannelBridge::new(cfg, vec![ch]).run(c).await }
+    });
+
+    let mut msg1 = sample_message("slack", "first", Some("thread-1"));
+    msg1.id = "msg-1".to_string();
+    let mut msg2 = sample_message("slack", "second", Some("thread-2"));
+    msg2.id = "msg-2".to_string();
+
+    inbound_tx.send(msg1).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    inbound_tx.send(msg2).await.unwrap();
+
+    for _ in 0..50 {
+        if !slack.sent.lock().await.is_empty() && slack.reactions.lock().await.len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    cancel.cancel();
+    let _ = bridge_task.await;
+    server_task.abort();
+
+    let sent = slack.sent.lock().await;
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].content, "reply-to-first");
+    assert_eq!(
+        sent[0].thread_ts.as_deref(),
+        Some("thread-1"),
+        "turn_id-scoped reply must preserve originating thread metadata"
+    );
+
+    let reactions = slack.reactions.lock().await;
+    assert_eq!(
+        *reactions,
+        vec![
+            ("chat-99".to_string(), "msg-1".to_string(), "👀".to_string()),
+            ("chat-99".to_string(), "msg-2".to_string(), "✅".to_string()),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn startup_reattaches_local_state_sessions_and_resumes_from_delivery_cursor() {
+    let serve_state = MockServeState::default();
+    let inst_id = "prebound-inst-1".to_string();
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let state_path = tmp_dir.path().join("bridge-state.json");
+    let seed_session = PersistedSession {
+        machine: "reattach_m".to_string(),
+        channel: "slack".to_string(),
+        reply_target: "C-resume".to_string(),
+        thread_ts: Some("1700.77".to_string()),
+        instance_id: inst_id.clone(),
+        delivery_cursor: 2,
+    };
+    let mut seed_map = BTreeMap::new();
+    seed_map.insert(inst_id.clone(), seed_session);
+    std::fs::write(
+        &state_path,
+        serde_json::to_vec_pretty(&json!({"sessions": seed_map})).unwrap(),
+    )
+    .unwrap();
+
+    serve_state
+        .emit_trace(
+            &inst_id,
+            1,
+            json!({
+                "seq": 1,
+                "kind": "event_emitted",
+                "event": "REPLY",
+                "payload": {"text": "already-delivered-1"},
+            }),
+        )
+        .await;
+    serve_state
+        .emit_trace(
+            &inst_id,
+            2,
+            json!({
+                "seq": 2,
+                "kind": "event_emitted",
+                "event": "REPLY",
+                "payload": {"text": "already-delivered-2"},
+            }),
+        )
+        .await;
+    serve_state
+        .emit_trace(
+            &inst_id,
+            3,
+            json!({
+                "seq": 3,
+                "kind": "event_emitted",
+                "event": "REPLY",
+                "payload": {"text": "missed-while-restarting-3"},
+            }),
+        )
+        .await;
+
+    let app = Router::new()
+        .route("/health", get(mock_health))
+        .route("/machines/{machine}/instances", post(mock_ensure_instance))
+        .route(
+            "/machines/{machine}/instances/{id}/events",
+            post(mock_send_event),
+        )
+        .route(
+            "/machines/{machine}/instances/{id}/trace",
+            get(mock_trace_sse),
+        )
+        .with_state(serve_state.clone());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let mut cfg = ChannelsFile::default();
+    cfg.server.url = format!("http://{addr}");
+    cfg.server.machine = "reattach_m".to_string();
+    cfg.routing.state_path = Some(state_path.clone());
+
+    let (slack, _inbound_tx) = StubChannel::new("slack");
+    let cancel = CancellationToken::new();
+    let bridge = ChannelBridge::new(cfg, vec![slack.clone()]);
+    let bridge_task = tokio::spawn({
+        let c = cancel.clone();
+        async move { bridge.run(c).await }
+    });
+
+    for _ in 0..40 {
+        let raw = std::fs::read_to_string(&state_path).unwrap_or_default();
+        let val: Value = serde_json::from_str(&raw).unwrap_or_default();
+        let cursor = val["sessions"][&inst_id]["delivery_cursor"]
+            .as_u64()
+            .unwrap_or(0);
+        if !slack.sent.lock().await.is_empty() && cursor >= 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    cancel.cancel();
+    let _ = bridge_task.await;
+    server_task.abort();
+
+    let sent = slack.sent.lock().await;
+    assert_eq!(sent.len(), 1, "only seq > 2 should be delivered, got {sent:?}");
+    assert_eq!(sent[0].content, "missed-while-restarting-3");
+    assert_eq!(sent[0].recipient, "C-resume");
+    assert_eq!(sent[0].thread_ts.as_deref(), Some("1700.77"));
+
+    let trace_reqs = serve_state.trace_requests.lock().await;
+    assert_eq!(trace_reqs[0], (inst_id.clone(), Some(2), Some(2)));
+    let final_state: Value =
+        serde_json::from_str(&std::fs::read_to_string(&state_path).unwrap()).unwrap();
+    assert_eq!(final_state["sessions"][&inst_id]["delivery_cursor"], 3);
+}
+
+#[tokio::test]
+async fn sse_reconnect_resumes_from_local_cursor_without_replaying_old_frames() {
+    let serve_state = MockServeState::default();
+
+    async fn mock_flaky_sse(
+        Path((_machine, id)): Path<(String, String)>,
+        Query(query): Query<TraceQuery>,
+        headers: HeaderMap,
+        State(st): State<MockServeState>,
+    ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+        let hdr_id = headers
+            .get("last-event-id")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u64>().ok());
+        st.trace_requests
+            .lock()
+            .await
+            .push((id.clone(), query.since_seq, hdr_id));
+        let since = query.since_seq.or(hdr_id).unwrap_or(0);
+        let attempt = st.sse_attempts.fetch_add(1, Ordering::SeqCst);
+
+        let frames: Vec<Result<Event, Infallible>> = if attempt == 0 {
+            vec![
+                Ok(Event::default().id("1").data(
+                    json!({
+                        "seq": 1,
+                        "kind": "event_emitted",
+                        "event": "REPLY",
+                        "payload": {"text": "part-1"},
+                    })
+                    .to_string(),
+                )),
+            ]
+        } else {
+            vec![
+                // Intentionally include boundary frame seq == 1 to verify client dedupe too.
+                Ok(Event::default().id("1").data(
+                    json!({
+                        "seq": 1,
+                        "kind": "event_emitted",
+                        "event": "REPLY",
+                        "payload": {"text": "part-1-dup"},
+                    })
+                    .to_string(),
+                )),
+                Ok(Event::default().id("2").data(
+                    json!({
+                        "seq": 2,
+                        "kind": "event_emitted",
+                        "event": "REPLY",
+                        "payload": {"text": "part-2"},
+                        "status": "completed",
+                    })
+                    .to_string(),
+                )),
+            ]
+            .into_iter()
+            .filter(|_| since <= 2)
+            .collect()
+        };
+        Sse::new(tokio_stream::iter(frames))
+    }
+
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let state_path = tmp_dir.path().join("bridge-state.json");
+    let mut seed_map = BTreeMap::new();
+    seed_map.insert(
+        "flaky-1".to_string(),
+        PersistedSession {
+            machine: "flaky_m".to_string(),
+            channel: "slack".to_string(),
+            reply_target: "C-flaky".to_string(),
+            thread_ts: None,
+            instance_id: "flaky-1".to_string(),
+            delivery_cursor: 0,
+        },
+    );
+    std::fs::write(
+        &state_path,
+        serde_json::to_vec_pretty(&json!({"sessions": seed_map})).unwrap(),
+    )
+    .unwrap();
+
+    let app = Router::new()
+        .route("/health", get(mock_health))
+        .route(
+            "/machines/{machine}/instances/{id}/trace",
+            get(mock_flaky_sse),
+        )
+        .with_state(serve_state.clone());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let mut cfg = ChannelsFile::default();
+    cfg.server.url = format!("http://{addr}");
+    cfg.server.machine = "flaky_m".to_string();
+    cfg.routing.state_path = Some(state_path.clone());
+
+    let (slack, _inbound_tx) = StubChannel::new("slack");
+    let cancel = CancellationToken::new();
+    let bridge_task = tokio::spawn({
+        let c = cancel.clone();
+        let ch = slack.clone();
+        async move { ChannelBridge::new(cfg, vec![ch]).run(c).await }
+    });
+
+    for _ in 0..50 {
+        let raw = std::fs::read_to_string(&state_path).unwrap_or_default();
+        let val: Value = serde_json::from_str(&raw).unwrap_or_default();
+        let cursor = val["sessions"]["flaky-1"]["delivery_cursor"]
+            .as_u64()
+            .unwrap_or(0);
+        if slack.sent.lock().await.len() >= 2 && cursor >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    cancel.cancel();
+    let _ = bridge_task.await;
+    server_task.abort();
+
+    let contents: Vec<String> = slack
+        .sent
+        .lock()
+        .await
+        .iter()
+        .map(|m| m.content.clone())
+        .collect();
+    assert_eq!(contents, vec!["part-1", "part-2"]);
+
+    let reqs = serve_state.trace_requests.lock().await;
+    assert!(reqs.len() >= 2, "expected reconnect request, got {reqs:?}");
+    assert_eq!(reqs[0].1, Some(0));
+    assert_eq!(reqs[1].1, Some(1));
+    assert_eq!(reqs[1].2, Some(1));
+    let final_state: Value =
+        serde_json::from_str(&std::fs::read_to_string(&state_path).unwrap()).unwrap();
+    assert_eq!(final_state["sessions"]["flaky-1"]["delivery_cursor"], 2);
+}
+
+#[tokio::test]
+async fn discord_thread_cache_is_bounded_and_never_caches_transient_errors() {
+    let cache = Arc::new(std::sync::Mutex::new(BoundedThreadCache::new(2)));
+    let ch1 = serenity::all::ChannelId::new(1);
+    let ch2 = serenity::all::ChannelId::new(2);
+    let ch3 = serenity::all::ChannelId::new(3);
+
+    // Transient REST error returns false but is NOT cached.
+    let res1 = resolve_thread_channel(&cache, ch1, |_| async {
+        anyhow::bail!("simulated Discord 503")
+    })
+    .await;
+    assert!(!res1);
+    assert_eq!(cache.lock().unwrap().len(), 0);
+
+    // Subsequent successful call fetches again and caches `true`.
+    let res2 = resolve_thread_channel(&cache, ch1, |_| async { Ok(true) }).await;
+    assert!(res2);
+    assert_eq!(cache.lock().unwrap().get(&ch1), Some(true));
+
+    // Cache eviction caps size at 2 (evicts ch1 when ch3 is inserted).
+    let _ = resolve_thread_channel(&cache, ch2, |_| async { Ok(false) }).await;
+    let _ = resolve_thread_channel(&cache, ch3, |_| async { Ok(true) }).await;
+    let guard = cache.lock().unwrap();
+    assert_eq!(guard.len(), 2);
+    assert_eq!(guard.get(&ch1), None);
+    assert_eq!(guard.get(&ch2), Some(false));
+    assert_eq!(guard.get(&ch3), Some(true));
+    drop(guard);
+
+    // Send target resolution keeps thread vs parent distinct and fails closed on invalid thread_ts.
+    assert_eq!(
+        resolve_discord_send_target("111", Some("222")).unwrap(),
+        "222"
+    );
+    assert_eq!(resolve_discord_send_target("111", None).unwrap(), "111");
+    assert!(resolve_discord_send_target("111", Some("not-a-snowflake")).is_err());
+}
+
+#[test]
+fn configurable_slash_command_routing_supports_defaults_custom_map_and_disabled() {
+    let default_cfg = RoutingConfig::default();
+    assert_eq!(
+        inbound_to_event_with_routing(
+            &sample_message("slack", "/approve", None),
+            &default_cfg,
+            Some("t-1"),
+            None,
+            &[],
+        )["type"],
+        "APPROVE"
+    );
+    assert_eq!(
+        inbound_to_event_with_routing(
+            &sample_message("slack", "/reject too broad", None),
+            &default_cfg,
+            Some("t-2"),
+            None,
+            &[],
+        )["reason"],
+        "too broad"
+    );
+
+    // Custom slash-command map overrides defaults.
+    let mut custom_cfg = RoutingConfig {
+        slash_command_map: BTreeMap::from([("/ship".to_string(), "DEPLOY".to_string())]),
+        ..RoutingConfig::default()
+    };
+    let ship_ev = inbound_to_event_with_routing(
+        &sample_message("slack", "/ship prod", None),
+        &custom_cfg,
+        Some("t-3"),
+        None,
+        &[],
+    );
+    assert_eq!(ship_ev["type"], "DEPLOY");
+    assert_eq!(ship_ev["args"], "prod");
+    assert_eq!(ship_ev["turn_id"], "t-3");
+
+    let unmapped_approve = inbound_to_event_with_routing(
+        &sample_message("slack", "/approve", None),
+        &custom_cfg,
+        Some("t-4"),
+        None,
+        &[],
+    );
+    assert_eq!(unmapped_approve["type"], "MESSAGE");
+
+    // Empty map disables interception cleanly.
+    custom_cfg.slash_command_map.clear();
+    assert_eq!(
+        inbound_to_event_with_routing(
+            &sample_message("slack", "/ship prod", None),
+            &custom_cfg,
+            None,
+            None,
+            &[],
+        )["type"],
+        "MESSAGE"
+    );
+
+    // `slash_commands = false` disables interception even with default map present.
+    let disabled_cfg = RoutingConfig {
+        slash_commands: false,
+        ..RoutingConfig::default()
+    };
+    assert_eq!(
+        inbound_to_event_with_routing(
+            &sample_message("slack", "/approve", None),
+            &disabled_cfg,
+            None,
+            None,
+            &[],
+        )["type"],
+        "MESSAGE"
+    );
 }

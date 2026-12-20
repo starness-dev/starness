@@ -1,16 +1,23 @@
 //! Core bridge routing messages between `zeroclaw-channels` and `starness serve`.
 
-use crate::config::ChannelsFile;
+use crate::config::{ChannelsFile, RoutingConfig};
 use crate::starness_client::{StarnessClient, TraceMessage};
-use anyhow::Result;
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 use tokio::sync::{Mutex, mpsc};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 use zeroclaw_api::channel::{Channel, ChannelMessage, SendMessage};
+
+/// Maximum number of concurrent/recent inbound turns retained per session for `turn_id` routing.
+pub const MAX_TRACKED_TURNS: usize = 256;
 
 /// Derive a deterministic, URL-safe Starness instance ID for a conversation.
 pub fn session_instance_id(
@@ -35,8 +42,8 @@ pub fn session_instance_id(
     format!("ch-{clean_channel}-{}", &digest[..16])
 }
 
-/// Convert an inbound [`ChannelMessage`] into a Starness event JSON payload,
-/// including originating channel capabilities and the list of connected channels.
+/// Convert an inbound [`ChannelMessage`] into a Starness event JSON payload using default
+/// slash-command mapping when `slash_commands` is `true`.
 pub fn inbound_to_event(msg: &ChannelMessage, message_event: &str, slash_commands: bool) -> Value {
     inbound_to_event_with_caps(msg, message_event, slash_commands, None, &[])
 }
@@ -50,43 +57,46 @@ pub fn inbound_to_event_with_caps(
     channel_caps: Option<Value>,
     connected_channels: &[String],
 ) -> Value {
-    let trimmed = msg.content.trim();
-    if slash_commands {
-        if trimmed == "/approve" {
-            return json!({
-                "type": "APPROVE",
-                "channel": msg.channel,
-                "sender": msg.sender,
-                "chat_id": msg.reply_target,
-                "thread_id": msg.thread_ts,
-            });
+    let routing = RoutingConfig {
+        message_event: message_event.to_string(),
+        slash_commands,
+        ..RoutingConfig::default()
+    };
+    inbound_to_event_with_routing(msg, &routing, None, channel_caps, connected_channels)
+}
+
+/// Convert an inbound [`ChannelMessage`] into a Starness event JSON payload honoring the full
+/// [`RoutingConfig`] (custom slash-command map or disabled interception) and attaching `turn_id`.
+pub fn inbound_to_event_with_routing(
+    msg: &ChannelMessage,
+    routing: &RoutingConfig,
+    turn_id: Option<&str>,
+    channel_caps: Option<Value>,
+    connected_channels: &[String],
+) -> Value {
+    if let Some((event_type, args)) = routing.match_slash_command(&msg.content) {
+        let mut payload = json!({
+            "type": event_type,
+            "channel": msg.channel,
+            "sender": msg.sender,
+            "chat_id": msg.reply_target,
+            "thread_id": msg.thread_ts,
+        });
+        if event_type == "REJECT" {
+            payload["reason"] = json!(args);
+            payload["feedback"] = json!(args);
+        } else if !args.is_empty() {
+            payload["args"] = json!(args);
+            payload["text"] = json!(args);
         }
-        if let Some(rest) = trimmed.strip_prefix("/reject")
-            && (rest.is_empty() || rest.starts_with(char::is_whitespace))
-        {
-            return json!({
-                "type": "REJECT",
-                "reason": rest.trim(),
-                "feedback": rest.trim(),
-                "channel": msg.channel,
-                "sender": msg.sender,
-                "chat_id": msg.reply_target,
-                "thread_id": msg.thread_ts,
-            });
+        if let Some(tid) = turn_id {
+            payload["turn_id"] = json!(tid);
         }
-        if trimmed == "/cancel" {
-            return json!({
-                "type": "CANCEL",
-                "channel": msg.channel,
-                "sender": msg.sender,
-                "chat_id": msg.reply_target,
-                "thread_id": msg.thread_ts,
-            });
-        }
+        return payload;
     }
 
     let mut payload = json!({
-        "type": message_event,
+        "type": routing.message_event,
         "channel": msg.channel,
         "sender": msg.sender,
         "platform_sender_id": msg.platform_sender_id,
@@ -96,6 +106,9 @@ pub fn inbound_to_event_with_caps(
         "subject": msg.subject,
         "text": msg.content,
     });
+    if let Some(tid) = turn_id {
+        payload["turn_id"] = json!(tid);
+    }
     if let Some(caps) = channel_caps {
         payload["channel_caps"] = caps;
     }
@@ -254,8 +267,227 @@ pub fn extract_reply(
     None
 }
 
+#[derive(Debug, Clone)]
+struct InboundTurn {
+    msg: ChannelMessage,
+}
+
+struct TurnTracker {
+    turns: HashMap<String, InboundTurn>,
+    order: VecDeque<String>,
+    latest_turn_id: Option<String>,
+    fallback_msg: ChannelMessage,
+    cap: usize,
+}
+
+impl TurnTracker {
+    fn new(fallback_msg: ChannelMessage, cap: usize) -> Self {
+        Self {
+            turns: HashMap::new(),
+            order: VecDeque::new(),
+            latest_turn_id: None,
+            fallback_msg,
+            cap: cap.max(1),
+        }
+    }
+
+    fn record(&mut self, turn_id: String, msg: ChannelMessage) {
+        if self.turns.contains_key(&turn_id) {
+            self.turns.insert(turn_id.clone(), InboundTurn { msg: msg.clone() });
+        } else {
+            while self.order.len() >= self.cap {
+                if let Some(evicted) = self.order.pop_front() {
+                    self.turns.remove(&evicted);
+                }
+            }
+            self.order.push_back(turn_id.clone());
+            self.turns.insert(turn_id.clone(), InboundTurn { msg: msg.clone() });
+        }
+        self.latest_turn_id = Some(turn_id);
+        self.fallback_msg = msg;
+    }
+
+    fn resolve(&self, turn_id: Option<&str>) -> ChannelMessage {
+        if let Some(tid) = turn_id.map(str::trim).filter(|s| !s.is_empty())
+            && let Some(turn) = self.turns.get(tid)
+        {
+            return turn.msg.clone();
+        }
+        if let Some(latest_id) = self.latest_turn_id.as_deref()
+            && let Some(turn) = self.turns.get(latest_id)
+        {
+            return turn.msg.clone();
+        }
+        self.fallback_msg.clone()
+    }
+}
+
 struct SessionSlot {
-    last_inbound: Arc<Mutex<ChannelMessage>>,
+    turns: Arc<Mutex<TurnTracker>>,
+}
+
+/// Persisted bridge-local record mapping a conversation session to its Starness instance ID
+/// and monotonically advancing SSE delivery cursor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedSession {
+    pub machine: String,
+    pub channel: String,
+    pub reply_target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_ts: Option<String>,
+    pub instance_id: String,
+    #[serde(default)]
+    pub delivery_cursor: u64,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct PersistedBridgeState {
+    #[serde(default)]
+    sessions: BTreeMap<String, PersistedSession>,
+}
+
+/// Bridge-local session and cursor store (in-memory, optionally persisted atomically to JSON).
+struct BridgeStateStore {
+    path: Option<PathBuf>,
+    sessions: BTreeMap<String, PersistedSession>,
+}
+
+impl BridgeStateStore {
+    fn load(path: Option<PathBuf>) -> Result<Self> {
+        let Some(ref p) = path else {
+            return Ok(Self {
+                path: None,
+                sessions: BTreeMap::new(),
+            });
+        };
+        if !p.exists() {
+            return Ok(Self {
+                path,
+                sessions: BTreeMap::new(),
+            });
+        }
+        let raw = std::fs::read_to_string(p)
+            .with_context(|| format!("failed reading bridge state file `{}`", p.display()))?;
+        let parsed: PersistedBridgeState = serde_json::from_str(&raw)
+            .with_context(|| format!("failed parsing bridge state JSON `{}`", p.display()))?;
+        Ok(Self {
+            path,
+            sessions: parsed.sessions,
+        })
+    }
+
+    fn sessions_for_machine(&self, machine: &str) -> Vec<PersistedSession> {
+        self.sessions
+            .values()
+            .filter(|s| s.machine == machine)
+            .cloned()
+            .collect()
+    }
+
+    fn get(&self, instance_id: &str) -> Option<&PersistedSession> {
+        self.sessions.get(instance_id)
+    }
+
+    fn upsert(&mut self, session: PersistedSession) -> Result<u64> {
+        let entry = self
+            .sessions
+            .entry(session.instance_id.clone())
+            .or_insert_with(|| session.clone());
+        entry.machine = session.machine;
+        entry.channel = session.channel;
+        entry.reply_target = session.reply_target;
+        entry.thread_ts = session.thread_ts;
+        entry.delivery_cursor = entry.delivery_cursor.max(session.delivery_cursor);
+        let cursor = entry.delivery_cursor;
+        self.flush()?;
+        Ok(cursor)
+    }
+
+    fn advance_cursor(&mut self, instance_id: &str, seq: u64) -> Result<Option<u64>> {
+        let Some(entry) = self.sessions.get_mut(instance_id) else {
+            return Ok(None);
+        };
+        if seq <= entry.delivery_cursor {
+            return Ok(Some(entry.delivery_cursor));
+        }
+        entry.delivery_cursor = seq;
+        let updated = entry.delivery_cursor;
+        self.flush()?;
+        Ok(Some(updated))
+    }
+
+    fn flush(&self) -> Result<()> {
+        let Some(ref path) = self.path else {
+            return Ok(());
+        };
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!(
+                    "failed creating parent directory `{}` for bridge state",
+                    parent.display()
+                )
+            })?;
+        }
+        let payload = PersistedBridgeState {
+            sessions: self.sessions.clone(),
+        };
+        let bytes = serde_json::to_vec_pretty(&payload)
+            .context("failed serializing bridge state JSON")?;
+        let tmp_name = format!(
+            ".{}.tmp-{}",
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("bridge-state"),
+            std::process::id()
+        );
+        let tmp_path = path.with_file_name(tmp_name);
+        std::fs::write(&tmp_path, bytes).with_context(|| {
+            format!("failed writing temp bridge state `{}`", tmp_path.display())
+        })?;
+        std::fs::rename(&tmp_path, path).with_context(|| {
+            format!(
+                "failed atomically renaming `{}` to `{}`",
+                tmp_path.display(),
+                path.display()
+            )
+        })?;
+        Ok(())
+    }
+}
+
+fn persisted_anchor_message(session: &PersistedSession) -> ChannelMessage {
+    ChannelMessage {
+        id: String::new(),
+        sender: String::new(),
+        platform_sender_id: None,
+        reply_target: session.reply_target.clone(),
+        content: String::new(),
+        channel: session.channel.clone(),
+        channel_alias: None,
+        timestamp: 0,
+        thread_ts: session.thread_ts.clone(),
+        interruption_scope_id: session.thread_ts.clone(),
+        ..Default::default()
+    }
+}
+
+fn record_turn_id(rec: &TraceMessage) -> Option<&str> {
+    rec.payload
+        .get("turn_id")
+        .and_then(Value::as_str)
+        .or_else(|| rec.context.get("turn_id").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn is_terminal_trace(rec: &TraceMessage) -> bool {
+    rec.kind == "stopped"
+        || matches!(
+            rec.status.as_str(),
+            "completed" | "failed" | "cancelled" | "done" | "stopped"
+        )
 }
 
 /// Runs all enabled channels concurrently and bridges them to `starness serve`.
@@ -263,6 +495,7 @@ pub struct ChannelBridge {
     config: ChannelsFile,
     client: StarnessClient,
     channels: Vec<Arc<dyn Channel>>,
+    next_turn_seq: Arc<AtomicU64>,
 }
 
 impl ChannelBridge {
@@ -272,6 +505,17 @@ impl ChannelBridge {
             config,
             client,
             channels,
+            next_turn_seq: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    fn allocate_turn_id(&self, msg: &ChannelMessage) -> String {
+        let seq = self.next_turn_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let msg_id = msg.id.trim();
+        if msg_id.is_empty() {
+            format!("turn-{seq}")
+        } else {
+            format!("turn-{seq}-{msg_id}")
         }
     }
 
@@ -317,6 +561,9 @@ impl ChannelBridge {
 
         let sessions: Arc<Mutex<HashMap<String, SessionSlot>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        let state_store = Arc::new(Mutex::new(BridgeStateStore::load(
+            self.config.routing.state_path.clone(),
+        )?));
         let channels_by_name: Arc<HashMap<String, Arc<dyn Channel>>> = Arc::new(
             self.channels
                 .iter()
@@ -325,6 +572,47 @@ impl ChannelBridge {
         );
         let connected_channels: Vec<String> =
             self.channels.iter().map(|c| c.name().to_string()).collect();
+
+        // Re-attach SSE listeners for sessions persisted locally in `routing.state_path`.
+        {
+            let persisted = state_store
+                .lock()
+                .await
+                .sessions_for_machine(&self.config.server.machine);
+            let mut guard = sessions.lock().await;
+            for session in persisted {
+                let Some(ch) = channels_by_name.get(&session.channel).cloned() else {
+                    debug!(
+                        channel = %session.channel,
+                        instance = %session.instance_id,
+                        "skipping persisted session for unconnected channel"
+                    );
+                    continue;
+                };
+                if guard.contains_key(&session.instance_id) {
+                    continue;
+                }
+                let turns = Arc::new(Mutex::new(TurnTracker::new(
+                    persisted_anchor_message(&session),
+                    MAX_TRACKED_TURNS,
+                )));
+                guard.insert(
+                    session.instance_id.clone(),
+                    SessionSlot {
+                        turns: Arc::clone(&turns),
+                    },
+                );
+                self.spawn_trace_listener(
+                    session.instance_id,
+                    session.delivery_cursor,
+                    Arc::clone(&state_store),
+                    ch,
+                    turns,
+                    Arc::clone(&channels_by_name),
+                    cancel.clone(),
+                );
+            }
+        }
 
         info!(
             server = %self.client.base_url(),
@@ -348,6 +636,7 @@ impl ChannelBridge {
                             channel,
                             msg,
                             &sessions,
+                            &state_store,
                             &channels_by_name,
                             &connected_channels,
                             cancel.clone(),
@@ -366,92 +655,75 @@ impl ChannelBridge {
         Ok(())
     }
 
-    async fn handle_inbound(
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_trace_listener(
         &self,
-        channel: Arc<dyn Channel>,
-        msg: ChannelMessage,
-        sessions: &Arc<Mutex<HashMap<String, SessionSlot>>>,
-        channels_by_name: &Arc<HashMap<String, Arc<dyn Channel>>>,
-        connected_channels: &[String],
-        cancel: CancellationToken,
-    ) -> Result<()> {
-        let instance_id = session_instance_id(
-            channel.name(),
-            &msg.reply_target,
-            msg.thread_ts.as_deref(),
-            self.config.routing.thread_sessions,
-        );
-        let machine = &self.config.server.machine;
+        inst_id: String,
+        initial_cursor: u64,
+        state_store: Arc<Mutex<BridgeStateStore>>,
+        ch: Arc<dyn Channel>,
+        turns: Arc<Mutex<TurnTracker>>,
+        all_channels: Arc<HashMap<String, Arc<dyn Channel>>>,
+        sub_cancel: CancellationToken,
+    ) {
+        let client = self.client.clone();
+        let machine_name = self.config.server.machine.clone();
+        let routing = self.config.routing.clone();
 
-        // Ensure durable instance exists (idempotent).
-        self.client
-            .ensure_instance(
-                machine,
-                &instance_id,
-                self.config.server.initial_context.as_ref(),
-            )
-            .await?;
+        tokio::spawn(async move {
+            let mut cursor_seq = initial_cursor;
+            let mut last_sent_reply: Option<(Option<String>, String)> = None;
+            let mut backoff = Duration::from_millis(50);
 
-        // Track latest inbound message for reply threading, and spawn SSE trace subscriber once.
-        let mut guard = sessions.lock().await;
-        if let Some(slot) = guard.get(&instance_id) {
-            *slot.last_inbound.lock().await = msg.clone();
-        } else {
-            let last_inbound = Arc::new(Mutex::new(msg.clone()));
-            guard.insert(
-                instance_id.clone(),
-                SessionSlot {
-                    last_inbound: Arc::clone(&last_inbound),
-                },
-            );
-
-            let client = self.client.clone();
-            let machine_name = machine.clone();
-            let inst_id = instance_id.clone();
-            let ch = Arc::clone(&channel);
-            let all_channels = Arc::clone(channels_by_name);
-            let routing = self.config.routing.clone();
-            let sub_cancel = cancel.clone();
-
-            tokio::spawn(async move {
+            loop {
+                if sub_cancel.is_cancelled() {
+                    break;
+                }
                 let (trace_tx, mut trace_rx) = mpsc::channel::<TraceMessage>(128);
                 let stream_cancel = sub_cancel.clone();
                 let stream_client = client.clone();
                 let stream_machine = machine_name.clone();
                 let stream_inst = inst_id.clone();
+                let since = cursor_seq;
                 let stream_task = tokio::spawn(async move {
-                    if let Err(err) = stream_client
-                        .stream_trace(&stream_machine, &stream_inst, trace_tx, stream_cancel)
+                    stream_client
+                        .stream_trace_since(&stream_machine, &stream_inst, since, trace_tx, stream_cancel)
                         .await
-                    {
-                        warn!(instance = %stream_inst, "SSE trace stream ended with error: {err:#}");
-                    }
                 });
 
-                let mut last_sent_reply: Option<String> = None;
+                let mut saw_terminal = false;
+                let mut received_any = false;
 
                 loop {
                     tokio::select! {
-                        _ = sub_cancel.cancelled() => break,
+                        _ = sub_cancel.cancelled() => {
+                            stream_task.abort();
+                            return;
+                        }
                         maybe_rec = trace_rx.recv() => {
                             let Some(rec) = maybe_rec else { break };
+                            received_any = true;
+                            let turn_id = record_turn_id(&rec).map(str::to_owned);
+                            if is_terminal_trace(&rec) {
+                                saw_terminal = true;
+                            }
                             match rec.kind.as_str() {
                                 "service_started" if routing.typing_indicators => {
-                                    let latest = last_inbound.lock().await.clone();
-                                    let _ = ch.start_typing(&latest.reply_target).await;
+                                    let target = turns.lock().await.resolve(turn_id.as_deref());
+                                    let _ = ch.start_typing(&target.reply_target).await;
                                 }
                                 "event_emitted" => {
                                     let Some(ev_name) = rec.event.as_deref() else {
                                         continue;
                                     };
-                                    let latest = last_inbound.lock().await.clone();
+                                    let target = turns.lock().await.resolve(turn_id.as_deref());
                                     if ev_name == routing.reply_event {
                                         if let Some(reply) = extract_emitted_reply(&rec.payload) {
-                                            let outbound = SendMessage::reply_to(&latest, reply.clone());
+                                            let outbound = SendMessage::reply_to(&target, reply.clone());
                                             if let Err(err) = ch.send_final(&outbound).await {
                                                 error!(channel = ch.name(), instance = %inst_id, "failed sending emitted reply: {err:#}");
                                             } else {
-                                                last_sent_reply = Some(reply);
+                                                last_sent_reply = Some((turn_id.clone(), reply));
                                             }
                                         }
                                     } else if ev_name == "TYPING" {
@@ -461,30 +733,31 @@ impl ChannelBridge {
                                             .and_then(Value::as_bool)
                                             .unwrap_or(true);
                                         if active {
-                                            let _ = ch.start_typing(&latest.reply_target).await;
+                                            let _ = ch.start_typing(&target.reply_target).await;
                                         } else {
-                                            let _ = ch.stop_typing(&latest.reply_target).await;
+                                            let _ = ch.stop_typing(&target.reply_target).await;
                                         }
                                     } else if ev_name == "REACT"
                                         && let Some(emoji) = rec.payload.get("emoji").and_then(Value::as_str)
                                     {
                                         let normalized = normalize_reaction_emoji(emoji);
-                                        if let Err(err) = ch
-                                            .add_reaction(&latest.reply_target, &latest.id, &normalized)
-                                            .await
+                                        if !target.id.is_empty()
+                                            && let Err(err) = ch
+                                                .add_reaction(&target.reply_target, &target.id, &normalized)
+                                                .await
                                         {
                                             warn!(
                                                 channel = ch.name(),
                                                 instance = %inst_id,
-                                                channel_id = %latest.reply_target,
-                                                message_id = %latest.id,
+                                                channel_id = %target.reply_target,
+                                                message_id = %target.id,
                                                 emoji = %normalized,
                                                 "failed adding reaction: {err:#}"
                                             );
                                         }
                                     } else if ev_name == "CHOICE" || ev_name == "APPROVAL_PROMPT" {
                                         if let Some((prompt, options)) = extract_choice_payload(&rec.payload)
-                                            && let Err(err) = ch.send_choice(&latest.reply_target, &prompt, &options).await
+                                            && let Err(err) = ch.send_choice(&target.reply_target, &prompt, &options).await
                                         {
                                             error!(channel = ch.name(), instance = %inst_id, "failed sending choice prompt: {err:#}");
                                         }
@@ -499,22 +772,22 @@ impl ChannelBridge {
                                             .get("to")
                                             .or_else(|| rec.payload.get("recipient"))
                                             .and_then(Value::as_str)
-                                            .unwrap_or(&latest.reply_target);
+                                            .unwrap_or(&target.reply_target);
                                         if let Some(text) = extract_emitted_reply(&rec.payload) {
                                             if let Some(dest) = all_channels.get(target_channel) {
                                                 if !dest.supports_outbound_send() {
                                                     warn!(channel = target_channel, "channel does not support outbound send; dropping CHANNEL_SEND");
-                                                    continue;
-                                                }
-                                                let mut outbound = SendMessage::new(text, recipient);
-                                                if let Some(subj) = rec.payload.get("subject").and_then(Value::as_str) {
-                                                    outbound = outbound.subject(subj);
-                                                }
-                                                if let Some(thread) = rec.payload.get("thread_id").and_then(Value::as_str) {
-                                                    outbound = outbound.in_thread(Some(thread.to_string()));
-                                                }
-                                                if let Err(err) = dest.send(&outbound).await {
-                                                    error!(channel = target_channel, recipient, "failed sending CHANNEL_SEND: {err:#}");
+                                                } else {
+                                                    let mut outbound = SendMessage::new(text, recipient);
+                                                    if let Some(subj) = rec.payload.get("subject").and_then(Value::as_str) {
+                                                        outbound = outbound.subject(subj);
+                                                    }
+                                                    if let Some(thread) = rec.payload.get("thread_id").and_then(Value::as_str) {
+                                                        outbound = outbound.in_thread(Some(thread.to_string()));
+                                                    }
+                                                    if let Err(err) = dest.send(&outbound).await {
+                                                        error!(channel = target_channel, recipient, "failed sending CHANNEL_SEND: {err:#}");
+                                                    }
                                                 }
                                             } else {
                                                 warn!(channel = target_channel, "CHANNEL_SEND target channel is not connected");
@@ -523,23 +796,24 @@ impl ChannelBridge {
                                     }
                                 }
                                 "transition" => {
-                                    if let Some(reply) = extract_reply(&rec, &routing.reply_fields, &routing.reply_states)
-                                        && last_sent_reply.as_deref() != Some(reply.as_str())
-                                    {
-                                        let latest = last_inbound.lock().await.clone();
-                                        let outbound = SendMessage::reply_to(&latest, reply.clone());
-                                        if let Err(err) = ch.send_final(&outbound).await {
-                                            error!(channel = ch.name(), instance = %inst_id, "failed sending reply: {err:#}");
-                                        } else {
-                                            last_sent_reply = Some(reply);
+                                    if let Some(reply) = extract_reply(&rec, &routing.reply_fields, &routing.reply_states) {
+                                        let key = (turn_id.clone(), reply.clone());
+                                        if last_sent_reply.as_ref() != Some(&key) {
+                                            let target = turns.lock().await.resolve(turn_id.as_deref());
+                                            let outbound = SendMessage::reply_to(&target, reply.clone());
+                                            if let Err(err) = ch.send_final(&outbound).await {
+                                                error!(channel = ch.name(), instance = %inst_id, "failed sending reply: {err:#}");
+                                            } else {
+                                                last_sent_reply = Some(key);
+                                            }
                                         }
                                     }
                                 }
                                 "error" => {
                                     if let Some(err_msg) = rec.message.as_deref().or(rec.error.as_deref()) {
-                                        let latest = last_inbound.lock().await.clone();
+                                        let target = turns.lock().await.resolve(turn_id.as_deref());
                                         let outbound = SendMessage::reply_to(
-                                            &latest,
+                                            &target,
                                             format!("Workflow error: {err_msg}"),
                                         );
                                         let _ = ch.send(&outbound).await;
@@ -547,11 +821,122 @@ impl ChannelBridge {
                                 }
                                 _ => {}
                             }
+
+                            if rec.seq > cursor_seq {
+                                cursor_seq = rec.seq;
+                                if let Err(err) = state_store
+                                    .lock()
+                                    .await
+                                    .advance_cursor(&inst_id, cursor_seq)
+                                {
+                                    warn!(
+                                        instance = %inst_id,
+                                        seq = cursor_seq,
+                                        "failed persisting local delivery cursor: {err:#}"
+                                    );
+                                }
+                            }
                         }
                     }
                 }
-                stream_task.abort();
-            });
+
+                match stream_task.await {
+                    Ok(Err(err)) => {
+                        warn!(instance = %inst_id, since_seq = cursor_seq, "SSE trace stream ended with error: {err:#}");
+                    }
+                    Err(join_err) => {
+                        warn!(instance = %inst_id, "SSE trace task failed: {join_err}");
+                    }
+                    Ok(Ok(())) => {}
+                }
+
+                if saw_terminal || sub_cancel.is_cancelled() {
+                    break;
+                }
+                if received_any {
+                    backoff = Duration::from_millis(50);
+                }
+                tokio::select! {
+                    _ = sub_cancel.cancelled() => break,
+                    _ = tokio::time::sleep(backoff) => {}
+                }
+                backoff = (backoff * 2).min(Duration::from_secs(2));
+            }
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_inbound(
+        &self,
+        channel: Arc<dyn Channel>,
+        msg: ChannelMessage,
+        sessions: &Arc<Mutex<HashMap<String, SessionSlot>>>,
+        state_store: &Arc<Mutex<BridgeStateStore>>,
+        channels_by_name: &Arc<HashMap<String, Arc<dyn Channel>>>,
+        connected_channels: &[String],
+        cancel: CancellationToken,
+    ) -> Result<()> {
+        let machine = &self.config.server.machine;
+        let effective_thread = if self.config.routing.thread_sessions {
+            msg.thread_ts.as_deref()
+        } else {
+            None
+        };
+        let instance_id = session_instance_id(
+            channel.name(),
+            &msg.reply_target,
+            effective_thread,
+            self.config.routing.thread_sessions,
+        );
+
+        self.client
+            .ensure_instance(
+                machine,
+                &instance_id,
+                self.config.server.initial_context.as_ref(),
+            )
+            .await?;
+
+        let initial_cursor = {
+            let mut store = state_store.lock().await;
+            let existing_cursor = store
+                .get(&instance_id)
+                .map(|s| s.delivery_cursor)
+                .unwrap_or(0);
+            store.upsert(PersistedSession {
+                machine: machine.clone(),
+                channel: channel.name().to_string(),
+                reply_target: msg.reply_target.clone(),
+                thread_ts: effective_thread.map(str::to_string),
+                instance_id: instance_id.clone(),
+                delivery_cursor: existing_cursor,
+            })?
+        };
+        let turn_id = self.allocate_turn_id(&msg);
+
+        // Record inbound turn in the bounded turn_id map and spawn SSE listener once.
+        let mut guard = sessions.lock().await;
+        if let Some(slot) = guard.get(&instance_id) {
+            slot.turns.lock().await.record(turn_id.clone(), msg.clone());
+        } else {
+            let mut tracker = TurnTracker::new(msg.clone(), MAX_TRACKED_TURNS);
+            tracker.record(turn_id.clone(), msg.clone());
+            let turns = Arc::new(Mutex::new(tracker));
+            guard.insert(
+                instance_id.clone(),
+                SessionSlot {
+                    turns: Arc::clone(&turns),
+                },
+            );
+            self.spawn_trace_listener(
+                instance_id.clone(),
+                initial_cursor,
+                Arc::clone(state_store),
+                Arc::clone(&channel),
+                turns,
+                Arc::clone(channels_by_name),
+                cancel,
+            );
         }
         drop(guard);
 
@@ -561,10 +946,10 @@ impl ChannelBridge {
             "native_polls": channel.supports_native_polls(),
             "outbound_send": channel.supports_outbound_send(),
         });
-        let event = inbound_to_event_with_caps(
+        let event = inbound_to_event_with_routing(
             &msg,
-            &self.config.routing.message_event,
-            self.config.routing.slash_commands,
+            &self.config.routing,
+            Some(&turn_id),
             Some(caps),
             connected_channels,
         );

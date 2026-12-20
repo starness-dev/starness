@@ -3,6 +3,7 @@
 //! Workflows control reactions explicitly via `emit_event(event = "REACT", ...)`,
 //! so this adapter never sends automatic ACK emoji reactions on incoming messages.
 
+use crate::starness_client::ChannelAddress;
 use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
 use serenity::all::{
@@ -10,7 +11,8 @@ use serenity::all::{
     GatewayIntents, Http, Message, MessageId, ReactionType, Ready, UserId,
 };
 use serenity::Client;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::future::Future;
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -20,6 +22,104 @@ use zeroclaw_api::channel::{Channel, ChannelConversationScope, ChannelMessage, S
 
 /// Discord's maximum character count for a single message.
 const DISCORD_MAX_CHARS: usize = 2000;
+
+/// Default maximum number of cached Discord channel-type lookups.
+pub const DISCORD_THREAD_CACHE_CAP: usize = 1024;
+
+/// Bounded insertion-order cache mapping Discord channel IDs to whether they are threads.
+#[derive(Debug)]
+pub struct BoundedThreadCache {
+    cap: usize,
+    map: HashMap<ChannelId, bool>,
+    order: VecDeque<ChannelId>,
+}
+
+impl BoundedThreadCache {
+    pub fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            map: HashMap::with_capacity(cap.min(64)),
+            order: VecDeque::with_capacity(cap.min(64)),
+        }
+    }
+
+    pub fn get(&self, channel_id: &ChannelId) -> Option<bool> {
+        self.map.get(channel_id).copied()
+    }
+
+    pub fn insert(&mut self, channel_id: ChannelId, is_thread: bool) {
+        if self.cap == 0 {
+            return;
+        }
+        if let std::collections::hash_map::Entry::Occupied(mut e) = self.map.entry(channel_id) {
+            e.insert(is_thread);
+            return;
+        }
+        while self.order.len() >= self.cap {
+            if let Some(evicted) = self.order.pop_front() {
+                self.map.remove(&evicted);
+            }
+        }
+        self.order.push_back(channel_id);
+        self.map.insert(channel_id, is_thread);
+    }
+
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+}
+
+/// Resolve whether `channel_id` is a Discord thread, caching only definitive (`Ok`) results
+/// so transient REST/network failures are retried on subsequent messages.
+pub async fn resolve_thread_channel<F, Fut>(
+    cache: &Arc<StdMutex<BoundedThreadCache>>,
+    channel_id: ChannelId,
+    fetch: F,
+) -> bool
+where
+    F: FnOnce(ChannelId) -> Fut,
+    Fut: Future<Output = Result<bool>>,
+{
+    if let Ok(guard) = cache.lock()
+        && let Some(cached) = guard.get(&channel_id)
+    {
+        return cached;
+    }
+
+    match fetch(channel_id).await {
+        Ok(is_thread) => {
+            if let Ok(mut guard) = cache.lock() {
+                guard.insert(channel_id, is_thread);
+            }
+            is_thread
+        }
+        Err(err) => {
+            warn!(
+                channel_id = %channel_id,
+                "failed checking Discord channel type (not caching transient error): {err:#}"
+            );
+            false
+        }
+    }
+}
+
+/// Choose the Discord REST target snowflake for an outbound [`SendMessage`] without silently
+/// dropping an invalid `thread_ts` onto the parent channel.
+pub fn resolve_discord_send_target<'a>(
+    recipient: &'a str,
+    thread_ts: Option<&'a str>,
+) -> Result<&'a str> {
+    if let Some(thread) = thread_ts.map(str::trim).filter(|t| !t.is_empty()) {
+        let _ = parse_discord_snowflake(thread)?;
+        return Ok(thread);
+    }
+    let _ = parse_discord_snowflake(recipient)?;
+    Ok(recipient)
+}
 
 /// Discord channel adapter powered by `serenity` Gateway + REST.
 pub struct DiscordChannel {
@@ -174,30 +274,24 @@ struct DiscordHandler {
     listen_to_bots: bool,
     mention_only: bool,
     bot_user_id: Arc<StdRwLock<Option<UserId>>>,
-    thread_cache: Arc<StdMutex<HashMap<ChannelId, bool>>>,
+    thread_cache: Arc<StdMutex<BoundedThreadCache>>,
     tx: mpsc::Sender<ChannelMessage>,
 }
 
 impl DiscordHandler {
     async fn is_thread_channel(&self, ctx: &SerenityContext, channel_id: ChannelId) -> bool {
-        if let Ok(cache) = self.thread_cache.lock()
-            && let Some(&cached) = cache.get(&channel_id)
-        {
-            return cached;
-        }
-
-        let is_thread = match channel_id.to_channel(&ctx.http).await {
-            Ok(SerenityChannel::Guild(gc)) => matches!(
-                gc.kind,
-                ChannelType::PublicThread | ChannelType::PrivateThread | ChannelType::NewsThread
-            ),
-            _ => false,
-        };
-
-        if let Ok(mut cache) = self.thread_cache.lock() {
-            cache.insert(channel_id, is_thread);
-        }
-        is_thread
+        let http = Arc::clone(&ctx.http);
+        resolve_thread_channel(&self.thread_cache, channel_id, move |id| async move {
+            match id.to_channel(&http).await {
+                Ok(SerenityChannel::Guild(gc)) => Ok(matches!(
+                    gc.kind,
+                    ChannelType::PublicThread | ChannelType::PrivateThread | ChannelType::NewsThread
+                )),
+                Ok(_) => Ok(false),
+                Err(err) => Err(err.into()),
+            }
+        })
+        .await
     }
 }
 
@@ -265,19 +359,24 @@ impl EventHandler for DiscordHandler {
         } else {
             None
         };
+        let address = ChannelAddress {
+            platform: "discord".to_string(),
+            chat_id: channel_id_str,
+            thread_id: thread_ts,
+        };
 
         let timestamp = u64::try_from(msg.timestamp.unix_timestamp()).unwrap_or(0);
         let channel_msg = ChannelMessage {
             id: msg.id.to_string(),
             sender: author_id.clone(),
             platform_sender_id: Some(author_id),
-            reply_target: channel_id_str,
+            reply_target: address.chat_id,
             content: cleaned,
-            channel: "discord".to_string(),
+            channel: address.platform,
             channel_alias: Some(self.alias.clone()),
             timestamp,
-            thread_ts: thread_ts.clone(),
-            interruption_scope_id: thread_ts,
+            thread_ts: address.thread_id.clone(),
+            interruption_scope_id: address.thread_id,
             explicitly_addressed: is_dm || mentioned,
             conversation_scope: if is_dm {
                 ChannelConversationScope::Sender
@@ -324,11 +423,7 @@ impl Channel for DiscordChannel {
     }
 
     async fn send(&self, message: &SendMessage) -> Result<()> {
-        let target = message
-            .thread_ts
-            .as_deref()
-            .filter(|t| parse_discord_snowflake(t).is_ok())
-            .unwrap_or(&message.recipient);
+        let target = resolve_discord_send_target(&message.recipient, message.thread_ts.as_deref())?;
         let channel_id = ChannelId::new(parse_discord_snowflake(target)?);
 
         for chunk in split_discord_message(&message.content, DISCORD_MAX_CHARS) {
@@ -355,7 +450,9 @@ impl Channel for DiscordChannel {
             listen_to_bots: self.listen_to_bots,
             mention_only: self.mention_only,
             bot_user_id: Arc::clone(&self.bot_user_id),
-            thread_cache: Arc::new(StdMutex::new(HashMap::new())),
+            thread_cache: Arc::new(StdMutex::new(BoundedThreadCache::new(
+                DISCORD_THREAD_CACHE_CAP,
+            ))),
             tx,
         };
 
