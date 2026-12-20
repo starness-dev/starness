@@ -5238,3 +5238,219 @@ evals = eval_suite(
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn run_json_error_contracts_and_flag_conflicts_exit_nonzero_with_real_errors() {
+    use starness_runtime::{HEADLESS_SCHEMA_VERSION, RunResult};
+
+    let wf = workspace_file("tests/fixtures/order_workflow.star");
+
+    // --trace - conflict
+    let trace_out = Command::new(bin_path())
+        .args(["run", "--json", "--trace", "-"])
+        .arg(&wf)
+        .output()
+        .expect("run --json --trace -");
+    assert!(!trace_out.status.success());
+    let trace_res: RunResult = serde_json::from_slice(&trace_out.stdout).expect("pure JSON stdout");
+    assert_eq!(trace_res.schema_version, HEADLESS_SCHEMA_VERSION);
+    assert!(!trace_res.ok);
+    assert!(trace_res.error.as_deref().is_some_and(|e| e.contains("--trace -")));
+
+    // --interactive conflict
+    let int_out = Command::new(bin_path())
+        .args(["run", "--json", "--interactive"])
+        .arg(&wf)
+        .output()
+        .expect("run --json --interactive");
+    assert!(!int_out.status.success());
+    let int_res: RunResult = serde_json::from_slice(&int_out.stdout).expect("pure JSON stdout");
+    assert!(!int_res.ok);
+    assert!(int_res.error.as_deref().is_some_and(|e| e.contains("--interactive")));
+
+    // Invalid --event surfaces real parse error, never generic "run failed"
+    let ev_out = Command::new(bin_path())
+        .args(["run", "--json", "--event", "{bad json"])
+        .arg(&wf)
+        .output()
+        .expect("run --json bad event");
+    assert!(!ev_out.status.success());
+    let ev_res: RunResult = serde_json::from_slice(&ev_out.stdout).expect("pure JSON stdout");
+    assert!(!ev_res.ok);
+    let err_msg = ev_res.error.unwrap_or_default();
+    assert_ne!(err_msg, "run failed");
+    assert!(err_msg.contains("parsing event"), "got: {err_msg}");
+
+    // Runtime final output failure surfaces ok=false, exit 1, and actual error
+    let dir = std::env::temp_dir().join(format!("starness_run_err_json_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let bad_wf = dir.join("boom.star");
+    std::fs::write(
+        &bad_wf,
+        r#"
+S = state_space("idle", "done")
+def boom(ctx):
+    fail("cli final output boom")
+chart = statechart(
+    id = "cli_boom",
+    initial = S.idle,
+    states = {
+        S.idle: state(on = [transition(event = "GO", target = S.done)]),
+        S.done: final_state(output = boom),
+    },
+)
+"#,
+    )
+    .unwrap();
+    for extra in [&[][..], &["--async"][..]] {
+        let mut cmd = Command::new(bin_path());
+        cmd.args(["run", "--json"]).args(extra).arg(&bad_wf).args(["--event", "GO"]);
+        let out = cmd.output().expect("run boom.star");
+        assert!(!out.status.success(), "must exit non-zero for {extra:?}");
+        let res: RunResult = serde_json::from_slice(&out.stdout).expect("pure JSON stdout");
+        assert!(!res.ok);
+        assert_eq!(res.status, "error");
+        assert!(
+            res.error.as_deref().is_some_and(|e| e.contains("cli final output boom")),
+            "unexpected error for {extra:?}: {:?}",
+            res.error
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn check_test_and_eval_json_handle_spaces_models_ui_and_early_errors() {
+    use starness_runtime::{CheckSuiteReport, HEADLESS_SCHEMA_VERSION};
+
+    let base = std::env::temp_dir().join(format!("starness_cli_json_edges_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let spaced = base.join("my workflows");
+    std::fs::create_dir_all(&spaced).unwrap();
+
+    // 1. check --json: file in directory with spaces + model-error + model-warning + unmatched UI
+    let bad_model = spaced.join("bad model.star");
+    std::fs::write(
+        &bad_model,
+        r#"
+load("@starness/llm", "invoke_llm")
+S = state_space("ask", "done")
+chart = statechart(
+    id = "cli_bad_model",
+    initial = S.ask,
+    states = {
+        S.ask: state(invoke = invoke_llm(model = "typesafe/jev-1.14", prompt = "hi", on_done = S.done)),
+        S.done: final_state(),
+    },
+)
+"#,
+    )
+    .unwrap();
+    let warn_model = spaced.join("warn model.star");
+    std::fs::write(
+        &warn_model,
+        r#"
+load("@starness/llm", "invoke_llm")
+S = state_space("ask", "done")
+chart = statechart(
+    id = "cli_warn_model",
+    initial = S.ask,
+    states = {
+        S.ask: state(invoke = invoke_llm(model = "local-custom-abc", prompt = "hi", on_done = S.done)),
+        S.done: final_state(),
+    },
+)
+"#,
+    )
+    .unwrap();
+    let unmatched_ui = spaced.join("ghost.ui.json");
+    std::fs::write(
+        &unmatched_ui,
+        r#"{"version":"1","machine":"does_not_exist","views":{}}"#,
+    )
+    .unwrap();
+
+    let mixed_out = Command::new(bin_path())
+        .args(["check", "--json", "--ui"])
+        .arg(&unmatched_ui)
+        .arg(&bad_model)
+        .arg(&warn_model)
+        .output()
+        .expect("check --json mixed");
+    assert!(!mixed_out.status.success());
+    let report: CheckSuiteReport = serde_json::from_slice(&mixed_out.stdout).expect("pure JSON");
+    assert_eq!(report.schema_version, HEADLESS_SCHEMA_VERSION);
+    assert!(!report.ok);
+    assert_eq!(report.files.len(), 3);
+    assert!(report.files[0].diagnostics.iter().any(|d| d.code.as_deref() == Some("model-error")));
+    assert!(report.files[1].ok);
+    assert!(report.files[1].diagnostics.iter().any(|d| d.code.as_deref() == Some("model-warning")));
+    assert!(report.files[2].diagnostics.iter().any(|d| d.code.as_deref() == Some("unmatched-ui-sheet")));
+
+    // Missing UI file -> ui-load-error
+    let missing_ui_out = Command::new(bin_path())
+        .args(["check", "--json", "--ui"])
+        .arg(base.join("nope.ui.json"))
+        .arg(&warn_model)
+        .output()
+        .expect("check --json missing ui");
+    assert!(!missing_ui_out.status.success());
+    let ui_report: CheckSuiteReport = serde_json::from_slice(&missing_ui_out.stdout).expect("pure JSON");
+    assert!(!ui_report.ok);
+    assert!(ui_report.files[0].diagnostics.iter().any(|d| d.code.as_deref() == Some("ui-load-error")));
+
+    // 2. eval --json early error + partial suite compile failure
+    let eval_missing = Command::new(bin_path())
+        .args(["eval", "--json"])
+        .arg(base.join("missing_eval.star"))
+        .output()
+        .expect("eval --json missing");
+    assert!(!eval_missing.status.success());
+    let ev_err: serde_json::Value = serde_json::from_slice(&eval_missing.stdout).expect("pure JSON");
+    assert_eq!(ev_err["schema_version"], HEADLESS_SCHEMA_VERSION);
+    assert_eq!(ev_err["ok"], false);
+    assert!(ev_err["error"].as_str().is_some_and(|s| s.contains("does not exist")));
+
+    let broken_eval = spaced.join("broken_eval.star");
+    std::fs::write(&broken_eval, "def oops(\n").unwrap();
+    let ok_eval = spaced.join("ok_eval.star");
+    std::fs::write(
+        &ok_eval,
+        r#"
+load("@starness/eval", "eval_case", "eval_suite", "grade_final_state", "send_event")
+S = state_space("a", "b")
+chart = statechart(id = "ok_eval_m", initial = S.a, states = { S.a: state(on = [transition(event = "GO", target = S.b)]), S.b: final_state() })
+suite = eval_suite(name = "ok_s", machine = chart, trials = 1, dataset = [eval_case(name = "c", events = [send_event("GO")], expected = {"state": "b"})], graders = [grade_final_state()])
+"#,
+    )
+    .unwrap();
+    let partial_eval_out = Command::new(bin_path())
+        .args(["eval", "--json"])
+        .arg(&broken_eval)
+        .arg(&ok_eval)
+        .output()
+        .expect("eval --json partial failure");
+    assert!(!partial_eval_out.status.success());
+    let partial_eval: serde_json::Value =
+        serde_json::from_slice(&partial_eval_out.stdout).expect("pure JSON");
+    assert_eq!(partial_eval["schema_version"], HEADLESS_SCHEMA_VERSION);
+    assert_eq!(partial_eval["ok"], false);
+    assert_eq!(partial_eval["suites"].as_array().unwrap().len(), 2);
+    assert_eq!(partial_eval["suites"][0]["ok"], false);
+    assert!(!partial_eval["suites"][0]["diagnostics"].as_array().unwrap().is_empty());
+    assert_eq!(partial_eval["suites"][1]["ok"], true);
+
+    // 3. test --json early error
+    let test_empty = Command::new(bin_path())
+        .args(["test", "--json"])
+        .arg(&base)
+        .output()
+        .expect("test --json no tests");
+    assert!(!test_empty.status.success());
+    let t_err: serde_json::Value = serde_json::from_slice(&test_empty.stdout).expect("pure JSON");
+    assert_eq!(t_err["ok"], false);
+    assert!(t_err["error"].as_str().is_some_and(|s| s.contains("*_test.star")));
+
+    let _ = std::fs::remove_dir_all(&base);
+}

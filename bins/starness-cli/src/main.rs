@@ -22,19 +22,19 @@ use starness_runtime::builtins::secrets::{
     SecretAvailability, check_required_secrets, check_secret_availability,
 };
 use starness_runtime::{
-    AtifExportMeta, CheckFileReport, CheckSuiteReport, DecisionModelCheck, EvalComparison,
-    EvalRunOptions, EvalSuiteReport, HEADLESS_SCHEMA_VERSION, HostCallbacks, LlmModelCheck,
-    McpServerOptions, ModelCatalogRow, ModelListFilter, PricingService, RunResult, ServeDefinition,
-    ServeOptions, StarnessActor, StarnessSyncRunner, StructuredDiagnostic, TestSuiteReport,
-    TraceEvent, TraceReceiver, TraceRecord, active_states_have_autonomous_work, bind_serve_listener,
-    compare_eval_reports, count_transitions, render_mermaid, run_eval_suite, run_test_suite,
-    serve_chart_as_mcp_stdio, serve_charts_http, trace_records_to_atif,
+    AtifExportMeta, CheckFileReport, CheckSuiteReport, EvalRunOptions, EvalSuiteReport,
+    HEADLESS_SCHEMA_VERSION, HostCallbacks, McpServerOptions, ModelCatalogRow, ModelListFilter,
+    PricingService, RunResult, ServeDefinition, ServeOptions, StarnessActor, StarnessSyncRunner,
+    StructuredDiagnostic, TraceEvent, TraceReceiver, TraceRecord,
+    active_states_have_autonomous_work, bind_serve_listener, compare_eval_reports,
+    count_transitions, duration_ms_u64, render_mermaid, run_eval_suite, run_test_suite,
+    serve_chart_as_mcp_stdio, serve_charts_http, trace_records_to_atif, validate_chart_models,
 };
 use starness_starlark::{
     BUILTIN_MODULES, ChartCompileError, CompiledArtifact, CompiledChart, builtin_module_globals,
     chart_dialect, chart_globals, compile_eval_suite_file, compile_starlark_artifact_file,
     compile_starlark_artifact_file_with_source, compile_starlark_file, compile_test_suite_file,
-    infer_decision_provider, inspect_compiled_chart, is_builtin_service, resolve_builtin_module,
+    inspect_compiled_chart, is_builtin_service, resolve_builtin_module,
 };
 use starlark::analysis::{EvalMessage, EvalSeverity};
 use starlark::docs::DocModule;
@@ -918,173 +918,17 @@ fn format_model_caps(r: &ModelCatalogRow) -> String {
     }
 }
 
-fn validate_chart_models(file: &Path, compiled: &CompiledChart) -> (Vec<String>, Vec<String>) {
-    let svc = PricingService::global();
-    let mut errors = Vec::new();
-    let mut warnings = Vec::new();
-
-    // 1. Literal `@starness/decide` call sites.
-    for site in &compiled.ast_scan.decision_model_sites {
-        if site.has_custom_endpoint {
-            continue;
-        }
-        match svc.check_decision_model(&site.provider, &site.model) {
-            DecisionModelCheck::Supported => {}
-            DecisionModelCheck::KnownNonDecision {
-                detected_type,
-                supported_examples,
-            } => {
-                let supported = if supported_examples.is_empty() {
-                    String::new()
-                } else {
-                    format!(
-                        "; supported: [{}]",
-                        supported_examples
-                            .iter()
-                            .map(|m| format!("'{m}'"))
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    )
-                };
-                errors.push(format!(
-                    "{}: `@starness/decide` provider `{}` does not support `{}` ({detected_type}){supported} (pass a custom `endpoint` to override, or run `starness models list --type decision`)",
-                    file.display(),
-                    site.provider,
-                    site.model
-                ));
-            }
-            DecisionModelCheck::Unknown { supported_examples } => {
-                let hint = if supported_examples.is_empty() {
-                    String::new()
-                } else {
-                    format!(
-                        " (known `{}` decision models: [{}])",
-                        site.provider,
-                        supported_examples
-                            .iter()
-                            .map(|m| format!("'{m}'"))
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    )
-                };
-                warnings.push(format!(
-                    "{}: decision model `{}` for `{}` is not in the local models.dev catalog{hint}; run `starness models list --type decision --refresh` or pass a custom `endpoint`",
-                    file.display(),
-                    site.model,
-                    site.provider
-                ));
-            }
+fn print_model_diagnostics(diagnostics: &[StructuredDiagnostic], err_paint: Paint) -> bool {
+    let mut has_error = false;
+    for d in diagnostics {
+        if d.severity == "error" {
+            has_error = true;
+            eprintln!("{} {}", err_paint.red_bold("ERROR"), d.message);
+        } else {
+            eprintln!("{} {}", err_paint.yellow_bold("WARN"), d.message);
         }
     }
-
-    // 2. Golden Rule #10: `Ctx.decision_model` default when `invoke_decision` uses `ctx.decision_model`.
-    if compiled.ast_scan.uses_ctx_decision_model
-        && let Some(default_dm) = compiled
-            .ir
-            .context
-            .get("decision_model")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    {
-        let inferred_prov = infer_decision_provider(default_dm);
-        match svc.check_decision_model(inferred_prov, default_dm) {
-            DecisionModelCheck::Supported => {}
-            DecisionModelCheck::KnownNonDecision {
-                detected_type,
-                supported_examples,
-            } => {
-                let supported = if supported_examples.is_empty() {
-                    String::new()
-                } else {
-                    format!(
-                        "; supported: [{}]",
-                        supported_examples
-                            .iter()
-                            .map(|m| format!("'{m}'"))
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    )
-                };
-                errors.push(format!(
-                    "{}: Ctx default `decision_model = \"{default_dm}\"` ({detected_type}) is not supported by `{inferred_prov}` Decisions API{supported} (run `starness models list --type decision`)",
-                    file.display()
-                ));
-            }
-            DecisionModelCheck::Unknown { .. } => {
-                warnings.push(format!(
-                    "{}: Ctx default `decision_model = \"{default_dm}\"` is not in the local models.dev catalog; run `starness models list --type decision --refresh`",
-                    file.display()
-                ));
-            }
-        }
-    }
-
-    // 3. Literal `@starness/llm` call sites.
-    for site in &compiled.ast_scan.llm_model_sites {
-        if site.has_custom_endpoint {
-            continue;
-        }
-        match svc.check_llm_model(&site.model) {
-            LlmModelCheck::Supported { deprecated: false } => {}
-            LlmModelCheck::Supported { deprecated: true } => {
-                warnings.push(format!(
-                    "{}: `@starness/llm` model `{}` is marked deprecated in models.dev (run `starness models list` for current models)",
-                    file.display(),
-                    site.model
-                ));
-            }
-            LlmModelCheck::KnownNonChat { detected_type } => {
-                errors.push(format!(
-                    "{}: `@starness/llm` model `{}` is a `{detected_type}` model and cannot be used with `invoke_llm` (pass a custom `endpoint` to override, or run `starness models list`)",
-                    file.display(),
-                    site.model
-                ));
-            }
-            LlmModelCheck::Unknown => {
-                warnings.push(format!(
-                    "{}: `@starness/llm` model `{}` is not in the local models.dev catalog (run `starness models list --refresh` or ignore if local/fine-tuned)",
-                    file.display(),
-                    site.model
-                ));
-            }
-        }
-    }
-
-    // 4. Golden Rule #10: `Ctx.model` default when `invoke_llm` uses `ctx.model`.
-    if compiled.ast_scan.uses_ctx_llm_model
-        && let Some(default_m) = compiled
-            .ir
-            .context
-            .get("model")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    {
-        match svc.check_llm_model(default_m) {
-            LlmModelCheck::Supported { deprecated: false } => {}
-            LlmModelCheck::Supported { deprecated: true } => {
-                warnings.push(format!(
-                    "{}: Ctx default `model = \"{default_m}\"` is marked deprecated in models.dev (run `starness models list`)",
-                    file.display()
-                ));
-            }
-            LlmModelCheck::KnownNonChat { detected_type } => {
-                errors.push(format!(
-                    "{}: Ctx default `model = \"{default_m}\"` is a `{detected_type}` model and cannot be used with `invoke_llm` (run `starness models list`)",
-                    file.display()
-                ));
-            }
-            LlmModelCheck::Unknown => {
-                warnings.push(format!(
-                    "{}: Ctx default `model = \"{default_m}\"` is not in the local models.dev catalog (run `starness models list --refresh`)",
-                    file.display()
-                ));
-            }
-        }
-    }
-
-    (errors, warnings)
+    has_error
 }
 
 fn run_pricing(action: PricingCommand) -> ExitCode {
@@ -1560,9 +1404,9 @@ fn run_check(
                             None,
                             None::<String>,
                         )],
-                        duration_ms: total_start.elapsed().as_millis() as u64,
+                        duration_ms: duration_ms_u64(total_start.elapsed()),
                     }],
-                    total_start.elapsed().as_millis() as u64,
+                    duration_ms_u64(total_start.elapsed()),
                 );
                 println!(
                     "{}",
@@ -1591,41 +1435,18 @@ fn run_check(
         let file_display = file.display().to_string();
         match compile_starlark_artifact_file(file, export) {
             Ok(CompiledArtifact::Chart(compiled)) => {
-                let (model_errs, model_warns) = validate_chart_models(file, &compiled);
-                for w in &model_warns {
-                    eprintln!("{} {w}", err_paint.yellow_bold("WARN"));
-                }
-                let mut diagnostics: Vec<StructuredDiagnostic> = model_warns
-                    .iter()
-                    .map(|w| {
-                        StructuredDiagnostic::warning(
-                            Some("model-warning"),
-                            w.clone(),
-                            Some(file_display.clone()),
-                        )
-                    })
-                    .collect();
-                if !model_errs.is_empty() {
+                let mut diagnostics = validate_chart_models(&file_display, &compiled);
+                let has_model_err = print_model_diagnostics(&diagnostics, err_paint);
+                if has_model_err {
                     had_error = true;
                     failed_count += 1;
-                    for e in &model_errs {
-                        eprintln!("{} {e}", err_paint.red_bold("ERROR"));
-                        diagnostics.push(StructuredDiagnostic::error(
-                            Some("model-error"),
-                            e.clone(),
-                            Some(file_display.clone()),
-                            None,
-                            None,
-                            None::<String>,
-                        ));
-                    }
                     file_reports.push(CheckFileReport {
                         ok: false,
                         file: file_display,
                         kind: "statechart".to_owned(),
                         machine_id: Some(compiled.ir.id.clone()),
                         diagnostics,
-                        duration_ms: file_start.elapsed().as_millis() as u64,
+                        duration_ms: duration_ms_u64(file_start.elapsed()),
                     });
                     continue;
                 }
@@ -1657,7 +1478,7 @@ fn run_check(
                                 kind: "statechart".to_owned(),
                                 machine_id: Some(compiled.ir.id.clone()),
                                 diagnostics,
-                                duration_ms: file_start.elapsed().as_millis() as u64,
+                                duration_ms: duration_ms_u64(file_start.elapsed()),
                             });
                         }
                         Err(diags) => {
@@ -1689,7 +1510,7 @@ fn run_check(
                                 kind: "statechart".to_owned(),
                                 machine_id: Some(compiled.ir.id.clone()),
                                 diagnostics,
-                                duration_ms: file_start.elapsed().as_millis() as u64,
+                                duration_ms: duration_ms_u64(file_start.elapsed()),
                             });
                         }
                     }
@@ -1714,7 +1535,7 @@ fn run_check(
                         kind: "statechart".to_owned(),
                         machine_id: Some(compiled.ir.id.clone()),
                         diagnostics,
-                        duration_ms: file_start.elapsed().as_millis() as u64,
+                        duration_ms: duration_ms_u64(file_start.elapsed()),
                     });
                 }
             }
@@ -1751,48 +1572,25 @@ fn run_check(
                     kind: "test_suite".to_owned(),
                     machine_id: Some(suite.chart.ir.id.clone()),
                     diagnostics: Vec::new(),
-                    duration_ms: file_start.elapsed().as_millis() as u64,
+                    duration_ms: duration_ms_u64(file_start.elapsed()),
                 });
             }
             Ok(CompiledArtifact::EvalSuite(suite)) => {
                 if no_evals {
                     continue;
                 }
-                let (model_errs, model_warns) = validate_chart_models(file, &suite.chart);
-                for w in &model_warns {
-                    eprintln!("{} {w}", err_paint.yellow_bold("WARN"));
-                }
-                let mut diagnostics: Vec<StructuredDiagnostic> = model_warns
-                    .iter()
-                    .map(|w| {
-                        StructuredDiagnostic::warning(
-                            Some("model-warning"),
-                            w.clone(),
-                            Some(file_display.clone()),
-                        )
-                    })
-                    .collect();
-                if !model_errs.is_empty() {
+                let diagnostics = validate_chart_models(&file_display, &suite.chart);
+                let has_model_err = print_model_diagnostics(&diagnostics, err_paint);
+                if has_model_err {
                     had_error = true;
                     failed_count += 1;
-                    for e in &model_errs {
-                        eprintln!("{} {e}", err_paint.red_bold("ERROR"));
-                        diagnostics.push(StructuredDiagnostic::error(
-                            Some("model-error"),
-                            e.clone(),
-                            Some(file_display.clone()),
-                            None,
-                            None,
-                            None::<String>,
-                        ));
-                    }
                     file_reports.push(CheckFileReport {
                         ok: false,
                         file: file_display,
                         kind: "eval_suite".to_owned(),
                         machine_id: Some(suite.chart.ir.id.clone()),
                         diagnostics,
-                        duration_ms: file_start.elapsed().as_millis() as u64,
+                        duration_ms: duration_ms_u64(file_start.elapsed()),
                     });
                     continue;
                 }
@@ -1817,7 +1615,7 @@ fn run_check(
                     kind: "eval_suite".to_owned(),
                     machine_id: Some(suite.chart.ir.id.clone()),
                     diagnostics,
-                    duration_ms: file_start.elapsed().as_millis() as u64,
+                    duration_ms: duration_ms_u64(file_start.elapsed()),
                 });
             }
             Err(err) => {
@@ -1830,7 +1628,7 @@ fn run_check(
                     kind: "unknown".to_owned(),
                     machine_id: None,
                     diagnostics: StructuredDiagnostic::from_compile_error(&file_display, &err),
-                    duration_ms: file_start.elapsed().as_millis() as u64,
+                    duration_ms: duration_ms_u64(file_start.elapsed()),
                 });
             }
         }
@@ -1862,7 +1660,7 @@ fn run_check(
 
     if json_output {
         let suite =
-            CheckSuiteReport::from_files(file_reports, total_start.elapsed().as_millis() as u64);
+            CheckSuiteReport::from_files(file_reports, duration_ms_u64(total_start.elapsed()));
         println!(
             "{}",
             serde_json::to_string_pretty(&suite).unwrap_or_default()
@@ -1944,28 +1742,41 @@ fn run_eval(
     compare_path: Option<&Path>,
     json_output: bool,
 ) -> ExitCode {
+    let fail_eval_early = |msg: String| -> ExitCode {
+        eprintln!("ERROR {msg}");
+        if json_output {
+            let payload = serde_json::json!({
+                "schema_version": HEADLESS_SCHEMA_VERSION,
+                "ok": false,
+                "error": msg,
+                "suites": [],
+            });
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_owned())
+            );
+        }
+        ExitCode::from(1)
+    };
+
     let files = match collect_eval_files(paths) {
         Ok(f) => f,
         Err(msg) => {
-            eprintln!("ERROR {msg}");
-            return ExitCode::from(1);
+            return fail_eval_early(msg);
         }
     };
     if files.is_empty() {
-        eprintln!("ERROR no `*_eval.star` files found");
-        return ExitCode::from(1);
+        return fail_eval_early("no `*_eval.star` files found".to_owned());
     }
 
     let parsed_context = match context_override {
         Some(raw) => match serde_json::from_str::<Value>(raw) {
             Ok(v) if v.is_object() => Some(v),
             Ok(_) => {
-                eprintln!("ERROR `--context` must be a JSON object");
-                return ExitCode::from(1);
+                return fail_eval_early("`--context` must be a JSON object".to_owned());
             }
             Err(e) => {
-                eprintln!("ERROR parsing `--context` JSON: {e}");
-                return ExitCode::from(1);
+                return fail_eval_early(format!("parsing `--context` JSON: {e}"));
             }
         },
         None => None,
@@ -1978,8 +1789,7 @@ fn run_eval(
         {
             Ok(b) => Some(b),
             Err(e) => {
-                eprintln!("ERROR reading baseline `{}`: {e}", p.display());
-                return ExitCode::from(1);
+                return fail_eval_early(format!("reading baseline `{}`: {e}", p.display()));
             }
         },
         None => None,
@@ -1991,20 +1801,29 @@ fn run_eval(
     {
         Ok(r) => r,
         Err(err) => {
-            eprintln!("ERROR building Tokio runtime: {err}");
-            return ExitCode::from(1);
+            return fail_eval_early(format!("building Tokio runtime: {err}"));
         }
     };
 
     let mut had_error = false;
-    let mut reports: Vec<(String, EvalSuiteReport, Option<EvalComparison>)> = Vec::new();
+    let mut suite_entries: Vec<Value> = Vec::new();
 
     for file in &files {
+        let file_display = file.display().to_string();
         let suite = match compile_eval_suite_file(file, export) {
             Ok(s) => s,
             Err(err) => {
                 had_error = true;
-                eprintln!("ERROR {}:\n{err}", file.display());
+                eprintln!("ERROR {file_display}:\n{err}");
+                let diagnostics = StructuredDiagnostic::from_compile_error(&file_display, &err);
+                suite_entries.push(serde_json::json!({
+                    "file": file_display,
+                    "ok": false,
+                    "error": err.to_string(),
+                    "diagnostics": diagnostics,
+                    "report": Value::Null,
+                    "comparison": Value::Null,
+                }));
                 continue;
             }
         };
@@ -2036,7 +1855,16 @@ fn run_eval(
             Ok(r) => r,
             Err(err) => {
                 had_error = true;
-                eprintln!("ERROR running eval `{}`: {err:#}", file.display());
+                let msg = format!("{err:#}");
+                eprintln!("ERROR running eval `{file_display}`: {msg}");
+                suite_entries.push(serde_json::json!({
+                    "file": file_display,
+                    "ok": false,
+                    "error": msg,
+                    "diagnostics": [],
+                    "report": Value::Null,
+                    "comparison": Value::Null,
+                }));
                 continue;
             }
         };
@@ -2104,19 +1932,19 @@ fn run_eval(
             }
         }
 
-        reports.push((file.display().to_string(), report, cmp));
+        suite_entries.push(serde_json::json!({
+            "file": file_display,
+            "ok": true,
+            "report": report,
+            "comparison": cmp,
+        }));
     }
 
     if json_output {
         let payload = serde_json::json!({
             "schema_version": HEADLESS_SCHEMA_VERSION,
-            "suites": reports.iter().map(|(file, report, cmp)| {
-                serde_json::json!({
-                    "file": file,
-                    "report": report,
-                    "comparison": cmp,
-                })
-            }).collect::<Vec<_>>(),
+            "ok": !had_error,
+            "suites": suite_entries,
         });
         println!(
             "{}",
@@ -2173,29 +2001,51 @@ fn run_test(
     let out_paint = Paint::stdout();
     let err_paint = Paint::stderr();
 
+    let fail_test_early = |msg: String| -> ExitCode {
+        eprintln!("{} {msg}", err_paint.red_bold("ERROR"));
+        if json_output {
+            let payload = serde_json::json!({
+                "ok": false,
+                "passed": 0,
+                "failed": 0,
+                "error": msg,
+                "suites": [],
+            });
+            println!("{}", serde_json::to_string_pretty(&payload).unwrap_or_default());
+        }
+        ExitCode::from(1)
+    };
+
     let files = match collect_test_files(paths) {
         Ok(f) => f,
         Err(msg) => {
-            eprintln!("{} {msg}", err_paint.red_bold("ERROR"));
-            return ExitCode::from(1);
+            return fail_test_early(msg);
         }
     };
     if files.is_empty() {
-        eprintln!("{} no `*_test.star` files found", err_paint.red_bold("ERROR"));
-        return ExitCode::from(1);
+        return fail_test_early("no `*_test.star` files found".to_owned());
     }
 
     let mut had_failure = false;
-    let mut all_reports: Vec<(String, TestSuiteReport)> = Vec::new();
+    let mut suite_entries: Vec<Value> = Vec::new();
     let mut total_passed = 0usize;
     let mut total_failed = 0usize;
 
     for file in &files {
+        let file_display = file.display().to_string();
         let suite = match compile_test_suite_file(file, export) {
             Ok(s) => s,
             Err(err) => {
                 had_failure = true;
                 eprint_compile_error(file, &err, err_paint);
+                let diagnostics = StructuredDiagnostic::from_compile_error(&file_display, &err);
+                suite_entries.push(serde_json::json!({
+                    "file": file_display,
+                    "ok": false,
+                    "error": err.to_string(),
+                    "diagnostics": diagnostics,
+                    "report": Value::Null,
+                }));
                 continue;
             }
         };
@@ -2220,7 +2070,7 @@ fn run_test(
             let suite_ms = out_paint.dim(&format!("{}ms", report.duration_ms));
             println!(
                 "{suite_tag} {} (machine `{}`, {passed_str}, {failed_str}, {suite_ms})",
-                out_paint.bold(&file.display().to_string()),
+                out_paint.bold(&file_display),
                 report.machine_id,
             );
             for sc in &report.scenarios {
@@ -2243,19 +2093,20 @@ fn run_test(
                 }
             }
         }
-        all_reports.push((file.display().to_string(), report));
+        let suite_ok = report.all_passed();
+        suite_entries.push(serde_json::json!({
+            "file": file_display,
+            "ok": suite_ok,
+            "report": report,
+        }));
     }
 
     if json_output {
         let payload = serde_json::json!({
+            "ok": !had_failure,
             "passed": total_passed,
             "failed": total_failed,
-            "suites": all_reports.into_iter().map(|(file, report)| {
-                serde_json::json!({
-                    "file": file,
-                    "report": report,
-                })
-            }).collect::<Vec<_>>(),
+            "suites": suite_entries,
         });
         println!("{}", serde_json::to_string_pretty(&payload).unwrap_or_default());
     } else {
@@ -2486,7 +2337,17 @@ fn run_execute(
             print_run_result_json(&RunResult::from_error(
                 "",
                 msg,
-                run_started.elapsed().as_millis() as u64,
+                duration_ms_u64(run_started.elapsed()),
+            ));
+            return ExitCode::from(1);
+        }
+        if interactive {
+            let msg = "`--json` cannot be combined with `--interactive`";
+            eprintln!("ERROR {msg}");
+            print_run_result_json(&RunResult::from_error(
+                "",
+                msg,
+                duration_ms_u64(run_started.elapsed()),
             ));
             return ExitCode::from(1);
         }
@@ -2497,7 +2358,7 @@ fn run_execute(
             print_run_result_json(&RunResult::from_error(
                 machine_id,
                 msg,
-                run_started.elapsed().as_millis() as u64,
+                duration_ms_u64(run_started.elapsed()),
             ));
         }
         ExitCode::from(1)
@@ -2571,13 +2432,23 @@ fn run_execute(
         }
     } else if let Some(patch_str) = context_override {
         match serde_json::from_str::<Value>(patch_str) {
-            Ok(Value::Object(patch_map)) => {
-                if let Value::Object(ctx_map) = &mut compiled.ir.context {
+            Ok(Value::Object(patch_map)) => match &mut compiled.ir.context {
+                Value::Object(ctx_map) => {
                     for (k, v) in patch_map {
                         ctx_map.insert(k, v);
                     }
                 }
-            }
+                Value::Null => {
+                    compiled.ir.context = Value::Object(patch_map);
+                }
+                _ => {
+                    return fail_early(
+                        &machine_id,
+                        "cannot merge `--context` JSON object into non-object initial context"
+                            .to_owned(),
+                    );
+                }
+            },
             Ok(_) => {
                 return fail_early(&machine_id, "`--context` must be a JSON object".to_owned());
             }
@@ -2784,7 +2655,7 @@ fn run_execute_async(
                 print_run_result_json(&RunResult::from_error(
                     &compiled.ir.id,
                     msg,
-                    run_started.elapsed().as_millis() as u64,
+                    duration_ms_u64(run_started.elapsed()),
                 ));
             }
             return ExitCode::from(1);
@@ -2805,7 +2676,7 @@ fn run_execute_async(
                     print_run_result_json(&RunResult::from_error(
                         &compiled.ir.id,
                         msg,
-                        run_started.elapsed().as_millis() as u64,
+                        duration_ms_u64(run_started.elapsed()),
                     ));
                 }
                 return ExitCode::from(1);
@@ -2818,12 +2689,14 @@ fn run_execute_async(
             && !HUMAN_TO_STDERR.load(Ordering::Relaxed)
             && std::io::stdin().is_terminal()
             && std::io::stdout().is_terminal();
-        let code = if use_fullscreen_tui {
+        let drive_res: Result<(), (ExitCode, String)> = if use_fullscreen_tui {
             match tui_ratatui::run_ratatui_app(&compiled, ui_sheet, &actor).await {
-                Ok(c) => c,
+                Ok(c) if c == ExitCode::SUCCESS => Ok(()),
+                Ok(c) => Err((c, "Ratatui TUI exited with error".to_owned())),
                 Err(err) => {
-                    eprintln!("ERROR running Ratatui TUI: {err:#}");
-                    ExitCode::from(1)
+                    let msg = format!("running Ratatui TUI: {err:#}");
+                    eprintln!("ERROR {msg}");
+                    Err((ExitCode::from(1), msg))
                 }
             }
         } else {
@@ -2837,13 +2710,27 @@ fn run_execute_async(
             )
             .await
         };
+        let (mut code, mut run_error) = match drive_res {
+            Ok(()) => (ExitCode::SUCCESS, None),
+            Err((exit_code, msg)) => (exit_code, Some(msg)),
+        };
         let view = actor.subscribe().borrow().clone();
+        if run_error.is_none()
+            && let Some(err) = view.error()
+        {
+            run_error = Some(err.to_owned());
+        }
         let final_states = actor.active_states();
         let done = actor.is_done();
-        let output = actor
-            .resolved_output()
-            .await
-            .unwrap_or_else(|_| actor.output());
+        let output = match actor.resolved_output().await {
+            Ok(val) => val,
+            Err(err) => {
+                if run_error.is_none() {
+                    run_error = Some(err.to_string());
+                }
+                actor.output()
+            }
+        };
         let context = actor.context().await.unwrap_or(Value::Null);
         let usage_report = actor.usage_report();
         actor.stop().await;
@@ -2862,27 +2749,28 @@ fn run_execute_async(
                 say!("\n{summary}");
             }
         }
+        let ok = run_error.is_none() && view.status() != starness_runtime::engine::MachineStatus::Error;
+        if !ok && code == ExitCode::SUCCESS {
+            code = ExitCode::from(1);
+        }
         if json_output {
-            let err_opt = view.error().map(ToOwned::to_owned).or_else(|| {
-                (code != ExitCode::SUCCESS).then(|| "run failed".to_owned())
-            });
-            let status_enum = if code != ExitCode::SUCCESS {
+            let status_enum = if !ok {
                 starness_runtime::engine::MachineStatus::Error
             } else {
                 view.status()
             };
             let result = RunResult {
                 schema_version: HEADLESS_SCHEMA_VERSION,
-                ok: code == ExitCode::SUCCESS && view.error().is_none(),
+                ok,
                 machine_id: compiled.ir.id.clone(),
                 status: status_enum.as_str().to_owned(),
                 done,
                 final_states,
                 output,
                 context,
-                error: err_opt,
+                error: run_error,
                 usage: usage_report,
-                duration_ms: run_started.elapsed().as_millis() as u64,
+                duration_ms: duration_ms_u64(run_started.elapsed()),
                 transitions: count_transitions(&records),
             };
             print_run_result_json(&result);
@@ -3104,7 +2992,7 @@ async fn drive_async(
     events_stdin: bool,
     interactive: bool,
     ui_sheet: Option<&UiViewSheet>,
-) -> ExitCode {
+) -> Result<(), (ExitCode, String)> {
     let mut trace_rx = actor.subscribe_traces();
     let init_ctx = actor.context().await.unwrap_or(Value::Null);
     say!(
@@ -3122,8 +3010,9 @@ async fn drive_async(
             let ms: u64 = match ms_str.trim().parse() {
                 Ok(v) => v,
                 Err(err) => {
-                    eprintln!("ERROR parsing `sleep:{ms_str}` in event #{step_num}: {err}");
-                    return ExitCode::from(1);
+                    let msg = format!("parsing `sleep:{ms_str}` in event #{step_num}: {err}");
+                    eprintln!("ERROR {msg}");
+                    return Err((ExitCode::from(1), msg));
                 }
             };
             tokio::time::sleep(Duration::from_millis(ms)).await;
@@ -3133,8 +3022,9 @@ async fn drive_async(
         let (event_type, payload) = match parse_cli_event(raw) {
             Ok(pair) => pair,
             Err(err) => {
-                eprintln!("ERROR parsing event #{step_num}: {err}");
-                return ExitCode::from(1);
+                let msg = format!("parsing event #{step_num}: {err}");
+                eprintln!("ERROR {msg}");
+                return Err((ExitCode::from(1), msg));
             }
         };
 
@@ -3144,8 +3034,9 @@ async fn drive_async(
             actor.send_with_payload(&event_type, payload).await
         };
         if let Err(err) = res {
-            eprintln!("ERROR dispatching `{event_type}`: {err}");
-            return ExitCode::from(1);
+            let msg = format!("dispatching `{event_type}`: {err}");
+            eprintln!("ERROR {msg}");
+            return Err((ExitCode::from(1), msg));
         }
 
         let ctx = actor.context().await.unwrap_or(Value::Null);
@@ -3178,8 +3069,9 @@ async fn drive_async(
                 prev_states = current_states.clone();
             }
             if let Some(err) = view.error() {
-                eprintln!("ERROR executing `{}`: {err}", compiled.ir.id);
-                return ExitCode::from(1);
+                let msg = format!("executing `{}`: {err}", compiled.ir.id);
+                eprintln!("ERROR {msg}");
+                return Err((ExitCode::from(1), msg));
             }
             if view.status() != starness_runtime::engine::MachineStatus::Running {
                 break;
@@ -3232,8 +3124,9 @@ async fn drive_async(
                             actor.send_with_payload(&event_type, payload).await
                         };
                         if let Err(err) = res {
-                            eprintln!("ERROR dispatching interactive event `{event_type}`: {err}");
-                            return ExitCode::from(1);
+                            let msg = format!("dispatching interactive event `{event_type}`: {err}");
+                            eprintln!("ERROR {msg}");
+                            return Err((ExitCode::from(1), msg));
                         }
                         let ctx = actor.context().await.unwrap_or(Value::Null);
                         prev_states = actor.active_states();
@@ -3253,12 +3146,14 @@ async fn drive_async(
                     }
                     Ok(Ok(tui::InteractiveDecision::Quit)) => break,
                     Ok(Err(err)) => {
-                        eprintln!("ERROR in interactive TUI: {err:#}");
-                        return ExitCode::from(1);
+                        let msg = format!("in interactive TUI: {err:#}");
+                        eprintln!("ERROR {msg}");
+                        return Err((ExitCode::from(1), msg));
                     }
                     Err(err) => {
-                        eprintln!("ERROR interactive TUI task panicked: {err}");
-                        return ExitCode::from(1);
+                        let msg = format!("interactive TUI task panicked: {err}");
+                        eprintln!("ERROR {msg}");
+                        return Err((ExitCode::from(1), msg));
                     }
                 }
             }
@@ -3268,8 +3163,9 @@ async fn drive_async(
 
             tokio::select! {
                 _ = tokio::signal::ctrl_c() => {
+                    let msg = format!("interrupted (Ctrl-C); stopped `{}`", compiled.ir.id);
                     eprintln!("\nInterrupted (Ctrl-C); stopping `{}`...", compiled.ir.id);
-                    return ExitCode::from(130);
+                    return Err((ExitCode::from(130), msg));
                 }
                 maybe_trace = trace_rx.recv() => {
                     if let Some(rec) = maybe_trace {
@@ -3314,8 +3210,9 @@ async fn drive_async(
                                 actor.send_with_payload(&event_type, payload).await
                             };
                             if let Err(err) = res {
-                                eprintln!("ERROR dispatching stdin event `{event_type}`: {err}");
-                                return ExitCode::from(1);
+                                let msg = format!("dispatching stdin event `{event_type}`: {err}");
+                                eprintln!("ERROR {msg}");
+                                return Err((ExitCode::from(1), msg));
                             }
                             let ctx = actor.context().await.unwrap_or(Value::Null);
                             prev_states = actor.active_states();
@@ -3357,7 +3254,7 @@ async fn drive_async(
         actor.resolved_output().await.unwrap_or_else(|_| actor.output()),
         final_ctx
     );
-    ExitCode::SUCCESS
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3394,14 +3291,31 @@ fn run_execute_sync(
         }
     };
     let trace_writer = trace_out.map(|sink| spawn_trace_writer(runner.subscribe_traces(), sink));
-    let code = drive_sync(&compiled, &mut runner, raw_events);
+    let (mut code, mut run_error) = match drive_sync(&compiled, &mut runner, raw_events) {
+        Ok(()) => (ExitCode::SUCCESS, None),
+        Err((exit_code, msg)) => (exit_code, Some(msg)),
+    };
     let final_states = runner.active_states();
     let done = runner.is_done();
-    let output = runner
-        .resolved_output()
-        .unwrap_or_else(|_| runner.output().clone());
+    let output = match runner.resolved_output() {
+        Ok(val) => val,
+        Err(err) => {
+            if run_error.is_none() {
+                run_error = Some(err.to_string());
+            }
+            runner.output().clone()
+        }
+    };
     let context = runner.context().clone();
     let status = runner.status();
+    if run_error.is_none() && status == starness_runtime::engine::MachineStatus::Error {
+        run_error = Some(
+            runner
+                .error()
+                .unwrap_or("machine entered error state")
+                .to_owned(),
+        );
+    }
     let usage_report = runner.usage_report();
     let hub = runner.trace_hub();
     hub.close();
@@ -3417,24 +3331,28 @@ fn run_execute_sync(
             say!("\n{summary}");
         }
     }
+    let ok = run_error.is_none() && status != starness_runtime::engine::MachineStatus::Error;
+    if !ok && code == ExitCode::SUCCESS {
+        code = ExitCode::from(1);
+    }
     if json_output {
-        let status_enum = if code != ExitCode::SUCCESS {
+        let status_enum = if !ok {
             starness_runtime::engine::MachineStatus::Error
         } else {
             status
         };
         let result = RunResult {
             schema_version: HEADLESS_SCHEMA_VERSION,
-            ok: code == ExitCode::SUCCESS && status != starness_runtime::engine::MachineStatus::Error,
+            ok,
             machine_id: compiled.ir.id.clone(),
             status: status_enum.as_str().to_owned(),
             done,
             final_states,
             output,
             context,
-            error: (code != ExitCode::SUCCESS).then(|| "run failed".to_owned()),
+            error: run_error,
             usage: usage_report,
-            duration_ms: run_started.elapsed().as_millis() as u64,
+            duration_ms: duration_ms_u64(run_started.elapsed()),
             transitions: count_transitions(&records),
         };
         print_run_result_json(&result);
@@ -3446,7 +3364,7 @@ fn drive_sync(
     compiled: &CompiledChart,
     runner: &mut StarnessSyncRunner,
     raw_events: &[String],
-) -> ExitCode {
+) -> Result<(), (ExitCode, String)> {
 
     say!(
         "[init] machine=`{}` active={:?} context={}",
@@ -3460,13 +3378,15 @@ fn drive_sync(
             let ms: f64 = match ms_str.trim().parse() {
                 Ok(v) => v,
                 Err(err) => {
-                    eprintln!("ERROR parsing timer advance `after:{ms_str}`: {err}");
-                    return ExitCode::from(1);
+                    let msg = format!("parsing timer advance `after:{ms_str}`: {err}");
+                    eprintln!("ERROR {msg}");
+                    return Err((ExitCode::from(1), msg));
                 }
             };
             if let Err(err) = runner.advance_ms(ms) {
-                eprintln!("ERROR advancing clock by {ms}ms: {err}");
-                return ExitCode::from(1);
+                let msg = format!("advancing clock by {ms}ms: {err}");
+                eprintln!("ERROR {msg}");
+                return Err((ExitCode::from(1), msg));
             }
             say!(
                 "[step {}] clock=+{ms}ms active={:?} done={} context={}",
@@ -3481,8 +3401,9 @@ fn drive_sync(
         let (event_type, payload) = match parse_cli_event(raw) {
             Ok(pair) => pair,
             Err(err) => {
-                eprintln!("ERROR parsing event #{}: {err}", idx + 1);
-                return ExitCode::from(1);
+                let msg = format!("parsing event #{}: {err}", idx + 1);
+                eprintln!("ERROR {msg}");
+                return Err((ExitCode::from(1), msg));
             }
         };
 
@@ -3493,8 +3414,9 @@ fn drive_sync(
         };
 
         if let Err(err) = send_res {
-            eprintln!("ERROR dispatching `{event_type}`: {err}");
-            return ExitCode::from(1);
+            let msg = format!("dispatching `{event_type}`: {err}");
+            eprintln!("ERROR {msg}");
+            return Err((ExitCode::from(1), msg));
         }
 
         say!(
@@ -3525,7 +3447,7 @@ fn drive_sync(
         );
     }
 
-    ExitCode::SUCCESS
+    Ok(())
 }
 
 fn collect_star_files(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
