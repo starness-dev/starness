@@ -24,7 +24,24 @@ use tokio::sync::Semaphore;
 
 use crate::atif::{AtifExportMeta, AtifTrajectory, trace_records_to_atif};
 use crate::exec_ctx::{ExecCtx, InvokeMeta};
+use crate::headless::HEADLESS_SCHEMA_VERSION;
 use crate::{HostCallbacks, StarnessActor, UsageTracker, active_states_have_autonomous_work};
+
+fn default_schema_version() -> u32 {
+    HEADLESS_SCHEMA_VERSION
+}
+
+/// Structured record of a failed tool or service invocation within an eval trial.
+///
+/// Populated from `TraceEvent::ServiceFinished` records where either `ok == false` or the
+/// service output contains `"is_error": true` (for example MCP tool error responses).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StructuredToolError {
+    pub tool: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<String>,
+}
 
 /// Runtime options for executing a [`CompiledEvalSuite`].
 #[derive(Clone, Default)]
@@ -86,6 +103,10 @@ pub struct EvalTrialReport {
     pub service_error_counts: BTreeMap<String, usize>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub service_error_samples: BTreeMap<String, String>,
+    #[serde(default)]
+    pub tool_errors: Vec<StructuredToolError>,
+    #[serde(default)]
+    pub atif_path: Option<String>,
 }
 
 /// Per-case aggregate across all `trials` attempts.
@@ -104,6 +125,8 @@ pub struct EvalCaseSummary {
 /// Top-level machine-readable summary report (`summary.json`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EvalSuiteReport {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
     pub suite_name: String,
     pub machine_id: String,
     pub total_cases: usize,
@@ -522,6 +545,8 @@ pub async fn run_eval_suite(
                         skipped_budget: true,
                         service_error_counts: BTreeMap::new(),
                         service_error_samples: BTreeMap::new(),
+                        tool_errors: Vec::new(),
+                        atif_path: None,
                     };
                 }
 
@@ -611,6 +636,8 @@ async fn run_single_trial(
                 skipped_budget: false,
                 service_error_counts: BTreeMap::new(),
                 service_error_samples: BTreeMap::new(),
+                tool_errors: Vec::new(),
+                atif_path: None,
             };
         }
     }
@@ -652,46 +679,62 @@ async fn run_single_trial(
                 skipped_budget: false,
                 service_error_counts: BTreeMap::new(),
                 service_error_samples: BTreeMap::new(),
+                tool_errors: Vec::new(),
+                atif_path: None,
             };
         }
     };
 
+    let deadline = tokio::time::Instant::now() + timeout;
+    let remaining_timeout = || deadline.saturating_duration_since(tokio::time::Instant::now());
     let mut run_error: Option<String> = None;
 
-    // Drive scripted events if the case defines them (for interactive workflows).
-    for ev in &case.events {
-        if actor.is_done() {
-            break;
-        }
-        let send_res = if ev.payload.is_null() {
-            actor.send(&ev.event).await
-        } else {
-            actor.send_with_payload(&ev.event, ev.payload.clone()).await
-        };
-        if let Err(e) = send_res {
-            run_error = Some(format!("failed to send event `{}`: {e}", ev.event));
-            break;
-        }
-        // Let any autonomous invoked work settle before the next scripted event.
-        if wait_until_quiescent_or_done(&actor, &trial_chart, timeout)
+    // Wait for any initial-state autonomous invoke to settle before sending scripted events.
+    if !case.events.is_empty()
+        && !actor.is_done()
+        && active_states_have_autonomous_work(&trial_chart.ir, &actor.active_states())
+        && wait_until_quiescent_or_done(&actor, &trial_chart, remaining_timeout())
             .await
             .is_err()
-        {
-            run_error = Some(format!("trial timed out after {}s", timeout.as_secs()));
-            break;
+    {
+        run_error = Some(format!("trial timed out after {}s", timeout.as_secs()));
+    }
+
+    // Drive scripted events if the case defines them (for interactive workflows).
+    if run_error.is_none() {
+        for ev in &case.events {
+            if actor.is_done() {
+                break;
+            }
+            let send_res = if ev.payload.is_null() {
+                actor.send(&ev.event).await
+            } else {
+                actor.send_with_payload(&ev.event, ev.payload.clone()).await
+            };
+            if let Err(e) = send_res {
+                run_error = Some(format!("failed to send event `{}`: {e}", ev.event));
+                break;
+            }
+            // Let any autonomous invoked work settle before the next scripted event.
+            if wait_until_quiescent_or_done(&actor, &trial_chart, remaining_timeout())
+                .await
+                .is_err()
+            {
+                run_error = Some(format!("trial timed out after {}s", timeout.as_secs()));
+                break;
+            }
         }
     }
 
-    // If still running autonomous work, wait for completion up to timeout.
+    // If still running autonomous work, wait for it to settle into a waiting or terminal state.
     if run_error.is_none()
         && !actor.is_done()
         && active_states_have_autonomous_work(&trial_chart.ir, &actor.active_states())
+        && wait_until_quiescent_or_done(&actor, &trial_chart, remaining_timeout())
+            .await
+            .is_err()
     {
-        match tokio::time::timeout(timeout, actor.wait_done()).await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => run_error = Some(e.to_string()),
-            Err(_) => run_error = Some(format!("trial timed out after {}s", timeout.as_secs())),
-        }
+        run_error = Some(format!("trial timed out after {}s", timeout.as_secs()));
     }
 
     let duration_ms = started.elapsed().as_millis() as u64;
@@ -771,8 +814,26 @@ async fn run_single_trial(
         if total_w > 0.0 { weighted / total_w } else { 0.0 }
     };
     let passed = run_error.is_none() && composite_score >= 0.5;
+    let tool_errors: Vec<StructuredToolError> = hub
+        .tool_errors()
+        .into_iter()
+        .map(|(tool, message, call_id)| StructuredToolError {
+            tool,
+            message,
+            call_id,
+        })
+        .collect();
+    let expected_atif_path = options.output_dir.as_ref().map(|out_dir| {
+        out_dir
+            .join(sanitize_path_segment(&case.name))
+            .join(format!("attempt_{attempt}"))
+            .join("agent")
+            .join("trajectory.json")
+            .to_string_lossy()
+            .into_owned()
+    });
 
-    let report = EvalTrialReport {
+    let mut report = EvalTrialReport {
         case_name: case.name.clone(),
         attempt,
         final_state,
@@ -791,17 +852,22 @@ async fn run_single_trial(
         skipped_budget: false,
         service_error_counts,
         service_error_samples,
+        tool_errors,
+        atif_path: expected_atif_path,
     };
 
-    if let Some(out_dir) = &options.output_dir {
-        let _ = write_trial_artifacts(
+    if let Some(out_dir) = &options.output_dir
+        && write_trial_artifacts(
             out_dir,
             &report,
             &atif,
             &trace_records,
             &rewards,
             &feedback_map,
-        );
+        )
+        .is_err()
+    {
+        report.atif_path = None;
     }
 
     report
@@ -1314,6 +1380,7 @@ fn aggregate_suite_report(
     }
 
     EvalSuiteReport {
+        schema_version: HEADLESS_SCHEMA_VERSION,
         suite_name,
         machine_id,
         total_cases: cases.len(),
@@ -1337,8 +1404,15 @@ fn aggregate_suite_report(
     }
 }
 
+/// Normalizes an arbitrary case name into a single safe directory component contained within
+/// `output_dir`.
+///
+/// Guarantees the returned segment is non-empty, contains only ASCII alphanumeric characters,
+/// `-`, `_`, or interior `.`, never starts or ends with `.`, and always parses as a single
+/// `std::path::Component::Normal`.
 fn sanitize_path_segment(raw: &str) -> String {
-    raw.chars()
+    let mapped: String = raw
+        .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
                 c
@@ -1346,9 +1420,18 @@ fn sanitize_path_segment(raw: &str) -> String {
                 '_'
             }
         })
-        .collect()
+        .collect();
+    let trimmed = mapped.trim_matches('.');
+    if trimmed.is_empty() || trimmed.chars().all(|c| c == '_') {
+        "_case".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
 }
 
+/// Writes per-trial artifacts with `agent/trajectory.json` and verifier files written *before*
+/// `result.json`, so a partial write failure never leaves `result.json` pointing at a missing
+/// `atif_path`.
 fn write_trial_artifacts(
     out_dir: &Path,
     report: &EvalTrialReport,
@@ -1366,10 +1449,6 @@ fn write_trial_artifacts(
     std::fs::create_dir_all(&verifier_dir)?;
 
     std::fs::write(
-        trial_dir.join("result.json"),
-        serde_json::to_string_pretty(report)?,
-    )?;
-    std::fs::write(
         agent_dir.join("trajectory.json"),
         serde_json::to_string_pretty(atif)?,
     )?;
@@ -1385,6 +1464,10 @@ fn write_trial_artifacts(
     std::fs::write(
         verifier_dir.join("feedback.json"),
         serde_json::to_string_pretty(feedback)?,
+    )?;
+    std::fs::write(
+        trial_dir.join("result.json"),
+        serde_json::to_string_pretty(report)?,
     )?;
     Ok(())
 }
@@ -1955,5 +2038,270 @@ suite = eval_suite(
                 .get("flaky_svc")
                 .is_some_and(|s| s.contains("transient failure"))
         );
+    }
+
+    #[tokio::test]
+    async fn multi_trial_eval_report_populates_structured_fields_for_all_attempts() {
+        let src = r#"
+load("@starness/eval", "eval_case", "eval_suite", "grade_final_state")
+
+S = state_space("calling", "fallback")
+
+chart = statechart(
+    id = "multi_trial_contract",
+    initial = S.calling,
+    states = {
+        S.calling: state(
+            invoke = invoke(
+                src = "flaky_tool",
+                on_done = S.fallback,
+                on_error = S.fallback,
+            ),
+        ),
+        S.fallback: final_state(),
+    },
+)
+
+suite = eval_suite(
+    name = "multi_trial_eval",
+    machine = chart,
+    trials = 2,
+    concurrency = 2,
+    dataset = [
+        eval_case(name = "case_a", expected = {"state": "fallback"}),
+    ],
+    graders = [grade_final_state()],
+)
+"#;
+        let compiled = compile_eval_suite_str("multi_trial.star", src, None)
+            .expect("multi-trial eval suite should compile");
+
+        let tmp = std::env::temp_dir().join(format!(
+            "starness_eval_multi_trial_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        let report = run_eval_suite(
+            &compiled,
+            &EvalRunOptions {
+                output_dir: Some(tmp.clone()),
+                callbacks_factory: Some(Arc::new(|| {
+                    HostCallbacks::new().on_async_service(
+                        "flaky_tool",
+                        |_exec, _ctx, _input| async {
+                            Err(anyhow::anyhow!("rate limited 429"))
+                        },
+                    )
+                })),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("eval suite should finish");
+
+        assert_eq!(report.schema_version, HEADLESS_SCHEMA_VERSION);
+        assert_eq!(report.trials.len(), 2);
+
+        for attempt in [1u32, 2u32] {
+            let trial = report
+                .trials
+                .iter()
+                .find(|t| t.attempt == attempt)
+                .unwrap_or_else(|| panic!("missing attempt {attempt}"));
+            assert_eq!(trial.final_states, vec!["fallback"]);
+            assert!(trial.cost_usd >= 0.0);
+            assert_eq!(trial.tool_errors.len(), 1);
+            assert_eq!(trial.tool_errors[0].tool, "flaky_tool");
+            assert!(trial.tool_errors[0].message.contains("rate limited 429"));
+            assert!(trial.tool_errors[0].call_id.is_some());
+            let atif_path = trial
+                .atif_path
+                .as_deref()
+                .unwrap_or_else(|| panic!("attempt {attempt} missing atif_path"));
+            assert!(
+                atif_path.contains(&format!("attempt_{attempt}/agent/trajectory.json")),
+                "unexpected atif_path: {atif_path}"
+            );
+            assert!(Path::new(atif_path).is_file(), "missing file at {atif_path}");
+        }
+
+        // Verify legacy summary JSON without new fields still deserializes cleanly.
+        let mut val = serde_json::to_value(&report).unwrap();
+        let obj = val.as_object_mut().unwrap();
+        obj.remove("schema_version");
+        for t in obj.get_mut("trials").unwrap().as_array_mut().unwrap() {
+            let t_obj = t.as_object_mut().unwrap();
+            t_obj.remove("tool_errors");
+            t_obj.remove("atif_path");
+        }
+        let decoded: EvalSuiteReport =
+            serde_json::from_value(val).expect("legacy EvalSuiteReport must deserialize");
+        assert_eq!(decoded.schema_version, HEADLESS_SCHEMA_VERSION);
+        assert!(decoded.trials.iter().all(|t| t.tool_errors.is_empty()));
+        assert!(decoded.trials.iter().all(|t| t.atif_path.is_none()));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn eval_case_traversal_stays_contained_and_mcp_is_error_records_tool_error() {
+        let src = r#"
+load("@starness/eval", "eval_case", "eval_suite", "grade_final_state")
+S = state_space("calling", "done")
+chart = statechart(
+    id = "eval_containment",
+    initial = S.calling,
+    states = {
+        S.calling: state(
+            invoke = invoke(src = "mcp_tool", on_done = S.done, on_error = S.done),
+        ),
+        S.done: final_state(),
+    },
+)
+suite = eval_suite(
+    name = "containment",
+    machine = chart,
+    trials = 1,
+    dataset = [eval_case(name = "..", expected = {"state": "done"})],
+    graders = [grade_final_state()],
+)
+"#;
+        let compiled = compile_eval_suite_str("containment.star", src, None).unwrap();
+        let parent = std::env::temp_dir().join(format!(
+            "starness_eval_contain_{}",
+            std::process::id()
+        ));
+        let out_dir = parent.join("out");
+        let _ = std::fs::remove_dir_all(&parent);
+        std::fs::create_dir_all(&out_dir).unwrap();
+
+        let report = run_eval_suite(
+            &compiled,
+            &EvalRunOptions {
+                output_dir: Some(out_dir.clone()),
+                callbacks_factory: Some(Arc::new(|| {
+                    HostCallbacks::new().on_async_service(
+                        "mcp_tool",
+                        |_exec, _ctx, _input| async {
+                            Ok(json!({ "is_error": true, "text": "boom from mcp" }))
+                        },
+                    )
+                })),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(!parent.join("attempt_1").exists(), "case name escaped out_dir");
+        let trial = &report.trials[0];
+        assert_eq!(trial.tool_errors.len(), 1);
+        assert_eq!(trial.tool_errors[0].tool, "mcp_tool");
+        assert!(trial.tool_errors[0].message.contains("boom from mcp"));
+        let atif_path = Path::new(trial.atif_path.as_deref().unwrap());
+        assert!(atif_path.starts_with(&out_dir));
+        assert!(atif_path.is_file());
+
+        // Partial write failure: block `agent` dir by placing a regular file there.
+        let blocked_dir = parent.join("blocked");
+        let trial_dir = blocked_dir.join("_case").join("attempt_1");
+        std::fs::create_dir_all(&trial_dir).unwrap();
+        std::fs::write(trial_dir.join("agent"), "not-a-dir").unwrap();
+        let partial_report = run_eval_suite(
+            &compiled,
+            &EvalRunOptions {
+                output_dir: Some(blocked_dir.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(partial_report.trials[0].atif_path.is_none());
+        assert!(
+            !trial_dir.join("result.json").exists(),
+            "result.json must not be written when trajectory.json fails"
+        );
+
+        let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    mod prop {
+        use std::path::Component;
+        use proptest::prelude::*;
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn sanitize_path_segment_is_always_single_normal_component(raw in ".*") {
+                let seg = sanitize_path_segment(&raw);
+                prop_assert!(!seg.is_empty());
+                prop_assert!(!seg.starts_with('.'));
+                prop_assert!(!seg.ends_with('.'));
+                prop_assert!(!seg.contains('/') && !seg.contains('\\'));
+                let comps: Vec<Component<'_>> = Path::new(&seg).components().collect();
+                prop_assert_eq!(comps.len(), 1);
+                prop_assert!(matches!(comps[0], Component::Normal(_)));
+            }
+
+            #[test]
+            fn eval_contracts_round_trip_under_arbitrary_precision(
+                dur in any::<u64>(),
+                prompt_tok in 0u64..1_000_000_000,
+                cost in 0.0f64..1000.0f64,
+                msg in "[ -~]{0,30}",
+            ) {
+                let tool_err = StructuredToolError {
+                    tool: "mcp_tool".to_owned(),
+                    message: msg.clone(),
+                    call_id: Some("call_1".to_owned()),
+                };
+                let trial = EvalTrialReport {
+                    case_name: "c1".to_owned(),
+                    attempt: 1,
+                    final_state: "done".to_owned(),
+                    final_states: vec!["done".to_owned()],
+                    status: "done".to_owned(),
+                    score: 0.75,
+                    passed: true,
+                    duration_ms: dur,
+                    cost_usd: cost,
+                    prompt_tokens: prompt_tok,
+                    completion_tokens: 5,
+                    cached_tokens: 0,
+                    rewards: BTreeMap::from([("r".to_owned(), 0.75)]),
+                    graders: vec![GraderOutcome {
+                        name: "r".to_owned(),
+                        score: 0.75,
+                        weight: 1.0,
+                        feedback: msg,
+                        error: None,
+                    }],
+                    error: None,
+                    skipped_budget: false,
+                    service_error_counts: BTreeMap::new(),
+                    service_error_samples: BTreeMap::new(),
+                    tool_errors: vec![tool_err.clone()],
+                    atif_path: Some("out/c1/attempt_1/agent/trajectory.json".to_owned()),
+                };
+                let decoded_err: StructuredToolError =
+                    serde_json::from_str(&serde_json::to_string(&tool_err).unwrap()).unwrap();
+                prop_assert_eq!(decoded_err, tool_err);
+                let decoded_trial: EvalTrialReport =
+                    serde_json::from_str(&serde_json::to_string(&trial).unwrap()).unwrap();
+                prop_assert_eq!(decoded_trial, trial);
+            }
+        }
+
+        #[test]
+        fn sanitize_path_segment_handles_known_traversal_inputs() {
+            for bad in ["", ".", "..", "...", "../escape", ".hidden", "a/b\\c", "___"] {
+                let seg = sanitize_path_segment(bad);
+                let comps: Vec<Component<'_>> = Path::new(&seg).components().collect();
+                assert_eq!(comps.len(), 1, "input {bad:?} -> {seg:?}");
+                assert!(matches!(comps[0], Component::Normal(_)), "input {bad:?} -> {seg:?}");
+                assert!(!seg.starts_with('.'), "input {bad:?} -> {seg:?}");
+            }
+        }
     }
 }

@@ -22,18 +22,19 @@ use starness_runtime::builtins::secrets::{
     SecretAvailability, check_required_secrets, check_secret_availability,
 };
 use starness_runtime::{
-    AtifExportMeta, DecisionModelCheck, EvalComparison, EvalRunOptions, EvalSuiteReport,
-    HostCallbacks, LlmModelCheck, McpServerOptions, ModelCatalogRow, ModelListFilter,
-    PricingService, ServeDefinition, ServeOptions, StarnessActor, StarnessSyncRunner,
-    TestSuiteReport, TraceEvent, TraceReceiver, TraceRecord, active_states_have_autonomous_work,
-    bind_serve_listener, compare_eval_reports, render_mermaid, run_eval_suite, run_test_suite,
-    serve_chart_as_mcp_stdio, serve_charts_http, trace_records_to_atif,
+    AtifExportMeta, CheckFileReport, CheckSuiteReport, EvalRunOptions, EvalSuiteReport,
+    HEADLESS_SCHEMA_VERSION, HostCallbacks, McpServerOptions, ModelCatalogRow, ModelListFilter,
+    PricingService, RunResult, ServeDefinition, ServeOptions, StarnessActor, StarnessSyncRunner,
+    StructuredDiagnostic, TraceEvent, TraceReceiver, TraceRecord,
+    active_states_have_autonomous_work, bind_serve_listener, compare_eval_reports,
+    count_transitions, duration_ms_u64, render_mermaid, run_eval_suite, run_test_suite,
+    serve_chart_as_mcp_stdio, serve_charts_http, trace_records_to_atif, validate_chart_models,
 };
 use starness_starlark::{
     BUILTIN_MODULES, ChartCompileError, CompiledArtifact, CompiledChart, builtin_module_globals,
     chart_dialect, chart_globals, compile_eval_suite_file, compile_starlark_artifact_file,
     compile_starlark_artifact_file_with_source, compile_starlark_file, compile_test_suite_file,
-    infer_decision_provider, inspect_compiled_chart, is_builtin_service, resolve_builtin_module,
+    inspect_compiled_chart, is_builtin_service, resolve_builtin_module,
 };
 use starlark::analysis::{EvalMessage, EvalSeverity};
 use starlark::docs::DocModule;
@@ -82,6 +83,10 @@ enum Commands {
         /// Skip `*_eval.star` files when checking globs or multiple files.
         #[arg(long)]
         no_evals: bool,
+
+        /// Emit machine-readable JSON `CheckSuiteReport` on stdout.
+        #[arg(long)]
+        json: bool,
     },
 
     /// Run deterministic offline `@starness/test` suites.
@@ -276,6 +281,10 @@ enum Commands {
         /// Skip static pre-flight check for required `@starness/secrets` before starting execution.
         #[arg(long)]
         skip_preflight: bool,
+
+        /// Emit machine-readable JSON `RunResult` on stdout (routes progress logs to stderr).
+        #[arg(long)]
+        json: bool,
     },
 
     /// Run one or more `.star` statecharts as a multi-instance HTTP + SSE daemon backed by SQLite.
@@ -561,7 +570,8 @@ fn main() -> ExitCode {
             ui,
             no_tests,
             no_evals,
-        } => run_check(&files, export.as_deref(), &ui, no_tests, no_evals),
+            json,
+        } => run_check(&files, export.as_deref(), &ui, no_tests, no_evals, json),
         Commands::Test {
             paths,
             export,
@@ -635,11 +645,18 @@ fn main() -> ExitCode {
             require_pricing,
             no_usage_summary,
             skip_preflight,
+            json,
         } => {
+            if json {
+                HUMAN_TO_STDERR.store(true, Ordering::Relaxed);
+            }
             let cli_budget = match build_cli_budget(max_tokens, max_cost_usd, require_pricing) {
                 Ok(b) => b,
                 Err(msg) => {
                     eprintln!("ERROR {msg}");
+                    if json {
+                        print_run_result_json(&RunResult::from_error("", msg, 0));
+                    }
                     return ExitCode::from(1);
                 }
             };
@@ -657,6 +674,7 @@ fn main() -> ExitCode {
                 cli_budget,
                 no_usage_summary,
                 skip_preflight,
+                json,
             )
         }
         Commands::Serve {
@@ -900,173 +918,17 @@ fn format_model_caps(r: &ModelCatalogRow) -> String {
     }
 }
 
-fn validate_chart_models(file: &Path, compiled: &CompiledChart) -> (Vec<String>, Vec<String>) {
-    let svc = PricingService::global();
-    let mut errors = Vec::new();
-    let mut warnings = Vec::new();
-
-    // 1. Literal `@starness/decide` call sites.
-    for site in &compiled.ast_scan.decision_model_sites {
-        if site.has_custom_endpoint {
-            continue;
-        }
-        match svc.check_decision_model(&site.provider, &site.model) {
-            DecisionModelCheck::Supported => {}
-            DecisionModelCheck::KnownNonDecision {
-                detected_type,
-                supported_examples,
-            } => {
-                let supported = if supported_examples.is_empty() {
-                    String::new()
-                } else {
-                    format!(
-                        "; supported: [{}]",
-                        supported_examples
-                            .iter()
-                            .map(|m| format!("'{m}'"))
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    )
-                };
-                errors.push(format!(
-                    "{}: `@starness/decide` provider `{}` does not support `{}` ({detected_type}){supported} (pass a custom `endpoint` to override, or run `starness models list --type decision`)",
-                    file.display(),
-                    site.provider,
-                    site.model
-                ));
-            }
-            DecisionModelCheck::Unknown { supported_examples } => {
-                let hint = if supported_examples.is_empty() {
-                    String::new()
-                } else {
-                    format!(
-                        " (known `{}` decision models: [{}])",
-                        site.provider,
-                        supported_examples
-                            .iter()
-                            .map(|m| format!("'{m}'"))
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    )
-                };
-                warnings.push(format!(
-                    "{}: decision model `{}` for `{}` is not in the local models.dev catalog{hint}; run `starness models list --type decision --refresh` or pass a custom `endpoint`",
-                    file.display(),
-                    site.model,
-                    site.provider
-                ));
-            }
+fn print_model_diagnostics(diagnostics: &[StructuredDiagnostic], err_paint: Paint) -> bool {
+    let mut has_error = false;
+    for d in diagnostics {
+        if d.severity == "error" {
+            has_error = true;
+            eprintln!("{} {}", err_paint.red_bold("ERROR"), d.message);
+        } else {
+            eprintln!("{} {}", err_paint.yellow_bold("WARN"), d.message);
         }
     }
-
-    // 2. Golden Rule #10: `Ctx.decision_model` default when `invoke_decision` uses `ctx.decision_model`.
-    if compiled.ast_scan.uses_ctx_decision_model
-        && let Some(default_dm) = compiled
-            .ir
-            .context
-            .get("decision_model")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    {
-        let inferred_prov = infer_decision_provider(default_dm);
-        match svc.check_decision_model(inferred_prov, default_dm) {
-            DecisionModelCheck::Supported => {}
-            DecisionModelCheck::KnownNonDecision {
-                detected_type,
-                supported_examples,
-            } => {
-                let supported = if supported_examples.is_empty() {
-                    String::new()
-                } else {
-                    format!(
-                        "; supported: [{}]",
-                        supported_examples
-                            .iter()
-                            .map(|m| format!("'{m}'"))
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    )
-                };
-                errors.push(format!(
-                    "{}: Ctx default `decision_model = \"{default_dm}\"` ({detected_type}) is not supported by `{inferred_prov}` Decisions API{supported} (run `starness models list --type decision`)",
-                    file.display()
-                ));
-            }
-            DecisionModelCheck::Unknown { .. } => {
-                warnings.push(format!(
-                    "{}: Ctx default `decision_model = \"{default_dm}\"` is not in the local models.dev catalog; run `starness models list --type decision --refresh`",
-                    file.display()
-                ));
-            }
-        }
-    }
-
-    // 3. Literal `@starness/llm` call sites.
-    for site in &compiled.ast_scan.llm_model_sites {
-        if site.has_custom_endpoint {
-            continue;
-        }
-        match svc.check_llm_model(&site.model) {
-            LlmModelCheck::Supported { deprecated: false } => {}
-            LlmModelCheck::Supported { deprecated: true } => {
-                warnings.push(format!(
-                    "{}: `@starness/llm` model `{}` is marked deprecated in models.dev (run `starness models list` for current models)",
-                    file.display(),
-                    site.model
-                ));
-            }
-            LlmModelCheck::KnownNonChat { detected_type } => {
-                errors.push(format!(
-                    "{}: `@starness/llm` model `{}` is a `{detected_type}` model and cannot be used with `invoke_llm` (pass a custom `endpoint` to override, or run `starness models list`)",
-                    file.display(),
-                    site.model
-                ));
-            }
-            LlmModelCheck::Unknown => {
-                warnings.push(format!(
-                    "{}: `@starness/llm` model `{}` is not in the local models.dev catalog (run `starness models list --refresh` or ignore if local/fine-tuned)",
-                    file.display(),
-                    site.model
-                ));
-            }
-        }
-    }
-
-    // 4. Golden Rule #10: `Ctx.model` default when `invoke_llm` uses `ctx.model`.
-    if compiled.ast_scan.uses_ctx_llm_model
-        && let Some(default_m) = compiled
-            .ir
-            .context
-            .get("model")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    {
-        match svc.check_llm_model(default_m) {
-            LlmModelCheck::Supported { deprecated: false } => {}
-            LlmModelCheck::Supported { deprecated: true } => {
-                warnings.push(format!(
-                    "{}: Ctx default `model = \"{default_m}\"` is marked deprecated in models.dev (run `starness models list`)",
-                    file.display()
-                ));
-            }
-            LlmModelCheck::KnownNonChat { detected_type } => {
-                errors.push(format!(
-                    "{}: Ctx default `model = \"{default_m}\"` is a `{detected_type}` model and cannot be used with `invoke_llm` (run `starness models list`)",
-                    file.display()
-                ));
-            }
-            LlmModelCheck::Unknown => {
-                warnings.push(format!(
-                    "{}: Ctx default `model = \"{default_m}\"` is not in the local models.dev catalog (run `starness models list --refresh`)",
-                    file.display()
-                ));
-            }
-        }
-    }
-
-    (errors, warnings)
+    has_error
 }
 
 fn run_pricing(action: PricingCommand) -> ExitCode {
@@ -1513,6 +1375,7 @@ fn run_check(
     ui_paths: &[PathBuf],
     no_tests: bool,
     no_evals: bool,
+    json_output: bool,
 ) -> ExitCode {
     let out_paint = Paint::stdout();
     let err_paint = Paint::stderr();
@@ -1522,6 +1385,34 @@ fn run_check(
         Ok(m) => m,
         Err(msg) => {
             eprintln!("{} {msg}", err_paint.red_bold("ERROR"));
+            if json_output {
+                let ui_file = ui_paths
+                    .first()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default();
+                let report = CheckSuiteReport::from_files(
+                    vec![CheckFileReport {
+                        ok: false,
+                        file: ui_file.clone(),
+                        kind: "ui_sheet".to_owned(),
+                        machine_id: None,
+                        diagnostics: vec![StructuredDiagnostic::error(
+                            Some("ui-load-error"),
+                            msg,
+                            (!ui_file.is_empty()).then_some(ui_file),
+                            None,
+                            None,
+                            None::<String>,
+                        )],
+                        duration_ms: duration_ms_u64(total_start.elapsed()),
+                    }],
+                    duration_ms_u64(total_start.elapsed()),
+                );
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_default()
+                );
+            }
             return ExitCode::from(1);
         }
     };
@@ -1529,6 +1420,7 @@ fn run_check(
     let mut had_error = false;
     let mut passed_count = 0usize;
     let mut failed_count = 0usize;
+    let mut file_reports: Vec<CheckFileReport> = Vec::new();
 
     for file in files {
         if let Some(name) = file.file_name().and_then(|n| n.to_str()) {
@@ -1540,40 +1432,66 @@ fn run_check(
             }
         }
         let file_start = Instant::now();
+        let file_display = file.display().to_string();
         match compile_starlark_artifact_file(file, export) {
             Ok(CompiledArtifact::Chart(compiled)) => {
-                let (model_errs, model_warns) = validate_chart_models(file, &compiled);
-                for w in &model_warns {
-                    eprintln!("{} {w}", err_paint.yellow_bold("WARN"));
-                }
-                if !model_errs.is_empty() {
+                let mut diagnostics = validate_chart_models(&file_display, &compiled);
+                let has_model_err = print_model_diagnostics(&diagnostics, err_paint);
+                if has_model_err {
                     had_error = true;
                     failed_count += 1;
-                    for e in &model_errs {
-                        eprintln!("{} {e}", err_paint.red_bold("ERROR"));
-                    }
+                    ui_sheets.remove(&compiled.ir.id);
+                    file_reports.push(CheckFileReport {
+                        ok: false,
+                        file: file_display,
+                        kind: "statechart".to_owned(),
+                        machine_id: Some(compiled.ir.id.clone()),
+                        diagnostics,
+                        duration_ms: duration_ms_u64(file_start.elapsed()),
+                    });
                     continue;
                 }
                 if let Some((ui_path, sheet)) = ui_sheets.remove(&compiled.ir.id) {
                     match sheet.validate_against_spanned(&compiled.ir) {
                         Ok(()) => {
                             passed_count += 1;
-                            println!(
-                                "{} {} (machine `{}`, initial `{}`, ui `{}`)",
-                                out_paint.green_bold("OK"),
-                                out_paint.bold(&file.display().to_string()),
-                                compiled.ir.id,
-                                compiled.ir.initial,
-                                ui_path.display()
-                            );
-                            println!(
-                                "{}",
-                                format_chart_check_details(&compiled, file_start.elapsed(), out_paint)
-                            );
+                            if !json_output {
+                                println!(
+                                    "{} {} (machine `{}`, initial `{}`, ui `{}`)",
+                                    out_paint.green_bold("OK"),
+                                    out_paint.bold(&file_display),
+                                    compiled.ir.id,
+                                    compiled.ir.initial,
+                                    ui_path.display()
+                                );
+                                println!(
+                                    "{}",
+                                    format_chart_check_details(
+                                        &compiled,
+                                        file_start.elapsed(),
+                                        out_paint
+                                    )
+                                );
+                            }
+                            file_reports.push(CheckFileReport {
+                                ok: true,
+                                file: file_display,
+                                kind: "statechart".to_owned(),
+                                machine_id: Some(compiled.ir.id.clone()),
+                                diagnostics,
+                                duration_ms: duration_ms_u64(file_start.elapsed()),
+                            });
                         }
                         Err(diags) => {
                             had_error = true;
                             failed_count += 1;
+                            let ui_display = ui_path.display().to_string();
+                            for d in &diags {
+                                diagnostics.push(StructuredDiagnostic::from_ir_diagnostic(
+                                    d,
+                                    Some(&ui_display),
+                                ));
+                            }
                             eprintln!(
                                 "{} {} (ui `{}`):\n{}",
                                 err_paint.red_bold("ERROR"),
@@ -1587,21 +1505,39 @@ fn run_check(
                                     },
                                 )
                             );
+                            file_reports.push(CheckFileReport {
+                                ok: false,
+                                file: file_display,
+                                kind: "statechart".to_owned(),
+                                machine_id: Some(compiled.ir.id.clone()),
+                                diagnostics,
+                                duration_ms: duration_ms_u64(file_start.elapsed()),
+                            });
                         }
                     }
                 } else {
                     passed_count += 1;
-                    println!(
-                        "{} {} (machine `{}`, initial `{}`)",
-                        out_paint.green_bold("OK"),
-                        out_paint.bold(&file.display().to_string()),
-                        compiled.ir.id,
-                        compiled.ir.initial
-                    );
-                    println!(
-                        "{}",
-                        format_chart_check_details(&compiled, file_start.elapsed(), out_paint)
-                    );
+                    if !json_output {
+                        println!(
+                            "{} {} (machine `{}`, initial `{}`)",
+                            out_paint.green_bold("OK"),
+                            out_paint.bold(&file_display),
+                            compiled.ir.id,
+                            compiled.ir.initial
+                        );
+                        println!(
+                            "{}",
+                            format_chart_check_details(&compiled, file_start.elapsed(), out_paint)
+                        );
+                    }
+                    file_reports.push(CheckFileReport {
+                        ok: true,
+                        file: file_display,
+                        kind: "statechart".to_owned(),
+                        machine_id: Some(compiled.ir.id.clone()),
+                        diagnostics,
+                        duration_ms: duration_ms_u64(file_start.elapsed()),
+                    });
                 }
             }
             Ok(CompiledArtifact::TestSuite(suite)) => {
@@ -1609,88 +1545,147 @@ fn run_check(
                     continue;
                 }
                 passed_count += 1;
-                let stats = suite.chart.ir.ir_summary();
-                println!(
-                    "{} {} (test suite for `{}`, {} scenario(s))",
-                    out_paint.green_bold("OK"),
-                    out_paint.bold(&file.display().to_string()),
-                    suite.chart.ir.id,
-                    suite.scenarios.len()
-                );
-                let elapsed = format_elapsed(file_start.elapsed());
-                let detail = format!(
-                    "{} states · {} transitions · {} scenarios · stubbed static check · {elapsed} · $0 spent",
-                    stats.total_states,
-                    stats.transitions,
-                    suite.scenarios.len(),
-                );
-                println!("   {} {}", out_paint.green_bold("✓"), out_paint.dim(&detail));
+                if !json_output {
+                    let stats = suite.chart.ir.ir_summary();
+                    println!(
+                        "{} {} (test suite for `{}`, {} scenario(s))",
+                        out_paint.green_bold("OK"),
+                        out_paint.bold(&file_display),
+                        suite.chart.ir.id,
+                        suite.scenarios.len()
+                    );
+                    let elapsed = format_elapsed(file_start.elapsed());
+                    let detail = format!(
+                        "{} states · {} transitions · {} scenarios · stubbed static check · {elapsed} · $0 spent",
+                        stats.total_states,
+                        stats.transitions,
+                        suite.scenarios.len(),
+                    );
+                    println!(
+                        "   {} {}",
+                        out_paint.green_bold("✓"),
+                        out_paint.dim(&detail)
+                    );
+                }
+                file_reports.push(CheckFileReport {
+                    ok: true,
+                    file: file_display,
+                    kind: "test_suite".to_owned(),
+                    machine_id: Some(suite.chart.ir.id.clone()),
+                    diagnostics: Vec::new(),
+                    duration_ms: duration_ms_u64(file_start.elapsed()),
+                });
             }
             Ok(CompiledArtifact::EvalSuite(suite)) => {
                 if no_evals {
                     continue;
                 }
-                let (model_errs, model_warns) = validate_chart_models(file, &suite.chart);
-                for w in &model_warns {
-                    eprintln!("{} {w}", err_paint.yellow_bold("WARN"));
-                }
-                if !model_errs.is_empty() {
+                let diagnostics = validate_chart_models(&file_display, &suite.chart);
+                let has_model_err = print_model_diagnostics(&diagnostics, err_paint);
+                if has_model_err {
                     had_error = true;
                     failed_count += 1;
-                    for e in &model_errs {
-                        eprintln!("{} {e}", err_paint.red_bold("ERROR"));
-                    }
+                    file_reports.push(CheckFileReport {
+                        ok: false,
+                        file: file_display,
+                        kind: "eval_suite".to_owned(),
+                        machine_id: Some(suite.chart.ir.id.clone()),
+                        diagnostics,
+                        duration_ms: duration_ms_u64(file_start.elapsed()),
+                    });
                     continue;
                 }
                 passed_count += 1;
-                println!(
-                    "{} {} (eval suite for `{}`, {} grader(s), {} trial(s)/case)",
-                    out_paint.green_bold("OK"),
-                    out_paint.bold(&file.display().to_string()),
-                    suite.chart.ir.id,
-                    suite.spec.graders.len(),
-                    suite.spec.trials
-                );
-                println!(
-                    "{}",
-                    format_chart_check_details(&suite.chart, file_start.elapsed(), out_paint)
-                );
+                if !json_output {
+                    println!(
+                        "{} {} (eval suite for `{}`, {} grader(s), {} trial(s)/case)",
+                        out_paint.green_bold("OK"),
+                        out_paint.bold(&file_display),
+                        suite.chart.ir.id,
+                        suite.spec.graders.len(),
+                        suite.spec.trials
+                    );
+                    println!(
+                        "{}",
+                        format_chart_check_details(&suite.chart, file_start.elapsed(), out_paint)
+                    );
+                }
+                file_reports.push(CheckFileReport {
+                    ok: true,
+                    file: file_display,
+                    kind: "eval_suite".to_owned(),
+                    machine_id: Some(suite.chart.ir.id.clone()),
+                    diagnostics,
+                    duration_ms: duration_ms_u64(file_start.elapsed()),
+                });
             }
             Err(err) => {
                 had_error = true;
                 failed_count += 1;
                 eprint_compile_error(file, &err, err_paint);
+                file_reports.push(CheckFileReport {
+                    ok: false,
+                    file: file_display.clone(),
+                    kind: "unknown".to_owned(),
+                    machine_id: None,
+                    diagnostics: StructuredDiagnostic::from_compile_error(&file_display, &err),
+                    duration_ms: duration_ms_u64(file_start.elapsed()),
+                });
             }
         }
     }
     for (machine_id, (ui_path, _)) in ui_sheets {
         had_error = true;
         failed_count += 1;
-        eprintln!(
-            "{} UI view-sheet `{}` targets machine `{machine_id}`, which was not among the checked `.star` files",
-            err_paint.red_bold("ERROR"),
-            ui_path.display()
+        let ui_display = ui_path.display().to_string();
+        let msg = format!(
+            "UI view-sheet `{ui_display}` targets machine `{machine_id}`, which was not among the checked `.star` files"
         );
+        eprintln!("{} {msg}", err_paint.red_bold("ERROR"));
+        file_reports.push(CheckFileReport {
+            ok: false,
+            file: ui_display.clone(),
+            kind: "ui_sheet".to_owned(),
+            machine_id: Some(machine_id),
+            diagnostics: vec![StructuredDiagnostic::error(
+                Some("unmatched-ui-sheet"),
+                msg,
+                Some(ui_display),
+                None,
+                None,
+                None::<String>,
+            )],
+            duration_ms: 0,
+        });
     }
 
-    let total_checked = passed_count + failed_count;
-    if total_checked > 1 {
-        let elapsed = format_elapsed(total_start.elapsed());
-        let p_str = if passed_count > 0 {
-            out_paint.green_bold(&format!("{passed_count} passed"))
-        } else {
-            format!("{passed_count} passed")
-        };
-        let f_str = if failed_count > 0 {
-            out_paint.red_bold(&format!("{failed_count} failed"))
-        } else {
-            out_paint.dim(&format!("{failed_count} failed"))
-        };
+    if json_output {
+        let suite =
+            CheckSuiteReport::from_files(file_reports, duration_ms_u64(total_start.elapsed()));
         println!(
-            "\n{} {total_checked} files checked: {p_str}, {f_str} {}",
-            out_paint.bold("Summary:"),
-            out_paint.dim(&format!("in {elapsed} ($0 spent)"))
+            "{}",
+            serde_json::to_string_pretty(&suite).unwrap_or_default()
         );
+    } else {
+        let total_checked = passed_count + failed_count;
+        if total_checked > 1 {
+            let elapsed = format_elapsed(total_start.elapsed());
+            let p_str = if passed_count > 0 {
+                out_paint.green_bold(&format!("{passed_count} passed"))
+            } else {
+                format!("{passed_count} passed")
+            };
+            let f_str = if failed_count > 0 {
+                out_paint.red_bold(&format!("{failed_count} failed"))
+            } else {
+                out_paint.dim(&format!("{failed_count} failed"))
+            };
+            println!(
+                "\n{} {total_checked} files checked: {p_str}, {f_str} {}",
+                out_paint.bold("Summary:"),
+                out_paint.dim(&format!("in {elapsed} ($0 spent)"))
+            );
+        }
     }
 
     if had_error {
@@ -1748,28 +1743,41 @@ fn run_eval(
     compare_path: Option<&Path>,
     json_output: bool,
 ) -> ExitCode {
+    let fail_eval_early = |msg: String| -> ExitCode {
+        eprintln!("ERROR {msg}");
+        if json_output {
+            let payload = serde_json::json!({
+                "schema_version": HEADLESS_SCHEMA_VERSION,
+                "ok": false,
+                "error": msg,
+                "suites": [],
+            });
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_owned())
+            );
+        }
+        ExitCode::from(1)
+    };
+
     let files = match collect_eval_files(paths) {
         Ok(f) => f,
         Err(msg) => {
-            eprintln!("ERROR {msg}");
-            return ExitCode::from(1);
+            return fail_eval_early(msg);
         }
     };
     if files.is_empty() {
-        eprintln!("ERROR no `*_eval.star` files found");
-        return ExitCode::from(1);
+        return fail_eval_early("no `*_eval.star` files found".to_owned());
     }
 
     let parsed_context = match context_override {
         Some(raw) => match serde_json::from_str::<Value>(raw) {
             Ok(v) if v.is_object() => Some(v),
             Ok(_) => {
-                eprintln!("ERROR `--context` must be a JSON object");
-                return ExitCode::from(1);
+                return fail_eval_early("`--context` must be a JSON object".to_owned());
             }
             Err(e) => {
-                eprintln!("ERROR parsing `--context` JSON: {e}");
-                return ExitCode::from(1);
+                return fail_eval_early(format!("parsing `--context` JSON: {e}"));
             }
         },
         None => None,
@@ -1782,8 +1790,7 @@ fn run_eval(
         {
             Ok(b) => Some(b),
             Err(e) => {
-                eprintln!("ERROR reading baseline `{}`: {e}", p.display());
-                return ExitCode::from(1);
+                return fail_eval_early(format!("reading baseline `{}`: {e}", p.display()));
             }
         },
         None => None,
@@ -1795,20 +1802,29 @@ fn run_eval(
     {
         Ok(r) => r,
         Err(err) => {
-            eprintln!("ERROR building Tokio runtime: {err}");
-            return ExitCode::from(1);
+            return fail_eval_early(format!("building Tokio runtime: {err}"));
         }
     };
 
     let mut had_error = false;
-    let mut reports: Vec<(String, EvalSuiteReport, Option<EvalComparison>)> = Vec::new();
+    let mut suite_entries: Vec<Value> = Vec::new();
 
     for file in &files {
+        let file_display = file.display().to_string();
         let suite = match compile_eval_suite_file(file, export) {
             Ok(s) => s,
             Err(err) => {
                 had_error = true;
-                eprintln!("ERROR {}:\n{err}", file.display());
+                eprintln!("ERROR {file_display}:\n{err}");
+                let diagnostics = StructuredDiagnostic::from_compile_error(&file_display, &err);
+                suite_entries.push(serde_json::json!({
+                    "file": file_display,
+                    "ok": false,
+                    "error": err.to_string(),
+                    "diagnostics": diagnostics,
+                    "report": Value::Null,
+                    "comparison": Value::Null,
+                }));
                 continue;
             }
         };
@@ -1840,7 +1856,16 @@ fn run_eval(
             Ok(r) => r,
             Err(err) => {
                 had_error = true;
-                eprintln!("ERROR running eval `{}`: {err:#}", file.display());
+                let msg = format!("{err:#}");
+                eprintln!("ERROR running eval `{file_display}`: {msg}");
+                suite_entries.push(serde_json::json!({
+                    "file": file_display,
+                    "ok": false,
+                    "error": msg,
+                    "diagnostics": [],
+                    "report": Value::Null,
+                    "comparison": Value::Null,
+                }));
                 continue;
             }
         };
@@ -1908,18 +1933,23 @@ fn run_eval(
             }
         }
 
-        reports.push((file.display().to_string(), report, cmp));
+        let suite_ok = report.trials.iter().all(|t| t.error.is_none());
+        if !suite_ok {
+            had_error = true;
+        }
+        suite_entries.push(serde_json::json!({
+            "file": file_display,
+            "ok": suite_ok,
+            "report": report,
+            "comparison": cmp,
+        }));
     }
 
     if json_output {
         let payload = serde_json::json!({
-            "suites": reports.iter().map(|(file, report, cmp)| {
-                serde_json::json!({
-                    "file": file,
-                    "report": report,
-                    "comparison": cmp,
-                })
-            }).collect::<Vec<_>>(),
+            "schema_version": HEADLESS_SCHEMA_VERSION,
+            "ok": !had_error,
+            "suites": suite_entries,
         });
         println!(
             "{}",
@@ -1976,29 +2006,52 @@ fn run_test(
     let out_paint = Paint::stdout();
     let err_paint = Paint::stderr();
 
+    let fail_test_early = |msg: String| -> ExitCode {
+        eprintln!("{} {msg}", err_paint.red_bold("ERROR"));
+        if json_output {
+            let payload = serde_json::json!({
+                "schema_version": HEADLESS_SCHEMA_VERSION,
+                "ok": false,
+                "passed": 0,
+                "failed": 0,
+                "error": msg,
+                "suites": [],
+            });
+            println!("{}", serde_json::to_string_pretty(&payload).unwrap_or_default());
+        }
+        ExitCode::from(1)
+    };
+
     let files = match collect_test_files(paths) {
         Ok(f) => f,
         Err(msg) => {
-            eprintln!("{} {msg}", err_paint.red_bold("ERROR"));
-            return ExitCode::from(1);
+            return fail_test_early(msg);
         }
     };
     if files.is_empty() {
-        eprintln!("{} no `*_test.star` files found", err_paint.red_bold("ERROR"));
-        return ExitCode::from(1);
+        return fail_test_early("no `*_test.star` files found".to_owned());
     }
 
     let mut had_failure = false;
-    let mut all_reports: Vec<(String, TestSuiteReport)> = Vec::new();
+    let mut suite_entries: Vec<Value> = Vec::new();
     let mut total_passed = 0usize;
     let mut total_failed = 0usize;
 
     for file in &files {
+        let file_display = file.display().to_string();
         let suite = match compile_test_suite_file(file, export) {
             Ok(s) => s,
             Err(err) => {
                 had_failure = true;
                 eprint_compile_error(file, &err, err_paint);
+                let diagnostics = StructuredDiagnostic::from_compile_error(&file_display, &err);
+                suite_entries.push(serde_json::json!({
+                    "file": file_display,
+                    "ok": false,
+                    "error": err.to_string(),
+                    "diagnostics": diagnostics,
+                    "report": Value::Null,
+                }));
                 continue;
             }
         };
@@ -2023,7 +2076,7 @@ fn run_test(
             let suite_ms = out_paint.dim(&format!("{}ms", report.duration_ms));
             println!(
                 "{suite_tag} {} (machine `{}`, {passed_str}, {failed_str}, {suite_ms})",
-                out_paint.bold(&file.display().to_string()),
+                out_paint.bold(&file_display),
                 report.machine_id,
             );
             for sc in &report.scenarios {
@@ -2046,19 +2099,21 @@ fn run_test(
                 }
             }
         }
-        all_reports.push((file.display().to_string(), report));
+        let suite_ok = report.all_passed();
+        suite_entries.push(serde_json::json!({
+            "file": file_display,
+            "ok": suite_ok,
+            "report": report,
+        }));
     }
 
     if json_output {
         let payload = serde_json::json!({
+            "schema_version": HEADLESS_SCHEMA_VERSION,
+            "ok": !had_failure,
             "passed": total_passed,
             "failed": total_failed,
-            "suites": all_reports.into_iter().map(|(file, report)| {
-                serde_json::json!({
-                    "file": file,
-                    "report": report,
-                })
-            }).collect::<Vec<_>>(),
+            "suites": suite_entries,
         });
         println!("{}", serde_json::to_string_pretty(&payload).unwrap_or_default());
     } else {
@@ -2256,6 +2311,13 @@ fn run_inspect(
     ExitCode::SUCCESS
 }
 
+fn print_run_result_json(res: &RunResult) {
+    println!(
+        "{}",
+        serde_json::to_string_pretty(res).unwrap_or_else(|_| "{}".to_owned())
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_execute(
     file: &Path,
@@ -2271,44 +2333,85 @@ fn run_execute(
     cli_budget: Option<starness_ir::BudgetOverride>,
     no_usage_summary: bool,
     skip_preflight: bool,
+    json_output: bool,
 ) -> ExitCode {
+    let run_started = Instant::now();
+    if json_output {
+        HUMAN_TO_STDERR.store(true, Ordering::Relaxed);
+        if trace_target == Some("-") {
+            let msg = "`--json` cannot be combined with `--trace -` (both write to stdout)";
+            eprintln!("ERROR {msg}");
+            print_run_result_json(&RunResult::from_error(
+                "",
+                msg,
+                duration_ms_u64(run_started.elapsed()),
+            ));
+            return ExitCode::from(1);
+        }
+        if interactive {
+            let msg = "`--json` cannot be combined with `--interactive`";
+            eprintln!("ERROR {msg}");
+            print_run_result_json(&RunResult::from_error(
+                "",
+                msg,
+                duration_ms_u64(run_started.elapsed()),
+            ));
+            return ExitCode::from(1);
+        }
+    }
+    let fail_early = |machine_id: &str, msg: String| -> ExitCode {
+        eprintln!("ERROR {msg}");
+        if json_output {
+            print_run_result_json(&RunResult::from_error(
+                machine_id,
+                msg,
+                duration_ms_u64(run_started.elapsed()),
+            ));
+        }
+        ExitCode::from(1)
+    };
+
     let trace_out = match trace_target.map(open_trace_sink).transpose() {
         Ok(sink) => sink,
         Err(err) => {
-            eprintln!("ERROR opening `--trace` output: {err}");
-            return ExitCode::from(1);
+            return fail_early("", format!("opening `--trace` output: {err}"));
         }
     };
     let mut compiled = match compile_starlark_file(file, export) {
         Ok(c) => c,
         Err(err) => {
-            eprintln!("ERROR {}:\n{err}", file.display());
-            return ExitCode::from(1);
+            return fail_early("", format!("{}:\n{err}", file.display()));
         }
     };
+    let machine_id = compiled.ir.id.clone();
 
     let ui_sheet = if let Some(path) = ui_path {
         let mut sheets = match load_ui_view_sheets(&[path.to_path_buf()]) {
             Ok(m) => m,
             Err(msg) => {
-                eprintln!("ERROR {msg}");
-                return ExitCode::from(1);
+                return fail_early(&machine_id, msg);
             }
         };
         let Some((sheet_path, sheet)) = sheets.remove(&compiled.ir.id) else {
-            eprintln!(
-                "ERROR no UI view-sheet in `{}` matches machine `{}`",
-                path.display(),
-                compiled.ir.id
+            return fail_early(
+                &machine_id,
+                format!(
+                    "no UI view-sheet in `{}` matches machine `{}`",
+                    path.display(),
+                    compiled.ir.id
+                ),
             );
-            return ExitCode::from(1);
         };
         if let Err(errs) = sheet.validate_against(&compiled.ir) {
-            eprintln!("ERROR invalid UI view-sheet `{}`:", sheet_path.display());
-            for e in errs {
-                eprintln!("  {e}");
-            }
-            return ExitCode::from(1);
+            let joined = errs
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("; ");
+            return fail_early(
+                &machine_id,
+                format!("invalid UI view-sheet `{}`: {joined}", sheet_path.display()),
+            );
         }
         Some(sheet)
     } else {
@@ -2320,12 +2423,10 @@ fn run_execute(
             Some(patch_str) => match serde_json::from_str::<Value>(patch_str) {
                 Ok(v @ Value::Object(_)) => Some(v),
                 Ok(_) => {
-                    eprintln!("ERROR `--context` must be a JSON object");
-                    return ExitCode::from(1);
+                    return fail_early(&machine_id, "`--context` must be a JSON object".to_owned());
                 }
                 Err(err) => {
-                    eprintln!("ERROR invalid `--context` JSON: {err}");
-                    return ExitCode::from(1);
+                    return fail_early(&machine_id, format!("invalid `--context` JSON: {err}"));
                 }
             },
             None => None,
@@ -2333,26 +2434,33 @@ fn run_execute(
         match starness_runtime::eval_initial_context_for_input(&compiled, raw_input.as_ref()) {
             Ok(ctx) => compiled.ir.context = ctx,
             Err(err) => {
-                eprintln!("ERROR {err:#}");
-                return ExitCode::from(1);
+                return fail_early(&machine_id, format!("{err:#}"));
             }
         }
     } else if let Some(patch_str) = context_override {
         match serde_json::from_str::<Value>(patch_str) {
-            Ok(Value::Object(patch_map)) => {
-                if let Value::Object(ctx_map) = &mut compiled.ir.context {
+            Ok(Value::Object(patch_map)) => match &mut compiled.ir.context {
+                Value::Object(ctx_map) => {
                     for (k, v) in patch_map {
                         ctx_map.insert(k, v);
                     }
                 }
-            }
+                Value::Null => {
+                    compiled.ir.context = Value::Object(patch_map);
+                }
+                _ => {
+                    return fail_early(
+                        &machine_id,
+                        "cannot merge `--context` JSON object into non-object initial context"
+                            .to_owned(),
+                    );
+                }
+            },
             Ok(_) => {
-                eprintln!("ERROR `--context` must be a JSON object");
-                return ExitCode::from(1);
+                return fail_early(&machine_id, "`--context` must be a JSON object".to_owned());
             }
             Err(err) => {
-                eprintln!("ERROR invalid `--context` JSON: {err}");
-                return ExitCode::from(1);
+                return fail_early(&machine_id, format!("invalid `--context` JSON: {err}"));
             }
         }
     }
@@ -2361,17 +2469,17 @@ fn run_execute(
         let inspection = inspect_compiled_chart(&compiled);
         let missing = check_required_secrets(&inspection.secrets, Some(&compiled.ir.id));
         if !missing.is_empty() {
-            eprintln!(
-                "ERROR missing required secret(s) for machine `{}`:",
+            let mut details = format!(
+                "missing required secret(s) for machine `{}`:",
                 compiled.ir.id
             );
             for sec in &missing {
-                eprintln!("  - {} ({}): {}", sec.name, sec.source, sec.hint);
+                details.push_str(&format!("\n  - {} ({}): {}", sec.name, sec.source, sec.hint));
             }
-            eprintln!(
-                "Pass `--skip-preflight` to bypass this check if the secret is only used in an untaken branch."
+            details.push_str(
+                "\nPass `--skip-preflight` to bypass this check if the secret is only used in an untaken branch.",
             );
-            return ExitCode::from(1);
+            return fail_early(&machine_id, details);
         }
     }
 
@@ -2397,6 +2505,8 @@ fn run_execute(
             atif_path,
             cli_budget,
             no_usage_summary,
+            json_output,
+            run_started,
         );
     }
 
@@ -2409,6 +2519,8 @@ fn run_execute(
         atif_path,
         cli_budget,
         no_usage_summary,
+        json_output,
+        run_started,
     )
 }
 
@@ -2535,6 +2647,8 @@ fn run_execute_async(
     atif_path: Option<&Path>,
     cli_budget: Option<starness_ir::BudgetOverride>,
     no_usage_summary: bool,
+    json_output: bool,
+    run_started: Instant,
 ) -> ExitCode {
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -2542,7 +2656,15 @@ fn run_execute_async(
     {
         Ok(r) => r,
         Err(err) => {
-            eprintln!("ERROR building Tokio runtime: {err}");
+            let msg = format!("building Tokio runtime: {err}");
+            eprintln!("ERROR {msg}");
+            if json_output {
+                print_run_result_json(&RunResult::from_error(
+                    &compiled.ir.id,
+                    msg,
+                    duration_ms_u64(run_started.elapsed()),
+                ));
+            }
             return ExitCode::from(1);
         }
     };
@@ -2555,7 +2677,15 @@ fn run_execute_async(
         let actor = match StarnessActor::spawn(&compiled, callbacks) {
             Ok(a) => a,
             Err(err) => {
-                eprintln!("ERROR starting `{}`: {err}", compiled.ir.id);
+                let msg = format!("starting `{}`: {err}", compiled.ir.id);
+                eprintln!("ERROR {msg}");
+                if json_output {
+                    print_run_result_json(&RunResult::from_error(
+                        &compiled.ir.id,
+                        msg,
+                        duration_ms_u64(run_started.elapsed()),
+                    ));
+                }
                 return ExitCode::from(1);
             }
         };
@@ -2566,12 +2696,14 @@ fn run_execute_async(
             && !HUMAN_TO_STDERR.load(Ordering::Relaxed)
             && std::io::stdin().is_terminal()
             && std::io::stdout().is_terminal();
-        let code = if use_fullscreen_tui {
+        let drive_res: Result<(), (ExitCode, String)> = if use_fullscreen_tui {
             match tui_ratatui::run_ratatui_app(&compiled, ui_sheet, &actor).await {
-                Ok(c) => c,
+                Ok(c) if c == ExitCode::SUCCESS => Ok(()),
+                Ok(c) => Err((c, "Ratatui TUI exited with error".to_owned())),
                 Err(err) => {
-                    eprintln!("ERROR running Ratatui TUI: {err:#}");
-                    ExitCode::from(1)
+                    let msg = format!("running Ratatui TUI: {err:#}");
+                    eprintln!("ERROR {msg}");
+                    Err((ExitCode::from(1), msg))
                 }
             }
         } else {
@@ -2585,22 +2717,70 @@ fn run_execute_async(
             )
             .await
         };
+        let (mut code, mut run_error) = match drive_res {
+            Ok(()) => (ExitCode::SUCCESS, None),
+            Err((exit_code, msg)) => (exit_code, Some(msg)),
+        };
+        let view = actor.subscribe().borrow().clone();
+        if run_error.is_none()
+            && let Some(err) = view.error()
+        {
+            run_error = Some(err.to_owned());
+        }
+        let final_states = actor.active_states();
+        let done = actor.is_done();
+        let output = match actor.resolved_output().await {
+            Ok(val) => val,
+            Err(err) => {
+                if run_error.is_none() {
+                    run_error = Some(err.to_string());
+                }
+                actor.output()
+            }
+        };
+        let context = actor.context().await.unwrap_or(Value::Null);
         let usage_report = actor.usage_report();
         actor.stop().await;
         let hub = actor.trace_hub();
         hub.close();
+        let records = hub.history();
         if let Some(atif_out) = atif_path {
-            let records = hub.history();
             write_atif_file(atif_out, &records, &usage_report);
         }
         tokio::task::spawn_blocking(move || finish_trace_writer(trace_writer))
             .await
             .ok();
-        if !no_usage_summary {
+        if !no_usage_summary && !json_output {
             let summary = starness_runtime::format_usage_summary(&usage_report);
             if !summary.is_empty() {
                 say!("\n{summary}");
             }
+        }
+        let ok = run_error.is_none() && view.status() != starness_runtime::engine::MachineStatus::Error;
+        if !ok && code == ExitCode::SUCCESS {
+            code = ExitCode::from(1);
+        }
+        if json_output {
+            let status_enum = if !ok {
+                starness_runtime::engine::MachineStatus::Error
+            } else {
+                view.status()
+            };
+            let result = RunResult {
+                schema_version: HEADLESS_SCHEMA_VERSION,
+                ok,
+                machine_id: compiled.ir.id.clone(),
+                status: status_enum.as_str().to_owned(),
+                done,
+                final_states,
+                output,
+                context,
+                error: run_error,
+                usage: usage_report,
+                duration_ms: duration_ms_u64(run_started.elapsed()),
+                transitions: count_transitions(&records),
+            };
+            print_run_result_json(&result);
         }
         code
     });
@@ -2819,7 +2999,7 @@ async fn drive_async(
     events_stdin: bool,
     interactive: bool,
     ui_sheet: Option<&UiViewSheet>,
-) -> ExitCode {
+) -> Result<(), (ExitCode, String)> {
     let mut trace_rx = actor.subscribe_traces();
     let init_ctx = actor.context().await.unwrap_or(Value::Null);
     say!(
@@ -2837,8 +3017,9 @@ async fn drive_async(
             let ms: u64 = match ms_str.trim().parse() {
                 Ok(v) => v,
                 Err(err) => {
-                    eprintln!("ERROR parsing `sleep:{ms_str}` in event #{step_num}: {err}");
-                    return ExitCode::from(1);
+                    let msg = format!("parsing `sleep:{ms_str}` in event #{step_num}: {err}");
+                    eprintln!("ERROR {msg}");
+                    return Err((ExitCode::from(1), msg));
                 }
             };
             tokio::time::sleep(Duration::from_millis(ms)).await;
@@ -2848,8 +3029,9 @@ async fn drive_async(
         let (event_type, payload) = match parse_cli_event(raw) {
             Ok(pair) => pair,
             Err(err) => {
-                eprintln!("ERROR parsing event #{step_num}: {err}");
-                return ExitCode::from(1);
+                let msg = format!("parsing event #{step_num}: {err}");
+                eprintln!("ERROR {msg}");
+                return Err((ExitCode::from(1), msg));
             }
         };
 
@@ -2859,8 +3041,9 @@ async fn drive_async(
             actor.send_with_payload(&event_type, payload).await
         };
         if let Err(err) = res {
-            eprintln!("ERROR dispatching `{event_type}`: {err}");
-            return ExitCode::from(1);
+            let msg = format!("dispatching `{event_type}`: {err}");
+            eprintln!("ERROR {msg}");
+            return Err((ExitCode::from(1), msg));
         }
 
         let ctx = actor.context().await.unwrap_or(Value::Null);
@@ -2893,8 +3076,9 @@ async fn drive_async(
                 prev_states = current_states.clone();
             }
             if let Some(err) = view.error() {
-                eprintln!("ERROR executing `{}`: {err}", compiled.ir.id);
-                return ExitCode::from(1);
+                let msg = format!("executing `{}`: {err}", compiled.ir.id);
+                eprintln!("ERROR {msg}");
+                return Err((ExitCode::from(1), msg));
             }
             if view.status() != starness_runtime::engine::MachineStatus::Running {
                 break;
@@ -2947,8 +3131,9 @@ async fn drive_async(
                             actor.send_with_payload(&event_type, payload).await
                         };
                         if let Err(err) = res {
-                            eprintln!("ERROR dispatching interactive event `{event_type}`: {err}");
-                            return ExitCode::from(1);
+                            let msg = format!("dispatching interactive event `{event_type}`: {err}");
+                            eprintln!("ERROR {msg}");
+                            return Err((ExitCode::from(1), msg));
                         }
                         let ctx = actor.context().await.unwrap_or(Value::Null);
                         prev_states = actor.active_states();
@@ -2968,12 +3153,14 @@ async fn drive_async(
                     }
                     Ok(Ok(tui::InteractiveDecision::Quit)) => break,
                     Ok(Err(err)) => {
-                        eprintln!("ERROR in interactive TUI: {err:#}");
-                        return ExitCode::from(1);
+                        let msg = format!("in interactive TUI: {err:#}");
+                        eprintln!("ERROR {msg}");
+                        return Err((ExitCode::from(1), msg));
                     }
                     Err(err) => {
-                        eprintln!("ERROR interactive TUI task panicked: {err}");
-                        return ExitCode::from(1);
+                        let msg = format!("interactive TUI task panicked: {err}");
+                        eprintln!("ERROR {msg}");
+                        return Err((ExitCode::from(1), msg));
                     }
                 }
             }
@@ -2983,8 +3170,9 @@ async fn drive_async(
 
             tokio::select! {
                 _ = tokio::signal::ctrl_c() => {
+                    let msg = format!("interrupted (Ctrl-C); stopped `{}`", compiled.ir.id);
                     eprintln!("\nInterrupted (Ctrl-C); stopping `{}`...", compiled.ir.id);
-                    return ExitCode::from(130);
+                    return Err((ExitCode::from(130), msg));
                 }
                 maybe_trace = trace_rx.recv() => {
                     if let Some(rec) = maybe_trace {
@@ -3029,8 +3217,9 @@ async fn drive_async(
                                 actor.send_with_payload(&event_type, payload).await
                             };
                             if let Err(err) = res {
-                                eprintln!("ERROR dispatching stdin event `{event_type}`: {err}");
-                                return ExitCode::from(1);
+                                let msg = format!("dispatching stdin event `{event_type}`: {err}");
+                                eprintln!("ERROR {msg}");
+                                return Err((ExitCode::from(1), msg));
                             }
                             let ctx = actor.context().await.unwrap_or(Value::Null);
                             prev_states = actor.active_states();
@@ -3072,7 +3261,7 @@ async fn drive_async(
         actor.resolved_output().await.unwrap_or_else(|_| actor.output()),
         final_ctx
     );
-    ExitCode::SUCCESS
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3085,6 +3274,8 @@ fn run_execute_sync(
     atif_path: Option<&Path>,
     cli_budget: Option<starness_ir::BudgetOverride>,
     no_usage_summary: bool,
+    json_output: bool,
+    run_started: Instant,
 ) -> ExitCode {
     let mut callbacks = build_cli_callbacks(action_names, service_names, false);
     if let Some(budget) = cli_budget {
@@ -3094,26 +3285,84 @@ fn run_execute_sync(
     let mut runner = match StarnessSyncRunner::start(&compiled, callbacks) {
         Ok(r) => r,
         Err(err) => {
-            eprintln!("ERROR starting `{}`: {err}", compiled.ir.id);
+            let msg = format!("starting `{}`: {err}", compiled.ir.id);
+            eprintln!("ERROR {msg}");
+            if json_output {
+                print_run_result_json(&RunResult::from_error(
+                    &compiled.ir.id,
+                    msg,
+                    duration_ms_u64(run_started.elapsed()),
+                ));
+            }
             return ExitCode::from(1);
         }
     };
     let trace_writer = trace_out.map(|sink| spawn_trace_writer(runner.subscribe_traces(), sink));
-    let code = drive_sync(&compiled, &mut runner, raw_events);
+    let (mut code, mut run_error) = match drive_sync(&compiled, &mut runner, raw_events) {
+        Ok(()) => (ExitCode::SUCCESS, None),
+        Err((exit_code, msg)) => (exit_code, Some(msg)),
+    };
+    let final_states = runner.active_states();
+    let done = runner.is_done();
+    let output = match runner.resolved_output() {
+        Ok(val) => val,
+        Err(err) => {
+            if run_error.is_none() {
+                run_error = Some(err.to_string());
+            }
+            runner.output().clone()
+        }
+    };
+    let context = runner.context().clone();
+    let status = runner.status();
+    if run_error.is_none() && status == starness_runtime::engine::MachineStatus::Error {
+        run_error = Some(
+            runner
+                .error()
+                .unwrap_or("machine entered error state")
+                .to_owned(),
+        );
+    }
     let usage_report = runner.usage_report();
     let hub = runner.trace_hub();
     hub.close();
+    let records = hub.history();
     if let Some(atif_out) = atif_path {
-        let records = hub.history();
         write_atif_file(atif_out, &records, &usage_report);
     }
     drop(runner);
     finish_trace_writer(trace_writer);
-    if !no_usage_summary {
+    if !no_usage_summary && !json_output {
         let summary = starness_runtime::format_usage_summary(&usage_report);
         if !summary.is_empty() {
             say!("\n{summary}");
         }
+    }
+    let ok = run_error.is_none() && status != starness_runtime::engine::MachineStatus::Error;
+    if !ok && code == ExitCode::SUCCESS {
+        code = ExitCode::from(1);
+    }
+    if json_output {
+        let status_enum = if !ok {
+            starness_runtime::engine::MachineStatus::Error
+        } else {
+            status
+        };
+        let result = RunResult {
+            schema_version: HEADLESS_SCHEMA_VERSION,
+            ok,
+            machine_id: compiled.ir.id.clone(),
+            status: status_enum.as_str().to_owned(),
+            done,
+            final_states,
+            output,
+            context,
+            error: run_error,
+            usage: usage_report,
+            duration_ms: duration_ms_u64(run_started.elapsed()),
+            transitions: count_transitions(&records),
+        };
+        print_run_result_json(&result);
     }
     code
 }
@@ -3122,7 +3371,7 @@ fn drive_sync(
     compiled: &CompiledChart,
     runner: &mut StarnessSyncRunner,
     raw_events: &[String],
-) -> ExitCode {
+) -> Result<(), (ExitCode, String)> {
 
     say!(
         "[init] machine=`{}` active={:?} context={}",
@@ -3136,13 +3385,15 @@ fn drive_sync(
             let ms: f64 = match ms_str.trim().parse() {
                 Ok(v) => v,
                 Err(err) => {
-                    eprintln!("ERROR parsing timer advance `after:{ms_str}`: {err}");
-                    return ExitCode::from(1);
+                    let msg = format!("parsing timer advance `after:{ms_str}`: {err}");
+                    eprintln!("ERROR {msg}");
+                    return Err((ExitCode::from(1), msg));
                 }
             };
             if let Err(err) = runner.advance_ms(ms) {
-                eprintln!("ERROR advancing clock by {ms}ms: {err}");
-                return ExitCode::from(1);
+                let msg = format!("advancing clock by {ms}ms: {err}");
+                eprintln!("ERROR {msg}");
+                return Err((ExitCode::from(1), msg));
             }
             say!(
                 "[step {}] clock=+{ms}ms active={:?} done={} context={}",
@@ -3157,8 +3408,9 @@ fn drive_sync(
         let (event_type, payload) = match parse_cli_event(raw) {
             Ok(pair) => pair,
             Err(err) => {
-                eprintln!("ERROR parsing event #{}: {err}", idx + 1);
-                return ExitCode::from(1);
+                let msg = format!("parsing event #{}: {err}", idx + 1);
+                eprintln!("ERROR {msg}");
+                return Err((ExitCode::from(1), msg));
             }
         };
 
@@ -3169,8 +3421,9 @@ fn drive_sync(
         };
 
         if let Err(err) = send_res {
-            eprintln!("ERROR dispatching `{event_type}`: {err}");
-            return ExitCode::from(1);
+            let msg = format!("dispatching `{event_type}`: {err}");
+            eprintln!("ERROR {msg}");
+            return Err((ExitCode::from(1), msg));
         }
 
         say!(
@@ -3201,7 +3454,7 @@ fn drive_sync(
         );
     }
 
-    ExitCode::SUCCESS
+    Ok(())
 }
 
 fn collect_star_files(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
