@@ -57,9 +57,10 @@ pub use serve::{
     record_compound_history, serve_charts_http,
 };
 pub use blob_store::{
-    BlobStore, LocalDirBlobStore, MemoryBlobStore, default_blob_root_for_db,
-    sanitize_upload_filename, sha256_hex,
+    BlobRef, ObjectBlobStore, StoredBlobMeta, default_blob_root_for_db, sanitize_upload_filename,
+    sha256_hex,
 };
+pub use object_store::{self, ObjectStore};
 pub use store::{InstanceSnapshot, InstanceStatus, InstanceStore, SqliteStore};
 pub use driver::{BuiltinEffectDriver, EffectDriver, EffectFuture};
 pub use exec_ctx::{ExecCtx, InvokeMeta, StateChartRuntimeScope, ToolRuntimeScope};
