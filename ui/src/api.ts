@@ -38,10 +38,12 @@ export interface TraceRecord {
 }
 
 export interface UploadedFile {
-  path: string;
+  blob_id: string;
+  sha256: string;
   name: string;
   mime: string;
   size: number;
+  path?: string;
 }
 
 async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {

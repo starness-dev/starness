@@ -157,6 +157,7 @@ export const starnessCatalog = defineCatalog(schema, {
         submit_event: z.string(),
         submit_label: z.string().optional(),
         field_name: z.string().optional(),
+        files_field: z.string().optional(),
         interrupt_event: z.string().optional(),
         interrupt_label: z.string().optional(),
         allow_attachments: z.boolean().optional(),

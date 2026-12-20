@@ -835,6 +835,7 @@ export function PromptInputView({
   placeholder,
   submitEvent,
   fieldName = "text",
+  filesField = "files",
   interruptEvent,
   interruptLabel,
   allowAttachments = false,
@@ -847,6 +848,7 @@ export function PromptInputView({
   submitEvent: string;
   submitLabel?: string;
   fieldName?: string;
+  filesField?: string;
   interruptEvent?: string;
   interruptLabel?: string;
   allowAttachments?: boolean;
@@ -922,7 +924,7 @@ export function PromptInputView({
               }
               const payload: Record<string, unknown> = { [fieldName]: trimmed };
               if (uploaded.length > 0) {
-                payload.files = uploaded;
+                payload[filesField] = uploaded;
               }
               await onDispatch(submitEvent, payload);
             } catch (err) {
