@@ -268,7 +268,9 @@ describe("PromptInputView", () => {
 
   it("accepts drag-and-drop file attachments, uploads them on submit, and supports removal", async () => {
     const uploaded = {
-      path: "/tmp/starness-uploads/inst-1/1-screenshot.png",
+      blob_id: "b1a2c3d4",
+      sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      path: "/tmp/starness-blobs/m1/inst-1/b1a2c3d4-screenshot.png",
       name: "screenshot.png",
       mime: "image/png",
       size: 9,
@@ -338,6 +340,61 @@ describe("PromptInputView", () => {
       expect(blobArg).toBeInstanceOf(Blob);
       expect(nameArg).toBe("screenshot.png");
       expect(mimeArg).toBe("image/png");
+    } finally {
+      URL.createObjectURL = origCreateObjectURL;
+      URL.revokeObjectURL = origRevokeObjectURL;
+    }
+  });
+
+  it("honors a custom files_field when dispatching uploaded attachments", async () => {
+    const uploaded = {
+      blob_id: "doc-blob-1",
+      sha256: "deadbeef",
+      name: "brief.pdf",
+      mime: "application/pdf",
+      size: 12,
+    };
+    const onUploadFile = vi.fn().mockResolvedValue(uploaded);
+    const onDispatch = vi.fn().mockResolvedValue(undefined);
+
+    const origCreateObjectURL = URL.createObjectURL;
+    const origRevokeObjectURL = URL.revokeObjectURL;
+    URL.createObjectURL = vi.fn(() => "data:application/pdf;base64,JVBERi0=");
+    URL.revokeObjectURL = vi.fn();
+
+    try {
+      render(
+        <TooltipProvider>
+          <PromptInputView
+            placeholder="Drop documents"
+            submitEvent="SUBMIT"
+            fieldName="note"
+            filesField="documents"
+            allowAttachments
+            onUploadFile={onUploadFile}
+            onDispatch={onDispatch}
+          />
+        </TooltipProvider>,
+      );
+
+      const textarea = screen.getByPlaceholderText("Drop documents");
+      const form = textarea.closest("form")!;
+      const file = new File(["pdf bytes"], "brief.pdf", { type: "application/pdf" });
+      const dropEv = new Event("drop", { bubbles: true, cancelable: true });
+      Object.defineProperty(dropEv, "dataTransfer", {
+        value: { types: ["Files"], files: [file] },
+      });
+      act(() => {
+        form.dispatchEvent(dropEv);
+      });
+      fireEvent.submit(form);
+
+      await waitFor(() => {
+        expect(onDispatch).toHaveBeenCalledWith("SUBMIT", {
+          note: "",
+          documents: [uploaded],
+        });
+      });
     } finally {
       URL.createObjectURL = origCreateObjectURL;
       URL.revokeObjectURL = origRevokeObjectURL;

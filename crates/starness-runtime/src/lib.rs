@@ -2,6 +2,7 @@
 //! bridging pure frozen Starlark guards, delays & reducers with effectful Rust host callbacks.
 
 pub mod atif;
+pub mod blob_store;
 pub mod builtins;
 pub mod driver;
 pub mod engine;
@@ -55,7 +56,12 @@ pub use serve::{
     PersistedChartState, ServeDefinition, ServeOptions, bind_serve_listener,
     record_compound_history, serve_charts_http,
 };
-pub use store::{InstanceSnapshot, InstanceStatus, SqliteStore};
+pub use blob_store::{
+    BlobRef, ObjectBlobStore, StoredBlobMeta, default_blob_root_for_db, sanitize_upload_filename,
+    sha256_hex,
+};
+pub use object_store::{self, ObjectStore};
+pub use store::{InstanceSnapshot, InstanceStatus, InstanceStore, SqliteStore};
 pub use driver::{BuiltinEffectDriver, EffectDriver, EffectFuture};
 pub use exec_ctx::{ExecCtx, InvokeMeta, StateChartRuntimeScope, ToolRuntimeScope};
 pub use trace::{ProgressKind, TraceEvent, TraceEventInfo, TraceHub, TraceReceiver, TraceRecord};
@@ -128,6 +134,7 @@ pub struct HostCallbacks {
     effect_driver: Option<Arc<dyn EffectDriver>>,
     strict_actions: bool,
     budget_override: Option<starness_ir::BudgetOverride>,
+    blob_store: Option<Arc<crate::blob_store::ObjectBlobStore>>,
 }
 
 impl std::fmt::Debug for HostCallbacks {
@@ -172,6 +179,18 @@ impl HostCallbacks {
             });
         }
         self
+    }
+
+    /// Attaches an [`ObjectBlobStore`](crate::blob_store::ObjectBlobStore) so hosted instances
+    /// can resolve `BlobRef.blob_id` attachments inside `@starness/llm`.
+    pub fn with_blob_store(mut self, store: Arc<crate::blob_store::ObjectBlobStore>) -> Self {
+        self.blob_store = Some(store);
+        self
+    }
+
+    /// Returns the attached [`ObjectBlobStore`](crate::blob_store::ObjectBlobStore), if any.
+    pub fn blob_store(&self) -> Option<&Arc<crate::blob_store::ObjectBlobStore>> {
+        self.blob_store.as_ref()
     }
 
     /// Creates a `HostCallbacks` preloaded with all built-in `@starness/*` runtime drivers

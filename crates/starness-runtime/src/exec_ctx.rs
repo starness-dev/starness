@@ -48,8 +48,16 @@ pub struct StateChartRuntimeScope {
     pub auto_forward: bool,
 }
 
+/// Per-instance object blob store scope attached to [`ExecCtx`] for resolving `blob_id` attachments.
+#[derive(Clone)]
+pub struct BlobRuntimeScope {
+    pub store: Arc<crate::blob_store::ObjectBlobStore>,
+    pub machine_id: String,
+    pub instance_id: String,
+}
+
 /// Explicit per-invocation capability handle carrying tracing, budget accounting,
-/// secret redaction, MCP tool evaluation, and child statechart runtime access.
+/// secret redaction, MCP tool evaluation, blob resolution, and child statechart runtime access.
 #[derive(Clone, Default)]
 pub struct ExecCtx {
     trace_hub: Option<Arc<TraceHub>>,
@@ -57,6 +65,7 @@ pub struct ExecCtx {
     redactions: Arc<Mutex<Vec<(SecretString, String)>>>,
     tools: Option<ToolRuntimeScope>,
     statecharts: Option<StateChartRuntimeScope>,
+    blob_scope: Option<BlobRuntimeScope>,
     cancel_token: CancellationToken,
 }
 
@@ -67,6 +76,7 @@ impl std::fmt::Debug for ExecCtx {
             .field("invoke_meta", &self.invoke_meta)
             .field("has_tools", &self.tools.is_some())
             .field("has_statecharts", &self.statecharts.is_some())
+            .field("has_blob_scope", &self.blob_scope.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -87,8 +97,19 @@ impl ExecCtx {
             redactions: Arc::new(Mutex::new(Vec::new())),
             tools: None,
             statecharts: None,
+            blob_scope: None,
             cancel_token: CancellationToken::new(),
         }
+    }
+
+    #[must_use]
+    pub fn with_blob_scope(mut self, blob_scope: Option<BlobRuntimeScope>) -> Self {
+        self.blob_scope = blob_scope;
+        self
+    }
+
+    pub fn blob_scope(&self) -> Option<&BlobRuntimeScope> {
+        self.blob_scope.as_ref()
     }
 
     #[must_use]

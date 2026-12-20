@@ -9,7 +9,7 @@ use tokio_util::sync::CancellationToken;
 use super::actor::{ActorMailbox, ChildMailboxMap};
 use super::step::EngineHost;
 use super::types::{EngineEvent, EventOrigin};
-use crate::exec_ctx::{ExecCtx, InvokeMeta, StateChartRuntimeScope, ToolRuntimeScope};
+use crate::exec_ctx::{BlobRuntimeScope, ExecCtx, InvokeMeta, StateChartRuntimeScope, ToolRuntimeScope};
 use crate::trace::TraceHub;
 use crate::{
     ChartEvent, ChartRuntimeError, HostCallbacks, eval_starlark_delay,
@@ -123,9 +123,19 @@ impl ChartEngineHost {
                 invoke_id,
                 auto_forward,
             });
+        let blob_scope = self.callbacks.blob_store().and_then(|store| {
+            let hub = self.trace.as_ref()?;
+            let instance_id = hub.instance_id()?;
+            Some(BlobRuntimeScope {
+                store: Arc::clone(store),
+                machine_id: hub.machine_id().to_owned(),
+                instance_id: instance_id.to_owned(),
+            })
+        });
         ExecCtx::new(self.trace.as_ref().map(Arc::clone), Some(meta))
             .with_tools(tools)
             .with_statecharts(statecharts)
+            .with_blob_scope(blob_scope)
             .with_cancel_token(cancel_token)
     }
 

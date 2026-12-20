@@ -338,7 +338,10 @@ async fn execute_llm_inner(
                 chat_req = chat_req.append_message(ChatMessage::user(ctx_block.clone()));
             }
             for (idx, item) in arr.iter().enumerate() {
-                let msg = parse_chat_message(item)
+                let resolved_item = resolve_blob_attachments_in_message(exec, item)
+                    .await
+                    .with_context(|| format!("invalid `messages[{idx}]` in `invoke_llm`"))?;
+                let msg = parse_chat_message(&resolved_item)
                     .with_context(|| format!("invalid `messages[{idx}]` in `invoke_llm`"))?;
                 chat_req = chat_req.append_message(msg);
             }
@@ -958,6 +961,71 @@ fn parse_single_tool_response(raw: &Value) -> anyhow::Result<ToolResponse> {
     Ok(tr)
 }
 
+async fn resolve_blob_attachments_in_message(
+    exec: &ExecCtx,
+    raw: &Value,
+) -> anyhow::Result<Value> {
+    let Some(arr) = raw.get("attachments").and_then(Value::as_array) else {
+        return Ok(raw.clone());
+    };
+    let needs_resolution = arr.iter().any(|att| {
+        att.get("blob_id")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+    });
+    if !needs_resolution {
+        return Ok(raw.clone());
+    }
+    let scope = exec.blob_scope().ok_or_else(|| {
+        anyhow::anyhow!(
+            "`blob_id` attachment requires an attached ObjectBlobStore on ExecCtx (hosted `starness serve` instance)"
+        )
+    })?;
+    let mut cloned = raw.clone();
+    let out_arr = cloned
+        .get_mut("attachments")
+        .and_then(Value::as_array_mut)
+        .expect("attachments array checked above");
+    for att in out_arr.iter_mut() {
+        let Some(blob_id) = att
+            .get("blob_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+        else {
+            continue;
+        };
+        let (meta, bytes) = scope
+            .store
+            .get(&scope.machine_id, &scope.instance_id, &blob_id)
+            .await
+            .with_context(|| format!("failed reading blob `{blob_id}`"))?
+            .ok_or_else(|| anyhow::anyhow!("attachment blob `{blob_id}` not found"))?;
+        use base64::Engine as _;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        if let Some(obj) = att.as_object_mut() {
+            obj.remove("blob_id");
+            obj.insert("base64".to_owned(), Value::String(b64));
+            let has_mime = obj
+                .get("mime")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            if !has_mime {
+                obj.insert("mime".to_owned(), Value::String(meta.mime));
+            }
+            let has_name = obj
+                .get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            if !has_name {
+                obj.insert("name".to_owned(), Value::String(meta.name));
+            }
+        }
+    }
+    Ok(cloned)
+}
+
 fn parse_attachment(raw: &Value) -> anyhow::Result<ContentPart> {
     let obj = raw
         .as_object()
@@ -1011,7 +1079,7 @@ fn parse_attachment(raw: &Value) -> anyhow::Result<ContentPart> {
                 .ok_or_else(|| anyhow::anyhow!("url attachment requires non-empty `mime`"))?;
             Ok(ContentPart::from_binary_url(mime, url, name_opt))
         }
-        _ => bail!("attachment requires exactly one of `path`, `base64`, or `url`"),
+        _ => bail!("attachment requires exactly one of `path`, `base64`, `url`, or `blob_id`"),
     }
 }
 
@@ -2376,5 +2444,50 @@ mod tests {
             .find(|p| p.get("functionResponse").is_some())
             .expect("functionResponse part");
         assert_eq!(fr_part["functionResponse"]["name"], "read_file");
+    }
+
+    #[tokio::test]
+    async fn resolve_blob_attachments_reads_from_exec_ctx_blob_scope() {
+        let store = std::sync::Arc::new(crate::store::SqliteStore::open(":memory:").unwrap());
+        store
+            .insert_new_instance(&crate::store::InstanceSnapshot {
+                machine: "m1".to_owned(),
+                id: "i1".to_owned(),
+                status: crate::store::InstanceStatus::Waiting,
+                done: false,
+                active_states: vec!["idle".to_owned()],
+                history: std::collections::HashMap::new(),
+                deep_history: std::collections::HashMap::new(),
+                pending_timers: Vec::new(),
+                pending_raises: Vec::new(),
+                context: Value::Null,
+                output: Value::Null,
+                error: None,
+                created_at_ms: 100,
+                updated_at_ms: 100,
+            })
+            .unwrap();
+        let blobs = std::sync::Arc::new(crate::blob_store::ObjectBlobStore::in_memory(store));
+        let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+        let blob_ref = blobs
+            .put("m1", "i1", "shot.png", Some("image/png"), png)
+            .await
+            .unwrap();
+        let exec = ExecCtx::new(None, None).with_blob_scope(Some(crate::exec_ctx::BlobRuntimeScope {
+            store: blobs,
+            machine_id: "m1".to_owned(),
+            instance_id: "i1".to_owned(),
+        }));
+        let raw = json!({
+            "role": "user",
+            "text": "look",
+            "attachments": [{ "blob_id": blob_ref.blob_id }],
+        });
+        let resolved = resolve_blob_attachments_in_message(&exec, &raw).await.unwrap();
+        let msg = parse_chat_message(&resolved).unwrap();
+        assert_eq!(msg.content.len(), 2);
+        assert!(resolved["attachments"][0].get("blob_id").is_none());
+        assert_eq!(resolved["attachments"][0]["mime"], "image/png");
+        assert_eq!(resolved["attachments"][0]["name"], "shot.png");
     }
 }

@@ -172,6 +172,7 @@ enum FocusWidget {
         submit_event: String,
         submit_label: String,
         field_name: String,
+        files_field: String,
         interrupt_event: Option<String>,
         interrupt_label: String,
         allow_attachments: bool,
@@ -1145,6 +1146,7 @@ impl AppModel {
             FocusWidget::PromptInput {
                 submit_event,
                 field_name,
+                files_field,
                 interrupt_event,
                 allow_attachments,
                 attachments,
@@ -1156,6 +1158,7 @@ impl AppModel {
                     if !trimmed.is_empty() || !attachments.is_empty() {
                         let ev = submit_event.clone();
                         let field = field_name.clone();
+                        let files_key = files_field.clone();
                         let mut final_attachments = std::mem::take(attachments);
                         let final_text = if *allow_attachments {
                             extract_inline_at_attachments(&trimmed, &mut final_attachments)
@@ -1177,7 +1180,7 @@ impl AppModel {
                                     })
                                 })
                                 .collect();
-                            map.insert("files".to_owned(), Value::Array(files_val));
+                            map.insert(files_key, Value::Array(files_val));
                         }
                         return AppAction::Dispatch {
                             event_type: ev,
@@ -3925,6 +3928,12 @@ fn collect_spec_nodes(
                         .and_then(Value::as_str)
                         .unwrap_or("text")
                         .to_owned(),
+                    files_field: props
+                        .get("files_field")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("files")
+                        .to_owned(),
                     interrupt_event: props
                         .get("interrupt_event")
                         .and_then(Value::as_str)
@@ -4778,40 +4787,22 @@ fn tui_attachment_from_path(path: &std::path::Path) -> Option<TuiAttachment> {
         .and_then(|s| s.to_str())
         .unwrap_or("attachment")
         .to_owned();
-    let mime = infer_tui_mime(&name).to_owned();
+    let sample = std::fs::File::open(&abs)
+        .ok()
+        .map(|file| {
+            use std::io::Read as _;
+            let mut buf = Vec::new();
+            let _ = file.take(8192).read_to_end(&mut buf);
+            buf
+        })
+        .unwrap_or_default();
+    let mime = starness_ir::detect_mime(Some(&name), None, &sample);
     Some(TuiAttachment {
         path: abs.to_string_lossy().into_owned(),
         name,
         mime,
         size: meta.len(),
     })
-}
-
-fn infer_tui_mime(name: &str) -> &'static str {
-    let ext = name
-        .rsplit('.')
-        .next()
-        .filter(|_| name.contains('.'))
-        .map(str::to_ascii_lowercase);
-    match ext.as_deref() {
-        Some("png") => "image/png",
-        Some("jpg" | "jpeg") => "image/jpeg",
-        Some("gif") => "image/gif",
-        Some("webp") => "image/webp",
-        Some("svg") => "image/svg+xml",
-        Some("pdf") => "application/pdf",
-        Some("txt" | "log") => "text/plain",
-        Some("md" | "markdown") => "text/markdown",
-        Some("json") => "application/json",
-        Some("csv") => "text/csv",
-        Some("html" | "htm") => "text/html",
-        Some("xml") => "application/xml",
-        Some("mp3") => "audio/mpeg",
-        Some("wav") => "audio/wav",
-        Some("mp4") => "video/mp4",
-        Some("zip") => "application/zip",
-        _ => "application/octet-stream",
-    }
 }
 
 fn set_json_pointer(root: &mut Value, pointer: &str, new_val: Value) {
@@ -5912,5 +5903,22 @@ chart = machine(
             "expected two-ok output: {:?}",
             msgs[0].tool_calls[1].output
         );
+    }
+
+    #[test]
+    fn tui_attachment_from_path_sniffs_magic_bytes_over_misleading_extension() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("starness_tui_sniff_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let misnamed = tmp_dir.join("misnamed.txt");
+        let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+        std::fs::write(&misnamed, png).unwrap();
+
+        let att = tui_attachment_from_path(&misnamed).expect("attachment");
+        assert_eq!(att.name, "misnamed.txt");
+        assert_eq!(att.mime, "image/png");
+        assert_eq!(att.size, png.len() as u64);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
