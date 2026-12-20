@@ -3,6 +3,7 @@ import { JSONUIProvider, Renderer } from "@json-render/react";
 import {
   Braces,
   GitBranch,
+  KeyRound,
   Layers,
   Loader2,
   Play,
@@ -14,13 +15,17 @@ import {
   type InstanceSnapshot,
   type MachineSummary,
   type TraceRecord,
+  UnauthorizedError,
   cancelInstance,
+  clearAuthToken,
   createInstance,
+  getAuthToken,
   getDiagram,
   getInstance,
   listInstances,
   listMachines,
   sendEvent,
+  setAuthToken,
   subscribeInstanceTrace,
   uploadInstanceFile,
 } from "./api";
@@ -56,6 +61,9 @@ export function App() {
   const [error, setError] = useState<string | null>(null);
   const [newCtxJson, setNewCtxJson] = useState("{}");
   const [showNewForm, setShowNewForm] = useState(false);
+  const [authRequired, setAuthRequired] = useState(false);
+  const [tokenInput, setTokenInput] = useState("");
+  const [hasToken, setHasToken] = useState(() => getAuthToken() !== null);
 
   const traceEndRef = useRef<HTMLDivElement | null>(null);
   const stateStoreRef = useRef(createLayeredStateStore({}));
@@ -63,16 +71,26 @@ export function App() {
   const lastActiveStatesRef = useRef<string>("");
   const lastUiKeyRef = useRef<string>("");
 
+  const handleApiError = useCallback((e: unknown) => {
+    if (e instanceof UnauthorizedError) {
+      setAuthRequired(true);
+      setError("Authentication required. Enter your bearer token to unlock.");
+      return;
+    }
+    setError(e instanceof Error ? e.message : String(e));
+  }, []);
+
   const refreshMachines = useCallback(async () => {
     try {
       const list = await listMachines();
       setMachines(list);
       setSelectedMachine((prev) => (prev && list.some((m) => m.id === prev) ? prev : list[0]?.id ?? ""));
+      setAuthRequired(false);
       setError(null);
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      handleApiError(e);
     }
-  }, []);
+  }, [handleApiError]);
 
   const refreshInstances = useCallback(async (machineId: string) => {
     if (!machineId) return;
@@ -83,9 +101,9 @@ export function App() {
         prev && list.some((inst) => inst.id === prev) ? prev : list[0]?.id ?? "",
       );
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      handleApiError(e);
     }
-  }, []);
+  }, [handleApiError]);
 
   const refreshSnapshot = useCallback(async (machineId: string, instanceId: string) => {
     if (!machineId || !instanceId) {
@@ -109,9 +127,9 @@ export function App() {
       }
       setError(null);
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      handleApiError(e);
     }
-  }, []);
+  }, [handleApiError]);
 
   useEffect(() => {
     void refreshMachines();
@@ -119,9 +137,11 @@ export function App() {
 
   useEffect(() => {
     if (!selectedMachine) return;
-    void getDiagram(selectedMachine).then(setDiagram);
+    void getDiagram(selectedMachine)
+      .then(setDiagram)
+      .catch(handleApiError);
     void refreshInstances(selectedMachine);
-  }, [selectedMachine, refreshInstances]);
+  }, [selectedMachine, refreshInstances, handleApiError]);
 
   useEffect(() => {
     if (!selectedMachine || !selectedInstanceId) {
@@ -131,18 +151,26 @@ export function App() {
     }
     setTraces([]);
     void refreshSnapshot(selectedMachine, selectedInstanceId);
-    const unsub = subscribeInstanceTrace(selectedMachine, selectedInstanceId, (rec) => {
-      setTraces((prev) => {
-        if (prev.some((p) => p.seq === rec.seq)) return prev;
-        return [...prev.slice(-2000), rec];
-      });
-      if (rec.kind === "transition" || rec.kind === "started" || rec.kind === "stopped" || rec.kind === "error") {
-        void refreshSnapshot(selectedMachine, selectedInstanceId);
-        void refreshInstances(selectedMachine);
-      }
-    });
+    const unsub = subscribeInstanceTrace(
+      selectedMachine,
+      selectedInstanceId,
+      (rec) => {
+        setTraces((prev) => {
+          if (prev.some((p) => p.seq === rec.seq)) return prev;
+          return [...prev.slice(-2000), rec];
+        });
+        if (rec.kind === "transition" || rec.kind === "started" || rec.kind === "stopped" || rec.kind === "error") {
+          void refreshSnapshot(selectedMachine, selectedInstanceId);
+          void refreshInstances(selectedMachine);
+        }
+      },
+      () => {
+        setAuthRequired(true);
+        setError("Authentication required. Enter your bearer token to unlock.");
+      },
+    );
     return unsub;
-  }, [selectedMachine, selectedInstanceId, refreshSnapshot, refreshInstances]);
+  }, [selectedMachine, selectedInstanceId, hasToken, refreshSnapshot, refreshInstances]);
 
   useEffect(() => {
     traceEndRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -173,7 +201,7 @@ export function App() {
       lastUiKeyRef.current = `${created.id}:${created.active_states.join(",")}:${created.updated_at_ms}`;
       stateStoreRef.current.reset(created.context);
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      handleApiError(e);
     }
   };
 
@@ -203,10 +231,10 @@ export function App() {
         }
         await refreshInstances(selectedMachine);
       } catch (e) {
-        setError(e instanceof Error ? e.message : String(e));
+        handleApiError(e);
       }
     },
-    [selectedMachine, selectedInstanceId, refreshInstances],
+    [selectedMachine, selectedInstanceId, refreshInstances, handleApiError],
   );
 
   const handleCancel = async () => {
@@ -216,8 +244,34 @@ export function App() {
       await refreshSnapshot(selectedMachine, selectedInstanceId);
       await refreshInstances(selectedMachine);
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      handleApiError(e);
     }
+  };
+
+  const handleUnlock = (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = tokenInput.trim();
+    if (!trimmed) return;
+    setAuthToken(trimmed);
+    setTokenInput("");
+    setHasToken(true);
+    setAuthRequired(false);
+    setError(null);
+    void refreshMachines();
+    if (selectedMachine) {
+      void getDiagram(selectedMachine).then(setDiagram).catch(handleApiError);
+      void refreshInstances(selectedMachine);
+    }
+    if (selectedMachine && selectedInstanceId) {
+      void refreshSnapshot(selectedMachine, selectedInstanceId);
+    }
+  };
+
+  const handleClearToken = () => {
+    clearAuthToken();
+    setHasToken(false);
+    setTokenInput("");
+    void refreshMachines();
   };
 
   const currentMachineMeta = machines.find((m) => m.id === selectedMachine);
@@ -235,6 +289,16 @@ export function App() {
           )}
         </div>
         <div className="flex items-center gap-2">
+          {hasToken && (
+            <button
+              type="button"
+              onClick={handleClearToken}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-800 px-2.5 py-1.5 text-xs text-zinc-300 hover:bg-zinc-700 cursor-pointer"
+            >
+              <KeyRound className="h-3.5 w-3.5" />
+              Lock
+            </button>
+          )}
           <button
             type="button"
             onClick={() => {
@@ -249,7 +313,32 @@ export function App() {
         </div>
       </header>
 
-      {error && (
+      {authRequired && (
+        <form
+          onSubmit={handleUnlock}
+          className="flex flex-wrap items-center gap-2.5 border-b border-amber-500/30 bg-amber-950/30 px-5 py-2.5 text-xs text-amber-100"
+        >
+          <KeyRound className="h-4 w-4 text-amber-400 shrink-0" />
+          <span className="font-medium">Bearer token required</span>
+          <input
+            type="password"
+            value={tokenInput}
+            onChange={(e) => setTokenInput(e.target.value)}
+            placeholder="Paste STARNESS_SERVE_TOKEN"
+            aria-label="Bearer token"
+            className="w-64 rounded-md border border-amber-500/40 bg-zinc-950 px-2.5 py-1 font-mono text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-sky-500 focus:outline-none"
+          />
+          <button
+            type="submit"
+            className="rounded-md bg-sky-600 px-3 py-1 text-xs font-medium text-white hover:bg-sky-500 cursor-pointer"
+          >
+            Unlock
+          </button>
+          <span className="text-[11px] text-amber-200/70">Stored in sessionStorage only.</span>
+        </form>
+      )}
+
+      {error && !authRequired && (
         <div className="border-b border-rose-500/30 bg-rose-950/40 px-5 py-2 text-xs text-rose-200">
           {error}
         </div>

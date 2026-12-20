@@ -46,8 +46,69 @@ export interface UploadedFile {
   path?: string;
 }
 
+const AUTH_TOKEN_STORAGE_KEY = "starness_serve_token";
+
+export class UnauthorizedError extends Error {
+  readonly status = 401;
+  constructor(message = "Authentication required") {
+    super(message);
+    this.name = "UnauthorizedError";
+  }
+}
+
+export function getAuthToken(): string | null {
+  try {
+    const raw = sessionStorage.getItem(AUTH_TOKEN_STORAGE_KEY);
+    return raw && raw.trim() ? raw.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+export function setAuthToken(token: string): void {
+  const trimmed = token.trim();
+  try {
+    if (trimmed) {
+      sessionStorage.setItem(AUTH_TOKEN_STORAGE_KEY, trimmed);
+    } else {
+      sessionStorage.removeItem(AUTH_TOKEN_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage unavailability in restricted browsing contexts
+  }
+}
+
+export function clearAuthToken(): void {
+  try {
+    sessionStorage.removeItem(AUTH_TOKEN_STORAGE_KEY);
+  } catch {
+    // Ignore storage unavailability
+  }
+}
+
+function withAuthHeaders(headers?: HeadersInit): Headers {
+  const merged = new Headers(headers);
+  const token = getAuthToken();
+  if (token && !merged.has("authorization")) {
+    merged.set("Authorization", `Bearer ${token}`);
+  }
+  return merged;
+}
+
+async function authFetch(url: string, init?: RequestInit): Promise<Response> {
+  const res = await fetch(url, {
+    ...init,
+    headers: withAuthHeaders(init?.headers),
+  });
+  if (res.status === 401) {
+    const text = await res.text().catch(() => "");
+    throw new UnauthorizedError(text || "401 Unauthorized");
+  }
+  return res;
+}
+
 async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, init);
+  const res = await authFetch(url, init);
   const text = await res.text();
   if (!res.ok) {
     throw new Error(`${res.status} ${res.statusText}: ${text}`);
@@ -61,7 +122,7 @@ export async function listMachines(): Promise<MachineSummary[]> {
 }
 
 export async function getDiagram(machineId: string): Promise<string> {
-  const res = await fetch(`/machines/${encodeURIComponent(machineId)}/diagram`);
+  const res = await authFetch(`/machines/${encodeURIComponent(machineId)}/diagram`);
   if (!res.ok) return "";
   return res.text();
 }
@@ -151,16 +212,78 @@ export function subscribeInstanceTrace(
   machineId: string,
   instanceId: string,
   onRecord: (rec: TraceRecord) => void,
+  onUnauthorized?: () => void,
 ): () => void {
   const url = `/machines/${encodeURIComponent(machineId)}/instances/${encodeURIComponent(instanceId)}/trace`;
-  const es = new EventSource(url);
-  es.onmessage = (ev) => {
+  const token = getAuthToken();
+
+  if (!token) {
+    const es = new EventSource(url);
+    es.onmessage = (ev) => {
+      try {
+        const parsed = JSON.parse(ev.data) as TraceRecord;
+        onRecord(parsed);
+      } catch {
+        // Ignore malformed SSE frames
+      }
+    };
+    return () => es.close();
+  }
+
+  const controller = new AbortController();
+  void (async () => {
     try {
-      const parsed = JSON.parse(ev.data) as TraceRecord;
-      onRecord(parsed);
+      const res = await fetch(url, {
+        headers: {
+          Accept: "text/event-stream",
+          Authorization: `Bearer ${token}`,
+        },
+        signal: controller.signal,
+      });
+      if (res.status === 401) {
+        onUnauthorized?.();
+        return;
+      }
+      if (!res.ok || !res.body) {
+        return;
+      }
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let newlineIdx: number;
+        while ((newlineIdx = buffer.indexOf("\n")) !== -1) {
+          const line = buffer.slice(0, newlineIdx).replace(/\r$/, "");
+          buffer = buffer.slice(newlineIdx + 1);
+          if (line.startsWith("data:")) {
+            const raw = line.slice(5).trimStart();
+            if (!raw) continue;
+            try {
+              onRecord(JSON.parse(raw) as TraceRecord);
+            } catch {
+              // Ignore malformed SSE frames
+            }
+          }
+        }
+      }
+      const tail = buffer.replace(/\r$/, "");
+      if (tail.startsWith("data:")) {
+        const raw = tail.slice(5).trimStart();
+        if (raw) {
+          try {
+            onRecord(JSON.parse(raw) as TraceRecord);
+          } catch {
+            // Ignore malformed SSE frames
+          }
+        }
+      }
     } catch {
-      // Ignore malformed SSE frames
+      // Ignore abort errors on unmount/resubscribe
     }
-  };
-  return () => es.close();
+  })();
+
+  return () => controller.abort();
 }
