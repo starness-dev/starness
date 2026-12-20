@@ -1373,4 +1373,112 @@ chart = statechart(
                 .any(|a| a.as_str().is_some_and(|s| s == "--token" || s.contains(token)))
         );
     }
+
+    #[tokio::test]
+    async fn turn_mcp_server_rejects_wrong_bridge_token_and_accepts_python_relay_env() {
+        let src = r#"
+load("@starness/acp", "acp_agent", "artifact_tool", "invoke_agent")
+Note = record(text = str)
+S = state_space("work", "done")
+chart = statechart(
+    id = "mcp_token_auth_test",
+    initial = S.work,
+    states = {
+        S.work: state(
+            invoke = invoke_agent(
+                agent = acp_agent(id = "a", command = "mock-acp"),
+                prompt = "hi",
+                tools = [artifact_tool("submit_note", schema = Note, required = True)],
+                on_done = S.done,
+            ),
+        ),
+        S.done: final_state(),
+    },
+)
+"#;
+        let chart = starness_starlark::compile_starlark_str("mcp_token_auth_test.star", src, None)
+            .expect("compile chart");
+        let hub = Arc::new(crate::trace::TraceHub::new("mcp_token_auth_test", HashMap::new()));
+        let scope = ToolRuntimeScope {
+            tools: Arc::new(chart.tools.clone()),
+            type_registry: Arc::new(chart.type_registry.clone()),
+            context_record_type: chart.context_record_type.clone(),
+            ctx_snapshot: chart.ir.context.clone(),
+        };
+        let exec = ExecCtx::new(Some(Arc::clone(&hub)), None).with_tools(Some(scope));
+        let server = TurnMcpServer::start_if_configured(&exec, &json!({ "tools": [0] }))
+            .await
+            .expect("start mcp server")
+            .expect("some server");
+
+        let spec = server.launch_spec();
+        let addr = if let Some(pos) = spec.args.iter().position(|a| a == "--addr") {
+            spec.args[pos + 1].clone()
+        } else {
+            spec.args.last().expect("addr arg").clone()
+        };
+
+        // 1. Wrong token handshake must be rejected with no tool response.
+        let bad_stream = TcpStream::connect(&addr).await.expect("connect");
+        let (read_half, mut write_half) = bad_stream.into_split();
+        let mut reader = BufReader::new(read_half);
+        write_json_line(
+            &mut write_half,
+            &json!({ HANDSHAKE_TOKEN_KEY: "wrong-token" }),
+        )
+        .await
+        .expect("write bad handshake");
+        let _ = write_json_line(
+            &mut write_half,
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+        )
+        .await;
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).await.unwrap_or(0);
+        assert_eq!(n, 0, "expected closed stream on bad token, got: {line}");
+
+        // 2. Python stdio relay with STARNESS_MCP_BRIDGE_TOKEN env var succeeds end-to-end.
+        let has_python = std::process::Command::new("python3")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if has_python {
+            let token = spec
+                .env
+                .get(MCP_BRIDGE_TOKEN_ENV)
+                .expect("bridge token in env")
+                .clone();
+            let mut child = tokio::process::Command::new("python3")
+                .arg("-c")
+                .arg(PYTHON_STDIO_RELAY)
+                .arg(&addr)
+                .env(MCP_BRIDGE_TOKEN_ENV, &token)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .expect("spawn python relay");
+            let mut stdin = child.stdin.take().unwrap();
+            let mut stdout = BufReader::new(child.stdout.take().unwrap());
+            let req = json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "submit_note", "arguments": {"text": "via-relay"}}
+            });
+            stdin
+                .write_all(format!("{req}\n").as_bytes())
+                .await
+                .expect("write rpc");
+            stdin.flush().await.expect("flush rpc");
+            let mut resp_line = String::new();
+            stdout.read_line(&mut resp_line).await.expect("read rpc");
+            let resp: Value = serde_json::from_str(resp_line.trim()).expect("parse rpc");
+            assert_eq!(resp["result"]["isError"], false, "unexpected relay resp: {resp}");
+            drop(stdin);
+            let _ = child.wait().await;
+
+            let artifacts = server.finalize().expect("artifact collected via relay");
+            assert!(artifacts.contains_key("submit_note"));
+        }
+    }
 }

@@ -1368,6 +1368,13 @@ async fn handle_agent_client_request(
 ) -> Value {
     match method {
         "fs/read_text_file" => {
+            if permission_policy == AcpPermissionPolicy::DenyAll {
+                return jsonrpc_err(
+                    req_id,
+                    -32001,
+                    "fs/read_text_file denied by ACP permission policy",
+                );
+            }
             let Some(path_str) = params.and_then(|p| p.get("path")).and_then(Value::as_str) else {
                 return jsonrpc_err(req_id, -32602, "missing `path`");
             };
@@ -1432,24 +1439,24 @@ async fn handle_agent_client_request(
                 AcpPermissionPolicy::DenyAll => false,
             };
             if allow_request {
-                let option_id = select_permission_option(params, "allow")
-                    .or_else(|| {
-                        if permission_policy == AcpPermissionPolicy::AutoApprove {
-                            params
-                                .and_then(|p| p.get("options"))
-                                .and_then(Value::as_array)
-                                .and_then(|opts| opts.first())
-                                .and_then(|o| o.get("optionId").or_else(|| o.get("id")))
-                                .and_then(Value::as_str)
-                        } else {
-                            None
-                        }
-                    })
-                    .unwrap_or("allow");
-                return permission_outcome_response(
-                    req_id,
-                    json!({ "outcome": "selected", "optionId": option_id }),
-                );
+                let option_id = select_permission_option(params, "allow").or_else(|| {
+                    if permission_policy == AcpPermissionPolicy::AutoApprove {
+                        params
+                            .and_then(|p| p.get("options"))
+                            .and_then(Value::as_array)
+                            .and_then(|opts| opts.first())
+                            .and_then(|o| o.get("optionId").or_else(|| o.get("id")))
+                            .and_then(Value::as_str)
+                            .or(Some("allow"))
+                    } else {
+                        None
+                    }
+                });
+                let outcome = match option_id {
+                    Some(option_id) => json!({ "outcome": "selected", "optionId": option_id }),
+                    None => json!({ "outcome": "cancelled" }),
+                };
+                return permission_outcome_response(req_id, outcome);
             }
             let reject_opt = select_permission_option(params, "reject")
                 .or_else(|| select_permission_option(params, "deny"));
@@ -2382,6 +2389,106 @@ chart = statechart(
         .await;
         assert_eq!(deny_cancelled["result"]["outcome"]["outcome"], "cancelled");
 
+        // fs/read_text_file: denied under DenyAll, allowed under ReadOnly and AutoApprove.
+        let read_params = json!({ "path": target_str });
+        let deny_read_file = handle_agent_client_request(
+            "fs/read_text_file",
+            Some(&read_params),
+            &dir,
+            &req_id,
+            AcpPermissionPolicy::DenyAll,
+        )
+        .await;
+        assert_eq!(deny_read_file["error"]["code"], -32001);
+
+        let ro_read_file = handle_agent_client_request(
+            "fs/read_text_file",
+            Some(&read_params),
+            &dir,
+            &req_id,
+            AcpPermissionPolicy::ReadOnly,
+        )
+        .await;
+        assert_eq!(ro_read_file["result"]["content"], "hello");
+
+        let auto_read_file = handle_agent_client_request(
+            "fs/read_text_file",
+            Some(&read_params),
+            &dir,
+            &req_id,
+            AcpPermissionPolicy::AutoApprove,
+        )
+        .await;
+        assert_eq!(auto_read_file["result"]["content"], "hello");
+
+        // Path traversal must stay blocked even under AutoApprove and ReadOnly.
+        let escape_params = json!({ "path": "../outside_escape.txt", "content": "nope" });
+        for policy in [
+            AcpPermissionPolicy::AutoApprove,
+            AcpPermissionPolicy::ReadOnly,
+            AcpPermissionPolicy::DenyAll,
+        ] {
+            let r_esc = handle_agent_client_request(
+                "fs/read_text_file",
+                Some(&escape_params),
+                &dir,
+                &req_id,
+                policy,
+            )
+            .await;
+            assert_eq!(r_esc["error"]["code"], -32001, "read escape allowed for {policy:?}");
+            let w_esc = handle_agent_client_request(
+                "fs/write_text_file",
+                Some(&escape_params),
+                &dir,
+                &req_id,
+                policy,
+            )
+            .await;
+            assert_eq!(w_esc["error"]["code"], -32001, "write escape allowed for {policy:?}");
+        }
+
+        // Edge cases on is_read_only_permission_request / select_permission_option.
+        assert!(!is_read_only_permission_request(None));
+        assert!(!is_read_only_permission_request(Some(&json!({}))));
+        assert!(!is_read_only_permission_request(Some(
+            &json!({"toolCall": {"kind": ""}})
+        )));
+        assert!(!is_read_only_permission_request(Some(
+            &json!({"toolCall": {"kind": "execute"}})
+        )));
+        assert!(is_read_only_permission_request(Some(
+            &json!({"toolCall": {"kind": "READ"}})
+        )));
+        assert!(is_read_only_permission_request(Some(
+            &json!({"toolCall": {"kind": "Search"}})
+        )));
+        assert!(is_read_only_permission_request(Some(
+            &json!({"toolCall": {"kind": "FETCH"}})
+        )));
+        assert!(is_read_only_permission_request(Some(
+            &json!({"toolCall": {"kind": "Think"}})
+        )));
+        assert_eq!(
+            select_permission_option(
+                Some(&json!({"options": [{"id": "opt_id_allow", "kind": "allow_once"}]})),
+                "allow"
+            ),
+            Some("opt_id_allow")
+        );
+        let ro_no_allow_opt = handle_agent_client_request(
+            "session/request_permission",
+            Some(&json!({
+                "toolCall": { "kind": "read" },
+                "options": [{ "id": "only_reject", "kind": "reject_once" }]
+            })),
+            &dir,
+            &req_id,
+            AcpPermissionPolicy::ReadOnly,
+        )
+        .await;
+        assert_eq!(ro_no_allow_opt["result"]["outcome"]["outcome"], "cancelled");
+
         let _ = std::fs::remove_dir_all(&dir);
 
         let mut agent_map = serde_json::Map::new();
@@ -2401,5 +2508,143 @@ chart = statechart(
         );
         agent_map.insert("config".to_owned(), json!({ "permission_mode": "bogus" }));
         assert!(AcpPermissionPolicy::from_agent_spec(&agent_map).is_err());
+    }
+
+    #[tokio::test]
+    async fn acp_permission_mode_enforced_end_to_end_over_stdio_subprocess() {
+        let has_python = std::process::Command::new("python3")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !has_python {
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "starness_acp_perm_e2e_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let readable = dir.join("allowed.txt");
+        std::fs::write(&readable, "secret-fixture").expect("write allowed.txt");
+        let target_write = dir.join("should_not_exist.txt");
+        let agent_py = dir.join("perm_probe.py");
+        std::fs::write(
+            &agent_py,
+            r#"import json, sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+def rpc_client(req_id, method, params):
+    send({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
+    while True:
+        line = sys.stdin.readline()
+        if not line:
+            raise RuntimeError("EOF waiting for client response")
+        msg = json.loads(line)
+        if msg.get("id") == req_id:
+            return msg
+
+read_path = sys.argv[1]
+write_path = sys.argv[2]
+
+while True:
+    raw = sys.stdin.readline()
+    if not raw:
+        break
+    req = json.loads(raw)
+    m, rid = req.get("method"), req.get("id")
+    if m == "initialize":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1, "agentCapabilities": {}}})
+    elif m == "session/new":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": "perm-e2e-1"}})
+    elif m == "session/set_config_option":
+        send({"jsonrpc": "2.0", "id": rid, "result": {}})
+    elif m == "session/prompt":
+        r_read = rpc_client(101, "fs/read_text_file", {"path": read_path})
+        r_write = rpc_client(102, "fs/write_text_file", {"path": write_path, "content": "x"})
+        r_term = rpc_client(103, "terminal/create", {"command": "echo hi"})
+        r_perm_read = rpc_client(104, "session/request_permission", {
+            "toolCall": {"kind": "READ"},
+            "options": [{"optionId": "allow_r", "kind": "allow_once"}, {"optionId": "deny_r", "kind": "reject_once"}]
+        })
+        r_perm_edit = rpc_client(105, "session/request_permission", {
+            "toolCall": {"kind": "edit"},
+            "options": [{"optionId": "allow_e", "kind": "allow_once"}, {"optionId": "deny_e", "kind": "reject_once"}]
+        })
+        summary = {
+            "read": r_read,
+            "write": r_write,
+            "term": r_term,
+            "perm_read": r_perm_read,
+            "perm_edit": r_perm_edit,
+        }
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {"sessionId": "perm-e2e-1", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": json.dumps(summary)}}}
+        })
+        send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+        break
+"#,
+        )
+        .expect("write perm_probe.py");
+
+        for (mode, expect_read_ok, expect_perm_read) in [
+            ("read_only", true, "allow_r"),
+            ("deny_all", false, "deny_r"),
+        ] {
+            let out = execute_acp_turn(
+                &ExecCtx::empty(),
+                json!({}),
+                json!({
+                    "agent": {
+                        "id": "probe",
+                        "protocol": "ACP",
+                        "command": "python3",
+                        "args": [
+                            agent_py.to_string_lossy(),
+                            readable.to_string_lossy(),
+                            target_write.to_string_lossy(),
+                        ],
+                        "cwd": dir.to_string_lossy(),
+                        "config": { "permission_mode": mode },
+                        "timeout_ms": 10000,
+                    },
+                    "prompt": "probe permissions",
+                }),
+            )
+            .await
+            .expect("execute_acp_turn");
+
+            let text = out["text"].as_str().expect("probe text");
+            let summary: Value = serde_json::from_str(text).expect("parse probe summary");
+            if expect_read_ok {
+                assert_eq!(summary["read"]["result"]["content"], "secret-fixture", "{mode}: {summary}");
+            } else {
+                assert_eq!(summary["read"]["error"]["code"], -32001, "{mode}: {summary}");
+            }
+            assert_eq!(summary["write"]["error"]["code"], -32001, "{mode}: {summary}");
+            assert_eq!(summary["term"]["error"]["code"], -32001, "{mode}: {summary}");
+            assert_eq!(
+                summary["perm_read"]["result"]["outcome"]["optionId"],
+                expect_perm_read,
+                "{mode}: {summary}"
+            );
+            assert_eq!(
+                summary["perm_edit"]["result"]["outcome"]["optionId"],
+                "deny_e",
+                "{mode}: {summary}"
+            );
+            assert!(!target_write.exists(), "write should never succeed for {mode}");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1605,9 +1605,105 @@ mod tests {
         )
         .await
         .expect("turn 2 final reply");
+        assert!(turn1["message"].get("$starness_llm_msg").is_none());
+        assert!(turn1["message"].get("parts").and_then(Value::as_array).is_some());
         assert_eq!(turn2["text"], "The command printed: hi from bash");
         assert_eq!(turn2["tool_calls"], json!([]));
 
         server.await.unwrap();
+    }
+
+    #[test]
+    fn parse_chat_message_handles_canonical_variants_cache_and_errors() {
+        let canonical = json!({
+            "role": "assistant",
+            "parts": [
+                {"thought": {"text": "Deep reasoning", "signature": "sig_both"}},
+                {"text": {"text": "Answer"}},
+                {"custom": {"provider": "unknown_provider", "model_name": "m1", "data": {"k": 1}}},
+                {"custom": {"provider": "anthropic", "data": {"k": 2}}}
+            ],
+            "cache": "1h"
+        });
+        let msg = parse_chat_message(&canonical).expect("direct canonical message should parse");
+        assert_eq!(msg.role, ChatRole::Assistant);
+        assert!(msg.options.is_some());
+
+        let parts: Vec<&ContentPart> = msg.content.iter().collect();
+        assert_eq!(parts.len(), 5);
+        assert!(matches!(parts[0], ContentPart::ThoughtSignature(s) if s == "sig_both"));
+        assert!(matches!(parts[1], ContentPart::ReasoningContent(r) if r == "Deep reasoning"));
+        assert!(matches!(parts[2], ContentPart::Text(t) if t == "Answer"));
+        assert!(matches!(
+            parts[3],
+            ContentPart::Custom(c) if c.model_iden.is_none() && c.data == json!({"k": 1})
+        ));
+        assert!(matches!(
+            parts[4],
+            ContentPart::Custom(c) if c.model_iden.is_none() && c.data == json!({"k": 2})
+        ));
+
+        let wrapped = json!({
+            "role": "assistant",
+            "raw": {
+                "role": "assistant",
+                "parts": [{"text": {"text": "Wrapped"}}]
+            },
+            "cache": "5m"
+        });
+        let wrapped_msg = parse_chat_message(&wrapped).expect("wrapped canonical raw");
+        assert!(wrapped_msg.options.is_some());
+        assert_eq!(wrapped_msg.content.texts(), vec!["Wrapped"]);
+
+        let malformed = json!({
+            "role": "assistant",
+            "parts": [{"not_a_real_part": {}}]
+        });
+        assert!(
+            parse_chat_message(&malformed).is_err(),
+            "malformed canonical parts must error instead of silently falling through"
+        );
+    }
+
+    #[test]
+    fn parse_chat_message_survives_arbitrary_json_without_panicking() {
+        use proptest::prelude::*;
+
+        let leaf = prop_oneof![
+            Just(Value::Null),
+            any::<bool>().prop_map(Value::Bool),
+            (-100i64..=100i64).prop_map(|n| json!(n)),
+            "[a-z_]{0,12}".prop_map(Value::String),
+        ];
+        let arb_val = leaf.prop_recursive(3, 20, 4, |inner| {
+            prop_oneof![
+                prop::collection::vec(inner.clone(), 0..4).prop_map(Value::Array),
+                prop::collection::btree_map(
+                    prop_oneof![
+                        Just("role".to_owned()),
+                        Just("parts".to_owned()),
+                        Just("raw".to_owned()),
+                        Just("text".to_owned()),
+                        Just("cache".to_owned()),
+                        Just("attachments".to_owned()),
+                        Just("results".to_owned()),
+                        "[a-z]{1,6}",
+                    ],
+                    inner,
+                    0..4
+                )
+                .prop_map(|m| Value::Object(m.into_iter().collect())),
+            ]
+        });
+
+        let mut runner = proptest::test_runner::TestRunner::new(
+            proptest::test_runner::Config::with_cases(128),
+        );
+        runner
+            .run(&arb_val, |val| {
+                let _ = parse_chat_message(&val);
+                Ok(())
+            })
+            .expect("parse_chat_message must never panic on arbitrary JSON");
     }
 }

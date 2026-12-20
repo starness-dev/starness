@@ -456,6 +456,7 @@ fn push_canonical_message(out: &mut Vec<NormalizedMessage>, msg: CanonicalMessag
     let mut tool_calls = Vec::new();
     let mut attachments = Vec::new();
     let mut standalone_results = Vec::new();
+    let mut attached_any = false;
 
     for part in msg.parts {
         match part {
@@ -490,7 +491,9 @@ fn push_canonical_message(out: &mut Vec<NormalizedMessage>, msg: CanonicalMessag
                 content,
                 is_error,
             } => {
-                if !attach_tool_result_by_call_id(out, &call_id, &content, is_error) {
+                if attach_tool_result_by_call_id(out, &call_id, &content, is_error) {
+                    attached_any = true;
+                } else {
                     standalone_results.push(NormalizedMessage {
                         role: MessageRole::Tool,
                         text: format_tool_value(&content),
@@ -523,7 +526,7 @@ fn push_canonical_message(out: &mut Vec<NormalizedMessage>, msg: CanonicalMessag
         || !reasoning_parts.is_empty()
         || !tool_calls.is_empty()
         || !attachments.is_empty();
-    if has_primary_content || standalone_results.is_empty() {
+    if has_primary_content || (!attached_any && standalone_results.is_empty()) {
         out.push(NormalizedMessage {
             role: msg.role,
             text: text_parts.join("\n"),
@@ -900,5 +903,131 @@ mod tests {
         assert!(normalized[0].tool_calls[0].output.is_none());
         assert_eq!(normalized[1].role, MessageRole::Tool);
         assert_eq!(normalized[1].tool_name.as_deref(), Some("bash"));
+    }
+
+    #[test]
+    fn out_of_order_parallel_same_name_calls_pair_and_cancel_in_order() {
+        let messages = vec![
+            CanonicalMessage {
+                role: MessageRole::Assistant,
+                parts: vec![
+                    ContentPart::ToolCall {
+                        call_id: "call_1".to_owned(),
+                        name: "bash".to_owned(),
+                        arguments: json!({"cmd": "echo 1"}),
+                        thought_signatures: None,
+                    },
+                    ContentPart::ToolCall {
+                        call_id: "call_2".to_owned(),
+                        name: "bash".to_owned(),
+                        arguments: json!({"cmd": "echo 2"}),
+                        thought_signatures: None,
+                    },
+                    ContentPart::ToolCall {
+                        call_id: "call_3".to_owned(),
+                        name: "bash".to_owned(),
+                        arguments: json!({"cmd": "echo 3"}),
+                        thought_signatures: None,
+                    },
+                ],
+            },
+            CanonicalMessage {
+                role: MessageRole::Tool,
+                parts: vec![
+                    ContentPart::ToolResult {
+                        call_id: "call_3".to_owned(),
+                        name: Some("bash".to_owned()),
+                        content: json!({"stdout": "3"}),
+                        is_error: false,
+                    },
+                    ContentPart::ToolResult {
+                        call_id: "call_1".to_owned(),
+                        name: Some("bash".to_owned()),
+                        content: json!({"stderr": "boom"}),
+                        is_error: true,
+                    },
+                ],
+            },
+        ];
+
+        let paired = pair_tool_results(&messages);
+        assert_eq!(paired.len(), 3);
+        assert_eq!(paired[0].result.as_ref().unwrap().call_id, "call_1");
+        assert!(paired[0].result.as_ref().unwrap().is_error);
+        assert!(paired[1].result.is_none());
+        assert_eq!(paired[2].result.as_ref().unwrap().call_id, "call_3");
+        assert!(!paired[2].result.as_ref().unwrap().is_error);
+
+        let cancelled =
+            synthesize_cancelled_results(&messages, "interrupted").expect("cancelled msg");
+        let cancelled_ids: Vec<_> = cancelled
+            .tool_results()
+            .into_iter()
+            .map(|r| r.call_id)
+            .collect();
+        assert_eq!(cancelled_ids, vec!["call_2"]);
+
+        let raw: Vec<Value> = messages
+            .iter()
+            .map(|m| serde_json::to_value(m).unwrap())
+            .collect();
+        let norm = normalize_conversation(&raw);
+        assert_eq!(norm.len(), 1);
+        assert_eq!(norm[0].tool_calls[0].output, Some(json!({"stderr": "boom"})));
+        assert!(norm[0].tool_calls[0].is_error);
+        assert!(norm[0].tool_calls[1].output.is_none());
+        assert_eq!(norm[0].tool_calls[1].status, ToolCallStatus::Pending);
+        assert_eq!(norm[0].tool_calls[2].output, Some(json!({"stdout": "3"})));
+        assert!(!norm[0].tool_calls[2].is_error);
+    }
+
+    #[test]
+    fn normalize_conversation_handles_legacy_batches_attachments_empty_parts_and_empty_call_id() {
+        let raw = vec![
+            json!({
+                "role": "assistant",
+                "parts": [
+                    { "tool_call": { "call_id": "c1", "name": "bash", "arguments": {} } },
+                    { "tool_call": { "call_id": "c2", "name": "read_file", "arguments": {} } }
+                ]
+            }),
+            json!({
+                "role": "tool",
+                "results": [
+                    { "call_id": "c2", "fn_name": "read_file", "content": {"ok": true}, "is_error": false },
+                    { "call_id": "c1", "fn_name": "bash", "content": {"stderr": "fail"}, "is_error": true },
+                    { "call_id": "", "fn_name": "bash", "content": "anonymous result", "is_error": false }
+                ]
+            }),
+            json!({
+                "role": "user",
+                "text": "See attached",
+                "attachments": [
+                    { "name": "report.pdf", "content_type": "application/pdf" }
+                ]
+            }),
+            json!({
+                "role": "assistant",
+                "parts": []
+            }),
+        ];
+
+        let norm = normalize_conversation(&raw);
+        assert_eq!(norm[0].tool_calls[0].call_id.as_deref(), Some("c1"));
+        assert!(norm[0].tool_calls[0].is_error);
+        assert_eq!(norm[0].tool_calls[1].call_id.as_deref(), Some("c2"));
+        assert!(!norm[0].tool_calls[1].is_error);
+        assert!(
+            norm.iter()
+                .any(|m| m.role == MessageRole::Tool && m.text == "anonymous result")
+        );
+        assert!(
+            norm.iter()
+                .any(|m| m.role == MessageRole::User && m.attachments.len() == 1)
+        );
+        assert!(
+            norm.iter()
+                .any(|m| m.role == MessageRole::Assistant && m.text.is_empty() && m.tool_calls.is_empty())
+        );
     }
 }
