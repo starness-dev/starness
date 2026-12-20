@@ -130,6 +130,24 @@ pub trait InstanceStore: Send + Sync + std::fmt::Debug {
         limit: usize,
     ) -> anyhow::Result<Vec<(String, String)>>;
 
+    /// Lists up to `limit` due `(machine_id, instance_id, next_wake_at_epoch_ms)` rows restricted to
+    /// `machine_ids`, optionally resuming after the keyset cursor `(due_ms, machine_id, instance_id)`.
+    fn list_due_instances_for_machines(
+        &self,
+        now_epoch_ms: i64,
+        machine_ids: &[String],
+        after: Option<(i64, &str, &str)>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<(String, String, i64)>> {
+        let _ = (machine_ids, after);
+        Ok(self
+            .list_due_instances(now_epoch_ms, limit)?
+            .into_iter()
+            .filter(|(m, _)| machine_ids.is_empty() || machine_ids.iter().any(|x| x == m))
+            .map(|(m, id)| (m, id, now_epoch_ms))
+            .collect())
+    }
+
     /// Deletes an instance and its persisted trace/usage records.
     fn delete_instance(&self, machine_id: &str, instance_id: &str) -> anyhow::Result<bool>;
 
@@ -646,6 +664,81 @@ impl SqliteStore {
         Ok(out)
     }
 
+    /// Lists up to `limit` due `(machine_id, instance_id, next_wake_at_epoch_ms)` rows restricted to
+    /// `machine_ids`, optionally resuming after keyset cursor `(due_ms, machine_id, instance_id)`.
+    pub fn list_due_instances_for_machines(
+        &self,
+        now_epoch_ms: i64,
+        machine_ids: &[String],
+        after: Option<(i64, &str, &str)>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<(String, String, i64)>> {
+        if limit == 0 || machine_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let lim = i64::try_from(limit).unwrap_or(i64::MAX);
+        let placeholders = std::iter::repeat_n("?", machine_ids.len())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = if after.is_some() {
+            format!(
+                "SELECT machine_id, instance_id, next_wake_at_epoch_ms
+                   FROM instances
+                  WHERE status IN ('active', 'waiting')
+                    AND next_wake_at_epoch_ms IS NOT NULL
+                    AND next_wake_at_epoch_ms <= ?1
+                    AND machine_id IN ({placeholders})
+                    AND (
+                        next_wake_at_epoch_ms > ?{}
+                        OR (next_wake_at_epoch_ms = ?{} AND machine_id > ?{})
+                        OR (next_wake_at_epoch_ms = ?{} AND machine_id = ?{} AND instance_id > ?{})
+                    )
+                  ORDER BY next_wake_at_epoch_ms ASC, machine_id ASC, instance_id ASC
+                  LIMIT ?{}",
+                machine_ids.len() + 2,
+                machine_ids.len() + 2,
+                machine_ids.len() + 3,
+                machine_ids.len() + 2,
+                machine_ids.len() + 3,
+                machine_ids.len() + 4,
+                machine_ids.len() + 5,
+            )
+        } else {
+            format!(
+                "SELECT machine_id, instance_id, next_wake_at_epoch_ms
+                   FROM instances
+                  WHERE status IN ('active', 'waiting')
+                    AND next_wake_at_epoch_ms IS NOT NULL
+                    AND next_wake_at_epoch_ms <= ?1
+                    AND machine_id IN ({placeholders})
+                  ORDER BY next_wake_at_epoch_ms ASC, machine_id ASC, instance_id ASC
+                  LIMIT ?{}",
+                machine_ids.len() + 2,
+            )
+        };
+        let conn = self.lock();
+        let mut stmt = conn.prepare(&sql)?;
+        let mut dyn_params: Vec<rusqlite::types::Value> = Vec::with_capacity(machine_ids.len() + 5);
+        dyn_params.push(rusqlite::types::Value::Integer(now_epoch_ms));
+        for m in machine_ids {
+            dyn_params.push(rusqlite::types::Value::Text(m.clone()));
+        }
+        if let Some((due_ms, m, id)) = after {
+            dyn_params.push(rusqlite::types::Value::Integer(due_ms));
+            dyn_params.push(rusqlite::types::Value::Text(m.to_owned()));
+            dyn_params.push(rusqlite::types::Value::Text(id.to_owned()));
+        }
+        dyn_params.push(rusqlite::types::Value::Integer(lim));
+        let rows = stmt.query_map(rusqlite::params_from_iter(dyn_params), |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
     /// Deletes an instance and all of its cascaded `trace_events` and `instance_usage` rows from SQLite.
     pub fn delete_instance(&self, machine_id: &str, instance_id: &str) -> anyhow::Result<bool> {
         let conn = self.lock();
@@ -964,6 +1057,16 @@ impl InstanceStore for SqliteStore {
         limit: usize,
     ) -> anyhow::Result<Vec<(String, String)>> {
         Self::list_due_instances(self, now_epoch_ms, limit)
+    }
+
+    fn list_due_instances_for_machines(
+        &self,
+        now_epoch_ms: i64,
+        machine_ids: &[String],
+        after: Option<(i64, &str, &str)>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<(String, String, i64)>> {
+        Self::list_due_instances_for_machines(self, now_epoch_ms, machine_ids, after, limit)
     }
 
     fn delete_instance(&self, machine_id: &str, instance_id: &str) -> anyhow::Result<bool> {

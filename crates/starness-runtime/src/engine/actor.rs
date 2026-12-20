@@ -351,11 +351,16 @@ impl ActorTask {
         loop {
             self.drain_budget_events();
 
-            let next_sleep = self.engine.next_timer_due_ms().map(|due_ms| {
-                let now = self.engine.clock().now_ms();
-                let wait_ms = (due_ms - now).max(0.0);
-                tokio::time::sleep(Duration::from_secs_f64(wait_ms / 1000.0))
-            });
+            let next_sleep = if self.engine.clock().is_simulated() {
+                None
+            } else {
+                self.engine.next_timer_due_ms().map(|due_ms| {
+                    let now = self.engine.clock().now_ms();
+                    let wait_ms = (due_ms - now).max(0.0);
+                    let dur = Duration::try_from_secs_f64(wait_ms / 1000.0).unwrap_or(Duration::MAX);
+                    tokio::time::sleep(dur)
+                })
+            };
 
             tokio::select! {
                 biased;
@@ -377,9 +382,10 @@ impl ActorTask {
                         }
                         Some(ActorCommand::FireDueTimers { reply }) => {
                             let now = self.engine.clock().now_ms();
+                            let wall_now = self.engine.clock().wall_epoch_ms();
                             let mut fired = 0_usize;
                             while self.engine.status() == MachineStatus::Running {
-                                let Some(ev) = self.engine.pop_due_timer(now) else {
+                                let Some(ev) = self.engine.pop_due_timer_at(now, wall_now) else {
                                     break;
                                 };
                                 fired += 1;
@@ -420,7 +426,8 @@ impl ActorTask {
                 } => {
                     self.drain_budget_events();
                     let now = self.engine.clock().now_ms();
-                    while let Some(ev) = self.engine.pop_due_timer(now) {
+                    let wall_now = self.engine.clock().wall_epoch_ms();
+                    while let Some(ev) = self.engine.pop_due_timer_at(now, wall_now) {
                         let _ = self.process_event(&ev);
                         if self.engine.status() != MachineStatus::Running {
                             break;

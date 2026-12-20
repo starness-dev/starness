@@ -562,6 +562,7 @@ async fn spawn_or_rehydrate_instance(
     let mut chart = reg.chart.clone();
     let mut initial_history = HashMap::new();
     let mut initial_deep_history = HashMap::new();
+    let rehydrated_timers = rehydrated.map(collect_wall_timers);
     let (created_at_ms, engine_snapshot) = match rehydrated {
         Some(saved) => {
             initial_history = saved.history.clone();
@@ -625,9 +626,6 @@ async fn spawn_or_rehydrate_instance(
             )?
         }
         None => {
-            let usage_snapshot = server
-                .store
-                .load_instance_usage_snapshot(&machine_id, &instance_id)?;
             let actor_callbacks = reg
                 .callbacks
                 .clone()
@@ -663,6 +661,14 @@ async fn spawn_or_rehydrate_instance(
         let _p_guard = live.persist_lock.lock().await;
         let snap = live.capture_snapshot(None).await;
         server.store.upsert_instance(&snap)?;
+        if let Some(prev_timers) = rehydrated_timers {
+            let mut map = server
+                .scheduled_timers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.entry((machine_id.clone(), instance_id.clone()))
+                .or_insert(prev_timers);
+        }
         sync_timer_scheduler(server, &snap);
         let usage_snap = live.actor.usage_snapshot();
         if usage_snap.report.totals.calls > 0 || usage_snap.exceeded.is_some() {
@@ -750,6 +756,12 @@ async fn spawn_or_rehydrate_instance(
     let watch_live = Arc::clone(&live);
     tokio::spawn(async move {
         let mut rx = watch_live.actor.subscribe();
+        if !watch_live.finalized.load(Ordering::SeqCst)
+            && let Ok(snap) = sync_and_maybe_finalize(&watch_server, &watch_live, None).await
+            && snap.status.is_terminal()
+        {
+            return;
+        }
         while rx.changed().await.is_ok() {
             if watch_live.finalized.load(Ordering::SeqCst) {
                 break;
@@ -1534,23 +1546,42 @@ async fn handle_http_connection(
                 .clock
                 .wall_epoch_ms()
                 .unwrap_or_else(|| i64::try_from(now_epoch_ms()).unwrap_or(i64::MAX));
-            let due = state.store.list_due_instances(now_ms, limit)?;
-            let checked = due.len();
+            let machine_ids: Vec<String> = state.machines.keys().cloned().collect();
+            let mut checked = 0_usize;
             let mut woken = 0_usize;
             let mut failed = 0_usize;
-            for (machine_id, instance_id) in due {
-                let Some(reg) = state.machines.get(&machine_id).cloned() else {
-                    continue;
-                };
-                match wake_instance(&state, &reg, &machine_id, &instance_id).await {
-                    Ok(WakeOutcome::Checked { woke: true, .. }) => woken += 1,
-                    Ok(_) => {}
-                    Err(err) => {
-                        failed += 1;
-                        eprintln!(
-                            "WARN /internal/timers/tick failed waking `{machine_id}/{instance_id}`: {err:#}"
-                        );
+            let mut after_cursor: Option<(i64, String, String)> = None;
+            while checked < limit {
+                let batch_lim = limit - checked;
+                let after_ref = after_cursor
+                    .as_ref()
+                    .map(|(d, m, id)| (*d, m.as_str(), id.as_str()));
+                let due = state
+                    .store
+                    .list_due_instances_for_machines(now_ms, &machine_ids, after_ref, batch_lim)?;
+                if due.is_empty() {
+                    break;
+                }
+                let batch_len = due.len();
+                for (machine_id, instance_id, due_ms) in due {
+                    checked += 1;
+                    after_cursor = Some((due_ms, machine_id.clone(), instance_id.clone()));
+                    let Some(reg) = state.machines.get(&machine_id).cloned() else {
+                        continue;
+                    };
+                    match wake_instance(&state, &reg, &machine_id, &instance_id).await {
+                        Ok(WakeOutcome::Checked { woke: true, .. }) => woken += 1,
+                        Ok(_) => {}
+                        Err(err) => {
+                            failed += 1;
+                            eprintln!(
+                                "WARN /internal/timers/tick failed waking `{machine_id}/{instance_id}`: {err:#}"
+                            );
+                        }
                     }
+                }
+                if batch_len < batch_lim {
+                    break;
                 }
             }
             write_json_response(
@@ -1601,6 +1632,7 @@ async fn handle_http_connection(
                         "200 OK",
                         &json!({
                             "woke": woke,
+                            "status": instance.status.as_str(),
                             "instance": enriched_instance_json(&reg, &instance)?,
                             "next_wake_at_epoch_ms": next_wake,
                         }),
@@ -1938,15 +1970,6 @@ async fn wake_instance(
     let live = match ensure_live_instance(state, reg, machine_id, instance_id).await? {
         EnsureLiveResult::Live(l) => l,
         EnsureLiveResult::Terminal(after) => {
-            let woke = before.as_ref().is_some_and(|prev| {
-                prev.status != after.status || prev.active_states != after.active_states
-            });
-            if woke {
-                return Ok(WakeOutcome::Checked {
-                    woke: true,
-                    instance: after,
-                });
-            }
             return Ok(WakeOutcome::Terminal(after));
         }
         EnsureLiveResult::NotFound => return Ok(WakeOutcome::NotFound),
@@ -1955,17 +1978,8 @@ async fn wake_instance(
     let _ev_guard = live.event_lock.lock().await;
     let fired = live.actor.fire_due_timers().await.unwrap_or(0);
     let after = sync_and_maybe_finalize(state, &live, None).await?;
-    let woke = fired > 0
-        || before.as_ref().is_some_and(|prev| {
-            prev.status != after.status
-                || prev.active_states != after.active_states
-                || prev.pending_timers != after.pending_timers
-                || prev.pending_raises != after.pending_raises
-                || prev.next_wake_at_epoch_ms != after.next_wake_at_epoch_ms
-                || prev.context != after.context
-        });
     Ok(WakeOutcome::Checked {
-        woke,
+        woke: fired > 0,
         instance: Box::new(after),
     })
 }

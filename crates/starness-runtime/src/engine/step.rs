@@ -861,12 +861,27 @@ impl Engine {
 
     /// Pops and returns the earliest timer whose `due_ms <= now_ms`.
     pub fn pop_due_timer(&mut self, now_ms: f64) -> Option<EngineEvent> {
+        self.pop_due_timer_at(now_ms, None)
+    }
+
+    /// Pops and returns the earliest timer due under either monotonic `now_ms` or wall-clock
+    /// `wall_now_ms` (`wall_due_epoch_ms <= wall_now_ms`).
+    pub fn pop_due_timer_at(
+        &mut self,
+        now_ms: f64,
+        wall_now_ms: Option<i64>,
+    ) -> Option<EngineEvent> {
         if !self.lifecycle.is_running() {
             return None;
         }
         let mut best_idx: Option<usize> = None;
         for (idx, timer) in self.pending_timers.iter().enumerate() {
-            if timer.due_ms <= now_ms {
+            let due_monotonic = timer.due_ms <= now_ms;
+            let due_wall = timer
+                .wall_due_epoch_ms
+                .zip(wall_now_ms)
+                .is_some_and(|(due, wnow)| due <= wnow);
+            if due_monotonic || due_wall {
                 let is_earlier = match best_idx {
                     None => true,
                     Some(prev) => timer.due_ms < self.pending_timers[prev].due_ms,
