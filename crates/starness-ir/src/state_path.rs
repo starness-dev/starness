@@ -155,4 +155,33 @@ mod tests {
         assert!(!active.matches_state_id(&StateId::from("working")));
         assert!(StatePath::parse("idle").matches_state_id(&StateId::from("idle")));
     }
+
+    #[test]
+    fn matches_query_edge_cases_rooted_vs_relative_and_dots() {
+        // Repeated segment matching machine id: rooted query anchors at machine root,
+        // relative query matches any contiguous window.
+        let active = StatePath::parse("m.outer.m.leaf");
+        assert!(active.matches_query("m", "m.outer"));
+        assert!(active.matches_query("m", "m.outer.m"));
+        assert!(!active.matches_query("m", "m.leaf"));
+        assert!(active.matches_query("m", "outer.m"));
+        assert!(active.matches_query("m", "outer.m.leaf"));
+
+        // Empty and dot-only paths/queries never match.
+        assert!(!StatePath::parse("").matches_query("m", "a"));
+        assert!(!StatePath::parse("...").matches_query("m", "a"));
+        assert!(!active.matches_query("m", "..."));
+
+        // Query longer than active path does not match.
+        assert!(!StatePath::parse("m.a").matches_query("m", "a.b.c"));
+        assert!(!StatePath::parse("m.a").matches_query("m", "m.a.b"));
+
+        // Unprefixed active path supports relative matches, rooted queries for its machine,
+        // and rejects queries rooted at a different prefix.
+        let unprefixed = StatePath::parse("parent.child");
+        assert!(unprefixed.matches_query("other", "child"));
+        assert!(unprefixed.matches_query("other", "parent.child"));
+        assert!(unprefixed.matches_query("other", "other.parent"));
+        assert!(!unprefixed.matches_query("other", "wrong.parent"));
+    }
 }

@@ -4035,3 +4035,695 @@ chart = statechart(
     assert!(test_color_out.contains("\x1b[1;32mPASS\x1b[0m"), "{test_color_out}");
     assert!(test_color_out.contains("\x1b[1mSummary:\x1b[0m"), "{test_color_out}");
 }
+
+fn make_cli_temp_dir(prefix: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "{prefix}_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+#[test]
+fn run_typed_input_initializer_happy_invalid_and_secret_marker() {
+    let dir = make_cli_temp_dir("starness_cli_typed_input");
+    let chart_path = dir.join("typed_input.star");
+    std::fs::write(
+        &chart_path,
+        r#"
+ReqIn = record(target = str, retries = int, tag = field(str, "default"))
+WorkCtx = record(label = str, attempts = int)
+WorkOut = record(summary = str, total_attempts = int)
+S = state_space("working", "done")
+
+chart = statechart(
+    id = "typed_input_cli",
+    initial = S.working,
+    input = ReqIn,
+    context = lambda inp: WorkCtx(label = inp.tag + ":" + inp.target, attempts = inp.retries),
+    states = {
+        S.working: state(
+            always = outcome(target = S.done),
+        ),
+        S.done: final_state(
+            output = lambda ctx: WorkOut(summary = ctx.label, total_attempts = ctx.attempts),
+        ),
+    },
+)
+"#,
+    )
+    .expect("write typed input chart");
+
+    // 1. Happy path with `--context` JSON runs `context = lambda inp: ...` and reaches final state/output.
+    let ok = Command::new(bin_path())
+        .arg("run")
+        .arg(&chart_path)
+        .arg("--context")
+        .arg(r#"{"target":"billing","retries":3}"#)
+        .output()
+        .expect("run typed input happy path");
+    let ok_stdout = String::from_utf8_lossy(&ok.stdout);
+    let ok_stderr = String::from_utf8_lossy(&ok.stderr);
+    assert!(
+        ok.status.success(),
+        "happy path failed\nstdout:\n{ok_stdout}\nstderr:\n{ok_stderr}"
+    );
+    assert!(ok_stdout.contains("done=true"), "stdout:\n{ok_stdout}");
+    assert!(
+        ok_stdout.contains("default:billing"),
+        "expected initialized context label in stdout:\n{ok_stdout}"
+    );
+    assert!(
+        ok_stdout.contains("\"total_attempts\": 3") || ok_stdout.contains("\"total_attempts\":3"),
+        "expected final output total_attempts in stdout:\n{ok_stdout}"
+    );
+
+    // 2a. Invalid input: wrong type for `retries`.
+    let wrong_type = Command::new(bin_path())
+        .arg("run")
+        .arg(&chart_path)
+        .arg("--context")
+        .arg(r#"{"target":"billing","retries":"not_an_int"}"#)
+        .output()
+        .expect("run typed input wrong type");
+    assert!(
+        !wrong_type.status.success(),
+        "wrong type must exit non-zero, stdout:\n{}",
+        String::from_utf8_lossy(&wrong_type.stdout)
+    );
+    let wrong_type_err = String::from_utf8_lossy(&wrong_type.stderr);
+    assert!(
+        wrong_type_err.contains("retries") && wrong_type_err.contains("int"),
+        "expected typed diagnostic mentioning `retries` and `int`, got:\n{wrong_type_err}"
+    );
+
+    // 2b. Invalid input: missing required field `target`.
+    let missing_req = Command::new(bin_path())
+        .arg("run")
+        .arg(&chart_path)
+        .arg("--context")
+        .arg(r#"{"retries":2}"#)
+        .output()
+        .expect("run typed input missing required field");
+    assert!(
+        !missing_req.status.success(),
+        "missing required field must exit non-zero, stdout:\n{}",
+        String::from_utf8_lossy(&missing_req.stdout)
+    );
+    let missing_req_err = String::from_utf8_lossy(&missing_req.stderr);
+    assert!(
+        missing_req_err.contains("target") && missing_req_err.contains("invalid launch input"),
+        "expected diagnostic mentioning missing `target`, got:\n{missing_req_err}"
+    );
+
+    // 3. Secret marker in `--context` is rejected cleanly.
+    let secret_marker = Command::new(bin_path())
+        .arg("run")
+        .arg(&chart_path)
+        .arg("--context")
+        .arg(r#"{"target":{"$starness_secret":{"name":"API_KEY","source":"env","service":"starness"}},"retries":1}"#)
+        .output()
+        .expect("run typed input with secret marker");
+    assert!(
+        !secret_marker.status.success(),
+        "secret marker in --context must exit non-zero, stdout:\n{}",
+        String::from_utf8_lossy(&secret_marker.stdout)
+    );
+    let secret_err = String::from_utf8_lossy(&secret_marker.stderr);
+    assert!(
+        secret_err.to_lowercase().contains("secret"),
+        "expected secret rejection diagnostic, got:\n{secret_err}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn serve_sqlite_usage_restart_rehydration_and_cancel_lifecycle() {
+    use std::io::BufReader;
+    use std::process::Stdio;
+
+    let dir = make_cli_temp_dir("starness_cli_serve_lifecycle");
+    let chart_path = dir.join("lifecycle.star");
+    let db_path = dir.join("state.db");
+    std::fs::write(
+        &chart_path,
+        r#"
+Ctx = record(label = field(str, ""))
+S = state_space("waiting", "completed")
+chart = statechart(
+    id = "lifecycle_wf",
+    initial = S.waiting,
+    context = Ctx(),
+    states = {
+        S.waiting: state(
+            on = [transition(event = "COMPLETE", target = S.completed)],
+        ),
+        S.completed: final_state(output = {"ok": True}),
+    },
+)
+"#,
+    )
+    .expect("write lifecycle chart");
+
+    // --- Process 1 ---
+    let mut server1 = Command::new(bin_path())
+        .args(["serve"])
+        .arg(&chart_path)
+        .args(["--bind", "127.0.0.1:0", "--db"])
+        .arg(&db_path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn server1");
+    let mut r1 = BufReader::new(server1.stdout.take().unwrap());
+    let addr1 = read_bound_addr(&mut r1);
+
+    let (code, body) = http_call(
+        &addr1,
+        "POST",
+        "/machines/lifecycle_wf/instances",
+        Some(r#"{"id":"inst-rehydrate","context":{"label":"v1"}}"#),
+    );
+    assert_eq!(code, 201, "create inst-rehydrate failed: {body}");
+    let created: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(created["status"], "waiting");
+
+    // Query usage before restart.
+    let (usage_code1, usage_body1) = http_call(
+        &addr1,
+        "GET",
+        "/machines/lifecycle_wf/instances/inst-rehydrate/usage",
+        None,
+    );
+    assert_eq!(usage_code1, 200, "usage before restart: {usage_body1}");
+    let usage1: serde_json::Value = serde_json::from_str(&usage_body1).unwrap();
+    assert_eq!(usage1["totals"]["calls"], 0);
+
+    // Note: `starness serve` currently passes `shutdown: None` in `bins/starness-cli/src/main.rs`
+    // with no SIGTERM handler wired, so match `serve_rehydrates_in_flight_instances_from_sqlite_db_file_across_restart`.
+    let _ = server1.kill();
+    let _ = server1.wait();
+
+    // --- Process 2: restart against same SQLite DB ---
+    let mut server2 = Command::new(bin_path())
+        .args(["serve"])
+        .arg(&chart_path)
+        .args(["--bind", "127.0.0.1:0", "--db"])
+        .arg(&db_path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn server2");
+    let mut r2 = BufReader::new(server2.stdout.take().unwrap());
+    let addr2 = read_bound_addr(&mut r2);
+
+    // Verify instance rehydrated (not overwritten as `cancelled`).
+    let (get_code, get_body) = http_call(
+        &addr2,
+        "GET",
+        "/machines/lifecycle_wf/instances/inst-rehydrate",
+        None,
+    );
+    assert_eq!(get_code, 200, "get after restart: {get_body}");
+    let rehydrated: serde_json::Value = serde_json::from_str(&get_body).unwrap();
+    assert_eq!(
+        rehydrated["status"], "waiting",
+        "in-flight instance must rehydrate as waiting, not cancelled: {rehydrated}"
+    );
+    assert_eq!(rehydrated["context"]["label"], "v1");
+
+    // Usage works after restart.
+    let (usage_code2, usage_body2) = http_call(
+        &addr2,
+        "GET",
+        "/machines/lifecycle_wf/instances/inst-rehydrate/usage",
+        None,
+    );
+    assert_eq!(usage_code2, 200, "usage after restart: {usage_body2}");
+    let usage2: serde_json::Value = serde_json::from_str(&usage_body2).unwrap();
+    assert_eq!(usage2["totals"]["calls"], 0);
+
+    // Complete the rehydrated instance and verify usage still works after completion.
+    let (done_code, done_body) = http_call(
+        &addr2,
+        "POST",
+        "/machines/lifecycle_wf/instances/inst-rehydrate/events/COMPLETE",
+        None,
+    );
+    assert_eq!(done_code, 200, "complete event: {done_body}");
+    let done_json: serde_json::Value = serde_json::from_str(&done_body).unwrap();
+    assert_eq!(done_json["status"], "completed");
+
+    let (usage_code3, usage_body3) = http_call(
+        &addr2,
+        "GET",
+        "/machines/lifecycle_wf/instances/inst-rehydrate/usage",
+        None,
+    );
+    assert_eq!(usage_code3, 200, "usage after completion: {usage_body3}");
+    let usage3: serde_json::Value = serde_json::from_str(&usage_body3).unwrap();
+    assert_eq!(usage3["totals"]["calls"], 0);
+
+    // Create a second active instance and explicitly cancel via `POST .../cancel`.
+    let (c_create_code, c_create_body) = http_call(
+        &addr2,
+        "POST",
+        "/machines/lifecycle_wf/instances",
+        Some(r#"{"id":"inst-cancel","context":{"label":"to-cancel"}}"#),
+    );
+    assert_eq!(c_create_code, 201, "create inst-cancel: {c_create_body}");
+
+    let (cancel_code, cancel_body) = http_call(
+        &addr2,
+        "POST",
+        "/machines/lifecycle_wf/instances/inst-cancel/cancel",
+        None,
+    );
+    assert_eq!(cancel_code, 200, "cancel inst-cancel: {cancel_body}");
+    let cancelled: serde_json::Value = serde_json::from_str(&cancel_body).unwrap();
+    assert_eq!(cancelled["status"], "cancelled");
+
+    let (check_code, check_body) = http_call(
+        &addr2,
+        "GET",
+        "/machines/lifecycle_wf/instances/inst-cancel",
+        None,
+    );
+    assert_eq!(check_code, 200);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&check_body).unwrap()["status"],
+        "cancelled"
+    );
+
+    let _ = server2.kill();
+    let _ = server2.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn acp_subprocess_multi_turn_state_persists_cancel_and_eof_clean_exit() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::Stdio;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let dir = make_cli_temp_dir("starness_cli_acp_multiturn");
+    let chart_path = dir.join("duplex_agent.star");
+    std::fs::write(
+        &chart_path,
+        r#"
+Ctx = record(
+    turns = field(int, 0),
+    history = field(str, ""),
+    result = field(str, ""),
+)
+S = state_space("ready", "waiting", "done")
+
+def handle_prompt(ctx: Ctx, ev: dict) -> Ctx:
+    text = ev["text"]
+    next_turns = ctx.turns + 1
+    next_hist = text if ctx.history == "" else ctx.history + ";" + text
+    return update(ctx, turns = next_turns, history = next_hist, result = str(next_turns) + ":" + next_hist)
+
+chart = statechart(
+    id = "cli_duplex_agent",
+    initial = S.ready,
+    context = Ctx(),
+    states = {
+        S.ready: state(
+            on = [
+                transition(
+                    event = "PROMPT",
+                    guard = lambda _ctx, ev: ev["text"] == "slow",
+                    target = S.waiting,
+                ),
+                transition(event = "PROMPT", target = S.ready, assign = handle_prompt),
+                transition(event = "CLOSE", target = S.done),
+            ],
+        ),
+        S.waiting: state(
+            after = [after(delay = 30000, target = S.ready)],
+        ),
+        S.done: final_state(),
+    },
+)
+"#,
+    )
+    .expect("write acp fixture");
+
+    let mut child = Command::new(bin_path())
+        .args(["acp"])
+        .arg(&chart_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn starness acp");
+
+    let mut stdin = child.stdin.take().expect("stdin pipe");
+    let stdout = child.stdout.take().expect("stdout pipe");
+    let (tx, rx) = mpsc::channel::<String>();
+    let reader_thread = std::thread::spawn(move || {
+        let reader = BufReader::new(stdout);
+        for line in reader.lines() {
+            match line {
+                Ok(l) => {
+                    if tx.send(l).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let send_msg = |w: &mut std::process::ChildStdin, msg: serde_json::Value| {
+        writeln!(w, "{}", serde_json::to_string(&msg).unwrap()).expect("write jsonrpc");
+        w.flush().expect("flush jsonrpc");
+    };
+    let recv_until_id = |rx: &mpsc::Receiver<String>, want_id: i64| -> (Vec<String>, serde_json::Value) {
+        let mut chunks = Vec::new();
+        loop {
+            let line = rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("timed out waiting for ACP JSON-RPC response");
+            let msg: serde_json::Value = serde_json::from_str(&line).expect("valid JSON-RPC line");
+            if msg.get("id").and_then(serde_json::Value::as_i64) == Some(want_id) {
+                return (chunks, msg);
+            }
+            if msg.get("method").and_then(serde_json::Value::as_str) == Some("session/update")
+                && let Some(text) = msg
+                    .pointer("/params/update/content/text")
+                    .and_then(serde_json::Value::as_str)
+            {
+                chunks.push(text.to_owned());
+            }
+        }
+    };
+
+    // 1. initialize
+    send_msg(
+        &mut stdin,
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}}),
+    );
+    let (_, init_resp) = recv_until_id(&rx, 1);
+    assert_eq!(init_resp["result"]["protocolVersion"], 1);
+    assert_eq!(init_resp["result"]["agentInfo"]["name"], "cli_duplex_agent");
+
+    // 2. session/new
+    send_msg(
+        &mut stdin,
+        serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {"cwd": "."}}),
+    );
+    let (_, new_resp) = recv_until_id(&rx, 2);
+    let session_id = new_resp["result"]["sessionId"]
+        .as_str()
+        .expect("sessionId")
+        .to_owned();
+
+    // 3. session/prompt turn 1
+    send_msg(
+        &mut stdin,
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+            "params": {"sessionId": session_id, "prompt": [{"type": "text", "text": "alpha"}]}
+        }),
+    );
+    let (chunks1, resp1) = recv_until_id(&rx, 3);
+    assert_eq!(resp1["result"]["stopReason"], "end_turn");
+    assert!(
+        chunks1.iter().any(|c| c.contains("1:alpha")),
+        "expected turn 1 state in chunks: {chunks1:?}"
+    );
+
+    // 4. session/prompt turn 2 proves live actor state persists across turns
+    send_msg(
+        &mut stdin,
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 4, "method": "session/prompt",
+            "params": {"sessionId": session_id, "prompt": [{"type": "text", "text": "beta"}]}
+        }),
+    );
+    let (chunks2, resp2) = recv_until_id(&rx, 4);
+    assert_eq!(resp2["result"]["stopReason"], "end_turn");
+    assert!(
+        chunks2.iter().any(|c| c.contains("2:alpha;beta")),
+        "expected turn 2 accumulated state in chunks: {chunks2:?}"
+    );
+
+    // 5. Enter waiting state, send session/cancel, verify cancelled stopReason.
+    send_msg(
+        &mut stdin,
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 5, "method": "session/prompt",
+            "params": {"sessionId": session_id, "prompt": [{"type": "text", "text": "slow"}]}
+        }),
+    );
+    loop {
+        let line = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("timed out waiting for `waiting` update");
+        if line.contains("waiting") {
+            break;
+        }
+    }
+    send_msg(
+        &mut stdin,
+        serde_json::json!({
+            "jsonrpc": "2.0", "method": "session/cancel",
+            "params": {"sessionId": session_id}
+        }),
+    );
+    let (_, cancel_resp) = recv_until_id(&rx, 5);
+    assert_eq!(cancel_resp["result"]["stopReason"], "cancelled");
+
+    // 6. Drop stdin (EOF) and verify clean exit code 0.
+    drop(stdin);
+    let status = child.wait().expect("wait for acp subprocess");
+    let _ = reader_thread.join();
+    assert!(status.success(), "expected clean EOF exit, got {status}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn inspect_secret_availability_checks_env_file_and_keychain_honestly() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let dir = make_cli_temp_dir("starness_cli_inspect_secrets");
+    let mock_kc = dir.join("mock_keychain.json");
+    let secret_file = dir.join("api.secret");
+    let chart_path = dir.join("secrets_inspect.star");
+
+    let env_name = format!("STARNESS_INSPECT_ENV_{}", std::process::id());
+    let kc_name = format!("STARNESS_INSPECT_KC_{}", std::process::id());
+
+    std::fs::write(
+        &chart_path,
+        format!(
+            r#"
+load("@starness/secrets", "SecretSource", "secret")
+load("@starness/exec", "invoke_cmd")
+
+S = state_space("run", "done")
+chart = statechart(
+    id = "inspect_secrets_demo",
+    initial = S.run,
+    states = {{
+        S.run: state(
+            invoke = invoke_cmd(
+                cmd = ["echo", "ok"],
+                env = {{
+                    "ENV_TOK": secret({env_name:?}),
+                    "FILE_TOK": secret({secret_file_path:?}, source = SecretSource.file),
+                    "KC_TOK": secret({kc_name:?}, source = SecretSource.keychain),
+                }},
+                on_done = S.done,
+            ),
+        ),
+        S.done: final_state(),
+    }},
+)
+"#,
+            secret_file_path = secret_file.to_string_lossy()
+        ),
+    )
+    .expect("write secrets_inspect.star");
+
+    let set_mock_secret = |machine: Option<&str>, name: &str, value: &str| {
+        let mut cmd = Command::new(bin_path());
+        cmd.args(["secrets", "set"]);
+        if let Some(m) = machine {
+            cmd.args(["--machine", m]);
+        }
+        cmd.arg(name)
+            .env("STARNESS_KEYCHAIN_MOCK_FILE", &mock_kc)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut p = cmd.spawn().expect("spawn secrets set");
+        writeln!(p.stdin.take().unwrap(), "{value}").unwrap();
+        let out = p.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "secrets set failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    // 1. All three missing -> human output reports MISSING for env, file, and keychain.
+    let missing = Command::new(bin_path())
+        .arg("inspect")
+        .arg(&chart_path)
+        .env("STARNESS_KEYCHAIN_MOCK_FILE", &mock_kc)
+        .env_remove(&env_name)
+        .output()
+        .expect("inspect all missing");
+    assert!(missing.status.success());
+    let missing_out = String::from_utf8_lossy(&missing.stdout);
+    let env_line = missing_out.lines().find(|l| l.contains(&env_name)).unwrap();
+    let file_line = missing_out.lines().find(|l| l.contains("api.secret")).unwrap();
+    let kc_line = missing_out.lines().find(|l| l.contains(&kc_name)).unwrap();
+    assert!(env_line.contains("MISSING"), "env line: {env_line}");
+    assert!(file_line.contains("MISSING"), "file line: {file_line}");
+    assert!(kc_line.contains("MISSING"), "kc line: {kc_line}");
+
+    // 2. Env unset + scoped keychain fallback, file present, keychain present -> all OK with honest source.
+    set_mock_secret(Some("inspect_secrets_demo"), &env_name, "fallback_val");
+    set_mock_secret(None, &kc_name, "kc_val");
+    std::fs::write(&secret_file, "file_val\n").unwrap();
+
+    let fallback = Command::new(bin_path())
+        .arg("inspect")
+        .arg(&chart_path)
+        .env("STARNESS_KEYCHAIN_MOCK_FILE", &mock_kc)
+        .env_remove(&env_name)
+        .output()
+        .expect("inspect keychain fallback + file + kc");
+    assert!(fallback.status.success());
+    let fallback_out = String::from_utf8_lossy(&fallback.stdout);
+    let env_line2 = fallback_out.lines().find(|l| l.contains(&env_name)).unwrap();
+    let file_line2 = fallback_out.lines().find(|l| l.contains("api.secret")).unwrap();
+    let kc_line2 = fallback_out.lines().find(|l| l.contains(&kc_name)).unwrap();
+    assert!(env_line2.contains("OK (keychain)"), "env fallback line: {env_line2}");
+    assert!(file_line2.contains("OK (file)"), "file present line: {file_line2}");
+    assert!(kc_line2.contains("OK (keychain)"), "kc present line: {kc_line2}");
+
+    // 3. Env explicitly set -> reports `OK (env)`.
+    let env_present = Command::new(bin_path())
+        .arg("inspect")
+        .arg(&chart_path)
+        .env("STARNESS_KEYCHAIN_MOCK_FILE", &mock_kc)
+        .env(&env_name, "direct_env_val")
+        .output()
+        .expect("inspect env present");
+    assert!(env_present.status.success());
+    let env_present_out = String::from_utf8_lossy(&env_present.stdout);
+    let env_line3 = env_present_out.lines().find(|l| l.contains(&env_name)).unwrap();
+    assert!(env_line3.contains("OK (env)"), "env direct line: {env_line3}");
+
+    // 4. JSON mode reports all three static secret declarations cleanly (zero I/O).
+    let json_out = Command::new(bin_path())
+        .args(["inspect", "--json", "--no-diagram"])
+        .arg(&chart_path)
+        .env("STARNESS_KEYCHAIN_MOCK_FILE", &mock_kc)
+        .output()
+        .expect("inspect --json");
+    assert!(json_out.status.success());
+    let parsed: serde_json::Value =
+        serde_json::from_str(&String::from_utf8_lossy(&json_out.stdout)).expect("valid JSON");
+    let secrets = parsed["secrets"].as_array().expect("secrets array");
+    assert_eq!(secrets.len(), 3, "expected 3 secrets in JSON: {parsed}");
+    let sources: Vec<&str> = secrets
+        .iter()
+        .filter_map(|s| s["source"].as_str())
+        .collect();
+    assert!(sources.contains(&"env"), "sources: {sources:?}");
+    assert!(sources.contains(&"file"), "sources: {sources:?}");
+    assert!(sources.contains(&"keychain"), "sources: {sources:?}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn check_rejects_secret_in_context_and_final_state_output() {
+    let dir = make_cli_temp_dir("starness_cli_secret_positions");
+
+    // 1. Disallowed `secret(...)` in static `context = ...` produces spanned diagnostic.
+    let bad_ctx = dir.join("bad_ctx.star");
+    std::fs::write(
+        &bad_ctx,
+        r#"
+load("@starness/secrets", "secret")
+S = state_space("idle")
+chart = statechart(
+    id = "bad_secret_ctx_cli",
+    initial = S.idle,
+    context = {"token": secret("API_KEY")},
+    states = {
+        S.idle: state(),
+    },
+)
+"#,
+    )
+    .expect("write bad_ctx.star");
+    let ctx_out = Command::new(bin_path())
+        .arg("check")
+        .arg(&bad_ctx)
+        .output()
+        .expect("starness check bad_ctx.star");
+    assert!(
+        !ctx_out.status.success(),
+        "secret in context must fail `starness check`"
+    );
+    let ctx_stderr = String::from_utf8_lossy(&ctx_out.stderr);
+    assert!(
+        ctx_stderr.contains("context") && ctx_stderr.contains("secret"),
+        "expected context secret diagnostic, got:\n{ctx_stderr}"
+    );
+    assert!(
+        ctx_stderr.contains("bad_ctx.star"),
+        "expected spanned file path in diagnostic, got:\n{ctx_stderr}"
+    );
+
+    // 2. Disallowed `secret(...)` in static `final_state(output = {...})`.
+    let bad_out = dir.join("bad_final_output.star");
+    std::fs::write(
+        &bad_out,
+        r#"
+load("@starness/secrets", "secret")
+S = state_space("go", "done")
+chart = statechart(
+    id = "bad_secret_output_cli",
+    initial = S.go,
+    states = {
+        S.go: state(always = outcome(target = S.done)),
+        S.done: final_state(output = {"leaked": secret("API_KEY")}),
+    },
+)
+"#,
+    )
+    .expect("write bad_final_output.star");
+    let final_out = Command::new(bin_path())
+        .arg("check")
+        .arg(&bad_out)
+        .output()
+        .expect("starness check bad_final_output.star");
+    assert!(
+        !final_out.status.success(),
+        "secret in final_state output must fail `starness check`"
+    );
+    let final_stderr = String::from_utf8_lossy(&final_out.stderr);
+    assert!(
+        final_stderr.to_lowercase().contains("secret"),
+        "expected secret rejection diagnostic for final_state output, got:\n{final_stderr}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -1463,6 +1463,81 @@ chart = statechart(
     }
 
     #[test]
+    fn invoke_statechart_validates_static_input_against_declared_input_schema() {
+        let child_src = r#"
+ChildIn = record(path = str, retries = field(int, 1))
+ChildCtx = record(internal_state = str, count = int)
+S = state_space("go", "done")
+chart = statechart(
+    id = "typed_child",
+    initial = S.go,
+    input = ChildIn,
+    context = lambda inp: ChildCtx(internal_state = inp.path, count = inp.retries),
+    states = {
+        S.go: state(always = outcome(target = S.done)),
+        S.done: final_state(),
+    },
+)
+"#;
+        let compile_parent = |parent_input: &str| {
+            let parent_src = format!(
+                r#"
+load("child.star", child_chart = "chart")
+S = state_space("run", "done")
+chart = statechart(
+    id = "parent",
+    initial = S.run,
+    states = {{
+        S.run: state(invoke = invoke_statechart(chart = child_chart, input = {parent_input}, on_done = S.done)),
+        S.done: final_state(),
+    }},
+)
+"#
+            );
+            let resolver = InMemoryResolver::new(HashMap::from([(
+                "child.star".to_owned(),
+                child_src.to_owned(),
+            )]));
+            compile_with_resolver("parent.star", &parent_src, "chart", &resolver)
+        };
+
+        // Valid dict matching `ChildIn` (NOT `ChildCtx`) passes static validation.
+        assert!(
+            compile_parent(r#"{"path": "src/", "retries": 3}"#).is_ok(),
+            "valid dict matching ChildIn should compile"
+        );
+
+        // Passing a `ChildCtx` field name fails because `child.ir.schema.input` takes precedence.
+        let ctx_field_err = compile_parent(r#"{"internal_state": "src/"}"#)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            ctx_field_err.contains("unknown input field `internal_state`")
+                && ctx_field_err.contains("ChildIn"),
+            "got: {ctx_field_err}"
+        );
+
+        // Wrong field type in static dict fails.
+        let wrong_type_err = compile_parent(r#"{"path": "src/", "retries": "three"}"#)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            wrong_type_err.contains("invalid input field `retries`")
+                && wrong_type_err.contains("ChildIn"),
+            "got: {wrong_type_err}"
+        );
+
+        // Non-dict literal fails.
+        let non_dict_err = compile_parent(r#"["not", "a", "dict"]"#)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            non_dict_err.contains("must be `ChildIn` or a dict matching its fields"),
+            "got: {non_dict_err}"
+        );
+    }
+
+    #[test]
     fn invoke_statechart_rejects_unbounded_cycles_and_allows_max_depth() {
         let cycle_src = r#"
 S = state_space("run", "done")
