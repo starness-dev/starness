@@ -87,7 +87,7 @@ impl InvokeKind {
                 BuiltinService::Mcp => Some(Self::Mcp),
                 BuiltinService::Http => Some(Self::Http),
                 BuiltinService::Statechart => Some(Self::StateChart),
-                BuiltinService::Batch => None,
+                BuiltinService::Batch | BuiltinService::Clock => None,
             },
             ServiceRef::Custom(_) => None,
         }

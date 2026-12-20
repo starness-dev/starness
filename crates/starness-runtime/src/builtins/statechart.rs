@@ -146,12 +146,13 @@ pub async fn execute_statechart(
             (hub, meta.invoke_id.as_str())
         });
     let started = Instant::now();
-    let actor = StarnessActor::spawn_with_parent_depth_and_input(
+    let actor = StarnessActor::spawn_with_parent_depth_clock_and_input(
         &child_chart,
         child_callbacks,
         parent_ref,
         next_depth,
         scope.parent_mailbox.clone(),
+        Arc::clone(exec.clock()),
         raw_input,
     )
     .with_context(|| format!("failed to spawn child statechart `{}`", child_chart.ir.id))?;

@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use crate::TraceRecord;
 use crate::blob_store::{BlobRef, StoredBlobMeta};
-use crate::engine::{PersistedRaise, PersistedTimer};
+use crate::engine::{PersistedRaise, PersistedTimer, earliest_wall_epoch_ms};
 
 /// Lifecycle state of a hosted statechart instance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,6 +73,8 @@ pub struct InstanceSnapshot {
     pub pending_timers: Vec<PersistedTimer>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_raises: Vec<PersistedRaise>,
+    #[serde(default)]
+    pub next_wake_at_epoch_ms: Option<i64>,
     pub context: Value,
     #[serde(default)]
     pub output: Value,
@@ -119,6 +121,32 @@ pub trait InstanceStore: Send + Sync + std::fmt::Debug {
 
     /// Lists all non-terminal (`active` or `waiting`) instances across all machines for startup rehydration.
     fn list_resumable_instances(&self) -> anyhow::Result<Vec<InstanceSnapshot>>;
+
+    /// Lists up to `limit` `(machine_id, instance_id)` pairs for non-terminal instances with a
+    /// `next_wake_at_epoch_ms <= now_epoch_ms`, ordered earliest first.
+    fn list_due_instances(
+        &self,
+        now_epoch_ms: i64,
+        limit: usize,
+    ) -> anyhow::Result<Vec<(String, String)>>;
+
+    /// Lists up to `limit` due `(machine_id, instance_id, next_wake_at_epoch_ms)` rows restricted to
+    /// `machine_ids`, optionally resuming after the keyset cursor `(due_ms, machine_id, instance_id)`.
+    fn list_due_instances_for_machines(
+        &self,
+        now_epoch_ms: i64,
+        machine_ids: &[String],
+        after: Option<(i64, &str, &str)>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<(String, String, i64)>> {
+        let _ = (machine_ids, after);
+        Ok(self
+            .list_due_instances(now_epoch_ms, limit)?
+            .into_iter()
+            .filter(|(m, _)| machine_ids.is_empty() || machine_ids.iter().any(|x| x == m))
+            .map(|(m, id)| (m, id, now_epoch_ms))
+            .collect())
+    }
 
     /// Deletes an instance and its persisted trace/usage records.
     fn delete_instance(&self, machine_id: &str, instance_id: &str) -> anyhow::Result<bool>;
@@ -259,13 +287,14 @@ impl SqliteStore {
                  active_states  TEXT NOT NULL,
                  history        TEXT NOT NULL,
                  deep_history   TEXT NOT NULL DEFAULT '{}',
-                 pending_timers TEXT NOT NULL DEFAULT '[]',
-                 pending_raises TEXT NOT NULL DEFAULT '[]',
-                 context        TEXT NOT NULL,
-                 output         TEXT NOT NULL,
-                 error          TEXT,
-                 created_at_ms  INTEGER NOT NULL,
-                 updated_at_ms  INTEGER NOT NULL,
+                 pending_timers         TEXT NOT NULL DEFAULT '[]',
+                 pending_raises         TEXT NOT NULL DEFAULT '[]',
+                 next_wake_at_epoch_ms  INTEGER,
+                 context                TEXT NOT NULL,
+                 output                 TEXT NOT NULL,
+                 error                  TEXT,
+                 created_at_ms          INTEGER NOT NULL,
+                 updated_at_ms          INTEGER NOT NULL,
                  PRIMARY KEY (machine_id, instance_id)
              );
 
@@ -320,6 +349,68 @@ impl SqliteStore {
         )
         .context("failed initializing SQLite schema")?;
 
+        let has_next_wake_col = {
+            let mut stmt = conn.prepare("PRAGMA table_info(instances)")?;
+            let cols = stmt.query_map([], |row| row.get::<_, String>(1))?;
+            let mut found = false;
+            for c in cols {
+                if c? == "next_wake_at_epoch_ms" {
+                    found = true;
+                    break;
+                }
+            }
+            found
+        };
+        if !has_next_wake_col {
+            conn.execute(
+                "ALTER TABLE instances ADD COLUMN next_wake_at_epoch_ms INTEGER",
+                [],
+            )
+            .context("failed adding next_wake_at_epoch_ms column to instances")?;
+        }
+        // One-time idempotent backfill for pre-existing sleeping rows upgraded without `next_wake_at_epoch_ms`.
+        {
+            let mut stmt = conn.prepare(
+                "SELECT machine_id, instance_id, COALESCE(pending_timers, '[]'), COALESCE(pending_raises, '[]')
+                   FROM instances
+                  WHERE status IN ('active', 'waiting')
+                    AND next_wake_at_epoch_ms IS NULL
+                    AND (COALESCE(pending_timers, '[]') != '[]' OR COALESCE(pending_raises, '[]') != '[]')",
+            )?;
+            let candidates = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            drop(stmt);
+            for (machine_id, instance_id, timers_str, raises_str) in candidates {
+                let timers: Vec<PersistedTimer> =
+                    serde_json::from_str(&timers_str).unwrap_or_default();
+                let raises: Vec<PersistedRaise> =
+                    serde_json::from_str(&raises_str).unwrap_or_default();
+                if let Some(due_ms) = earliest_wall_epoch_ms(&timers, &raises) {
+                    conn.execute(
+                        "UPDATE instances SET next_wake_at_epoch_ms = ?1
+                          WHERE machine_id = ?2 AND instance_id = ?3 AND next_wake_at_epoch_ms IS NULL",
+                        params![due_ms, machine_id, instance_id],
+                    )
+                    .context("failed backfilling next_wake_at_epoch_ms")?;
+                }
+            }
+        }
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_instances_next_wake
+                 ON instances (next_wake_at_epoch_ms)
+              WHERE next_wake_at_epoch_ms IS NOT NULL AND status IN ('active', 'waiting')",
+            [],
+        )
+        .context("failed creating next_wake_at_epoch_ms index")?;
+
         Ok(Self {
             target: normalized_target,
             conn: Mutex::new(conn),
@@ -344,14 +435,20 @@ impl SqliteStore {
         let deep_history = serde_json::to_string(&snap.deep_history)?;
         let pending_timers = serde_json::to_string(&snap.pending_timers)?;
         let pending_raises = serde_json::to_string(&snap.pending_raises)?;
+        let next_wake = if snap.status.is_terminal() {
+            None
+        } else {
+            earliest_wall_epoch_ms(&snap.pending_timers, &snap.pending_raises)
+        };
         let context = serde_json::to_string(&snap.context)?;
         let output = serde_json::to_string(&snap.output)?;
         let conn = self.lock();
         let inserted = conn.execute(
             "INSERT OR IGNORE INTO instances (
                 machine_id, instance_id, status, done, active_states, history, deep_history,
-                pending_timers, pending_raises, context, output, error, created_at_ms, updated_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                pending_timers, pending_raises, next_wake_at_epoch_ms, context, output, error,
+                created_at_ms, updated_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             params![
                 snap.machine,
                 snap.id,
@@ -362,6 +459,7 @@ impl SqliteStore {
                 deep_history,
                 pending_timers,
                 pending_raises,
+                next_wake,
                 context,
                 output,
                 snap.error,
@@ -379,14 +477,20 @@ impl SqliteStore {
         let deep_history = serde_json::to_string(&snap.deep_history)?;
         let pending_timers = serde_json::to_string(&snap.pending_timers)?;
         let pending_raises = serde_json::to_string(&snap.pending_raises)?;
+        let next_wake = if snap.status.is_terminal() {
+            None
+        } else {
+            earliest_wall_epoch_ms(&snap.pending_timers, &snap.pending_raises)
+        };
         let context = serde_json::to_string(&snap.context)?;
         let output = serde_json::to_string(&snap.output)?;
         let conn = self.lock();
         conn.execute(
             "INSERT INTO instances (
                 machine_id, instance_id, status, done, active_states, history, deep_history,
-                pending_timers, pending_raises, context, output, error, created_at_ms, updated_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                pending_timers, pending_raises, next_wake_at_epoch_ms, context, output, error,
+                created_at_ms, updated_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
              ON CONFLICT(machine_id, instance_id) DO UPDATE SET
                 status = excluded.status,
                 done = excluded.done,
@@ -395,6 +499,7 @@ impl SqliteStore {
                 deep_history = excluded.deep_history,
                 pending_timers = excluded.pending_timers,
                 pending_raises = excluded.pending_raises,
+                next_wake_at_epoch_ms = excluded.next_wake_at_epoch_ms,
                 context = excluded.context,
                 output = excluded.output,
                 error = excluded.error,
@@ -409,6 +514,7 @@ impl SqliteStore {
                 deep_history,
                 pending_timers,
                 pending_raises,
+                next_wake,
                 context,
                 output,
                 snap.error,
@@ -429,7 +535,8 @@ impl SqliteStore {
         let mut stmt = conn.prepare_cached(
             "SELECT machine_id, instance_id, status, done, active_states, history,
                     COALESCE(deep_history, '{}'), COALESCE(pending_timers, '[]'),
-                    COALESCE(pending_raises, '[]'), context, output, error, created_at_ms, updated_at_ms
+                    COALESCE(pending_raises, '[]'), next_wake_at_epoch_ms, context, output, error,
+                    created_at_ms, updated_at_ms
                FROM instances
               WHERE machine_id = ?1 AND instance_id = ?2",
         )?;
@@ -452,7 +559,8 @@ impl SqliteStore {
             let mut stmt = conn.prepare_cached(
                 "SELECT machine_id, instance_id, status, done, active_states, history,
                         COALESCE(deep_history, '{}'), COALESCE(pending_timers, '[]'),
-                        COALESCE(pending_raises, '[]'), context, output, error, created_at_ms, updated_at_ms
+                        COALESCE(pending_raises, '[]'), next_wake_at_epoch_ms, context, output, error,
+                        created_at_ms, updated_at_ms
                    FROM instances
                   WHERE machine_id = ?1 AND status = ?2
                   ORDER BY updated_at_ms DESC, instance_id ASC
@@ -466,7 +574,8 @@ impl SqliteStore {
             let mut stmt = conn.prepare_cached(
                 "SELECT machine_id, instance_id, status, done, active_states, history,
                         COALESCE(deep_history, '{}'), COALESCE(pending_timers, '[]'),
-                        COALESCE(pending_raises, '[]'), context, output, error, created_at_ms, updated_at_ms
+                        COALESCE(pending_raises, '[]'), next_wake_at_epoch_ms, context, output, error,
+                        created_at_ms, updated_at_ms
                    FROM instances
                   WHERE machine_id = ?1
                   ORDER BY updated_at_ms DESC, instance_id ASC
@@ -508,12 +617,121 @@ impl SqliteStore {
         let mut stmt = conn.prepare(
             "SELECT machine_id, instance_id, status, done, active_states, history,
                     COALESCE(deep_history, '{}'), COALESCE(pending_timers, '[]'),
-                    COALESCE(pending_raises, '[]'), context, output, error, created_at_ms, updated_at_ms
+                    COALESCE(pending_raises, '[]'), next_wake_at_epoch_ms, context, output, error,
+                    created_at_ms, updated_at_ms
                FROM instances
               WHERE status IN ('active', 'waiting')
               ORDER BY created_at_ms ASC, instance_id ASC",
         )?;
         let rows = stmt.query_map([], row_to_snapshot)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Lists up to `limit` `(machine_id, instance_id)` pairs for non-terminal instances whose
+    /// persisted `next_wake_at_epoch_ms` is due (`<= now_epoch_ms`), ordered earliest first.
+    pub fn list_due_instances(
+        &self,
+        now_epoch_ms: i64,
+        limit: usize,
+    ) -> anyhow::Result<Vec<(String, String)>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let lim = i64::try_from(limit).unwrap_or(i64::MAX);
+        let conn = self.lock();
+        let mut stmt = conn.prepare_cached(
+            "SELECT machine_id, instance_id
+               FROM instances
+              WHERE status IN ('active', 'waiting')
+                AND next_wake_at_epoch_ms IS NOT NULL
+                AND next_wake_at_epoch_ms <= ?1
+              ORDER BY next_wake_at_epoch_ms ASC, machine_id ASC, instance_id ASC
+              LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![now_epoch_ms, lim], |row| {
+            let machine: String = row.get(0)?;
+            let id: String = row.get(1)?;
+            Ok((machine, id))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Lists up to `limit` due `(machine_id, instance_id, next_wake_at_epoch_ms)` rows restricted to
+    /// `machine_ids`, optionally resuming after keyset cursor `(due_ms, machine_id, instance_id)`.
+    pub fn list_due_instances_for_machines(
+        &self,
+        now_epoch_ms: i64,
+        machine_ids: &[String],
+        after: Option<(i64, &str, &str)>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<(String, String, i64)>> {
+        if limit == 0 || machine_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let lim = i64::try_from(limit).unwrap_or(i64::MAX);
+        let placeholders = std::iter::repeat_n("?", machine_ids.len())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = if after.is_some() {
+            format!(
+                "SELECT machine_id, instance_id, next_wake_at_epoch_ms
+                   FROM instances
+                  WHERE status IN ('active', 'waiting')
+                    AND next_wake_at_epoch_ms IS NOT NULL
+                    AND next_wake_at_epoch_ms <= ?1
+                    AND machine_id IN ({placeholders})
+                    AND (
+                        next_wake_at_epoch_ms > ?{}
+                        OR (next_wake_at_epoch_ms = ?{} AND machine_id > ?{})
+                        OR (next_wake_at_epoch_ms = ?{} AND machine_id = ?{} AND instance_id > ?{})
+                    )
+                  ORDER BY next_wake_at_epoch_ms ASC, machine_id ASC, instance_id ASC
+                  LIMIT ?{}",
+                machine_ids.len() + 2,
+                machine_ids.len() + 2,
+                machine_ids.len() + 3,
+                machine_ids.len() + 2,
+                machine_ids.len() + 3,
+                machine_ids.len() + 4,
+                machine_ids.len() + 5,
+            )
+        } else {
+            format!(
+                "SELECT machine_id, instance_id, next_wake_at_epoch_ms
+                   FROM instances
+                  WHERE status IN ('active', 'waiting')
+                    AND next_wake_at_epoch_ms IS NOT NULL
+                    AND next_wake_at_epoch_ms <= ?1
+                    AND machine_id IN ({placeholders})
+                  ORDER BY next_wake_at_epoch_ms ASC, machine_id ASC, instance_id ASC
+                  LIMIT ?{}",
+                machine_ids.len() + 2,
+            )
+        };
+        let conn = self.lock();
+        let mut stmt = conn.prepare(&sql)?;
+        let mut dyn_params: Vec<rusqlite::types::Value> = Vec::with_capacity(machine_ids.len() + 5);
+        dyn_params.push(rusqlite::types::Value::Integer(now_epoch_ms));
+        for m in machine_ids {
+            dyn_params.push(rusqlite::types::Value::Text(m.clone()));
+        }
+        if let Some((due_ms, m, id)) = after {
+            dyn_params.push(rusqlite::types::Value::Integer(due_ms));
+            dyn_params.push(rusqlite::types::Value::Text(m.to_owned()));
+            dyn_params.push(rusqlite::types::Value::Text(id.to_owned()));
+        }
+        dyn_params.push(rusqlite::types::Value::Integer(lim));
+        let rows = stmt.query_map(rusqlite::params_from_iter(dyn_params), |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);
@@ -833,6 +1051,24 @@ impl InstanceStore for SqliteStore {
         Self::list_resumable_instances(self)
     }
 
+    fn list_due_instances(
+        &self,
+        now_epoch_ms: i64,
+        limit: usize,
+    ) -> anyhow::Result<Vec<(String, String)>> {
+        Self::list_due_instances(self, now_epoch_ms, limit)
+    }
+
+    fn list_due_instances_for_machines(
+        &self,
+        now_epoch_ms: i64,
+        machine_ids: &[String],
+        after: Option<(i64, &str, &str)>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<(String, String, i64)>> {
+        Self::list_due_instances_for_machines(self, now_epoch_ms, machine_ids, after, limit)
+    }
+
     fn delete_instance(&self, machine_id: &str, instance_id: &str) -> anyhow::Result<bool> {
         Self::delete_instance(self, machine_id, instance_id)
     }
@@ -954,11 +1190,12 @@ fn row_to_snapshot(row: &rusqlite::Row<'_>) -> rusqlite::Result<InstanceSnapshot
     let deep_history_str: String = row.get(6)?;
     let pending_timers_str: String = row.get(7)?;
     let pending_raises_str: String = row.get(8)?;
-    let context_str: String = row.get(9)?;
-    let output_str: String = row.get(10)?;
-    let error: Option<String> = row.get(11)?;
-    let created_i64: i64 = row.get(12)?;
-    let updated_i64: i64 = row.get(13)?;
+    let next_wake_at_epoch_ms: Option<i64> = row.get(9)?;
+    let context_str: String = row.get(10)?;
+    let output_str: String = row.get(11)?;
+    let error: Option<String> = row.get(12)?;
+    let created_i64: i64 = row.get(13)?;
+    let updated_i64: i64 = row.get(14)?;
 
     let status = InstanceStatus::parse_str(&status_str).unwrap_or(InstanceStatus::Waiting);
     let active_states: Vec<String> = serde_json::from_str(&active_states_str).unwrap_or_default();
@@ -982,6 +1219,7 @@ fn row_to_snapshot(row: &rusqlite::Row<'_>) -> rusqlite::Result<InstanceSnapshot
         deep_history,
         pending_timers,
         pending_raises,
+        next_wake_at_epoch_ms,
         context,
         output,
         error,
@@ -1039,6 +1277,7 @@ mod tests {
             deep_history: HashMap::new(),
             pending_timers: Vec::new(),
             pending_raises: Vec::new(),
+            next_wake_at_epoch_ms: None,
             context: json!({"approvals": 1}),
             output: Value::Null,
             error: None,
@@ -1116,6 +1355,7 @@ mod tests {
             error: None,
             pending_timers: Vec::new(),
             pending_raises: Vec::new(),
+            next_wake_at_epoch_ms: None,
             created_at_ms: 100,
             updated_at_ms: 200,
         };
@@ -1209,6 +1449,7 @@ mod tests {
             deep_history: HashMap::new(),
             pending_timers: Vec::new(),
             pending_raises: Vec::new(),
+            next_wake_at_epoch_ms: None,
             context: json!({}),
             output: Value::Null,
             error: None,
@@ -1256,5 +1497,159 @@ mod tests {
         assert!(store.delete_instance("docs", "i1").unwrap());
         assert!(store.list_blobs("docs", "i1").unwrap().is_empty());
         assert!(store.get_blob("docs", "i1", "b_early").unwrap().is_none());
+    }
+
+    #[test]
+    fn sqlite_store_migrates_pre_wave4c_schema_backfills_and_ignores_stale_next_wake() {
+        let dir = std::env::temp_dir().join(format!(
+            "starness_migrate_wake_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("legacy.db");
+
+        // Create pre-PR-#79 `instances` table without `next_wake_at_epoch_ms`.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE instances (
+                    machine_id TEXT NOT NULL,
+                    instance_id TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    done INTEGER NOT NULL,
+                    active_states TEXT NOT NULL,
+                    history TEXT NOT NULL,
+                    deep_history TEXT NOT NULL DEFAULT '{}',
+                    pending_timers TEXT NOT NULL DEFAULT '[]',
+                    pending_raises TEXT NOT NULL DEFAULT '[]',
+                    context TEXT NOT NULL,
+                    output TEXT NOT NULL,
+                    error TEXT,
+                    created_at_ms INTEGER NOT NULL,
+                    updated_at_ms INTEGER NOT NULL,
+                    PRIMARY KEY (machine_id, instance_id)
+                );",
+            )
+            .unwrap();
+            let timers = json!([{
+                "owner_state": "waiting",
+                "after_index": 0,
+                "deadline": { "wall_epoch_ms": { "due_at_epoch_ms": 5_000 } }
+            }]);
+            conn.execute(
+                "INSERT INTO instances (
+                    machine_id, instance_id, status, done, active_states, history,
+                    deep_history, pending_timers, pending_raises, context, output,
+                    error, created_at_ms, updated_at_ms
+                 ) VALUES ('m', 'legacy-1', 'waiting', 0, '[\"waiting\"]', '{}', '{}', ?1, '[]', '{}', 'null', NULL, 100, 100)",
+                params![timers.to_string()],
+            )
+            .unwrap();
+        }
+
+        let store = SqliteStore::open(db_path.to_str().unwrap()).unwrap();
+        let due = store.list_due_instances(5_000, 10).unwrap();
+        assert_eq!(due, vec![("m".to_owned(), "legacy-1".to_owned())]);
+
+        // Stale `next_wake_at_epoch_ms` on an empty timer list must be ignored on write.
+        let mut stale = store.get_instance("m", "legacy-1").unwrap().unwrap();
+        stale.pending_timers.clear();
+        stale.pending_raises.clear();
+        stale.next_wake_at_epoch_ms = Some(1234);
+        store.upsert_instance(&stale).unwrap();
+        let reloaded = store.get_instance("m", "legacy-1").unwrap().unwrap();
+        assert_eq!(reloaded.next_wake_at_epoch_ms, None);
+        assert!(store.list_due_instances(999_999, 10).unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proptest_snapshot_timer_deadline_roundtrip_under_arbitrary_precision() {
+        use proptest::prelude::*;
+        use crate::engine::{EngineLifecycle, EngineSnapshot, TimerDeadline};
+
+        let deadline_strat = prop_oneof![
+            (0.0_f64..1_000_000.0_f64).prop_map(|ms| TimerDeadline::RelativeMs {
+                remaining_ms: ms.round(),
+            }),
+            (0_i64..2_000_000_000_000_i64)
+                .prop_map(|due_at_epoch_ms| TimerDeadline::WallEpochMs { due_at_epoch_ms }),
+        ];
+        let timers_strat = proptest::collection::vec(deadline_strat.clone(), 0..6);
+        let raises_strat = proptest::collection::vec(deadline_strat, 0..6);
+
+        let mut runner = proptest::test_runner::TestRunner::new(
+            proptest::test_runner::Config::with_cases(128),
+        );
+        runner
+            .run(&(timers_strat, raises_strat), |(t_deadlines, r_deadlines)| {
+                let pending_timers: Vec<PersistedTimer> = t_deadlines
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, deadline)| PersistedTimer {
+                        owner_state: format!("s{idx}"),
+                        after_index: idx,
+                        deadline,
+                    })
+                    .collect();
+                let pending_raises: Vec<PersistedRaise> = r_deadlines
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, deadline)| PersistedRaise {
+                        send_id: if idx % 2 == 0 {
+                            Some(format!("r{idx}"))
+                        } else {
+                            None
+                        },
+                        event: format!("EV_{idx}"),
+                        payload: json!({"n": idx}),
+                        deadline,
+                    })
+                    .collect();
+                let expected = earliest_wall_epoch_ms(&pending_timers, &pending_raises);
+
+                let es = EngineSnapshot {
+                    active_states: vec!["waiting".into()],
+                    history: HashMap::new(),
+                    deep_history: HashMap::new(),
+                    context: json!({"k": 1}),
+                    lifecycle: EngineLifecycle::Running,
+                    pending_timers: pending_timers.clone(),
+                    pending_raises: pending_raises.clone(),
+                };
+                let es_rt: EngineSnapshot =
+                    serde_json::from_str(&serde_json::to_string(&es).unwrap()).unwrap();
+                prop_assert_eq!(es_rt.next_wake_at_epoch_ms(), expected);
+                prop_assert_eq!(es_rt.pending_timers.len(), pending_timers.len());
+                prop_assert_eq!(es_rt.pending_raises.len(), pending_raises.len());
+
+                let is = InstanceSnapshot {
+                    machine: "m".into(),
+                    id: "i".into(),
+                    status: InstanceStatus::Waiting,
+                    done: false,
+                    active_states: vec!["waiting".into()],
+                    history: HashMap::new(),
+                    deep_history: HashMap::new(),
+                    pending_timers,
+                    pending_raises,
+                    next_wake_at_epoch_ms: expected,
+                    context: json!({}),
+                    output: Value::Null,
+                    error: None,
+                    created_at_ms: 1,
+                    updated_at_ms: 2,
+                };
+                let is_rt: InstanceSnapshot =
+                    serde_json::from_str(&serde_json::to_string(&is).unwrap()).unwrap();
+                prop_assert_eq!(is_rt.next_wake_at_epoch_ms, expected);
+                Ok(())
+            })
+            .unwrap();
     }
 }

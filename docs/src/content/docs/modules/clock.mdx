@@ -1,0 +1,69 @@
+---
+title: "@starness/clock"
+description: Read deterministic wall-clock timestamps inside workflows without shelling out to OS date.
+---
+
+`@starness/clock` provides an in-process, deterministic time effect backed by the runtime's `EngineClock`. It replaces `invoke_cmd(["date", ...])` workarounds with a typed `ClockResult` that reads `RealClock` in production and `SimulatedClock` in `@starness/test`.
+
+## Signatures
+
+```python
+load("@starness/clock", "invoke_clock", "clock_result", "ClockResult")
+
+ClockResult = record(
+    epoch_ms = int,
+    rfc3339 = str,
+    tz = str,
+)
+
+invoke_clock(
+    id = None,
+    tz = "UTC",      # str or `lambda ctx: ...`
+    on_done = None,
+    on_error = None,
+) -> Invoke
+
+clock_result(event: dict) -> ClockResult
+```
+
+## Supported Timezones (`tz`)
+
+- `"UTC"` or `"Z"` (default when omitted or empty)
+- Fixed RFC 3339 numeric offsets: `"+HH:MM"`, `"-HH:MM"`, `"+HHMM"`, `"-HHMM"` (hours `00..23`, minutes `00..59`; normalized to `±HH:MM`, preserving `-00:00` per RFC 3339 §4.3)
+- Static string values are validated at compile time during `starness check`; dynamic `lambda ctx: ...` callables are validated at runtime.
+- IANA timezone names (such as `"America/New_York"`) are not supported yet and fail explicitly with `unsupported timezone`.
+
+## Example
+
+```python
+load("@starness/clock", "invoke_clock", "clock_result")
+
+S = state_space("stamping", "done")
+Ctx = record(epoch_ms = field(int, 0), rfc3339 = field(str, ""), tz = field(str, "-05:00"))
+
+chart = statechart(
+    id = "timestamped",
+    initial = S.stamping,
+    context = Ctx(),
+    states = {
+        S.stamping: state(
+            invoke = invoke_clock(
+                tz = lambda ctx: ctx.tz,
+                on_done = outcome(
+                    target = S.done,
+                    assign = lambda ctx, ev: update(
+                        ctx,
+                        epoch_ms = clock_result(ev).epoch_ms,
+                        rfc3339 = clock_result(ev).rfc3339,
+                    ),
+                ),
+            ),
+        ),
+        S.done: final_state(output = lambda ctx: {"epoch_ms": ctx.epoch_ms, "rfc3339": ctx.rfc3339}),
+    },
+)
+```
+
+## Deterministic Testing
+
+In `@starness/test`, `invoke_clock` runs directly against the runner's `SimulatedClock` without needing any `mock(...)` or stub. Starting from epoch `0` (`1970-01-01T00:00:00.000Z`), `advance_time(...)` advances both monotonic timers and wall-clock readings in lockstep. In Rust, seed a starting timestamp via `SimulatedClock::with_wall_epoch_ms(epoch_ms)` and pass it to `StarnessSyncRunner::start_with_sim_clock`, `StarnessActor::spawn_with_clock`, or `ServeOptions::clock`.

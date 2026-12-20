@@ -280,6 +280,15 @@ secret("PROD_TOKEN", source = SecretSource.keychain, service = "starness", prefi
 
 ---
 
+## `@starness/clock` — Deterministic Wall-Clock Time
+
+Read current time in-process via `EngineClock` instead of shelling out to `date`:
+- `invoke_clock(id = None, tz = "UTC", on_done = None, on_error = None) -> Invoke` (`tz` accepts `"UTC"`, `"Z"`, fixed RFC 3339 numeric offsets `+HH:MM`/`-HH:MM`/`+HHMM`/`-HHMM`, or `lambda ctx: ...`). Static `tz` strings are validated during `starness check`; IANA zone names fail explicitly.
+- `clock_result(event) -> ClockResult(epoch_ms, rfc3339, tz)` (preserves `-00:00` per RFC 3339 §4.3).
+- Runs automatically against `SimulatedClock` in `@starness/test` with no `mock(...)` required, and propagates `exec.clock()` into child `invoke_statechart` calls.
+
+---
+
 ## `@starness/test` — Deterministic Offline Testing
 
 Write `*_test.star` files that `load(...)` your `StateChart` and verify every branch, retry loop, timer, artifact validator, and human-in-the-loop transition with **zero network/process I/O**.

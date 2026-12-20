@@ -30,6 +30,7 @@ export const sidebar = [
       { label: "@starness/mcp", slug: "modules/mcp" },
       { label: "@starness/http", slug: "modules/http" },
       { label: "@starness/exec", slug: "modules/exec" },
+      { label: "@starness/clock", slug: "modules/clock" },
       { label: "@starness/statechart", slug: "modules/statechart" },
       { label: "@starness/test", slug: "modules/test" },
       { label: "@starness/eval", slug: "modules/eval" },

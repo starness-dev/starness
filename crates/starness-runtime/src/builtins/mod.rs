@@ -1,7 +1,8 @@
-//! Built-in `@starness/*` runtime drivers (`http`, `exec`, `acp`, `mcp`, `decide`, `llm`, `batch`, `secrets`).
+//! Built-in `@starness/*` runtime drivers (`http`, `exec`, `acp`, `mcp`, `decide`, `llm`, `batch`, `clock`, `secrets`).
 
 pub mod acp;
 pub mod batch;
+pub mod clock;
 pub mod decide;
 pub mod exec;
 pub mod http;

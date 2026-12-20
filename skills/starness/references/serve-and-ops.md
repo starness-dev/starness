@@ -94,6 +94,8 @@ curl -s -X DELETE "http://127.0.0.1:8080/machines/coding_session_llm/instances/$
 - `GET /machines/:machine/instances/:id` — Returns `InstanceSnapshot` enriched with active `ui` spec and `allowed_events`.
 - `DELETE /machines/:machine/instances/:id` (`?purge=true` also removes uploaded temp files).
 - `POST /machines/:machine/instances/:id/events` / `POST /machines/:machine/instances/:id/cancel`.
+- `POST /machines/:machine/instances/:id/wake` — Idempotent on-demand wakeup for due `WallEpochMs` timers (`next_wake_at_epoch_ms` on snapshots).
+- `POST /internal/timers/tick` — Bounded sweep using server clock (`{"limit"?: 1..=1000}`, default `100`; rejects unknown fields and `limit: 0` with `400`); returns `{checked, woken, failed}`.
 - `POST /machines/:machine/instances/:id/files` — Upload a file attachment (`X-Filename`, raw bytes up to 16 MiB); returns `{path, name, mime, size}` for passing in event payloads (e.g. `PromptInput` with `allow_attachments: true`).
 - `GET /machines/:machine/instances/:id/trace` (SSE or `?format=jsonl`).
 

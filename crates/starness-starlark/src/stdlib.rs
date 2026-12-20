@@ -26,6 +26,79 @@ pub const BUILTIN_BATCH_SERVICE: &str = BuiltinService::Batch.service_name();
 /// Built-in runtime service identifier for child `StateChart` invocation (`invoke_statechart` / `@starness/statechart`).
 pub const BUILTIN_STATECHART_SERVICE: &str = BuiltinService::Statechart.service_name();
 
+/// Built-in runtime service identifier for `@starness/clock`.
+pub const BUILTIN_CLOCK_SERVICE: &str = BuiltinService::Clock.service_name();
+
+/// Virtual Starlark module source for `@starness/clock`.
+pub const CLOCK_MODULE_ID: &str = "@starness/clock.star";
+pub const CLOCK_MODULE_SOURCE: &str = r#"
+ClockResult = record(
+    epoch_ms = int,
+    rfc3339 = str,
+    tz = str,
+)
+
+def _is_ascii_digits(s: str) -> bool:
+    for i in range(len(s)):
+        if s[i] not in "0123456789":
+            return False
+    return len(s) > 0
+
+def _validate_tz_offset(tz: str):
+    t = tz.strip()
+    if t == "" or t.upper() == "UTC" or t.upper() == "Z":
+        return
+    if not (t.startswith("+") or t.startswith("-")):
+        fail("invoke_clock: unsupported timezone `" + tz + "` (expected `UTC`, `Z`, or fixed offset `+HH:MM`/`-HH:MM`)")
+    rest = t[1:]
+    if ":" in rest:
+        parts = rest.split(":")
+        if len(parts) != 2:
+            fail("invoke_clock: invalid timezone offset `" + tz + "` (expected `+HH:MM`/`-HH:MM`)")
+        hh, mm = parts[0], parts[1]
+    elif len(rest) == 4 and _is_ascii_digits(rest):
+        hh, mm = rest[:2], rest[2:]
+    else:
+        fail("invoke_clock: invalid timezone offset `" + tz + "` (expected `+HH:MM`/`-HH:MM`)")
+    if len(hh) != 2 or len(mm) != 2 or not _is_ascii_digits(hh) or not _is_ascii_digits(mm):
+        fail("invoke_clock: invalid timezone offset `" + tz + "` (expected two-digit ASCII hours and minutes)")
+    h = int(hh)
+    m = int(mm)
+    if h < 0 or h > 23 or m < 0 or m > 59:
+        fail("invoke_clock: timezone offset `" + tz + "` out of range (hours 00..23, minutes 00..59)")
+
+def invoke_clock(
+    id: str | None = None,
+    tz = "UTC",
+    on_done = None,
+    on_error = None,
+) -> Invoke:
+    if type(tz) == "string":
+        _validate_tz_offset(tz)
+        inp = {"tz": tz}
+    elif type(tz) == "function":
+        inp = lambda ctx: {"tz": tz(ctx)}
+    else:
+        fail("invoke_clock: `tz` must be a string or `lambda ctx: ...` callable")
+    return invoke(
+        src = "__starness_builtin_clock__",
+        id = id,
+        input = inp,
+        on_done = on_done,
+        on_error = on_error,
+    )
+
+def clock_result(event: dict) -> ClockResult:
+    out = event.get("output") if "output" in event else event
+    if type(out) != "dict":
+        fail("clock_result: event missing `output` dict")
+    return ClockResult(
+        epoch_ms = int(out.get("epoch_ms", 0)),
+        rfc3339 = str(out.get("rfc3339", "")),
+        tz = str(out.get("tz", "UTC")),
+    )
+"#;
+
 /// Virtual Starlark module source for `@starness/statechart`.
 pub const STATECHART_MODULE_ID: &str = "@starness/statechart.star";
 pub const STATECHART_MODULE_SOURCE: &str = r#"
@@ -1899,6 +1972,11 @@ pub const BUILTIN_MODULES: &[BuiltinModuleSpec] = &[
         id: STATECHART_MODULE_ID,
         aliases: &["@starness/statechart"],
         source: STATECHART_MODULE_SOURCE,
+    },
+    BuiltinModuleSpec {
+        id: CLOCK_MODULE_ID,
+        aliases: &["@starness/clock"],
+        source: CLOCK_MODULE_SOURCE,
     },
     BuiltinModuleSpec {
         id: TEST_MODULE_ID,

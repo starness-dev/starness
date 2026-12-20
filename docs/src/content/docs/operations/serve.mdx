@@ -29,7 +29,13 @@ With `--db starness.db`, waiting and active instances survive restarts and autom
 | `POST /machines/:machine/instances/:id/files` | Upload an attachment (`X-Filename`, raw bytes up to 16 MiB); returns `{path, name, mime, size}` |
 | `GET /machines/:machine/instances/:id/trace` | Per-instance SSE stream (`text/event-stream`, or `?format=jsonl`) |
 | `GET /machines/:machine/instances/:id/usage` | Token counts, USD cost breakdown, and remaining budget for the instance |
+| `POST /machines/:machine/instances/:id/wake` | Idempotently rehydrate a sleeping instance and fire due `WallEpochMs` timers; returns `{woke, instance?, status?, next_wake_at_epoch_ms}` |
+| `POST /internal/timers/tick` | Bounded sweep waking due sleeping instances using the server clock (`{"limit"?: 1..=1000}`, default `100`); returns `{checked, woken, failed}` |
 | `DELETE /machines/:machine/instances/:id` | Cancel an instance (`?purge=true` also deletes from SQLite & removes uploaded temp files) |
+
+## Scale-to-Zero Timers
+
+Non-terminal `InstanceSnapshot` responses include `next_wake_at_epoch_ms` (derived strictly from persisted `WallEpochMs` deadlines in `pending_timers` and `pending_raises`, ignoring simulated `RelativeMs` entries). Embedders can attach a custom `TimerScheduler` via `ServeOptions::timer_scheduler` to schedule and cancel external wakeups (Cloud Tasks, SQS, Redis delayed queues), and inject an `EngineClock` via `ServeOptions::clock` for deterministic tests. `POST /internal/timers/tick` rejects unknown fields (including client-supplied timestamps) and `limit: 0` with `400 Bad Request`, and isolates per-instance wakeup errors so one failing instance does not abort the sweep.
 
 ## Example `curl` Session
 

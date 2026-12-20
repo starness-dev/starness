@@ -4801,3 +4801,140 @@ fn mcp_bridge_fails_closed_without_or_with_wrong_token_env() {
         String::from_utf8_lossy(&output.stdout)
     );
 }
+
+#[test]
+fn clock_module_cli_check_test_run_inspect_diagram_and_invalid_tz() {
+    let dir = std::env::temp_dir().join(format!(
+        "starness_clock_cli_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let chart_path = dir.join("clock_wf.star");
+    let test_path = dir.join("clock_wf_test.star");
+    let bad_path = dir.join("clock_bad_tz.star");
+
+    std::fs::write(
+        &chart_path,
+        r#"
+load("@starness/clock", "invoke_clock", "clock_result")
+
+Ctx = record(tz_in = field(str, "UTC"), epoch_ms = field(int, 0), rfc3339 = field(str, ""))
+S = state_space("stamp", "done")
+chart = statechart(
+    id = "clock_cli_wf",
+    initial = S.stamp,
+    context = Ctx(),
+    states = {
+        S.stamp: state(
+            invoke = invoke_clock(
+                tz = lambda ctx: ctx.tz_in,
+                on_done = outcome(
+                    target = S.done,
+                    assign = lambda ctx, ev: update(
+                        ctx,
+                        epoch_ms = clock_result(ev).epoch_ms,
+                        rfc3339 = clock_result(ev).rfc3339,
+                    ),
+                ),
+            ),
+        ),
+        S.done: final_state(output = lambda ctx: {"epoch_ms": ctx.epoch_ms, "rfc3339": ctx.rfc3339}),
+    },
+)
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        &test_path,
+        r#"
+load("@starness/test", "suite", "scenario", "assert_terminal")
+load("clock_wf.star", "S", machine = "chart")
+
+test_suite = suite(
+    machine = machine,
+    scenarios = [
+        scenario(
+            name = "reads_virtual_clock_without_mock",
+            steps = [],
+            expect = [assert_terminal(S.done)],
+        ),
+    ],
+)
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        &bad_path,
+        r#"
+load("@starness/clock", "invoke_clock")
+S = state_space("stamp", "done")
+chart = statechart(
+    id = "bad_clock",
+    initial = S.stamp,
+    states = {
+        S.stamp: state(invoke = invoke_clock(tz = "America/New_York", on_done = S.done)),
+        S.done: final_state(),
+    },
+)
+"#,
+    )
+    .unwrap();
+
+    let check_ok = Command::new(bin_path())
+        .args(["check", chart_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(check_ok.status.success(), "{}", String::from_utf8_lossy(&check_ok.stderr));
+
+    let check_bad = Command::new(bin_path())
+        .args(["check", bad_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!check_bad.status.success(), "invalid static tz should fail check");
+    let bad_stderr = String::from_utf8_lossy(&check_bad.stderr);
+    assert!(bad_stderr.contains("unsupported timezone"), "stderr: {bad_stderr}");
+
+    let test_out = Command::new(bin_path())
+        .args(["test", test_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        test_out.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&test_out.stdout),
+        String::from_utf8_lossy(&test_out.stderr)
+    );
+
+    for extra in [&[][..], &["--async"][..]] {
+        let mut cmd = Command::new(bin_path());
+        cmd.arg("run").arg(&chart_path).args(extra).args(["--trace", "-"]);
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let recs = parse_jsonl(&String::from_utf8_lossy(&out.stdout));
+        let done = recs.iter().rfind(|r| r["kind"] == "transition").unwrap();
+        assert_eq!(done["to"], serde_json::json!(["done"]));
+        assert!(done["context"]["epoch_ms"].as_i64().unwrap() > 0);
+        assert!(done["context"]["rfc3339"].as_str().unwrap().ends_with('Z'));
+    }
+
+    let inspect_out = Command::new(bin_path())
+        .args(["inspect", chart_path.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(inspect_out.status.success(), "{}", String::from_utf8_lossy(&inspect_out.stderr));
+
+    let diag_out = Command::new(bin_path())
+        .args(["diagram", chart_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(diag_out.status.success(), "{}", String::from_utf8_lossy(&diag_out.stderr));
+    assert!(String::from_utf8_lossy(&diag_out.stdout).contains("stateDiagram-v2"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
