@@ -703,6 +703,24 @@ impl StubInvoker {
             })?;
         }
 
+        let mut msg_parts = Vec::new();
+        if !text.is_empty() || llm.tool_calls.is_empty() {
+            msg_parts.push(starness_ir::ContentPart::Text { text: text.clone() });
+        }
+        for tc in &llm.tool_calls {
+            msg_parts.push(starness_ir::ContentPart::ToolCall {
+                call_id: tc.id.clone(),
+                name: tc.name.clone(),
+                arguments: tc.args.clone(),
+                thought_signatures: None,
+            });
+        }
+        let canonical_msg = serde_json::to_value(starness_ir::CanonicalMessage {
+            role: starness_ir::MessageRole::Assistant,
+            parts: msg_parts,
+        })
+        .unwrap_or_else(|_| json!({ "role": "assistant", "parts": [] }));
+
         Ok(json!({
             "model": model,
             "provider": "stub",
@@ -711,12 +729,7 @@ impl StubInvoker {
             "reasoning": JsonValue::Null,
             "stop_reason": if tool_calls_json.is_empty() { "stop" } else { "tool_calls" },
             "tool_calls": tool_calls_json,
-            "message": {
-                "__starness_llm_msg__": {
-                    "role": "Assistant",
-                    "content": [{ "Text": text }],
-                }
-            },
+            "message": canonical_msg,
             "usage": {
                 "prompt_tokens": token_usage.input_tokens,
                 "completion_tokens": token_usage.output_tokens,

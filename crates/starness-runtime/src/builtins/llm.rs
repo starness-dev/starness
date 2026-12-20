@@ -13,9 +13,9 @@ use anyhow::{Context, bail};
 use futures::StreamExt;
 use genai::Client;
 use genai::chat::{
-    Binary, CacheControl, ChatMessage, ChatOptions, ChatRequest, ChatResponseFormat,
-    ChatStreamEvent, ContentPart, JsonSpec, MessageContent, MessageOptions, ReasoningEffort,
-    StopReason, Tool, ToolCall, ToolChoice, ToolResponse, Usage,
+    Binary, BinarySource, CacheControl, ChatMessage, ChatOptions, ChatRequest, ChatResponseFormat,
+    ChatRole, ChatStreamEvent, ContentPart, JsonSpec, MessageContent, MessageOptions,
+    ReasoningEffort, StopReason, Tool, ToolCall, ToolChoice, ToolResponse, Usage,
 };
 use genai::resolver::{AuthData, Endpoint};
 use secrecy::{ExposeSecret, SecretString};
@@ -32,10 +32,126 @@ use crate::pricing::{
 use crate::exec_ctx::ExecCtx;
 use crate::trace::ProgressKind;
 use crate::usage::UsageSample;
-use starness_ir::{BillingMode, ModelPricing, TokenUsage};
+use starness_ir::{
+    BillingMode, CanonicalMessage, ContentPart as IrContentPart, MessageRole, ModelPricing,
+    TokenUsage,
+};
 
-/// Wrapper key for lossless round-tripping of serialized `genai::chat::ChatMessage`s in Starlark context.
-const LLM_MSG_ENVELOPE_KEY: &str = "$starness_llm_msg";
+pub fn genai_to_canonical(msg: &ChatMessage) -> CanonicalMessage {
+    let role = match msg.role {
+        ChatRole::System => MessageRole::System,
+        ChatRole::User => MessageRole::User,
+        ChatRole::Assistant => MessageRole::Assistant,
+        ChatRole::Tool => MessageRole::Tool,
+    };
+    let mut parts = Vec::with_capacity(msg.content.len());
+    for part in msg.content.iter() {
+        match part {
+            ContentPart::Text(text) => parts.push(IrContentPart::Text { text: text.clone() }),
+            ContentPart::ReasoningContent(text) => parts.push(IrContentPart::Thought {
+                text: text.clone(),
+                signature: None,
+            }),
+            ContentPart::ThoughtSignature(sig) => parts.push(IrContentPart::Thought {
+                text: String::new(),
+                signature: Some(sig.clone()),
+            }),
+            ContentPart::ToolCall(tc) => parts.push(IrContentPart::ToolCall {
+                call_id: tc.call_id.clone(),
+                name: tc.fn_name.clone(),
+                arguments: tc.fn_arguments.clone(),
+                thought_signatures: tc.thought_signatures.clone(),
+            }),
+            ContentPart::ToolResponse(tr) => parts.push(IrContentPart::ToolResult {
+                call_id: tr.call_id.clone(),
+                name: tr.fn_name.clone(),
+                content: Value::String(tr.content.clone()),
+                is_error: false,
+            }),
+            ContentPart::Binary(bin) => {
+                let data_url_or_ref = match &bin.source {
+                    BinarySource::Url(url) => url.clone(),
+                    BinarySource::Base64(b64) => format!("data:{};base64,{b64}", bin.content_type),
+                };
+                parts.push(IrContentPart::Binary {
+                    content_type: bin.content_type.clone(),
+                    name: bin.name.clone(),
+                    data_url_or_ref,
+                });
+            }
+            ContentPart::Custom(custom) => parts.push(IrContentPart::Text {
+                text: custom.data.to_string(),
+            }),
+        }
+    }
+    CanonicalMessage { role, parts }
+}
+
+pub fn canonical_to_genai(msg: &CanonicalMessage) -> ChatMessage {
+    let role = match msg.role {
+        MessageRole::System => ChatRole::System,
+        MessageRole::User => ChatRole::User,
+        MessageRole::Assistant => ChatRole::Assistant,
+        MessageRole::Tool => ChatRole::Tool,
+    };
+    let mut parts = Vec::with_capacity(msg.parts.len());
+    for part in &msg.parts {
+        match part {
+            IrContentPart::Text { text } => parts.push(ContentPart::Text(text.clone())),
+            IrContentPart::Thought { text, signature } => {
+                if let Some(sig) = signature {
+                    parts.push(ContentPart::ThoughtSignature(sig.clone()));
+                }
+                if !text.is_empty() {
+                    parts.push(ContentPart::ReasoningContent(text.clone()));
+                }
+            }
+            IrContentPart::ToolCall {
+                call_id,
+                name,
+                arguments,
+                thought_signatures,
+            } => parts.push(ContentPart::ToolCall(ToolCall {
+                call_id: call_id.clone(),
+                fn_name: name.clone(),
+                fn_arguments: arguments.clone(),
+                thought_signatures: thought_signatures.clone(),
+            })),
+            IrContentPart::ToolResult {
+                call_id,
+                name,
+                content,
+                ..
+            } => {
+                let content_str = match content {
+                    Value::String(s) => s.clone(),
+                    other => serde_json::to_string(other).unwrap_or_else(|_| other.to_string()),
+                };
+                let mut tr = ToolResponse::new(call_id.clone(), content_str);
+                if let Some(n) = name.as_deref().filter(|s| !s.is_empty()) {
+                    tr = tr.with_fn_name(n);
+                }
+                parts.push(ContentPart::ToolResponse(tr));
+            }
+            IrContentPart::Binary {
+                content_type,
+                name,
+                data_url_or_ref,
+            } => {
+                let binary = if let Some(b64) = data_url_or_ref
+                    .strip_prefix("data:")
+                    .and_then(|rest| rest.split_once(";base64,").map(|(_, data)| data))
+                {
+                    Binary::from_base64(content_type.clone(), b64.to_owned(), name.clone())
+                } else {
+                    Binary::from_url(content_type.clone(), data_url_or_ref.clone(), name.clone())
+                };
+                parts.push(ContentPart::Binary(binary));
+            }
+        }
+    }
+    ChatMessage::new(role, MessageContent::from_parts(parts))
+}
 
 fn shared_genai_client() -> anyhow::Result<&'static Client> {
     static CLIENT: OnceLock<Result<Client, String>> = OnceLock::new();
@@ -304,10 +420,9 @@ async fn execute_llm_inner(
         })
         .collect();
 
-    let message_envelope = json!({
-        (LLM_MSG_ENVELOPE_KEY): serde_json::to_value(&outcome.assistant_message)
-            .context("failed serializing assistant ChatMessage for round-tripping")?,
-    });
+    let canonical_message = genai_to_canonical(&outcome.assistant_message);
+    let message_envelope = serde_json::to_value(&canonical_message)
+        .context("failed serializing canonical assistant message for round-tripping")?;
 
     let prompt_tokens = u64::try_from(outcome.usage.prompt_tokens.unwrap_or(0).max(0)).unwrap_or(0);
     let completion_tokens =
@@ -648,15 +763,16 @@ fn parse_chat_message(raw: &Value) -> anyhow::Result<ChatMessage> {
 
     let cache_opt = parse_optional_cache(obj.get("cache"))?;
 
-    // Lossless round-tripped `genai::chat::ChatMessage` produced by `assistant_msg(ev)`
-    // (either legacy `$starness_llm_msg` dict envelope or typed `LlmMessage.raw`).
-    if let Some(native_val) = obj
-        .get(LLM_MSG_ENVELOPE_KEY)
-        .or_else(|| obj.get("raw"))
-        .filter(|v| v.is_object())
-    {
-        let mut msg: ChatMessage = serde_json::from_value(native_val.clone())
-            .context("failed deserializing round-tripped `$starness_llm_msg`")?;
+    let canonical_val = if obj.get("parts").is_some_and(Value::is_array) {
+        Some(raw)
+    } else {
+        obj.get("raw")
+            .filter(|v| v.get("parts").is_some_and(Value::is_array))
+    };
+    if let Some(native_val) = canonical_val {
+        let canonical: CanonicalMessage = serde_json::from_value(native_val.clone())
+            .context("failed deserializing canonical conversation message")?;
+        let mut msg = canonical_to_genai(&canonical);
         if let Some(cache) = cache_opt {
             msg = msg.with_options(MessageOptions::from(cache));
         }
@@ -1023,6 +1139,65 @@ mod tests {
     }
 
     #[test]
+    fn round_trips_canonical_message_with_genai_adapter() {
+        let original = ChatMessage::assistant(MessageContent::from_parts(vec![
+            ContentPart::ThoughtSignature("sig_turn_1".to_owned()),
+            ContentPart::ReasoningContent("Checking two files in parallel".to_owned()),
+            ContentPart::Text("Calling read_file twice.".to_owned()),
+            ContentPart::ToolCall(ToolCall {
+                call_id: "call_1".to_owned(),
+                fn_name: "read_file".to_owned(),
+                fn_arguments: json!({"path": "a.rs"}),
+                thought_signatures: Some(vec!["sig_tc_1".to_owned()]),
+            }),
+            ContentPart::ToolCall(ToolCall {
+                call_id: "call_2".to_owned(),
+                fn_name: "read_file".to_owned(),
+                fn_arguments: json!({"path": "b.rs"}),
+                thought_signatures: None,
+            }),
+            ContentPart::from_binary_base64("image/png", "iVBORw0KGgo=", Some("shot.png".to_owned())),
+            ContentPart::from_binary_url("image/jpeg", "https://example.com/a.jpg", None),
+        ]));
+
+        let canonical = genai_to_canonical(&original);
+        assert_eq!(canonical.role, MessageRole::Assistant);
+        assert_eq!(canonical.parts.len(), 7);
+        assert_eq!(canonical.tool_calls().len(), 2);
+
+        let serialized = serde_json::to_value(&canonical).expect("serialize canonical");
+        let deserialized: CanonicalMessage =
+            serde_json::from_value(serialized).expect("deserialize canonical");
+        assert_eq!(deserialized, canonical);
+
+        let restored = canonical_to_genai(&deserialized);
+        assert_eq!(restored.content.len(), 7);
+        assert_eq!(restored.content.tool_calls().len(), 2);
+        assert_eq!(restored.content.tool_calls()[0].call_id, "call_1");
+        assert_eq!(
+            restored.content.tool_calls()[0].thought_signatures.as_deref(),
+            Some(&["sig_tc_1".to_owned()][..])
+        );
+        assert_eq!(restored.content.tool_calls()[1].call_id, "call_2");
+        assert_eq!(restored.content.texts(), vec!["Calling read_file twice."]);
+
+        let tool_canonical = CanonicalMessage {
+            role: MessageRole::Tool,
+            parts: vec![IrContentPart::ToolResult {
+                call_id: "call_1".to_owned(),
+                name: Some("read_file".to_owned()),
+                content: json!({"stderr": "missing"}),
+                is_error: true,
+            }],
+        };
+        let tool_genai = canonical_to_genai(&tool_canonical);
+        assert_eq!(tool_genai.role, ChatRole::Tool);
+        let back = genai_to_canonical(&tool_genai);
+        assert_eq!(back.tool_results()[0].call_id, "call_1");
+        assert_eq!(back.tool_results()[0].name.as_deref(), Some("read_file"));
+    }
+
+    #[test]
     fn round_trips_thought_signatures_attachments_and_cache_control() {
         let tc = ToolCall {
             call_id: "call_1".to_owned(),
@@ -1034,8 +1209,9 @@ mod tests {
             vec![tc],
             vec!["sig_abc_123".to_owned()],
         );
+        let canonical = genai_to_canonical(&native_msg);
         let envelope = json!({
-            (LLM_MSG_ENVELOPE_KEY): serde_json::to_value(&native_msg).unwrap(),
+            "raw": serde_json::to_value(&canonical).unwrap(),
             "cache": "1h",
         });
 
@@ -1181,7 +1357,8 @@ mod tests {
         assert_eq!(out["usage"]["prompt_tokens"], 42);
         assert_eq!(out["usage"]["completion_tokens"], 12);
         assert_eq!(out["usage"]["total_tokens"], 54);
-        assert!(out["message"][LLM_MSG_ENVELOPE_KEY].is_object());
+        assert_eq!(out["message"]["role"], "assistant");
+        assert!(out["message"]["parts"].is_array());
 
         let mut non_stream_input = input;
         non_stream_input["stream"] = json!(false);

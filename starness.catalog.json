@@ -3283,6 +3283,9 @@
                     ],
                     "items": {}
                   },
+                  "is_error": {
+                    "type": "boolean"
+                  },
                   "cache": {
                     "type": [
                       "string",
@@ -3578,6 +3581,9 @@
                       "null"
                     ],
                     "items": {}
+                  },
+                  "is_error": {
+                    "type": "boolean"
                   },
                   "cache": {
                     "type": [
@@ -3903,6 +3909,9 @@
                     ],
                     "items": {}
                   },
+                  "is_error": {
+                    "type": "boolean"
+                  },
                   "cache": {
                     "type": [
                       "string",
@@ -4021,6 +4030,9 @@
                       "null"
                     ],
                     "items": {}
+                  },
+                  "is_error": {
+                    "type": "boolean"
                   },
                   "cache": {
                     "type": [
