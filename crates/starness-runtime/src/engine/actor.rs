@@ -25,9 +25,6 @@ enum ActorCommand {
     Dispatch {
         event: EngineEvent,
     },
-    BudgetEvent {
-        event: EngineEvent,
-    },
     Snapshot {
         reply: oneshot::Sender<EngineSnapshot>,
     },
@@ -60,26 +57,27 @@ pub type ChildMailboxMap = Arc<Mutex<HashMap<String, ChildMailboxEntry>>>;
 
 pub(crate) struct ActorSender {
     tx: mpsc::UnboundedSender<ActorCommand>,
+    budget_tx: mpsc::UnboundedSender<EngineEvent>,
 }
 
 impl ActorSender {
     pub(crate) fn budget_event_sink(&self) -> BudgetEventSink {
-        let tx = self.tx.clone();
+        let tx = self.budget_tx.clone();
         Arc::new(move |event_type, payload| {
-            let _ = tx.send(ActorCommand::BudgetEvent {
-                event: EngineEvent::external(event_type, payload),
-            });
+            let _ = tx.send(EngineEvent::external(event_type, payload));
         })
     }
 }
 
 pub(crate) struct ActorReceiver {
     rx: mpsc::UnboundedReceiver<ActorCommand>,
+    budget_rx: mpsc::UnboundedReceiver<EngineEvent>,
 }
 
 pub(crate) fn actor_channel() -> (ActorSender, ActorReceiver) {
     let (tx, rx) = mpsc::unbounded_channel();
-    (ActorSender { tx }, ActorReceiver { rx })
+    let (budget_tx, budget_rx) = mpsc::unbounded_channel();
+    (ActorSender { tx, budget_tx }, ActorReceiver { rx, budget_rx })
 }
 
 enum TaskCompletion {
@@ -169,6 +167,7 @@ impl ActorHandle {
             });
         }
 
+        let budget_rx = receiver.budget_rx;
         let (completion_tx, completion_rx) = mpsc::unbounded_channel();
         let initial_in_flight =
             startup_effects.start_invokes.len() + startup_effects.spawn_children.len();
@@ -179,6 +178,7 @@ impl ActorHandle {
             host,
             trace,
             cmd_rx,
+            budget_rx,
             completion_tx,
             completion_rx,
             view_tx,
@@ -280,6 +280,7 @@ struct ActorTask {
     host: ChartEngineHost,
     trace: Arc<TraceHub>,
     cmd_rx: mpsc::UnboundedReceiver<ActorCommand>,
+    budget_rx: mpsc::UnboundedReceiver<EngineEvent>,
     completion_tx: mpsc::UnboundedSender<TaskCompletion>,
     completion_rx: mpsc::UnboundedReceiver<TaskCompletion>,
     view_tx: watch::Sender<ActorView>,
@@ -294,8 +295,19 @@ impl ActorTask {
         self.in_flight.len() + self.spawned_children.len()
     }
 
+    fn drain_budget_events(&mut self) {
+        while let Ok(ev) = self.budget_rx.try_recv() {
+            let _ = self.process_event(&ev);
+            if self.engine.status() != MachineStatus::Running {
+                break;
+            }
+        }
+    }
+
     async fn run(mut self) {
         loop {
+            self.drain_budget_events();
+
             let next_sleep = self.engine.next_timer_due_ms().map(|due_ms| {
                 let now = self.engine.clock().now_ms();
                 let wait_ms = (due_ms - now).max(0.0);
@@ -303,14 +315,18 @@ impl ActorTask {
             });
 
             tokio::select! {
+                biased;
+                Some(ev) = self.budget_rx.recv() => {
+                    let _ = self.process_event(&ev);
+                }
                 maybe_cmd = self.cmd_rx.recv() => {
+                    self.drain_budget_events();
                     match maybe_cmd {
                         Some(ActorCommand::Send { event, reply }) => {
                             let res = self.process_event(&event);
                             let _ = reply.send(res);
                         }
-                        Some(ActorCommand::Dispatch { event })
-                        | Some(ActorCommand::BudgetEvent { event }) => {
+                        Some(ActorCommand::Dispatch { event }) => {
                             let _ = self.process_event(&event);
                         }
                         Some(ActorCommand::Snapshot { reply }) => {
@@ -338,6 +354,7 @@ impl ActorTask {
                     }
                 }
                 Some(comp) = self.completion_rx.recv() => {
+                    self.drain_budget_events();
                     self.handle_completion(comp);
                 }
                 _ = async {
@@ -346,6 +363,7 @@ impl ActorTask {
                         None => std::future::pending::<()>().await,
                     }
                 } => {
+                    self.drain_budget_events();
                     let now = self.engine.clock().now_ms();
                     while let Some(ev) = self.engine.pop_due_timer(now) {
                         let _ = self.process_event(&ev);

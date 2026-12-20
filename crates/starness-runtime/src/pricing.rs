@@ -14,7 +14,9 @@ use starness_ir::model::{
     BUILTIN_MODEL_OVERRIDES, BuiltinModelOverride, ModelId, ProviderId,
     builtin_decision_model_ids, is_builtin_decision_model, is_pure_builtin_decision_model,
 };
-use starness_ir::{BillingMode, CostSource, ModelPricing, TokenUsage, UsageCost};
+use starness_ir::{
+    BillingMode, CostSource, ModelPricing, ResolvedBilling, TokenUsage, UsageCost,
+};
 
 /// Upstream catalog URL fetched by `starness pricing update` / `starness models list --refresh`
 /// and daily background refresh. Includes specialized model types (`decision`, `embedding`, etc.).
@@ -115,7 +117,7 @@ pub enum DriverFamily {
 /// Result of resolving billing mode and cost for a single call.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedCost {
-    pub effective_billing: BillingMode,
+    pub effective_billing: ResolvedBilling,
     pub metered_cost_usd: Option<f64>,
     pub equivalent_cost_usd: Option<f64>,
     pub breakdown: Option<UsageCost>,
@@ -997,7 +999,7 @@ impl PricingService {
             billing,
         );
 
-        if effective_billing == BillingMode::Local {
+        if effective_billing == ResolvedBilling::Local {
             return ResolvedCost {
                 effective_billing,
                 metered_cost_usd: Some(0.0),
@@ -1023,21 +1025,27 @@ impl PricingService {
 
         let total = breakdown.map(|b| b.total_usd);
         match effective_billing {
-            BillingMode::Api => ResolvedCost {
+            ResolvedBilling::Api => ResolvedCost {
                 effective_billing,
                 metered_cost_usd: total,
                 equivalent_cost_usd: None,
                 breakdown,
                 source,
             },
-            BillingMode::Subscription => ResolvedCost {
+            ResolvedBilling::Subscription => ResolvedCost {
                 effective_billing,
                 metered_cost_usd: Some(0.0),
                 equivalent_cost_usd: total,
                 breakdown,
                 source,
             },
-            BillingMode::Local | BillingMode::Auto => unreachable!(),
+            ResolvedBilling::Local => ResolvedCost {
+                effective_billing,
+                metered_cost_usd: Some(0.0),
+                equivalent_cost_usd: None,
+                breakdown: Some(UsageCost::default()),
+                source: CostSource::LocalZero,
+            },
         }
     }
 
@@ -1132,27 +1140,27 @@ impl PricingService {
     }
 }
 
-/// Resolves [`BillingMode::Auto`] into a concrete billing mode (`Api`, `Subscription`, or `Local`).
+/// Resolves [`BillingMode::Auto`] into a concrete [`ResolvedBilling`] (`Api`, `Subscription`, or `Local`).
 pub fn resolve_effective_billing(
     family: DriverFamily,
     provider: &str,
     endpoint: Option<&str>,
     has_explicit_api_key_env: bool,
     requested: BillingMode,
-) -> BillingMode {
-    if requested != BillingMode::Auto {
-        return requested;
+) -> ResolvedBilling {
+    if let Some(resolved) = requested.as_resolved() {
+        return resolved;
     }
     if provider.eq_ignore_ascii_case("ollama") || endpoint.is_some_and(is_local_endpoint) {
-        return BillingMode::Local;
+        return ResolvedBilling::Local;
     }
     match family {
-        DriverFamily::Llm | DriverFamily::Decide => BillingMode::Api,
+        DriverFamily::Llm | DriverFamily::Decide => ResolvedBilling::Api,
         DriverFamily::Acp => {
             if has_explicit_api_key_env {
-                BillingMode::Api
+                ResolvedBilling::Api
             } else {
-                BillingMode::Subscription
+                ResolvedBilling::Subscription
             }
         }
     }
@@ -1439,7 +1447,7 @@ mod tests {
             None,
             &usage,
         );
-        assert_eq!(api_res.effective_billing, BillingMode::Api);
+        assert_eq!(api_res.effective_billing, ResolvedBilling::Api);
         assert_eq!(api_res.source, CostSource::ModelOverride);
         // 800k * 2.0/M + 200k * 0.5/M + 100k * 10.0/M = 1.6 + 0.1 + 1.0 = 2.7
         assert!((api_res.metered_cost_usd.unwrap() - 2.7).abs() < 1e-9);
@@ -1456,7 +1464,7 @@ mod tests {
             Some(0.42),
             &usage,
         );
-        assert_eq!(sub_res.effective_billing, BillingMode::Subscription);
+        assert_eq!(sub_res.effective_billing, ResolvedBilling::Subscription);
         assert_eq!(sub_res.metered_cost_usd, Some(0.0));
         assert_eq!(sub_res.equivalent_cost_usd, Some(0.42));
         assert_eq!(sub_res.source, CostSource::ProviderReported);
@@ -1473,7 +1481,7 @@ mod tests {
             None,
             &usage,
         );
-        assert_eq!(local_res.effective_billing, BillingMode::Local);
+        assert_eq!(local_res.effective_billing, ResolvedBilling::Local);
         assert_eq!(local_res.metered_cost_usd, Some(0.0));
         assert_eq!(local_res.source, CostSource::LocalZero);
     }

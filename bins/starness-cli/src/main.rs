@@ -700,18 +700,18 @@ fn build_cli_budget(
     max_tokens: Option<u64>,
     max_cost_usd: Option<f64>,
     require_pricing: bool,
-) -> Result<Option<starness_ir::BudgetDef>, String> {
+) -> Result<Option<starness_ir::BudgetOverride>, String> {
     if max_tokens.is_none() && max_cost_usd.is_none() && !require_pricing {
         return Ok(None);
     }
-    let def = starness_ir::BudgetDef {
+    let ov = starness_ir::BudgetOverride {
         max_tokens,
         max_cost_usd,
-        require_pricing,
-        ..starness_ir::BudgetDef::default()
+        require_pricing: require_pricing.then_some(true),
+        ..starness_ir::BudgetOverride::default()
     };
-    def.validate()?;
-    Ok(Some(def))
+    ov.validate()?;
+    Ok(Some(ov))
 }
 
 fn run_models(action: ModelsCommand) -> ExitCode {
@@ -2263,7 +2263,7 @@ fn run_execute(
     ui_path: Option<&Path>,
     trace_target: Option<&str>,
     atif_path: Option<&Path>,
-    cli_budget: Option<starness_ir::BudgetDef>,
+    cli_budget: Option<starness_ir::BudgetOverride>,
     no_usage_summary: bool,
     skip_preflight: bool,
 ) -> ExitCode {
@@ -2506,7 +2506,7 @@ fn run_execute_async(
     ui_sheet: Option<UiViewSheet>,
     trace_out: Option<TraceSink>,
     atif_path: Option<&Path>,
-    cli_budget: Option<starness_ir::BudgetDef>,
+    cli_budget: Option<starness_ir::BudgetOverride>,
     no_usage_summary: bool,
 ) -> ExitCode {
     let rt = match tokio::runtime::Builder::new_multi_thread()
@@ -2523,7 +2523,7 @@ fn run_execute_async(
     let code = rt.block_on(async move {
         let mut callbacks = build_cli_callbacks(action_names, service_names, true);
         if let Some(budget) = cli_budget {
-            callbacks = callbacks.with_budget(budget);
+            callbacks = callbacks.with_budget_override(budget);
         }
         let actor = match StarnessActor::spawn(&compiled, callbacks) {
             Ok(a) => a,
@@ -3056,12 +3056,12 @@ fn run_execute_sync(
     raw_events: &[String],
     trace_out: Option<TraceSink>,
     atif_path: Option<&Path>,
-    cli_budget: Option<starness_ir::BudgetDef>,
+    cli_budget: Option<starness_ir::BudgetOverride>,
     no_usage_summary: bool,
 ) -> ExitCode {
     let mut callbacks = build_cli_callbacks(action_names, service_names, false);
     if let Some(budget) = cli_budget {
-        callbacks = callbacks.with_budget(budget);
+        callbacks = callbacks.with_budget_override(budget);
     }
 
     let mut runner = match StarnessSyncRunner::start(&compiled, callbacks) {
@@ -3198,7 +3198,7 @@ fn run_serve(
     ui_paths: &[PathBuf],
     bind: &str,
     db: &str,
-    default_budget: Option<starness_ir::BudgetDef>,
+    default_budget: Option<starness_ir::BudgetOverride>,
 ) -> ExitCode {
     let star_files = match collect_star_files(paths) {
         Ok(list) => list,

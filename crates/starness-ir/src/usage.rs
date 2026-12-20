@@ -72,72 +72,172 @@ impl BudgetDef {
         self.has_any_limit() || self.require_pricing
     }
 
-    /// Merges another budget (e.g. CLI/host override) taking the stricter numeric bound on each cap.
+    /// Applies a partial host/CLI [`BudgetOverride`], taking the stricter numeric bound on each cap.
     ///
-    /// If `override_budget` has `on_exceeded == Fail` and introduces a cap (or `self` is `Fail`),
-    /// `Fail` takes precedence so host guardrails cannot be weakened by a chart.
-    pub fn merge_stricter(&self, override_budget: &Self) -> Self {
-        let min_u64 = |a: Option<u64>, b: Option<u64>| match (a, b) {
-            (Some(x), Some(y)) => Some(x.min(y)),
-            (Some(x), None) => Some(x),
-            (None, Some(y)) => Some(y),
-            (None, None) => None,
-        };
-        let min_f64 = |a: Option<f64>, b: Option<f64>| match (a, b) {
-            (Some(x), Some(y)) => Some(x.min(y)),
-            (Some(x), None) => Some(x),
-            (None, Some(y)) => Some(y),
-            (None, None) => None,
-        };
-
-        let on_exceeded = if override_budget.has_any_limit()
-            && override_budget.on_exceeded == BudgetExceededAction::Fail
-        {
-            BudgetExceededAction::Fail
-        } else {
-            self.on_exceeded
+    /// Explicit `on_exceeded: Some(Fail)` and `require_pricing: Some(true)` always take effect,
+    /// even when the override introduces no numeric limit.
+    pub fn apply_override(&self, ov: &BudgetOverride) -> Self {
+        let on_exceeded = match ov.on_exceeded {
+            Some(BudgetExceededAction::Fail) => BudgetExceededAction::Fail,
+            Some(BudgetExceededAction::Event) | None => self.on_exceeded,
         };
 
         Self {
-            max_tokens: min_u64(self.max_tokens, override_budget.max_tokens),
-            max_input_tokens: min_u64(self.max_input_tokens, override_budget.max_input_tokens),
-            max_output_tokens: min_u64(self.max_output_tokens, override_budget.max_output_tokens),
-            max_cost_usd: min_f64(self.max_cost_usd, override_budget.max_cost_usd),
-            warn_at_ratio: override_budget.warn_at_ratio.or(self.warn_at_ratio),
+            max_tokens: min_opt_u64(self.max_tokens, ov.max_tokens),
+            max_input_tokens: min_opt_u64(self.max_input_tokens, ov.max_input_tokens),
+            max_output_tokens: min_opt_u64(self.max_output_tokens, ov.max_output_tokens),
+            max_cost_usd: min_opt_f64(self.max_cost_usd, ov.max_cost_usd),
+            warn_at_ratio: ov.warn_at_ratio.or(self.warn_at_ratio),
             on_exceeded,
-            require_pricing: self.require_pricing || override_budget.require_pricing,
+            require_pricing: self.require_pricing || ov.require_pricing.unwrap_or(false),
         }
     }
 
     /// Validates budget constraints, returning human-readable error reasons if invalid.
     pub fn validate(&self) -> Result<(), String> {
-        if let Some(v) = self.max_tokens
-            && v == 0
-        {
-            return Err("budget `max_tokens` must be > 0".to_owned());
-        }
-        if let Some(v) = self.max_input_tokens
-            && v == 0
-        {
-            return Err("budget `max_input_tokens` must be > 0".to_owned());
-        }
-        if let Some(v) = self.max_output_tokens
-            && v == 0
-        {
-            return Err("budget `max_output_tokens` must be > 0".to_owned());
-        }
-        if let Some(v) = self.max_cost_usd
-            && (!v.is_finite() || v <= 0.0)
-        {
-            return Err("budget `max_cost_usd` must be a finite number > 0.0".to_owned());
-        }
-        if let Some(r) = self.warn_at_ratio
-            && (!r.is_finite() || r <= 0.0 || r >= 1.0)
-        {
-            return Err("budget `warn_at_ratio` must be strictly between 0.0 and 1.0".to_owned());
-        }
-        Ok(())
+        validate_budget_fields(
+            self.max_tokens,
+            self.max_input_tokens,
+            self.max_output_tokens,
+            self.max_cost_usd,
+            self.warn_at_ratio,
+        )
     }
+}
+
+/// Partial host/CLI budget override where unset fields inherit from the chart's [`BudgetDef`].
+///
+/// Unlike [`BudgetDef`], `on_exceeded` and `require_pricing` are optional so an override can
+/// tighten `on_exceeded = Fail` or `require_pricing = true` without introducing a numeric cap.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct BudgetOverride {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cost_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warn_at_ratio: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_exceeded: Option<BudgetExceededAction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub require_pricing: Option<bool>,
+}
+
+impl BudgetOverride {
+    /// Returns `true` when no override field is set.
+    pub fn is_empty(&self) -> bool {
+        self.max_tokens.is_none()
+            && self.max_input_tokens.is_none()
+            && self.max_output_tokens.is_none()
+            && self.max_cost_usd.is_none()
+            && self.warn_at_ratio.is_none()
+            && self.on_exceeded.is_none()
+            && self.require_pricing.is_none()
+    }
+
+    /// Merges another partial override, preferring the stricter value for each set field.
+    pub fn merge_stricter(&self, other: &Self) -> Self {
+        let on_exceeded = match (self.on_exceeded, other.on_exceeded) {
+            (Some(BudgetExceededAction::Fail), _) | (_, Some(BudgetExceededAction::Fail)) => {
+                Some(BudgetExceededAction::Fail)
+            }
+            (a, b) => b.or(a),
+        };
+        let require_pricing = match (self.require_pricing, other.require_pricing) {
+            (Some(true), _) | (_, Some(true)) => Some(true),
+            (a, b) => b.or(a),
+        };
+        Self {
+            max_tokens: min_opt_u64(self.max_tokens, other.max_tokens),
+            max_input_tokens: min_opt_u64(self.max_input_tokens, other.max_input_tokens),
+            max_output_tokens: min_opt_u64(self.max_output_tokens, other.max_output_tokens),
+            max_cost_usd: min_opt_f64(self.max_cost_usd, other.max_cost_usd),
+            warn_at_ratio: other.warn_at_ratio.or(self.warn_at_ratio),
+            on_exceeded,
+            require_pricing,
+        }
+    }
+
+    /// Materializes this override into a full [`BudgetDef`] when no base budget exists.
+    pub fn to_budget_def(&self) -> BudgetDef {
+        BudgetDef {
+            max_tokens: self.max_tokens,
+            max_input_tokens: self.max_input_tokens,
+            max_output_tokens: self.max_output_tokens,
+            max_cost_usd: self.max_cost_usd,
+            warn_at_ratio: self.warn_at_ratio,
+            on_exceeded: self.on_exceeded.unwrap_or_default(),
+            require_pricing: self.require_pricing.unwrap_or(false),
+        }
+    }
+
+    /// Validates any configured numeric caps and warning ratio.
+    pub fn validate(&self) -> Result<(), String> {
+        validate_budget_fields(
+            self.max_tokens,
+            self.max_input_tokens,
+            self.max_output_tokens,
+            self.max_cost_usd,
+            self.warn_at_ratio,
+        )
+    }
+}
+
+fn min_opt_u64(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    }
+}
+
+fn min_opt_f64(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    }
+}
+
+fn validate_budget_fields(
+    max_tokens: Option<u64>,
+    max_input_tokens: Option<u64>,
+    max_output_tokens: Option<u64>,
+    max_cost_usd: Option<f64>,
+    warn_at_ratio: Option<f64>,
+) -> Result<(), String> {
+    if let Some(v) = max_tokens
+        && v == 0
+    {
+        return Err("budget `max_tokens` must be > 0".to_owned());
+    }
+    if let Some(v) = max_input_tokens
+        && v == 0
+    {
+        return Err("budget `max_input_tokens` must be > 0".to_owned());
+    }
+    if let Some(v) = max_output_tokens
+        && v == 0
+    {
+        return Err("budget `max_output_tokens` must be > 0".to_owned());
+    }
+    if let Some(v) = max_cost_usd
+        && (!v.is_finite() || v <= 0.0)
+    {
+        return Err("budget `max_cost_usd` must be a finite number > 0.0".to_owned());
+    }
+    if let Some(r) = warn_at_ratio
+        && (!r.is_finite() || r <= 0.0 || r >= 1.0)
+    {
+        return Err("budget `warn_at_ratio` must be strictly between 0.0 and 1.0".to_owned());
+    }
+    Ok(())
 }
 
 /// Billing mode controlling how a model or agent's usage is attributed to metered USD spend.
@@ -174,6 +274,57 @@ impl BillingMode {
             Self::Api => "api",
             Self::Subscription => "subscription",
             Self::Local => "local",
+        }
+    }
+
+    /// Returns the concrete billing mode when not [`Self::Auto`].
+    pub fn as_resolved(self) -> Option<ResolvedBilling> {
+        match self {
+            Self::Auto => None,
+            Self::Api => Some(ResolvedBilling::Api),
+            Self::Subscription => Some(ResolvedBilling::Subscription),
+            Self::Local => Some(ResolvedBilling::Local),
+        }
+    }
+}
+
+/// Concrete billing mode resolved for a recorded call (`Auto` is unrepresentable).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResolvedBilling {
+    /// Pay-per-token API billing: counts toward `metered_cost_usd` and `max_cost_usd`.
+    Api,
+    /// Flat-rate subscription: counts tokens and `equivalent_cost_usd`, not `metered_cost_usd`.
+    Subscription,
+    /// Self-hosted / local / free hardware: `$0.00` metered cost, never flagged as unpriced.
+    Local,
+}
+
+impl ResolvedBilling {
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "api" | "metered" => Some(Self::Api),
+            "subscription" | "sub" => Some(Self::Subscription),
+            "local" | "free" | "byo" => Some(Self::Local),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Api => "api",
+            Self::Subscription => "subscription",
+            Self::Local => "local",
+        }
+    }
+}
+
+impl From<ResolvedBilling> for BillingMode {
+    fn from(value: ResolvedBilling) -> Self {
+        match value {
+            ResolvedBilling::Api => Self::Api,
+            ResolvedBilling::Subscription => Self::Subscription,
+            ResolvedBilling::Local => Self::Local,
         }
     }
 }
@@ -223,6 +374,7 @@ impl ModelPricing {
             output_usd,
             cache_read_usd,
             cache_write_usd,
+            unattributed_usd: 0.0,
             total_usd: input_usd + output_usd + cache_read_usd + cache_write_usd,
         }
     }
@@ -296,21 +448,35 @@ fn add_opt_u64(a: Option<u64>, b: Option<u64>) -> Option<u64> {
 }
 
 /// Estimated or reported USD cost of one call, split by token pool when known.
+///
+/// Invariant: `total_usd == input_usd + output_usd + cache_read_usd + cache_write_usd + unattributed_usd`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct UsageCost {
     pub input_usd: f64,
     pub output_usd: f64,
     pub cache_read_usd: f64,
     pub cache_write_usd: f64,
+    /// Cost reported only as an aggregate total without a per-pool breakdown.
+    #[serde(default)]
+    pub unattributed_usd: f64,
     pub total_usd: f64,
 }
 
 impl UsageCost {
     pub fn from_total(total_usd: f64) -> Self {
         Self {
+            unattributed_usd: total_usd,
             total_usd,
             ..Self::default()
         }
+    }
+
+    pub fn pool_sum(&self) -> f64 {
+        self.input_usd
+            + self.output_usd
+            + self.cache_read_usd
+            + self.cache_write_usd
+            + self.unattributed_usd
     }
 
     pub fn add_assign(&mut self, rhs: &Self) {
@@ -318,6 +484,7 @@ impl UsageCost {
         self.output_usd += rhs.output_usd;
         self.cache_read_usd += rhs.cache_read_usd;
         self.cache_write_usd += rhs.cache_write_usd;
+        self.unattributed_usd += rhs.unattributed_usd;
         self.total_usd += rhs.total_usd;
     }
 }
@@ -410,7 +577,7 @@ mod tests {
     }
 
     #[test]
-    fn budget_merge_takes_stricter_bounds() {
+    fn budget_apply_override_takes_stricter_bounds_and_non_numeric_tightening() {
         let chart = BudgetDef {
             max_tokens: Some(100_000),
             max_cost_usd: Some(2.0),
@@ -418,18 +585,86 @@ mod tests {
             require_pricing: false,
             ..BudgetDef::default()
         };
-        let cli = BudgetDef {
+        let cli = BudgetOverride {
             max_tokens: Some(50_000),
             max_cost_usd: Some(5.0),
-            on_exceeded: BudgetExceededAction::Fail,
-            require_pricing: true,
-            ..BudgetDef::default()
+            on_exceeded: Some(BudgetExceededAction::Fail),
+            require_pricing: Some(true),
+            ..BudgetOverride::default()
         };
-        let merged = chart.merge_stricter(&cli);
+        let merged = chart.apply_override(&cli);
         assert_eq!(merged.max_tokens, Some(50_000));
         assert_eq!(merged.max_cost_usd, Some(2.0));
         assert_eq!(merged.on_exceeded, BudgetExceededAction::Fail);
         assert!(merged.require_pricing);
+
+        let flag_only = BudgetOverride {
+            on_exceeded: Some(BudgetExceededAction::Fail),
+            require_pricing: Some(true),
+            ..BudgetOverride::default()
+        };
+        let tightened = chart.apply_override(&flag_only);
+        assert_eq!(tightened.max_tokens, Some(100_000));
+        assert_eq!(tightened.max_cost_usd, Some(2.0));
+        assert_eq!(tightened.on_exceeded, BudgetExceededAction::Fail);
+        assert!(tightened.require_pricing);
+
+        let event_override = BudgetOverride {
+            max_cost_usd: Some(1.0),
+            on_exceeded: Some(BudgetExceededAction::Event),
+            ..BudgetOverride::default()
+        };
+        assert_eq!(
+            event_override.to_budget_def().on_exceeded,
+            BudgetExceededAction::Event
+        );
+        let strict_chart = BudgetDef {
+            on_exceeded: BudgetExceededAction::Fail,
+            ..chart
+        };
+        assert_eq!(
+            strict_chart.apply_override(&event_override).on_exceeded,
+            BudgetExceededAction::Fail
+        );
+    }
+
+    #[test]
+    fn usage_cost_pool_sum_invariant_holds_across_from_total_and_add_assign() {
+        let pricing = ModelPricing {
+            input_per_million: 2.0,
+            output_per_million: 10.0,
+            cache_read_per_million: Some(0.5),
+            cache_write_per_million: None,
+        };
+        let usage = TokenUsage {
+            input_tokens: 500_000,
+            output_tokens: 100_000,
+            cache_read_tokens: Some(100_000),
+            cache_write_tokens: None,
+            reasoning_tokens: None,
+            total_tokens: 600_000,
+        };
+        let mut combined = pricing.estimate_cost(&usage);
+        assert!((combined.pool_sum() - combined.total_usd).abs() < 1e-12);
+        let provider_total = UsageCost::from_total(0.42);
+        assert!((provider_total.pool_sum() - provider_total.total_usd).abs() < 1e-12);
+        combined.add_assign(&provider_total);
+        assert!((combined.unattributed_usd - 0.42).abs() < 1e-12);
+        assert!((combined.pool_sum() - combined.total_usd).abs() < 1e-12);
+    }
+
+    #[test]
+    fn resolved_billing_rejects_auto() {
+        assert_eq!(ResolvedBilling::parse_str("auto"), None);
+        assert!(serde_json::from_str::<ResolvedBilling>(r#""auto""#).is_err());
+        assert_eq!(
+            serde_json::from_str::<ResolvedBilling>(r#""api""#).unwrap(),
+            ResolvedBilling::Api
+        );
+        assert_eq!(
+            serde_json::to_string(&ResolvedBilling::Subscription).unwrap(),
+            r#""subscription""#
+        );
     }
 
     #[test]

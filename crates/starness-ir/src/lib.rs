@@ -18,7 +18,7 @@ pub use secret::{CredentialScope, DEFAULT_KEYCHAIN_SERVICE, SecretRef, SecretSou
 pub use state_path::StatePath;
 pub use usage::{
     BUDGET_EXCEEDED_EVENT, BUDGET_WARNING_EVENT, BillingMode, BudgetDef, BudgetExceededAction,
-    CostSource, ModelPricing, TokenUsage, UsageCost, UsageTotals,
+    BudgetOverride, CostSource, ModelPricing, ResolvedBilling, TokenUsage, UsageCost, UsageTotals,
 };
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};

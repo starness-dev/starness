@@ -671,7 +671,7 @@ fn extract_tool_name(src: &str, input: &Value) -> String {
 
 #[cfg(test)]
 mod tests {
-    use starness_ir::{BillingMode, CostSource, TokenUsage, UsageTotals};
+    use starness_ir::{CostSource, ResolvedBilling, TokenUsage, UsageTotals};
 
     use super::*;
     use crate::trace::TraceEventInfo;
@@ -731,7 +731,7 @@ mod tests {
                     src: "__starness_llm__".to_owned(),
                     provider: "anthropic".to_owned(),
                     model: "claude-haiku-5-5".to_owned(),
-                    billing: BillingMode::Api,
+                    billing: ResolvedBilling::Api,
                     tokens: TokenUsage {
                         input_tokens: 100,
                         output_tokens: 40,

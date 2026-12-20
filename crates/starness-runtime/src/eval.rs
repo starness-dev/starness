@@ -7,7 +7,6 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
@@ -16,15 +15,16 @@ use serde_json::{Map, Value, json};
 use starlark::environment::Module;
 use starlark::eval::Evaluator;
 use starlark::values::{OwnedFrozenValue, Value as StarlarkVal};
-use starness_ir::BudgetDef;
+use starness_ir::{BudgetDef, BudgetExceededAction, BudgetOverride, BuiltinService};
 use starness_starlark::{
     CompiledChart, CompiledEvalSuite, EvalCaseSpec, EvalDatasetSpec, EvalEventStep,
     EvalGraderSpec, alloc_plain_json,
 };
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::Semaphore;
 
 use crate::atif::{AtifExportMeta, AtifTrajectory, trace_records_to_atif};
-use crate::{HostCallbacks, StarnessActor, active_states_have_autonomous_work};
+use crate::exec_ctx::{ExecCtx, InvokeMeta};
+use crate::{HostCallbacks, StarnessActor, UsageTracker, active_states_have_autonomous_work};
 
 /// Runtime options for executing a [`CompiledEvalSuite`].
 #[derive(Clone, Default)]
@@ -450,8 +450,11 @@ pub async fn run_eval_suite(
     }
 
     let sem = Arc::new(Semaphore::new(concurrency));
-    let spent_usd = Arc::new(Mutex::new(0.0_f64));
-    let budget_tripped = Arc::new(AtomicBool::new(false));
+    let suite_usage = Arc::new(UsageTracker::new(suite_max_cost.map(|cap| BudgetDef {
+        max_cost_usd: Some(cap),
+        on_exceeded: BudgetExceededAction::Fail,
+        ..BudgetDef::default()
+    })));
     let suite_arc = Arc::new(suite.clone());
     let options_arc = Arc::new(options.clone());
 
@@ -459,15 +462,14 @@ pub async fn run_eval_suite(
     for case in &cases {
         for attempt in 1..=trials_per_case {
             let sem = Arc::clone(&sem);
-            let spent_usd = Arc::clone(&spent_usd);
-            let budget_tripped = Arc::clone(&budget_tripped);
+            let suite_usage = Arc::clone(&suite_usage);
             let suite_arc = Arc::clone(&suite_arc);
             let options_arc = Arc::clone(&options_arc);
             let case_clone = case.clone();
 
             handles.push(tokio::spawn(async move {
                 let _permit = sem.acquire_owned().await.expect("semaphore open");
-                if budget_tripped.load(Ordering::SeqCst) {
+                if suite_usage.check_before_invoke().is_err() {
                     return EvalTrialReport {
                         case_name: case_clone.name,
                         attempt,
@@ -490,24 +492,16 @@ pub async fn run_eval_suite(
                     };
                 }
 
-                let report = run_single_trial(
+                run_single_trial(
                     &suite_arc,
                     &case_clone,
                     attempt,
                     trial_max_cost,
+                    Arc::clone(&suite_usage),
                     timeout,
                     &options_arc,
                 )
-                .await;
-
-                if let Some(cap) = suite_max_cost {
-                    let mut guard = spent_usd.lock().await;
-                    *guard += report.cost_usd;
-                    if *guard >= cap {
-                        budget_tripped.store(true, Ordering::SeqCst);
-                    }
-                }
-                report
+                .await
             }));
         }
     }
@@ -541,6 +535,7 @@ async fn run_single_trial(
     case: &EvalCaseSpec,
     attempt: u32,
     trial_max_cost: Option<f64>,
+    suite_usage: Arc<UsageTracker>,
     timeout: Duration,
     options: &EvalRunOptions,
 ) -> EvalTrialReport {
@@ -558,13 +553,17 @@ async fn run_single_trial(
         None => HostCallbacks::with_builtins(),
     };
     if let Some(cap) = trial_max_cost {
-        callbacks = callbacks.with_budget(BudgetDef {
+        callbacks = callbacks.with_budget_override(BudgetOverride {
             max_cost_usd: Some(cap),
-            ..BudgetDef::default()
+            ..BudgetOverride::default()
         });
     }
 
-    let actor = match StarnessActor::spawn(&trial_chart, callbacks) {
+    let actor = match StarnessActor::spawn_with_parent_usage(
+        &trial_chart,
+        callbacks,
+        Some(suite_usage),
+    ) {
         Ok(a) => a,
         Err(err) => {
             return EvalTrialReport {
@@ -640,38 +639,8 @@ async fn run_single_trial(
     };
     let final_context = actor.context().await.unwrap_or(Value::Null);
     let final_output = actor.output();
-    let usage = actor.usage_report();
     let hub = actor.trace_hub();
-    hub.close();
-    let trace_records = hub.history();
-
-    let mut service_error_counts: BTreeMap<String, usize> = BTreeMap::new();
-    let mut service_error_samples: BTreeMap<String, String> = BTreeMap::new();
-    for rec in &trace_records {
-        if let crate::TraceEvent::ServiceFinished {
-            src,
-            ok: false,
-            error,
-            ..
-        } = &rec.event
-        {
-            *service_error_counts.entry(src.clone()).or_insert(0) += 1;
-            if let Some(err_msg) = error.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                service_error_samples
-                    .entry(src.clone())
-                    .or_insert_with(|| err_msg.to_owned());
-            }
-        }
-    }
-
-    let atif = trace_records_to_atif(
-        &trace_records,
-        Some(&usage),
-        &AtifExportMeta {
-            session_id: Some(format!("{}_attempt_{}", case.name, attempt)),
-            ..Default::default()
-        },
-    );
+    let pre_grade_usage = actor.usage_report();
 
     let run_view = json!({
         "case_name": case.name,
@@ -684,12 +653,12 @@ async fn run_single_trial(
         "error": run_error,
         "expected": case.expected,
         "duration_ms": duration_ms,
-        "cost_usd": usage.totals.metered_cost_usd,
+        "cost_usd": pre_grade_usage.totals.metered_cost_usd,
         "tokens": {
-            "input": usage.totals.tokens.input_tokens,
-            "output": usage.totals.tokens.output_tokens,
-            "cached": usage.totals.tokens.cache_read_tokens.unwrap_or(0),
-            "total": usage.totals.tokens.total_tokens,
+            "input": pre_grade_usage.totals.tokens.input_tokens,
+            "output": pre_grade_usage.totals.tokens.output_tokens,
+            "cached": pre_grade_usage.totals.tokens.cache_read_tokens.unwrap_or(0),
+            "total": pre_grade_usage.totals.tokens.total_tokens,
         }
     });
 
@@ -697,8 +666,8 @@ async fn run_single_trial(
     let mut rewards = BTreeMap::new();
     let mut feedback_map = BTreeMap::new();
 
-    for grader in &suite.spec.graders {
-        let outcome = evaluate_grader(grader, &suite.callbacks, &run_view).await;
+    for (idx, grader) in suite.spec.graders.iter().enumerate() {
+        let outcome = evaluate_grader(grader, &suite.callbacks, &run_view, &hub, idx).await;
         rewards.insert(outcome.name.clone(), outcome.score);
         if !outcome.feedback.is_empty() {
             feedback_map.insert(outcome.name.clone(), outcome.feedback.clone());
@@ -707,6 +676,21 @@ async fn run_single_trial(
         }
         grader_outcomes.push(outcome);
     }
+
+    let usage = actor.usage_report();
+    let service_error_counts = hub.service_error_counts();
+    let service_error_samples = hub.service_error_samples();
+    hub.close();
+    let trace_records = hub.history();
+
+    let atif = trace_records_to_atif(
+        &trace_records,
+        Some(&usage),
+        &AtifExportMeta {
+            session_id: Some(format!("{}_attempt_{}", case.name, attempt)),
+            ..Default::default()
+        },
+    );
 
     let composite_score = if grader_outcomes.is_empty() {
         if run_error.is_none() && status == "done" {
@@ -784,6 +768,8 @@ async fn evaluate_grader(
     grader: &EvalGraderSpec,
     callbacks: &[OwnedFrozenValue],
     run_view: &Value,
+    trace_hub: &Arc<crate::TraceHub>,
+    ordinal: usize,
 ) -> GraderOutcome {
     match grader {
         EvalGraderSpec::FinalState {
@@ -894,8 +880,17 @@ async fn evaluate_grader(
                 }),
             };
             let input = build_decide_grader_input(provider, evidence, question, *threshold);
+            let grader_exec = ExecCtx::new(
+                Some(Arc::clone(trace_hub)),
+                Some(InvokeMeta {
+                    invoke_id: format!("grader_decide_{ordinal}_{name}"),
+                    state: format!("grader:{name}"),
+                    src: BuiltinService::Decide.service_name().to_owned(),
+                    ordinal,
+                }),
+            );
             match crate::builtins::decide::execute_decision(
-                &crate::exec_ctx::ExecCtx::empty(),
+                &grader_exec,
                 Value::Null,
                 input,
             )
@@ -958,8 +953,17 @@ async fn evaluate_grader(
             if let Some(sys) = system {
                 input.insert("system".to_owned(), json!(sys));
             }
+            let grader_exec = ExecCtx::new(
+                Some(Arc::clone(trace_hub)),
+                Some(InvokeMeta {
+                    invoke_id: format!("grader_llm_{ordinal}_{name}"),
+                    state: format!("grader:{name}"),
+                    src: BuiltinService::Llm.service_name().to_owned(),
+                    ordinal,
+                }),
+            );
             match crate::builtins::llm::execute_llm(
-                &crate::exec_ctx::ExecCtx::empty(),
+                &grader_exec,
                 Value::Null,
                 Value::Object(input),
             )

@@ -12,7 +12,7 @@ use std::time::Instant;
 
 use anyhow::{Context as _, bail};
 use serde_json::{Map, Value, json};
-use starness_ir::{BudgetDef, find_secret_marker_path};
+use starness_ir::{BudgetOverride, find_secret_marker_path};
 use starness_starlark::{CompiledChart, INVOKE_STATECHART_REF_KEY};
 
 use crate::engine::{ChildMailboxEntry, ChildMailboxMap};
@@ -143,9 +143,9 @@ pub async fn execute_statechart(
     if let Some(budget_val) = obj.get("budget")
         && !budget_val.is_null()
     {
-        let call_budget: BudgetDef = serde_json::from_value(budget_val.clone())
+        let call_budget: BudgetOverride = serde_json::from_value(budget_val.clone())
             .context("invalid `budget` on invoke_statechart")?;
-        child_callbacks = child_callbacks.with_budget(call_budget);
+        child_callbacks = child_callbacks.with_budget_override(call_budget);
     }
 
     let parent_ref = exec
@@ -240,7 +240,7 @@ mod tests {
     use std::time::Duration;
 
     use serde_json::json;
-    use starness_ir::{BillingMode, CostSource, TokenUsage};
+    use starness_ir::{CostSource, ResolvedBilling, TokenUsage};
     use starness_starlark::{InMemoryResolver, compile_with_resolver};
 
     use crate::atif::{AtifExportMeta, trace_records_to_atif};
@@ -488,7 +488,7 @@ chart = statechart(
                 exec.report_usage(UsageSample {
                     provider: "test".to_owned(),
                     model: "test-model".to_owned(),
-                    billing: BillingMode::Api,
+                    billing: ResolvedBilling::Api,
                     tokens: TokenUsage {
                         input_tokens: 100,
                         output_tokens: 50,
@@ -634,7 +634,7 @@ chart = statechart(
                     exec.report_usage(UsageSample {
                         provider: "test".to_owned(),
                         model: "model-a".to_owned(),
-                        billing: BillingMode::Api,
+                        billing: ResolvedBilling::Api,
                         tokens: TokenUsage {
                             input_tokens: 120,
                             output_tokens: 30,
@@ -651,7 +651,7 @@ chart = statechart(
                     exec.report_usage(UsageSample {
                         provider: "test".to_owned(),
                         model: "model-b".to_owned(),
-                        billing: BillingMode::Api,
+                        billing: ResolvedBilling::Api,
                         tokens: TokenUsage {
                             input_tokens: 400,
                             output_tokens: 100,
