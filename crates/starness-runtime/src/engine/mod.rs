@@ -13,7 +13,7 @@ pub use types::{
     ActorView, ChildId, DEFAULT_MAX_MICROSTEPS, EmittedEvent, EngineConfig, EngineEvent,
     EngineLifecycle, EngineSnapshot, EventOrigin, FatalAbort, InvokeSpec, InvokeToken, IrGraph,
     IrNode, LogEntry, MachineStatus, NodeId, PersistedRaise, PersistedTimer, SpawnSpec,
-    StepEffects, StepReport, StopReason, TimerDeadline, TimerId,
+    StepEffects, StepReport, StopReason, TimerDeadline, TimerId, earliest_wall_epoch_ms,
 };
 
 #[cfg(test)]
@@ -61,6 +61,152 @@ chart = statechart(
         actor.send("FINISH").await.expect("FINISH");
         actor.wait_done().await.expect("wait_done");
         assert_eq!(actor.output(), json!({"total": 6}));
+        actor.stop().await;
+    }
+
+    #[test]
+    fn engine_snapshot_next_wake_picks_earliest_wall_epoch_and_ignores_relative() {
+        let snap_rel_only = EngineSnapshot {
+            active_states: vec!["wait".into()],
+            history: std::collections::HashMap::new(),
+            deep_history: std::collections::HashMap::new(),
+            context: json!({}),
+            lifecycle: EngineLifecycle::Running,
+            pending_timers: vec![PersistedTimer {
+                owner_state: "wait".into(),
+                after_index: 0,
+                deadline: TimerDeadline::RelativeMs { remaining_ms: 500.0 },
+            }],
+            pending_raises: vec![PersistedRaise {
+                send_id: None,
+                event: "PING".into(),
+                payload: json!({}),
+                deadline: TimerDeadline::RelativeMs { remaining_ms: 200.0 },
+            }],
+        };
+        assert_eq!(snap_rel_only.next_wake_at_epoch_ms(), None);
+
+        let snap_mixed = EngineSnapshot {
+            pending_timers: vec![
+                PersistedTimer {
+                    owner_state: "wait".into(),
+                    after_index: 0,
+                    deadline: TimerDeadline::RelativeMs { remaining_ms: 1.0 },
+                },
+                PersistedTimer {
+                    owner_state: "wait".into(),
+                    after_index: 1,
+                    deadline: TimerDeadline::WallEpochMs {
+                        due_at_epoch_ms: 5_000,
+                    },
+                },
+            ],
+            pending_raises: vec![PersistedRaise {
+                send_id: Some("r1".into()),
+                event: "REMIND".into(),
+                payload: json!({}),
+                deadline: TimerDeadline::WallEpochMs {
+                    due_at_epoch_ms: 3_000,
+                },
+            }],
+            ..snap_rel_only
+        };
+        assert_eq!(snap_mixed.next_wake_at_epoch_ms(), Some(3_000));
+    }
+
+    #[tokio::test]
+    async fn starness_clock_is_deterministic_in_sync_runner_and_actor() {
+        let src = r#"
+load("@starness/clock", "invoke_clock", "clock_result")
+
+Ctx = record(
+    epoch_ms = field(int, 0),
+    rfc3339 = field(str, ""),
+    tz = field(str, ""),
+)
+
+def save_clock(ctx, ev):
+    res = clock_result(ev)
+    return Ctx(epoch_ms = res.epoch_ms, rfc3339 = res.rfc3339, tz = res.tz)
+
+S = state_space("reading_utc", "waiting", "reading_offset", "done")
+chart = statechart(
+    id = "clock_demo",
+    initial = S.reading_utc,
+    context = Ctx(),
+    states = {
+        S.reading_utc: state(
+            invoke = invoke_clock(
+                id = "utc",
+                tz = "UTC",
+                on_done = outcome(target = S.waiting, assign = save_clock),
+            ),
+        ),
+        S.waiting: state(on = [transition(event = "NEXT", target = S.reading_offset)]),
+        S.reading_offset: state(
+            invoke = invoke_clock(
+                id = "offset",
+                tz = "-05:00",
+                on_done = outcome(target = S.done, assign = save_clock),
+            ),
+        ),
+        S.done: final_state(output = lambda ctx: {
+            "epoch_ms": ctx.epoch_ms,
+            "rfc3339": ctx.rfc3339,
+            "tz": ctx.tz,
+        }),
+    },
+)
+"#;
+        let chart = compile_starlark_str("clock_demo.star", src, None).expect("compile");
+
+        let sync_clock = SimulatedClock::with_wall_epoch_ms(1_700_000_000_250);
+        let mut runner = StarnessSyncRunner::start_with_sim_clock(
+            &chart,
+            HostCallbacks::new(),
+            sync_clock.clone(),
+        )
+        .expect("sync start");
+        assert!(runner.is_in("waiting"));
+        assert_eq!(runner.context()["epoch_ms"], 1_700_000_000_250_i64);
+        assert_eq!(runner.context()["rfc3339"], "2023-11-14T22:13:20.250Z");
+        assert_eq!(runner.context()["tz"], "UTC");
+
+        sync_clock.advance_ms(3_600_750.0);
+        runner.send("NEXT").expect("NEXT");
+        assert!(runner.is_done());
+        assert_eq!(
+            runner.output(),
+            &json!({
+                "epoch_ms": 1_700_003_601_000_i64,
+                "rfc3339": "2023-11-14T18:13:21.000-05:00",
+                "tz": "-05:00",
+            })
+        );
+
+        let actor_clock = SimulatedClock::with_wall_epoch_ms(1_700_000_000_250);
+        let actor = StarnessActor::spawn_with_clock(
+            &chart,
+            HostCallbacks::new(),
+            Arc::new(actor_clock.clone()),
+        )
+        .expect("actor spawn");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let ctx1 = actor.context().await.unwrap();
+        assert_eq!(ctx1["epoch_ms"], 1_700_000_000_250_i64);
+        assert_eq!(ctx1["rfc3339"], "2023-11-14T22:13:20.250Z");
+
+        actor_clock.advance_ms(3_600_750.0);
+        actor.send("NEXT").await.expect("NEXT");
+        actor.wait_done().await.expect("wait_done");
+        assert_eq!(
+            actor.output(),
+            json!({
+                "epoch_ms": 1_700_003_601_000_i64,
+                "rfc3339": "2023-11-14T18:13:21.000-05:00",
+                "tz": "-05:00",
+            })
+        );
         actor.stop().await;
     }
 

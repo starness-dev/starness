@@ -1369,6 +1369,7 @@ impl EffectDriver for StubInvoker {
             BuiltinService::Http => self.handle_http(exec, ctx, input, None),
             BuiltinService::Batch => self.handle_batch(exec, ctx, input),
             BuiltinService::Statechart => self.handle_statechart(exec, ctx, input, None),
+            BuiltinService::Clock => crate::builtins::clock::execute_clock(exec, ctx, input),
         })
     }
 

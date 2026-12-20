@@ -513,6 +513,28 @@ impl EngineSnapshot {
     pub fn is_done(&self) -> bool {
         self.lifecycle.is_done()
     }
+
+    /// Returns the earliest `WallEpochMs` deadline across `pending_timers` and `pending_raises`,
+    /// ignoring simulated `RelativeMs` deadlines.
+    pub fn next_wake_at_epoch_ms(&self) -> Option<i64> {
+        earliest_wall_epoch_ms(&self.pending_timers, &self.pending_raises)
+    }
+}
+
+/// Computes the earliest absolute `WallEpochMs` wakeup across pending `after` timers and delayed raises.
+pub fn earliest_wall_epoch_ms(
+    pending_timers: &[PersistedTimer],
+    pending_raises: &[PersistedRaise],
+) -> Option<i64> {
+    pending_timers
+        .iter()
+        .map(|t| t.deadline)
+        .chain(pending_raises.iter().map(|r| r.deadline))
+        .filter_map(|d| match d {
+            TimerDeadline::WallEpochMs { due_at_epoch_ms } => Some(due_at_epoch_ms),
+            TimerDeadline::RelativeMs { .. } => None,
+        })
+        .min()
 }
 
 /// Summary of one processed event / macrostep.

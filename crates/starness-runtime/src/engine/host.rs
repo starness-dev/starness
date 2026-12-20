@@ -7,6 +7,7 @@ use starness_starlark::{CompiledCallable, CompiledChart};
 use tokio_util::sync::CancellationToken;
 
 use super::actor::{ActorMailbox, ChildMailboxMap};
+use super::clock::{EngineClock, RealClock};
 use super::step::EngineHost;
 use super::types::{EngineEvent, EventOrigin};
 use crate::exec_ctx::{ExecCtx, InvokeMeta, StateChartRuntimeScope, ToolRuntimeScope};
@@ -34,6 +35,7 @@ pub struct ChartEngineHost {
     parent_mailbox: Option<ActorMailbox>,
     self_mailbox: Option<ActorMailbox>,
     child_mailboxes: ChildMailboxMap,
+    clock: Arc<dyn EngineClock>,
 }
 
 impl ChartEngineHost {
@@ -66,7 +68,17 @@ impl ChartEngineHost {
             parent_mailbox: None,
             self_mailbox: None,
             child_mailboxes: Arc::new(Mutex::new(HashMap::new())),
+            clock: Arc::new(RealClock::new()),
         }
+    }
+
+    pub fn with_clock(mut self, clock: Arc<dyn EngineClock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    pub fn set_clock(&mut self, clock: Arc<dyn EngineClock>) {
+        self.clock = clock;
     }
 
     pub fn with_parent_mailbox(mut self, parent: Option<ActorMailbox>) -> Self {
@@ -126,6 +138,7 @@ impl ChartEngineHost {
         ExecCtx::new(self.trace.as_ref().map(Arc::clone), Some(meta))
             .with_tools(tools)
             .with_statecharts(statecharts)
+            .with_clock(Arc::clone(&self.clock))
             .with_cancel_token(cancel_token)
     }
 
@@ -158,18 +171,38 @@ impl ChartEngineHost {
                 return service_fn(&exec, &spec.context_snapshot, &resolved_input)
                     .map_err(|e| e.context(format!("service `{}`", spec.service_name)));
             }
-            if let Some(builtin_svc) = builtin
-                && let Some(driver) = &self.callbacks.effect_driver
-            {
-                if let Some(res) =
-                    driver.execute_sync(builtin_svc, &exec, &spec.context_snapshot, &resolved_input)
-                {
-                    return res.map_err(|e| e.context(format!("service `{}`", spec.service_name)));
+            if let Some(builtin_svc) = builtin {
+                if let Some(driver) = &self.callbacks.effect_driver {
+                    if let Some(res) = driver.execute_sync(
+                        builtin_svc,
+                        &exec,
+                        &spec.context_snapshot,
+                        &resolved_input,
+                    ) {
+                        return res
+                            .map_err(|e| e.context(format!("service `{}`", spec.service_name)));
+                    }
+                    if builtin_svc == starness_ir::BuiltinService::Clock {
+                        return crate::builtins::clock::execute_clock(
+                            &exec,
+                            &spec.context_snapshot,
+                            &resolved_input,
+                        )
+                        .map_err(|e| e.context(format!("service `{}`", spec.service_name)));
+                    }
+                    anyhow::bail!(
+                        "service `{}` is async-only and requires `StarnessActor`",
+                        spec.service_name
+                    );
                 }
-                anyhow::bail!(
-                    "service `{}` is async-only and requires `StarnessActor`",
-                    spec.service_name
-                );
+                if builtin_svc == starness_ir::BuiltinService::Clock {
+                    return crate::builtins::clock::execute_clock(
+                        &exec,
+                        &spec.context_snapshot,
+                        &resolved_input,
+                    )
+                    .map_err(|e| e.context(format!("service `{}`", spec.service_name)));
+                }
             }
             if self.callbacks.async_services.contains_key(&spec.service_name) {
                 anyhow::bail!(
@@ -217,12 +250,16 @@ impl ChartEngineHost {
                 handler(exec.clone(), ctx, resolved_input).await
             } else if let Some(handler) = sync_svc {
                 handler(&exec, &ctx, &resolved_input)
-            } else if let Some(builtin_svc) = builtin
-                && let Some(driver) = effect_driver
-            {
-                driver
-                    .execute_async(builtin_svc, exec.clone(), ctx, resolved_input)
-                    .await
+            } else if let Some(builtin_svc) = builtin {
+                if let Some(driver) = effect_driver {
+                    driver
+                        .execute_async(builtin_svc, exec.clone(), ctx, resolved_input)
+                        .await
+                } else if builtin_svc == starness_ir::BuiltinService::Clock {
+                    crate::builtins::clock::execute_clock(&exec, &ctx, &resolved_input)
+                } else {
+                    anyhow::bail!("missing service `{service_name}`")
+                }
             } else {
                 anyhow::bail!("missing service `{service_name}`")
             }

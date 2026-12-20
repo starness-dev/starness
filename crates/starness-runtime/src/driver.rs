@@ -41,6 +41,19 @@ pub trait EffectDriver: Send + Sync + 'static {
 pub struct BuiltinEffectDriver;
 
 impl EffectDriver for BuiltinEffectDriver {
+    fn execute_sync(
+        &self,
+        service: BuiltinService,
+        exec: &ExecCtx,
+        ctx: &Value,
+        input: &Value,
+    ) -> Option<anyhow::Result<Value>> {
+        match service {
+            BuiltinService::Clock => Some(builtins::clock::execute_clock(exec, ctx, input)),
+            _ => None,
+        }
+    }
+
     fn execute_async<'a>(
         &'a self,
         service: BuiltinService,
@@ -62,6 +75,7 @@ impl EffectDriver for BuiltinEffectDriver {
                 BuiltinService::Statechart => {
                     builtins::statechart::execute_statechart(&exec, ctx, input).await
                 }
+                BuiltinService::Clock => builtins::clock::execute_clock(&exec, &ctx, &input),
             }
         })
     }
