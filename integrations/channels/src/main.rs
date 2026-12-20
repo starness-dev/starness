@@ -81,6 +81,9 @@ async fn main() -> Result<()> {
         Command::Check { config } => {
             let cfg = ChannelsFile::load(&config)?;
             let resolver = SystemSecretResolver::for_machine(&cfg.server.machine);
+            if let Some(ref raw_tok) = cfg.server.auth_token {
+                let _ = resolve_secret_string(raw_tok, &resolver)?;
+            }
             let channels = build_channels(&cfg, &resolver)?;
             if channels.is_empty() {
                 bail!(

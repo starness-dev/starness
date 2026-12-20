@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::fmt;
 use std::path::{Path, PathBuf};
 
 /// Top-level `channels.toml` configuration.
@@ -17,7 +17,7 @@ pub struct ChannelsFile {
 }
 
 /// Connection settings for the target `starness serve` daemon.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ServerConfig {
     /// Base URL of `starness serve` (default: `http://127.0.0.1:8080`).
     #[serde(default = "default_server_url")]
@@ -32,6 +32,20 @@ pub struct ServerConfig {
     /// Supports `${ENV_VAR}`, `env:ENV_VAR`, `keychain:KEY`, or literal values (resolved in `main.rs`).
     #[serde(default)]
     pub auth_token: Option<String>,
+}
+
+impl fmt::Debug for ServerConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ServerConfig")
+            .field("url", &self.url)
+            .field("machine", &self.machine)
+            .field("initial_context", &self.initial_context)
+            .field(
+                "auth_token",
+                &self.auth_token.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 impl Default for ServerConfig {
@@ -74,15 +88,6 @@ pub struct RoutingConfig {
     /// When `true`, send typing indicators while a workflow `invoke` service is running.
     #[serde(default = "default_true")]
     pub typing_indicators: bool,
-    /// When `true`, map configured slash commands (default `/approve`, `/reject [reason]`,
-    /// `/cancel`) to Starness events. Set to `false` to disable interception completely.
-    #[serde(default = "default_true")]
-    pub slash_commands: bool,
-    /// Mapping from slash command prefix (e.g. `"/approve"`) to Starness event name
-    /// (e.g. `"APPROVE"`). Defaults to `/approve -> APPROVE`, `/reject -> REJECT`,
-    /// `/cancel -> CANCEL`. Set to `{}` to disable all command mappings.
-    #[serde(default = "default_slash_command_map")]
-    pub slash_command_map: BTreeMap<String, String>,
     /// Whether to isolate Starness instances per platform thread (`thread_ts`).
     #[serde(default = "default_true")]
     pub thread_sessions: bool,
@@ -103,48 +108,10 @@ impl Default for RoutingConfig {
             reply_fields: default_reply_fields(),
             reply_states: Vec::new(),
             typing_indicators: true,
-            slash_commands: true,
-            slash_command_map: default_slash_command_map(),
             thread_sessions: true,
             state_dir: None,
             state_path: None,
         }
-    }
-}
-
-/// Default slash-command -> Starness event mapping (backwards-compatible with v1 defaults).
-pub fn default_slash_command_map() -> BTreeMap<String, String> {
-    BTreeMap::from([
-        ("/approve".to_string(), "APPROVE".to_string()),
-        ("/reject".to_string(), "REJECT".to_string()),
-        ("/cancel".to_string(), "CANCEL".to_string()),
-    ])
-}
-
-impl RoutingConfig {
-    /// Matches `content` against the active slash-command configuration.
-    /// Returns `(event_type, trailing_args)` when matched, or `None` when disabled or unmatched.
-    pub fn match_slash_command<'a>(&self, content: &'a str) -> Option<(&str, &'a str)> {
-        if !self.slash_commands || self.slash_command_map.is_empty() {
-            return None;
-        }
-        let trimmed = content.trim();
-        let (cmd, rest) = match trimmed.find(char::is_whitespace) {
-            Some(idx) => (&trimmed[..idx], trimmed[idx..].trim()),
-            None => (trimmed, ""),
-        };
-        if !cmd.starts_with('/') {
-            return None;
-        }
-        if let Some(event_name) = self.slash_command_map.get(cmd) {
-            return Some((event_name.as_str(), rest));
-        }
-        if let Some(without_slash) = cmd.strip_prefix('/')
-            && let Some(event_name) = self.slash_command_map.get(without_slash)
-        {
-            return Some((event_name.as_str(), rest));
-        }
-        None
     }
 }
 

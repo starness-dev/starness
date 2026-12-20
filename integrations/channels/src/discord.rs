@@ -25,7 +25,10 @@ const DISCORD_MAX_CHARS: usize = 2000;
 /// Default maximum number of cached Discord channel-type lookups.
 pub const DISCORD_THREAD_CACHE_CAP: usize = 1024;
 
-/// Bounded insertion-order cache mapping Discord channel IDs to whether they are threads.
+/// Bounded FIFO (insertion-order) cache mapping Discord channel IDs to whether they are threads.
+///
+/// Updates to an existing key overwrite its value without changing eviction order.
+/// Constructing with `cap == 0` disables caching completely.
 #[derive(Debug)]
 pub struct BoundedThreadCache {
     cap: usize,
@@ -34,6 +37,7 @@ pub struct BoundedThreadCache {
 }
 
 impl BoundedThreadCache {
+    /// Create a new bounded cache holding at most `cap` channel entries (`0` disables caching).
     pub fn new(cap: usize) -> Self {
         Self {
             cap,
@@ -42,10 +46,12 @@ impl BoundedThreadCache {
         }
     }
 
+    /// Look up the cached thread flag for `channel_id`.
     pub fn get(&self, channel_id: &ChannelId) -> Option<bool> {
         self.map.get(channel_id).copied()
     }
 
+    /// Insert or update `channel_id`, evicting the oldest inserted entry when full.
     pub fn insert(&mut self, channel_id: ChannelId, is_thread: bool) {
         if self.cap == 0 {
             return;
@@ -63,17 +69,19 @@ impl BoundedThreadCache {
         self.map.insert(channel_id, is_thread);
     }
 
+    /// Return the current number of cached channel entries.
     pub fn len(&self) -> usize {
         self.map.len()
     }
 
+    /// Return `true` when no channel entries are cached.
     pub fn is_empty(&self) -> bool {
         self.map.is_empty()
     }
 }
 
 /// Resolve whether `channel_id` is a Discord thread, caching only definitive (`Ok`) results
-/// so transient REST/network failures are retried on subsequent messages.
+/// so transient REST/network failures return `false` without poisoning the cache.
 pub async fn resolve_thread_channel<F, Fut>(
     cache: &Arc<StdMutex<BoundedThreadCache>>,
     channel_id: ChannelId,
@@ -108,6 +116,9 @@ where
 
 /// Choose the Discord REST target snowflake for an outbound [`SendMessage`] without silently
 /// dropping an invalid `thread_ts` onto the parent channel.
+///
+/// When `thread_ts` is non-empty, it must parse as a valid Discord snowflake or this function
+/// fails closed with an error rather than posting to the parent `recipient`.
 pub fn resolve_discord_send_target<'a>(
     recipient: &'a str,
     thread_ts: Option<&'a str>,

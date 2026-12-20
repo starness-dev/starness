@@ -42,5 +42,6 @@ zeroclaw-config = "0.9"
 
 [dev-dependencies]
 axum = "0.8"
+proptest = "1"
 tempfile = "3"
 tokio-stream = "0.1"

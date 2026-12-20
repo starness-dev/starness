@@ -1,7 +1,7 @@
 //! Core bridge routing messages between `zeroclaw-channels` and `starness serve`.
 
-use crate::config::{ChannelsFile, RoutingConfig};
-use crate::starness_client::{InstanceNotFoundError, StarnessClient, TraceMessage};
+use crate::config::ChannelsFile;
+use crate::starness_client::{AuthError, InstanceNotFoundError, StarnessClient, TraceMessage};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -14,7 +14,9 @@ use std::time::Duration;
 use tokio::sync::{Mutex, mpsc};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
-use zeroclaw_api::channel::{Channel, ChannelMessage, SendMessage};
+use zeroclaw_api::channel::{
+    Channel, ChannelMessage, FinalizePartialDelivery, FinalizeUndelivered, SendMessage,
+};
 
 /// Maximum number of concurrent/recent inbound turns retained per session for `turn_id` routing.
 pub const MAX_TRACKED_TURNS: usize = 256;
@@ -42,61 +44,25 @@ pub fn session_instance_id(
     format!("ch-{clean_channel}-{}", &digest[..16])
 }
 
-/// Convert an inbound [`ChannelMessage`] into a Starness event JSON payload using default
-/// slash-command mapping when `slash_commands` is `true`.
-pub fn inbound_to_event(msg: &ChannelMessage, message_event: &str, slash_commands: bool) -> Value {
-    inbound_to_event_with_caps(msg, message_event, slash_commands, None, &[])
+/// Convert an inbound [`ChannelMessage`] into a Starness event JSON payload.
+///
+/// The bridge is a pure transport and always dispatches `message_event` (default `"MESSAGE"`),
+/// leaving command parsing and approval routing to the `.star` workflow.
+pub fn inbound_to_event(msg: &ChannelMessage, message_event: &str) -> Value {
+    inbound_to_event_with_caps(msg, message_event, None, None, &[])
 }
 
-/// Like [`inbound_to_event`], enriched with channel capability hints and connected channel names
-/// so an orchestrator (such as `starness-claw`) can adapt UX and cross-channel routing.
+/// Like [`inbound_to_event`], enriched with `turn_id`, channel capability hints, and connected
+/// channel names so an orchestrator can correlate concurrent turns and adapt cross-channel routing.
 pub fn inbound_to_event_with_caps(
     msg: &ChannelMessage,
     message_event: &str,
-    slash_commands: bool,
-    channel_caps: Option<Value>,
-    connected_channels: &[String],
-) -> Value {
-    let routing = RoutingConfig {
-        message_event: message_event.to_string(),
-        slash_commands,
-        ..RoutingConfig::default()
-    };
-    inbound_to_event_with_routing(msg, &routing, None, channel_caps, connected_channels)
-}
-
-/// Convert an inbound [`ChannelMessage`] into a Starness event JSON payload honoring the full
-/// [`RoutingConfig`] (custom slash-command map or disabled interception) and attaching `turn_id`.
-pub fn inbound_to_event_with_routing(
-    msg: &ChannelMessage,
-    routing: &RoutingConfig,
     turn_id: Option<&str>,
     channel_caps: Option<Value>,
     connected_channels: &[String],
 ) -> Value {
-    if let Some((event_type, args)) = routing.match_slash_command(&msg.content) {
-        let mut payload = json!({
-            "type": event_type,
-            "channel": msg.channel,
-            "sender": msg.sender,
-            "chat_id": msg.reply_target,
-            "thread_id": msg.thread_ts,
-        });
-        if event_type == "REJECT" {
-            payload["reason"] = json!(args);
-            payload["feedback"] = json!(args);
-        } else if !args.is_empty() {
-            payload["args"] = json!(args);
-            payload["text"] = json!(args);
-        }
-        if let Some(tid) = turn_id {
-            payload["turn_id"] = json!(tid);
-        }
-        return payload;
-    }
-
     let mut payload = json!({
-        "type": routing.message_event,
+        "type": message_event,
         "channel": msg.channel,
         "sender": msg.sender,
         "platform_sender_id": msg.platform_sender_id,
@@ -328,14 +294,23 @@ struct SessionSlot {
 
 /// Persisted bridge-local record mapping a conversation session to its Starness instance ID
 /// and monotonically advancing SSE delivery cursor.
+///
+/// Entries are removed automatically once the target instance reaches a terminal state or returns
+/// `404 Not Found`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PersistedSession {
+    /// Target Starness machine ID (`server.machine`).
     pub machine: String,
+    /// Originating channel name (e.g. `"slack"`, `"discord"`, `"telegram"`).
     pub channel: String,
+    /// Platform chat or channel recipient identifier.
     pub reply_target: String,
+    /// Optional platform thread identifier preserved for threaded replies across restarts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_ts: Option<String>,
+    /// Deterministic Starness instance ID assigned to this conversation.
     pub instance_id: String,
+    /// Highest delivered SSE trace `seq` persisted for reconnect and restart resumption.
     #[serde(default)]
     pub delivery_cursor: u64,
 }
@@ -350,6 +325,8 @@ struct FlushPlan {
     path: PathBuf,
     tmp_path: PathBuf,
     bytes: Vec<u8>,
+    generation: u64,
+    last_flushed_gen: Arc<AtomicU64>,
     flush_lock: Arc<Mutex<()>>,
 }
 
@@ -358,6 +335,11 @@ async fn persist_snapshot(plan: Option<FlushPlan>) -> Result<()> {
         return Ok(());
     };
     let _guard = plan.flush_lock.lock().await;
+    if plan.generation <= plan.last_flushed_gen.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    let gen_to_record = plan.generation;
+    let last_flushed = Arc::clone(&plan.last_flushed_gen);
     tokio::task::spawn_blocking(move || {
         if let Some(parent) = plan.path.parent()
             && !parent.as_os_str().is_empty()
@@ -369,15 +351,12 @@ async fn persist_snapshot(plan: Option<FlushPlan>) -> Result<()> {
                 )
             })?;
         }
-        if let Err(err) = std::fs::write(&plan.tmp_path, plan.bytes) {
-            let _ = std::fs::remove_file(&plan.tmp_path);
-            return Err(err).with_context(|| {
-                format!(
-                    "failed writing temp bridge state `{}`",
-                    plan.tmp_path.display()
-                )
-            });
-        }
+        write_private_file(&plan.tmp_path, &plan.bytes).with_context(|| {
+            format!(
+                "failed writing temp bridge state `{}`",
+                plan.tmp_path.display()
+            )
+        })?;
         if let Err(err) = std::fs::rename(&plan.tmp_path, &plan.path) {
             let _ = std::fs::remove_file(&plan.tmp_path);
             return Err(err).with_context(|| {
@@ -391,7 +370,31 @@ async fn persist_snapshot(plan: Option<FlushPlan>) -> Result<()> {
         Ok(())
     })
     .await
-    .context("bridge state persistence task failed")?
+    .context("bridge state persistence task failed")??;
+    last_flushed.fetch_max(gen_to_record, Ordering::Release);
+    Ok(())
+}
+
+fn write_private_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    if let Err(err) = file.write_all(bytes) {
+        let _ = std::fs::remove_file(path);
+        return Err(err);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
 }
 
 /// Bridge-local session and cursor store (in-memory, optionally persisted atomically to JSON).
@@ -399,7 +402,8 @@ struct BridgeStateStore {
     path: Option<PathBuf>,
     sessions: BTreeMap<String, PersistedSession>,
     flush_lock: Arc<Mutex<()>>,
-    tmp_seq: u64,
+    last_flushed_gen: Arc<AtomicU64>,
+    generation: u64,
 }
 
 impl BridgeStateStore {
@@ -409,7 +413,8 @@ impl BridgeStateStore {
                 path: None,
                 sessions: BTreeMap::new(),
                 flush_lock: Arc::new(Mutex::new(())),
-                tmp_seq: 0,
+                last_flushed_gen: Arc::new(AtomicU64::new(0)),
+                generation: 0,
             });
         };
         if !p.exists() {
@@ -417,7 +422,8 @@ impl BridgeStateStore {
                 path,
                 sessions: BTreeMap::new(),
                 flush_lock: Arc::new(Mutex::new(())),
-                tmp_seq: 0,
+                last_flushed_gen: Arc::new(AtomicU64::new(0)),
+                generation: 0,
             });
         }
         let raw = std::fs::read_to_string(p)
@@ -428,7 +434,8 @@ impl BridgeStateStore {
             path,
             sessions: parsed.sessions,
             flush_lock: Arc::new(Mutex::new(())),
-            tmp_seq: 0,
+            last_flushed_gen: Arc::new(AtomicU64::new(0)),
+            generation: 0,
         })
     }
 
@@ -473,7 +480,7 @@ impl BridgeStateStore {
         let Some(ref path) = self.path else {
             return Ok(None);
         };
-        self.tmp_seq = self.tmp_seq.wrapping_add(1);
+        self.generation = self.generation.saturating_add(1);
         let payload = PersistedBridgeState {
             sessions: self.sessions.clone(),
         };
@@ -485,16 +492,42 @@ impl BridgeStateStore {
                 .and_then(|n| n.to_str())
                 .unwrap_or("bridge-state"),
             std::process::id(),
-            self.tmp_seq
+            self.generation
         );
         let tmp_path = path.with_file_name(tmp_name);
         Ok(Some(FlushPlan {
             path: path.clone(),
             tmp_path,
             bytes,
+            generation: self.generation,
+            last_flushed_gen: Arc::clone(&self.last_flushed_gen),
             flush_lock: Arc::clone(&self.flush_lock),
         }))
     }
+}
+
+/// Build an outbound reply for `target`, omitting `in_reply_to` and `references` when `target.id`
+/// is empty (e.g. a persisted anchor restored after bridge restart) so upstream `EmailChannel`
+/// never emits malformed `In-Reply-To: <>` / `References: <>` headers.
+fn build_reply(target: &ChannelMessage, content: String) -> SendMessage {
+    if !target.id.trim().is_empty() {
+        return SendMessage::reply_to(target, content);
+    }
+    let mut sm = SendMessage::new(content, &target.reply_target).in_thread(target.thread_ts.clone());
+    if let Some(ref subj) = target.subject {
+        let reply_subject = if subj.to_ascii_lowercase().starts_with("re:") {
+            subj.clone()
+        } else {
+            format!("Re: {subj}")
+        };
+        sm = sm.subject(reply_subject);
+    }
+    sm
+}
+
+fn is_non_retryable_delivery_error(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<FinalizePartialDelivery>().is_some()
+        || err.downcast_ref::<FinalizeUndelivered>().is_some()
 }
 
 fn persisted_anchor_message(session: &PersistedSession) -> ChannelMessage {
@@ -847,13 +880,21 @@ impl ChannelBridge {
                                     let target = turns.lock().await.resolve(turn_id.as_deref());
                                     if ev_name == routing.reply_event {
                                         if let Some(reply) = extract_emitted_reply(&rec.payload) {
-                                            let outbound = SendMessage::reply_to(&target, reply.clone());
-                                            if let Err(err) = ch.send_final(&outbound).await {
-                                                error!(channel = ch.name(), instance = %inst_id, "failed sending emitted reply: {err:#}");
-                                                failed_this_record = true;
-                                            } else {
-                                                last_sent_reply = Some((turn_id.clone(), reply));
-                                                actionable_delivered = true;
+                                            let outbound = build_reply(&target, reply.clone());
+                                            match ch.send_final(&outbound).await {
+                                                Ok(()) => {
+                                                    last_sent_reply = Some((turn_id.clone(), reply));
+                                                    actionable_delivered = true;
+                                                }
+                                                Err(err) if is_non_retryable_delivery_error(&err) => {
+                                                    warn!(channel = ch.name(), instance = %inst_id, "non-retryable reply delivery error (not resending): {err:#}");
+                                                    last_sent_reply = Some((turn_id.clone(), reply));
+                                                    actionable_delivered = true;
+                                                }
+                                                Err(err) => {
+                                                    error!(channel = ch.name(), instance = %inst_id, "failed sending emitted reply: {err:#}");
+                                                    failed_this_record = true;
+                                                }
                                             }
                                         }
                                     } else if ev_name == "TYPING" {
@@ -886,6 +927,10 @@ impl ChannelBridge {
                                             );
                                         }
                                     } else if ev_name == "CHOICE" || ev_name == "APPROVAL_PROMPT" {
+                                        // Upstream `zeroclaw_api::Channel::send_choice` takes only
+                                        // `recipient` (no `thread_ts`), so platforms like Slack post
+                                        // choices to the parent channel while Discord threads use the
+                                        // thread snowflake as `reply_target`.
                                         if let Some((prompt, options)) = extract_choice_payload(&rec.payload) {
                                             if let Err(err) = ch.send_choice(&target.reply_target, &prompt, &options).await {
                                                 error!(channel = ch.name(), instance = %inst_id, "failed sending choice prompt: {err:#}");
@@ -936,13 +981,21 @@ impl ChannelBridge {
                                         let key = (turn_id.clone(), reply.clone());
                                         if last_sent_reply.as_ref() != Some(&key) {
                                             let target = turns.lock().await.resolve(turn_id.as_deref());
-                                            let outbound = SendMessage::reply_to(&target, reply.clone());
-                                            if let Err(err) = ch.send_final(&outbound).await {
-                                                error!(channel = ch.name(), instance = %inst_id, "failed sending reply: {err:#}");
-                                                failed_this_record = true;
-                                            } else {
-                                                last_sent_reply = Some(key);
-                                                actionable_delivered = true;
+                                            let outbound = build_reply(&target, reply.clone());
+                                            match ch.send_final(&outbound).await {
+                                                Ok(()) => {
+                                                    last_sent_reply = Some(key);
+                                                    actionable_delivered = true;
+                                                }
+                                                Err(err) if is_non_retryable_delivery_error(&err) => {
+                                                    warn!(channel = ch.name(), instance = %inst_id, "non-retryable transition reply delivery error (not resending): {err:#}");
+                                                    last_sent_reply = Some(key);
+                                                    actionable_delivered = true;
+                                                }
+                                                Err(err) => {
+                                                    error!(channel = ch.name(), instance = %inst_id, "failed sending reply: {err:#}");
+                                                    failed_this_record = true;
+                                                }
                                             }
                                         }
                                     }
@@ -950,7 +1003,7 @@ impl ChannelBridge {
                                 "error" => {
                                     if let Some(err_msg) = rec.message.as_deref().or(rec.error.as_deref()) {
                                         let target = turns.lock().await.resolve(turn_id.as_deref());
-                                        let outbound = SendMessage::reply_to(
+                                        let outbound = build_reply(
                                             &target,
                                             format!("Workflow error: {err_msg}"),
                                         );
@@ -987,12 +1040,16 @@ impl ChannelBridge {
                 }
 
                 let mut instance_gone = false;
+                let mut auth_failed = false;
                 let mut stream_clean_eof = false;
                 match stream_task.await {
                     Ok(Err(err)) => {
                         if err.downcast_ref::<InstanceNotFoundError>().is_some() {
                             info!(instance = %inst_id, "instance not found (404); cleaning up persisted session");
                             instance_gone = true;
+                        } else if err.downcast_ref::<AuthError>().is_some() {
+                            error!(instance = %inst_id, "stopping SSE listener after auth error (persisted cursor preserved): {err:#}");
+                            auth_failed = true;
                         } else {
                             warn!(instance = %inst_id, after = cursor_seq, "SSE trace stream ended with error: {err:#}");
                         }
@@ -1005,6 +1062,13 @@ impl ChannelBridge {
                     Ok(Ok(())) => {
                         stream_clean_eof = true;
                     }
+                }
+
+                if auth_failed {
+                    if cursor_seq > last_flushed_cursor {
+                        flush_state_store(&state_store, &inst_id, cursor_seq).await;
+                    }
+                    break;
                 }
 
                 if instance_gone || (saw_terminal && !delivery_failed) {
@@ -1025,6 +1089,10 @@ impl ChannelBridge {
                             break;
                         }
                         Ok(Some(_)) => {}
+                        Err(err) if err.downcast_ref::<AuthError>().is_some() => {
+                            error!(instance = %inst_id, "stopping SSE listener after auth error on status check (persisted cursor preserved): {err:#}");
+                            break;
+                        }
                         Err(err) => {
                             warn!(instance = %inst_id, "failed checking instance status after empty SSE EOF: {err:#}");
                         }
@@ -1076,13 +1144,28 @@ impl ChannelBridge {
             self.config.routing.thread_sessions,
         );
 
-        self.client
+        let inst = self
+            .client
             .ensure_instance(
                 machine,
                 &instance_id,
                 self.config.server.initial_context.as_ref(),
             )
             .await?;
+
+        if is_terminal_instance(&inst) {
+            let status = inst
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("terminal");
+            warn!(
+                channel = channel.name(),
+                instance = %instance_id,
+                status,
+                "ignoring inbound message for already-terminal instance without replaying trace"
+            );
+            return Ok(());
+        }
 
         let (initial_cursor, flush_plan) = {
             let mut store = state_store.lock().await;
@@ -1136,9 +1219,9 @@ impl ChannelBridge {
             "native_polls": channel.supports_native_polls(),
             "outbound_send": channel.supports_outbound_send(),
         });
-        let event = inbound_to_event_with_routing(
+        let event = inbound_to_event_with_caps(
             &msg,
-            &self.config.routing,
+            &self.config.routing.message_event,
             Some(&turn_id),
             Some(caps),
             connected_channels,
