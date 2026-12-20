@@ -7,7 +7,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use strsim::{damerau_levenshtein, jaro_winkler};
 
-use crate::{IrValidationError, StateId};
+use crate::{IrValidationError, StateId, WidgetKind};
 
 /// 1-based source location captured from a Starlark file or definition.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -184,6 +184,7 @@ impl IrValidationError {
             Self::UnreachableState { .. } => "unreachable-state",
             Self::SecretInContext { .. } => "secret-taint",
             Self::UnknownUiState { .. } => "unknown-ui-state",
+            Self::UnknownUiWidget { .. } => "unknown-ui-widget",
             Self::UnknownUiEvent { .. } => "unknown-ui-event",
             Self::InvalidBudget { .. } => "invalid-budget",
             Self::StateChartInvokeCycle { .. } => "statechart-invoke-cycle",
@@ -274,18 +275,32 @@ impl IrValidationError {
                     ))
                 }
             }
+            Self::UnknownUiWidget { widget, .. } => {
+                if let Some(suggestion) = did_you_mean(
+                    widget.as_str(),
+                    WidgetKind::all().iter().map(WidgetKind::as_str),
+                ) {
+                    Some(format!("did you mean widget `{suggestion}`?"))
+                } else {
+                    Some(format!(
+                        "replace `{widget}` with a canonical widget kind ({})",
+                        WidgetKind::all()
+                            .iter()
+                            .map(WidgetKind::as_str)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ))
+                }
+            }
             Self::UnknownUiEvent {
                 state,
                 event,
                 allowed,
             } => {
-                if allowed != "(none)" {
-                    let allowed_candidates = allowed.split(", ").map(str::trim);
-                    if let Some(suggestion) = did_you_mean(event, allowed_candidates) {
-                        return Some(format!(
-                            "did you mean event `{suggestion}`? Otherwise add a transition for `{event}` on `{state}` (or an ancestor)"
-                        ));
-                    }
+                if let Some(suggestion) = did_you_mean(event, allowed.iter().map(String::as_str)) {
+                    return Some(format!(
+                        "did you mean event `{suggestion}`? Otherwise add a transition for `{event}` on `{state}` (or an ancestor)"
+                    ));
                 }
                 Some(format!(
                     "add a non-forbidden handler for `{event}` on `{state}` (or an ancestor), or update the UI action"

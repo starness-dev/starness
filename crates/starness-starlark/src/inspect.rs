@@ -1221,6 +1221,30 @@ fn collect_child_statecharts_info(
     }
 }
 
+fn explicit_human_gate(node: &StateNodeDef) -> Option<bool> {
+    if let Some(meta) = node.meta.as_ref().and_then(JsonValue::as_object) {
+        if let Some(flag) = meta
+            .get("human_gate")
+            .or_else(|| meta.get("hitl"))
+            .and_then(JsonValue::as_bool)
+        {
+            return Some(flag);
+        }
+        if meta.get("ui").is_some() {
+            return Some(true);
+        }
+    }
+    if node.tags.iter().any(|t| {
+        matches!(
+            t.as_str(),
+            "human-in-the-loop" | "human_gate" | "hitl"
+        )
+    }) {
+        return Some(true);
+    }
+    None
+}
+
 fn walk_ir_states(
     states: &IndexMap<StateId, StateNodeDef>,
     stats: &mut StateStats,
@@ -1233,10 +1257,16 @@ fn walk_ir_states(
         stats.total += 1;
         stats.ids.push(id.as_str().to_owned());
 
+        if let Some(true) = explicit_human_gate(node) {
+            *has_hitl = true;
+        }
         let child_states: Option<&IndexMap<StateId, StateNodeDef>> = match &node.kind {
             StateKind::Atomic(body) => {
                 stats.atomic += 1;
-                if body.invoke.is_empty() && !body.on.is_empty() {
+                if explicit_human_gate(node).is_none()
+                    && body.invoke.is_empty()
+                    && !body.on.is_empty()
+                {
                     *has_hitl = true;
                 }
                 None
