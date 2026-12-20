@@ -1145,18 +1145,30 @@ fn normalize_mcp_call_result(tool_name: &str, result: &Value) -> Value {
         .unwrap_or(Value::Null);
 
     let mut text_parts = Vec::new();
+    let mut media_parts = Vec::new();
     for item in &content {
         if let Some(t) = item.get("text").and_then(Value::as_str) {
             text_parts.push(t);
+        } else if item
+            .get("type")
+            .and_then(Value::as_str)
+            .is_some_and(|kind| kind != "text")
+        {
+            media_parts.push(item.clone());
         }
     }
     let joined_text = text_parts.join("\n");
+    let trimmed = joined_text.trim();
 
     let data = if !structured.is_null() {
         structured.clone()
-    } else if !joined_text.trim().is_empty() {
-        serde_json::from_str::<Value>(joined_text.trim())
-            .unwrap_or_else(|_| Value::String(joined_text.clone()))
+    } else if !trimmed.is_empty() {
+        if trimmed.starts_with('{') || trimmed.starts_with('[') {
+            serde_json::from_str::<Value>(trimmed)
+                .unwrap_or_else(|_| Value::String(joined_text.clone()))
+        } else {
+            Value::String(joined_text.clone())
+        }
     } else {
         Value::Null
     };
@@ -1167,6 +1179,7 @@ fn normalize_mcp_call_result(tool_name: &str, result: &Value) -> Value {
         "text": joined_text,
         "data": data,
         "content": content,
+        "media_parts": media_parts,
         "structured_content": structured,
     })
 }
@@ -1480,5 +1493,44 @@ chart = statechart(
             let artifacts = server.finalize().expect("artifact collected via relay");
             assert!(artifacts.contains_key("submit_note"));
         }
+    }
+
+    #[test]
+    fn normalize_mcp_call_result_preserves_scalar_text_and_media_parts() {
+        for raw in ["42", "true", "null"] {
+            let res = json!({
+                "content": [{ "type": "text", "text": raw }],
+                "isError": false
+            });
+            let norm = normalize_mcp_call_result("echo", &res);
+            assert_eq!(norm["data"], Value::String(raw.to_owned()), "raw={raw}: {norm}");
+            assert_eq!(norm["text"], raw);
+            assert_eq!(norm["media_parts"], json!([]));
+        }
+
+        let image_part = json!({
+            "type": "image",
+            "data": "iVBORw0KGgo=",
+            "mimeType": "image/png"
+        });
+        let resource_part = json!({
+            "type": "resource",
+            "resource": {
+                "uri": "file:///tmp/report.pdf",
+                "mimeType": "application/pdf",
+                "blob": "JVBERi0="
+            }
+        });
+        let mixed = json!({
+            "content": [
+                { "type": "text", "text": "{\"status\":\"ok\",\"count\":2}" },
+                image_part,
+                resource_part
+            ],
+            "isError": false
+        });
+        let norm = normalize_mcp_call_result("inspect", &mixed);
+        assert_eq!(norm["data"], json!({ "status": "ok", "count": 2 }));
+        assert_eq!(norm["media_parts"], json!([image_part, resource_part]));
     }
 }

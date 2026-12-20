@@ -2,6 +2,7 @@
 //! bridging pure frozen Starlark guards, delays & reducers with effectful Rust host callbacks.
 
 pub mod atif;
+pub mod blob_store;
 pub mod builtins;
 pub mod driver;
 pub mod engine;
@@ -55,7 +56,11 @@ pub use serve::{
     PersistedChartState, ServeDefinition, ServeOptions, bind_serve_listener,
     record_compound_history, serve_charts_http,
 };
-pub use store::{InstanceSnapshot, InstanceStatus, SqliteStore};
+pub use blob_store::{
+    BlobStore, LocalDirBlobStore, MemoryBlobStore, default_blob_root_for_db,
+    sanitize_upload_filename, sha256_hex,
+};
+pub use store::{InstanceSnapshot, InstanceStatus, InstanceStore, SqliteStore};
 pub use driver::{BuiltinEffectDriver, EffectDriver, EffectFuture};
 pub use exec_ctx::{ExecCtx, InvokeMeta, StateChartRuntimeScope, ToolRuntimeScope};
 pub use trace::{ProgressKind, TraceEvent, TraceEventInfo, TraceHub, TraceReceiver, TraceRecord};

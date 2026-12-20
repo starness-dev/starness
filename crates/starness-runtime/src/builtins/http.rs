@@ -4,9 +4,11 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use anyhow::{Context, bail};
+use base64::Engine as _;
 use reqwest::{Client, Method};
 use secrecy::ExposeSecret;
 use serde_json::{Map, Value, json};
+use starness_ir::{MediaKind, classify_content_type};
 
 use crate::builtins::secrets::{
     SecretScrubber, resolve_secret_string_map, resolve_secret_template, resolve_secrets_in_value,
@@ -115,6 +117,12 @@ async fn execute_http_request_inner(
         }
     }
 
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+
     let bytes = response
         .bytes()
         .await
@@ -125,20 +133,73 @@ async fn execute_http_request_inner(
         format!("{method_str} {display_url} -> {status} ({} bytes)", bytes.len()),
     );
 
-    let body_val = if bytes.is_empty() {
-        Value::Null
-    } else if let Ok(parsed_json) = serde_json::from_slice::<Value>(&bytes) {
-        parsed_json
-    } else {
-        Value::String(String::from_utf8_lossy(&bytes).into_owned())
-    };
+    let (media_kind, body_val, body_base64) =
+        decode_http_body(&bytes, content_type.as_deref());
 
-    Ok(json!({
+    let mut out = json!({
         "status": status,
         "ok": ok,
         "headers": resp_headers,
+        "content_type": content_type,
+        "media_kind": media_kind.as_str(),
         "body": body_val,
-    }))
+    });
+    if let Some(b64) = body_base64
+        && let Some(obj) = out.as_object_mut()
+    {
+        obj.insert("body_base64".to_owned(), Value::String(b64));
+    }
+    Ok(out)
+}
+
+fn decode_http_body(bytes: &[u8], content_type: Option<&str>) -> (MediaKind, Value, Option<String>) {
+    if bytes.is_empty() {
+        return (MediaKind::Empty, Value::Null, None);
+    }
+
+    match classify_content_type(content_type) {
+        Some(MediaKind::Json) => match serde_json::from_slice::<Value>(bytes) {
+            Ok(val) => (MediaKind::Json, val, None),
+            Err(_) => match String::from_utf8(bytes.to_vec()) {
+                Ok(text) => (MediaKind::Text, Value::String(text), None),
+                Err(_) => (
+                    MediaKind::Binary,
+                    Value::Null,
+                    Some(base64::engine::general_purpose::STANDARD.encode(bytes)),
+                ),
+            },
+        },
+        Some(MediaKind::Text) => match String::from_utf8(bytes.to_vec()) {
+            Ok(text) => (MediaKind::Text, Value::String(text), None),
+            Err(_) => (
+                MediaKind::Binary,
+                Value::Null,
+                Some(base64::engine::general_purpose::STANDARD.encode(bytes)),
+            ),
+        },
+        Some(MediaKind::Binary) => (
+            MediaKind::Binary,
+            Value::Null,
+            Some(base64::engine::general_purpose::STANDARD.encode(bytes)),
+        ),
+        Some(MediaKind::Empty) | None => match String::from_utf8(bytes.to_vec()) {
+            Ok(text) => {
+                let trimmed = text.trim();
+                if (trimmed.starts_with('{') || trimmed.starts_with('['))
+                    && let Ok(val) = serde_json::from_str::<Value>(trimmed)
+                {
+                    (MediaKind::Json, val, None)
+                } else {
+                    (MediaKind::Text, Value::String(text), None)
+                }
+            }
+            Err(_) => (
+                MediaKind::Binary,
+                Value::Null,
+                Some(base64::engine::general_purpose::STANDARD.encode(bytes)),
+            ),
+        },
+    }
 }
 
 #[cfg(test)]
@@ -372,5 +433,75 @@ mod tests {
 
         let _ = std::fs::remove_file(&q_file);
         let _ = std::fs::remove_file(&b_file);
+    }
+
+    async fn serve_once(content_type: Option<&'static str>, raw_body: Vec<u8>) -> Value {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let _ = stream.read(&mut buf).await.unwrap();
+            let ct_header = content_type
+                .map(|ct| format!("Content-Type: {ct}\r\n"))
+                .unwrap_or_default();
+            let head = format!(
+                "HTTP/1.1 200 OK\r\n{ct_header}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                raw_body.len()
+            );
+            stream.write_all(head.as_bytes()).await.unwrap();
+            stream.write_all(&raw_body).await.unwrap();
+        });
+        let exec = ExecCtx::new(None, None);
+        let input = json!({
+            "method": "GET",
+            "url": format!("http://{addr}/item"),
+            "timeout_ms": 5000
+        });
+        let resp = execute_http_request(&exec, Value::Null, input)
+            .await
+            .expect("http response ok");
+        let _ = server.await;
+        resp
+    }
+
+    #[tokio::test]
+    async fn text_plain_scalars_are_not_coerced_to_json_primitives() {
+        for raw in ["123", "true", "null"] {
+            let resp = serve_once(Some("text/plain; charset=utf-8"), raw.as_bytes().to_vec()).await;
+            assert_eq!(resp["media_kind"], "text", "raw={raw}: {resp}");
+            assert_eq!(resp["content_type"], "text/plain; charset=utf-8");
+            assert_eq!(resp["body"], Value::String(raw.to_owned()), "raw={raw}: {resp}");
+            assert!(resp.get("body_base64").is_none(), "unexpected body_base64: {resp}");
+        }
+
+        let json_num = serve_once(Some("application/json"), b"123".to_vec()).await;
+        assert_eq!(json_num["media_kind"], "json");
+        assert_eq!(json_num["body"], json!(123));
+
+        let no_ct_obj = serve_once(None, br#"{"ok":true}"#.to_vec()).await;
+        assert_eq!(no_ct_obj["media_kind"], "json");
+        assert_eq!(no_ct_obj["body"], json!({ "ok": true }));
+    }
+
+    #[tokio::test]
+    async fn binary_responses_round_trip_losslessly_via_body_base64() {
+        let png_bytes: Vec<u8> = vec![0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0xff, 0xfe, 0x00];
+        for ct in ["application/octet-stream", "image/png"] {
+            let resp = serve_once(Some(ct), png_bytes.clone()).await;
+            assert_eq!(resp["media_kind"], "binary", "ct={ct}: {resp}");
+            assert_eq!(resp["content_type"], ct);
+            assert!(resp["body"].is_null(), "ct={ct}: {resp}");
+            let b64 = resp["body_base64"].as_str().expect("body_base64 present");
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(b64)
+                .expect("valid base64");
+            assert_eq!(decoded, png_bytes);
+        }
+
+        let empty = serve_once(Some("application/octet-stream"), Vec::new()).await;
+        assert_eq!(empty["media_kind"], "empty");
+        assert!(empty["body"].is_null());
+        assert!(empty.get("body_base64").is_none());
     }
 }
