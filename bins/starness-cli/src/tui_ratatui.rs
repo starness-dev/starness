@@ -5831,4 +5831,86 @@ chart = machine(
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
+
+    #[test]
+    fn ratatui_conversation_hides_custom_opaque_and_pairs_out_of_order_error_calls() {
+        let star_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/01_chat_harness.star");
+        let ui_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/01_chat_harness.ui.json");
+        let compiled =
+            starness_starlark::compile_starlark_file(&star_path, Some("chart")).unwrap();
+        let sheet =
+            UiViewSheet::from_json_str(&std::fs::read_to_string(&ui_path).unwrap()).unwrap();
+
+        let mut ctx = compiled.ir.context.clone();
+        ctx["messages"] = json!([
+            {
+                "role": "assistant",
+                "parts": [
+                    {"thought": {"text": "Thinking quietly", "signature": "sig_1"}},
+                    {"custom": {"provider": "anthropic", "model_name": "claude-haiku-5-5", "data": {"type": "redacted_thinking", "data": "OPAQUE_TUI_SECRET"}}},
+                    {"text": {"text": "Running two checks."}},
+                    {"tool_call": {"call_id": "call_1", "name": "bash", "arguments": {"cmd": "one"}}},
+                    {"tool_call": {"call_id": "call_2", "name": "bash", "arguments": {"cmd": "two"}}}
+                ]
+            },
+            {
+                "role": "tool",
+                "parts": [
+                    {"tool_result": {"call_id": "call_2", "name": "bash", "content": {"stdout": "two-ok"}, "is_error": false}},
+                    {"tool_result": {"call_id": "call_1", "name": "bash", "content": {"stderr": "one-boom"}, "is_error": true}}
+                ]
+            }
+        ]);
+
+        let model = AppModel::new(
+            compiled.ir.clone(),
+            Some(sheet),
+            vec!["gather_input".to_owned()],
+            ctx,
+        );
+        let backend = TestBackend::new(110, 32);
+        let mut term = Terminal::new(backend).unwrap();
+        term.draw(|f| render_app(f, &model)).unwrap();
+        let rendered: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+
+        assert!(
+            rendered.contains("Running two checks."),
+            "expected assistant text in TUI:\n{rendered}"
+        );
+        assert!(
+            !rendered.contains("OPAQUE_TUI_SECRET"),
+            "opaque custom block leaked into TUI:\n{rendered}"
+        );
+        let msgs = parse_tui_messages(&model.context["messages"]);
+        assert_eq!(msgs.len(), 1, "expected ghost empty tool message eliminated");
+        assert_eq!(msgs[0].tool_calls.len(), 2);
+        assert_eq!(msgs[0].tool_calls[0].name, "bash");
+        assert_eq!(msgs[0].tool_calls[0].status, "error");
+        assert!(
+            msgs[0].tool_calls[0]
+                .output
+                .as_deref()
+                .is_some_and(|o| o.contains("one-boom")),
+            "expected one-boom output: {:?}",
+            msgs[0].tool_calls[0].output
+        );
+        assert_eq!(msgs[0].tool_calls[1].name, "bash");
+        assert_eq!(msgs[0].tool_calls[1].status, "ok");
+        assert!(
+            msgs[0].tool_calls[1]
+                .output
+                .as_deref()
+                .is_some_and(|o| o.contains("two-ok")),
+            "expected two-ok output: {:?}",
+            msgs[0].tool_calls[1].output
+        );
+    }
 }

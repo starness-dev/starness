@@ -1706,4 +1706,627 @@ mod tests {
             })
             .expect("parse_chat_message must never panic on arbitrary JSON");
     }
+
+    async fn read_http_request_body(sock: &mut tokio::net::TcpStream) -> String {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let header_end = loop {
+            let n = sock.read(&mut chunk).await.expect("read http request");
+            assert!(n > 0, "unexpected EOF reading HTTP request headers");
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let headers = String::from_utf8_lossy(&buf[..header_end]);
+        let content_len = headers
+            .lines()
+            .find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                k.eq_ignore_ascii_case("content-length")
+                    .then(|| v.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        while buf.len() < header_end + content_len {
+            let n = sock.read(&mut chunk).await.expect("read http body");
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        String::from_utf8_lossy(&buf[header_end..header_end + content_len]).into_owned()
+    }
+
+    async fn send_http_response(
+        sock: &mut tokio::net::TcpStream,
+        content_type: &str,
+        body: &str,
+    ) {
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        sock.write_all(resp.as_bytes()).await.unwrap();
+        let _ = sock.shutdown().await;
+    }
+
+    fn read_file_tool_schema() -> Value {
+        json!([{
+            "name": "read_file",
+            "description": "Read a file",
+            "schema": {
+                "name": "ReadFileArgs",
+                "schema": {
+                    "type": "object",
+                    "properties": {"path": {"type": "string"}},
+                    "required": ["path"],
+                    "additionalProperties": false
+                }
+            }
+        }])
+    }
+
+    #[tokio::test]
+    async fn anthropic_interleaved_thinking_redacted_and_tool_use_round_trips_stream_and_non_stream() {
+        let mut replayed_contents: Vec<Value> = Vec::new();
+        for stream_mode in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            let server = tokio::spawn(async move {
+                // Turn 1: interleaved thinking + redacted_thinking + thinking + tool_use
+                let (mut sock1, _) = listener.accept().await.unwrap();
+                let _ = read_http_request_body(&mut sock1).await;
+                if stream_mode {
+                    let sse = [
+                        json!({
+                            "type": "message_start",
+                            "message": {
+                                "id": "msg_1",
+                                "type": "message",
+                                "role": "assistant",
+                                "model": "claude-haiku-5-5",
+                                "content": [],
+                                "usage": {"input_tokens": 12, "output_tokens": 1}
+                            }
+                        }),
+                        json!({
+                            "type": "content_block_start",
+                            "index": 0,
+                            "content_block": {"type": "thinking", "thinking": "", "signature": ""}
+                        }),
+                        json!({
+                            "type": "content_block_delta",
+                            "index": 0,
+                            "delta": {"type": "thinking_delta", "thinking": "Step 1"}
+                        }),
+                        json!({
+                            "type": "content_block_delta",
+                            "index": 0,
+                            "delta": {"type": "signature_delta", "signature": "sig-1"}
+                        }),
+                        json!({"type": "content_block_stop", "index": 0}),
+                        json!({
+                            "type": "content_block_start",
+                            "index": 1,
+                            "content_block": {"type": "redacted_thinking", "data": "enc-redacted-1"}
+                        }),
+                        json!({"type": "content_block_stop", "index": 1}),
+                        json!({
+                            "type": "content_block_start",
+                            "index": 2,
+                            "content_block": {"type": "thinking", "thinking": "", "signature": ""}
+                        }),
+                        json!({
+                            "type": "content_block_delta",
+                            "index": 2,
+                            "delta": {"type": "thinking_delta", "thinking": "Step 2"}
+                        }),
+                        json!({
+                            "type": "content_block_delta",
+                            "index": 2,
+                            "delta": {"type": "signature_delta", "signature": "sig-2"}
+                        }),
+                        json!({"type": "content_block_stop", "index": 2}),
+                        json!({
+                            "type": "content_block_start",
+                            "index": 3,
+                            "content_block": {"type": "tool_use", "id": "toolu_1", "name": "read_file", "input": {}}
+                        }),
+                        json!({
+                            "type": "content_block_delta",
+                            "index": 3,
+                            "delta": {"type": "input_json_delta", "partial_json": "{\"path\":\"a.rs\"}"}
+                        }),
+                        json!({"type": "content_block_stop", "index": 3}),
+                        json!({
+                            "type": "message_delta",
+                            "delta": {"stop_reason": "tool_use"},
+                            "usage": {"output_tokens": 20}
+                        }),
+                        json!({"type": "message_stop"}),
+                    ]
+                    .iter()
+                    .map(|ev| format!("event: {}\ndata: {ev}\n\n", ev["type"].as_str().unwrap()))
+                    .collect::<String>();
+                    send_http_response(&mut sock1, "text/event-stream", &sse).await;
+                } else {
+                    let body1 = json!({
+                        "id": "msg_1",
+                        "type": "message",
+                        "role": "assistant",
+                        "model": "claude-haiku-5-5",
+                        "content": [
+                            {"type": "thinking", "thinking": "Step 1", "signature": "sig-1"},
+                            {"type": "redacted_thinking", "data": "enc-redacted-1"},
+                            {"type": "thinking", "thinking": "Step 2", "signature": "sig-2"},
+                            {"type": "tool_use", "id": "toolu_1", "name": "read_file", "input": {"path": "a.rs"}}
+                        ],
+                        "stop_reason": "tool_use",
+                        "usage": {"input_tokens": 12, "output_tokens": 20}
+                    })
+                    .to_string();
+                    send_http_response(&mut sock1, "application/json", &body1).await;
+                }
+
+                // Turn 2: capture outbound Anthropic JSON request body
+                let (mut sock2, _) = listener.accept().await.unwrap();
+                let req2_body = read_http_request_body(&mut sock2).await;
+                let req2_json: Value = serde_json::from_str(&req2_body).expect("parse turn 2 body");
+                let body2 = json!({
+                    "id": "msg_2",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": "claude-haiku-5-5",
+                    "content": [{"type": "text", "text": "Done reading."}],
+                    "stop_reason": "end_turn",
+                    "usage": {"input_tokens": 30, "output_tokens": 5}
+                })
+                .to_string();
+                send_http_response(&mut sock2, "application/json", &body2).await;
+                req2_json
+            });
+
+            let secret_file = std::env::temp_dir().join(format!(
+                "starness_llm_anth_key_{}_{}",
+                std::process::id(),
+                stream_mode
+            ));
+            std::fs::write(&secret_file, "sk-ant-test-key").unwrap();
+            let model_cfg = json!({
+                "model": "anthropic::claude-haiku-5-5",
+                "endpoint": format!("http://{addr}/v1"),
+                "api_key": {
+                    "$starness_secret": {
+                        "source": "file",
+                        "name": secret_file.to_string_lossy(),
+                        "prefix": "",
+                        "optional": false
+                    }
+                }
+            });
+
+            let turn1 = execute_llm(
+                &ExecCtx::empty(),
+                json!({}),
+                json!({
+                    "model": model_cfg,
+                    "messages": [{"role": "user", "text": "Read a.rs"}],
+                    "tools": read_file_tool_schema(),
+                    "stream": stream_mode,
+                    "timeout_ms": 10000
+                }),
+            )
+            .await
+            .expect("anthropic turn 1");
+
+            assert!(turn1["message"].get("$starness_llm_msg").is_none());
+            assert!(
+                !turn1["text"].as_str().unwrap_or("").contains("enc-redacted-1"),
+                "opaque redacted_thinking leaked into text (stream={stream_mode}): {turn1}"
+            );
+            let parts = turn1["message"]["parts"].as_array().expect("canonical parts");
+            assert!(
+                parts.iter().any(|p| p
+                    .get("custom")
+                    .and_then(|c| c.get("data"))
+                    .and_then(|d| d.get("type"))
+                    .and_then(Value::as_str)
+                    == Some("redacted_thinking")),
+                "missing redacted_thinking custom part (stream={stream_mode}): {turn1}"
+            );
+
+            // Round-trip canonical message through JSON text persistence.
+            let persisted_str = serde_json::to_string(&turn1["message"]).unwrap();
+            let rehydrated_msg: Value = serde_json::from_str(&persisted_str).unwrap();
+
+            let turn2 = execute_llm(
+                &ExecCtx::empty(),
+                json!({}),
+                json!({
+                    "model": model_cfg,
+                    "messages": [
+                        {"role": "user", "text": "Read a.rs"},
+                        rehydrated_msg,
+                        {
+                            "role": "tool",
+                            "call_id": "toolu_1",
+                            "fn_name": "read_file",
+                            "content": {"contents": "fn main() {}"}
+                        }
+                    ],
+                    "tools": read_file_tool_schema(),
+                    "stream": false,
+                    "timeout_ms": 10000
+                }),
+            )
+            .await
+            .expect("anthropic turn 2");
+            let _ = std::fs::remove_file(&secret_file);
+            assert_eq!(turn2["text"], "Done reading.");
+
+            let req2_json = server.await.unwrap();
+            let assistant_content = req2_json["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["role"] == "assistant")
+                .expect("assistant message in turn 2")["content"]
+                .clone();
+            assert_eq!(
+                assistant_content,
+                json!([
+                    {"type": "thinking", "thinking": "Step 1", "signature": "sig-1"},
+                    {"type": "redacted_thinking", "data": "enc-redacted-1"},
+                    {"type": "thinking", "thinking": "Step 2", "signature": "sig-2"},
+                    {"type": "tool_use", "id": "toolu_1", "name": "read_file", "input": {"path": "a.rs"}}
+                ]),
+                "stream={stream_mode}: {req2_json}"
+            );
+            replayed_contents.push(assistant_content);
+        }
+        assert_eq!(replayed_contents[0], replayed_contents[1]);
+    }
+
+    #[tokio::test]
+    async fn openrouter_reasoning_details_echoes_on_openrouter_and_is_isolated_from_other_adapters() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let expected_details = json!([
+            {"type": "reasoning.text", "text": "Read first.", "signature": "sig-or-1", "format": "anthropic-claude-v1", "index": 0},
+            {"type": "reasoning.encrypted", "data": "opaque-or-bytes", "format": "openai-responses-v1", "index": 1}
+        ]);
+        let expected_details_srv = expected_details.clone();
+
+        let server = tokio::spawn(async move {
+            // Turn 1: OpenRouter returns reasoning_details + tool_calls
+            let (mut sock1, _) = listener.accept().await.unwrap();
+            let _ = read_http_request_body(&mut sock1).await;
+            let body1 = json!({
+                "id": "gen-or-1",
+                "model": "anthropic/claude-haiku-5-5",
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+                "choices": [{
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "reasoning": "Read first.",
+                        "reasoning_details": expected_details_srv,
+                        "tool_calls": [{
+                            "id": "call_or_1",
+                            "type": "function",
+                            "function": {"name": "read_file", "arguments": "{\"path\":\"/runbook\"}"}
+                        }]
+                    }
+                }]
+            })
+            .to_string();
+            send_http_response(&mut sock1, "application/json", &body1).await;
+
+            // Turn 2a: OpenRouter continuation
+            let (mut sock2a, _) = listener.accept().await.unwrap();
+            let req2a: Value = serde_json::from_str(&read_http_request_body(&mut sock2a).await).unwrap();
+            let body2 = json!({
+                "id": "gen-or-2",
+                "model": "anthropic/claude-haiku-5-5",
+                "usage": {"prompt_tokens": 20, "completion_tokens": 4, "total_tokens": 24},
+                "choices": [{
+                    "finish_reason": "stop",
+                    "message": {"role": "assistant", "content": "ok"}
+                }]
+            })
+            .to_string();
+            send_http_response(&mut sock2a, "application/json", &body2).await;
+
+            // Turn 2b: plain OpenAI continuation (must NOT echo OpenRouter reasoning_details)
+            let (mut sock2b, _) = listener.accept().await.unwrap();
+            let req2b: Value = serde_json::from_str(&read_http_request_body(&mut sock2b).await).unwrap();
+            send_http_response(&mut sock2b, "application/json", &body2).await;
+
+            (req2a, req2b)
+        });
+
+        let secret_file = std::env::temp_dir().join(format!(
+            "starness_llm_or_key_{}",
+            std::process::id()
+        ));
+        std::fs::write(&secret_file, "sk-or-test-key").unwrap();
+        let secret_spec = json!({
+            "$starness_secret": {
+                "source": "file",
+                "name": secret_file.to_string_lossy(),
+                "prefix": "",
+                "optional": false
+            }
+        });
+        let or_model = json!({
+            "model": "open_router::anthropic/claude-haiku-5-5",
+            "endpoint": format!("http://{addr}/v1"),
+            "api_key": secret_spec,
+        });
+        let oai_model = json!({
+            "model": "openai::gpt-4o-mini",
+            "endpoint": format!("http://{addr}/v1"),
+            "api_key": secret_spec,
+        });
+
+        let turn1 = execute_llm(
+            &ExecCtx::empty(),
+            json!({}),
+            json!({
+                "model": or_model,
+                "messages": [{"role": "user", "text": "Inspect runbook"}],
+                "tools": read_file_tool_schema(),
+                "stream": false,
+                "timeout_ms": 10000
+            }),
+        )
+        .await
+        .expect("openrouter turn 1");
+
+        let custom_providers: Vec<&str> = turn1["message"]["parts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p.get("custom")?.get("provider")?.as_str())
+            .collect();
+        assert_eq!(custom_providers, vec!["open_router", "open_router"]);
+
+        let history = json!([
+            {"role": "user", "text": "Inspect runbook"},
+            turn1["message"].clone(),
+            {
+                "role": "tool",
+                "call_id": "call_or_1",
+                "fn_name": "read_file",
+                "content": {"contents": "runbook"}
+            }
+        ]);
+
+        let _ = execute_llm(
+            &ExecCtx::empty(),
+            json!({}),
+            json!({
+                "model": or_model,
+                "messages": history,
+                "tools": read_file_tool_schema(),
+                "stream": false,
+                "timeout_ms": 10000
+            }),
+        )
+        .await
+        .expect("openrouter turn 2a");
+
+        let _ = execute_llm(
+            &ExecCtx::empty(),
+            json!({}),
+            json!({
+                "model": oai_model,
+                "messages": history,
+                "tools": read_file_tool_schema(),
+                "stream": false,
+                "timeout_ms": 10000
+            }),
+        )
+        .await
+        .expect("openai turn 2b");
+        let _ = std::fs::remove_file(&secret_file);
+
+        let (req2a, req2b) = server.await.unwrap();
+        let or_asst = req2a["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["role"] == "assistant")
+            .expect("openrouter assistant turn");
+        assert_eq!(
+            or_asst["reasoning_details"], expected_details,
+            "OpenRouter must echo reasoning_details verbatim: {req2a}"
+        );
+
+        let oai_asst = req2b["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["role"] == "assistant")
+            .expect("openai assistant turn");
+        assert!(
+            oai_asst.get("reasoning_details").is_none(),
+            "OpenRouter reasoning_details must not leak to plain OpenAI adapter: {req2b}"
+        );
+    }
+
+    #[tokio::test]
+    async fn gemini_streamed_thoughts_and_thought_signatures_round_trip_with_tool_calls() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            // Turn 1: Gemini SSE with two thought chunks + signed functionCall
+            let (mut sock1, _) = listener.accept().await.unwrap();
+            let _ = read_http_request_body(&mut sock1).await;
+            let frame1 = json!({
+                "candidates": [{
+                    "content": {
+                        "role": "model",
+                        "parts": [
+                            {"text": "First thought. ", "thought": true},
+                            {"text": "Second thought.", "thought": true}
+                        ]
+                    },
+                    "index": 0
+                }],
+                "usageMetadata": {"promptTokenCount": 3, "candidatesTokenCount": 2, "totalTokenCount": 5}
+            });
+            let frame2 = json!({
+                "candidates": [{
+                    "content": {
+                        "role": "model",
+                        "parts": [
+                            {
+                                "functionCall": {"name": "read_file", "args": {"path": "/a"}, "id": "call_a"},
+                                "thoughtSignature": "sig-gem-a"
+                            }
+                        ]
+                    },
+                    "finishReason": "STOP",
+                    "index": 0
+                }],
+                "usageMetadata": {"promptTokenCount": 3, "candidatesTokenCount": 5, "totalTokenCount": 8}
+            });
+            let sse = format!("data: {frame1}\n\ndata: {frame2}\n\n");
+            send_http_response(&mut sock1, "text/event-stream", &sse).await;
+
+            // Turn 2: capture outbound Gemini JSON request body
+            let (mut sock2, _) = listener.accept().await.unwrap();
+            let req2: Value = serde_json::from_str(&read_http_request_body(&mut sock2).await).unwrap();
+            let body2 = json!({
+                "candidates": [{
+                    "content": {"role": "model", "parts": [{"text": "Read complete."}]},
+                    "finishReason": "STOP",
+                    "index": 0
+                }],
+                "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 3, "totalTokenCount": 13}
+            })
+            .to_string();
+            send_http_response(&mut sock2, "application/json", &body2).await;
+            req2
+        });
+
+        let secret_file = std::env::temp_dir().join(format!(
+            "starness_llm_gem_key_{}",
+            std::process::id()
+        ));
+        std::fs::write(&secret_file, "test-gemini-key").unwrap();
+        let model_cfg = json!({
+            "model": "gemini::gemini-2.5-flash",
+            "endpoint": format!("http://{addr}/v1beta/"),
+            "api_key": {
+                "$starness_secret": {
+                    "source": "file",
+                    "name": secret_file.to_string_lossy(),
+                    "prefix": "",
+                    "optional": false
+                }
+            }
+        });
+
+        let hub = std::sync::Arc::new(crate::trace::TraceHub::new(
+            "gemini_wire_test",
+            std::collections::HashMap::new(),
+        ));
+        let meta = crate::exec_ctx::InvokeMeta {
+            invoke_id: "gem-1".to_owned(),
+            state: "ask".to_owned(),
+            src: "llm".to_owned(),
+            branch_name: None,
+            ordinal: 0,
+        };
+        let exec = ExecCtx::new(Some(std::sync::Arc::clone(&hub)), Some(meta));
+        let turn1 = execute_llm(
+            &exec,
+            json!({}),
+            json!({
+                "model": model_cfg,
+                "messages": [{"role": "user", "text": "Read /a"}],
+                "tools": read_file_tool_schema(),
+                "stream": true,
+                "timeout_ms": 10000
+            }),
+        )
+        .await
+        .expect("gemini turn 1");
+
+        let has_thought_progress = hub.history().iter().any(|rec| {
+            matches!(
+                rec.event,
+                crate::trace::TraceEvent::ServiceProgress {
+                    stream: ProgressKind::AgentThought,
+                    ..
+                }
+            )
+        });
+        assert!(has_thought_progress, "expected AgentThought progress events");
+
+        let parts = turn1["message"]["parts"].as_array().expect("canonical parts");
+        assert!(
+            parts.iter().any(|p| p
+                .get("tool_call")
+                .and_then(|tc| tc.get("thought_signatures"))
+                .and_then(Value::as_array)
+                .is_some_and(|sigs| sigs.iter().any(|s| s == "sig-gem-a"))),
+            "missing Gemini thought_signature on tool_call: {turn1}"
+        );
+
+        let turn2 = execute_llm(
+            &ExecCtx::empty(),
+            json!({}),
+            json!({
+                "model": model_cfg,
+                "messages": [
+                    {"role": "user", "text": "Read /a"},
+                    turn1["message"].clone(),
+                    {
+                        "role": "tool",
+                        "call_id": "call_a",
+                        "fn_name": "read_file",
+                        "content": {"ok": true}
+                    }
+                ],
+                "tools": read_file_tool_schema(),
+                "stream": false,
+                "timeout_ms": 10000
+            }),
+        )
+        .await
+        .expect("gemini turn 2");
+        let _ = std::fs::remove_file(&secret_file);
+        assert_eq!(turn2["text"], "Read complete.");
+
+        let req2 = server.await.unwrap();
+        let contents = req2["contents"].as_array().expect("Gemini contents");
+        let model_parts = contents
+            .iter()
+            .find(|c| c["role"] == "model")
+            .expect("model turn")["parts"]
+            .as_array()
+            .expect("model parts");
+        let fc_part = model_parts
+            .iter()
+            .find(|p| p.get("functionCall").is_some())
+            .expect("functionCall part");
+        assert_eq!(
+            fc_part["thoughtSignature"], "sig-gem-a",
+            "expected preserved Gemini thoughtSignature: {req2}"
+        );
+        let fr_part = contents
+            .iter()
+            .filter(|c| c["role"] == "user")
+            .flat_map(|c| c["parts"].as_array().into_iter().flatten())
+            .find(|p| p.get("functionResponse").is_some())
+            .expect("functionResponse part");
+        assert_eq!(fr_part["functionResponse"]["name"], "read_file");
+    }
 }
