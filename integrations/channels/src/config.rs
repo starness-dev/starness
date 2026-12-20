@@ -2,6 +2,7 @@
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::fmt;
 use std::path::{Path, PathBuf};
 
 /// Top-level `channels.toml` configuration.
@@ -16,7 +17,7 @@ pub struct ChannelsFile {
 }
 
 /// Connection settings for the target `starness serve` daemon.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ServerConfig {
     /// Base URL of `starness serve` (default: `http://127.0.0.1:8080`).
     #[serde(default = "default_server_url")]
@@ -27,6 +28,24 @@ pub struct ServerConfig {
     /// Optional initial JSON context merged when creating a new instance.
     #[serde(default)]
     pub initial_context: Option<serde_json::Value>,
+    /// Optional bearer token sent as `Authorization: Bearer <token>` on protected `starness serve` routes.
+    /// Supports `${ENV_VAR}`, `env:ENV_VAR`, `keychain:KEY`, or literal values (resolved in `main.rs`).
+    #[serde(default)]
+    pub auth_token: Option<String>,
+}
+
+impl fmt::Debug for ServerConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ServerConfig")
+            .field("url", &self.url)
+            .field("machine", &self.machine)
+            .field("initial_context", &self.initial_context)
+            .field(
+                "auth_token",
+                &self.auth_token.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 impl Default for ServerConfig {
@@ -35,6 +54,7 @@ impl Default for ServerConfig {
             url: default_server_url(),
             machine: default_machine(),
             initial_context: None,
+            auth_token: None,
         }
     }
 }
@@ -68,16 +88,16 @@ pub struct RoutingConfig {
     /// When `true`, send typing indicators while a workflow `invoke` service is running.
     #[serde(default = "default_true")]
     pub typing_indicators: bool,
-    /// When `true`, map `/approve`, `/reject [reason]`, and `/cancel` messages to
-    /// `APPROVE`, `REJECT`, and `CANCEL` Starness events.
-    #[serde(default = "default_true")]
-    pub slash_commands: bool,
     /// Whether to isolate Starness instances per platform thread (`thread_ts`).
     #[serde(default = "default_true")]
     pub thread_sessions: bool,
     /// Optional local state directory for channels that persist sync state (e.g. Matrix).
     #[serde(default)]
     pub state_dir: Option<PathBuf>,
+    /// Optional bridge-local JSON file storing session-to-instance mappings and SSE delivery
+    /// cursors so restarts resume cleanly without requiring channel state in `starness serve`.
+    #[serde(default)]
+    pub state_path: Option<PathBuf>,
 }
 
 impl Default for RoutingConfig {
@@ -88,9 +108,9 @@ impl Default for RoutingConfig {
             reply_fields: default_reply_fields(),
             reply_states: Vec::new(),
             typing_indicators: true,
-            slash_commands: true,
             thread_sessions: true,
             state_dir: None,
+            state_path: None,
         }
     }
 }

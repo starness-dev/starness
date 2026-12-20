@@ -48,13 +48,16 @@ cargo install --path integrations/channels
    [server]
    url = "http://127.0.0.1:8080"
    machine = "starness_claw"
+   # Optional bearer token (or set STARNESS_SERVE_TOKEN / --auth-token):
+   # auth_token = "keychain:STARNESS_SERVE_TOKEN"
 
    [routing]
    message_event = "MESSAGE"
    reply_event = "REPLY"
    typing_indicators = true
-   slash_commands = true
    thread_sessions = true
+   # Optional bridge-local JSON file for restart cursor resumption:
+   # state_path = "./bridge-state.json"
 
    [channels.telegram]
    enabled = true
@@ -82,21 +85,22 @@ cargo install --path integrations/channels
 
 ### Inbound Events (`starness-channels` → `starness serve`)
 
+`starness-channels` is a pure transport and does not intercept slash commands. Every inbound chat message, email, or webhook dispatches `routing.message_event` (default `MESSAGE`); `.star` workflows parse commands or approvals directly from `ev["text"]`.
+
 | Event | Trigger | Key Payload Fields |
 | :--- | :--- | :--- |
-| **`MESSAGE`** *(configurable)* | Any ordinary chat message, email, or webhook | `channel`, `sender`, `chat_id`, `thread_id`, `message_id`, `subject`, `text`, `channel_caps` (`name`, `draft_updates`, `native_polls`, `outbound_send`), `connected_channels` (list of enabled channel names) |
-| **`APPROVE`** | `/approve` | `channel`, `sender`, `chat_id`, `thread_id` |
-| **`REJECT`** | `/reject [reason]` | `reason`, `feedback`, `channel`, `sender`, `chat_id`, `thread_id` |
-| **`CANCEL`** | `/cancel` | `channel`, `sender`, `chat_id`, `thread_id` |
+| **`MESSAGE`** *(configurable)* | Any inbound chat message, email, or webhook | `channel`, `sender`, `platform_sender_id`, `chat_id`, `thread_id`, `message_id`, `subject`, `text`, `turn_id`, `channel_caps` (`name`, `draft_updates`, `native_polls`, `outbound_send`), `connected_channels` (list of enabled channel names) |
 
 ### Outbound Semantic Events (`emit_event(...)` → `starness-channels`)
 
+Include `"turn_id"` on emitted `REPLY`, `TYPING`, or `REACT` payloads to route overlapping turns back to their originating message/thread; when omitted, the bridge falls back to the latest inbound turn.
+
 | Event | Payload | Platform Behavior |
 | :--- | :--- | :--- |
-| **`REPLY`** *(configurable)* | `{"text": "..."}` or `"..."` | Sends a threaded reply (`SendMessage::reply_to`) on the originating channel (preserving Slack/Discord `thread_ts` and Email `Re:` / `References`). |
-| **`TYPING`** | `{"active": true \| false}` | Calls `start_typing` / `stop_typing` where supported (`ServiceStarted` also triggers `start_typing` automatically when `typing_indicators = true`). |
-| **`REACT`** | `{"emoji": "<any Unicode emoji>"}` *(e.g. `"👀"`, `"⏳"`, `"✅"`, `"⚠️"`, `"❌"`)* | Calls `add_reaction` with any Unicode emoji on the triggering message where supported; graceful no-op elsewhere. |
-| **`CHOICE`** / **`APPROVAL_PROMPT`** | `{"prompt": "...", "options": [{"id": "approve", "label": "Approve"}, ...]}` | Calls `send_choice` — interactive buttons on WhatsApp/Telegram/Slack/Discord and numbered text list fallback on Email/Matrix/iMessage. |
+| **`REPLY`** *(configurable)* | `{"text": "...", "turn_id"?}` or `"..."` | Sends a threaded reply (preserving Slack/Discord `thread_ts` and Email `Re:` / `References` when an inbound message ID is present). |
+| **`TYPING`** | `{"active": true \| false, "turn_id"?}` | Calls `start_typing` / `stop_typing` where supported (`ServiceStarted` also triggers `start_typing` automatically when `typing_indicators = true`). |
+| **`REACT`** | `{"emoji": "<any Unicode emoji>", "turn_id"?}` *(e.g. `"👀"`, `"⏳"`, `"✅"`, `"⚠️"`, `"❌"`)* | Calls `add_reaction` with any Unicode emoji on the triggering message where supported; graceful no-op elsewhere. |
+| **`CHOICE`** / **`APPROVAL_PROMPT`** | `{"prompt": "...", "options": [{"id": "approve", "label": "Approve"}, ...]}` | Calls `send_choice` — interactive buttons on WhatsApp/Telegram/Slack/Discord and numbered text list fallback on Email/Matrix/iMessage. *(Note: upstream `Channel::send_choice` carries only `recipient`, so Slack posts to the parent channel while Discord threads target the thread snowflake.)* |
 | **`CHANNEL_SEND`** | `{"channel": "telegram", "to": "123456", "text": "...", "subject"?, "thread_id"?}` | Proactive outbound message to **any** connected channel (e.g., escalating an Email approval prompt to Telegram or notifying `#ops` on Slack). |
 
 *(Legacy fallback: if a workflow writes to `ctx.reply` / `ctx.reply_text` instead of calling `emit_event(event = "REPLY", ...)`, `routing.reply_fields` still delivers it.)*

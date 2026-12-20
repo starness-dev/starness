@@ -15,6 +15,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo run -q -p starness-cli -- check examples/*.star
 cargo run -q -p starness-cli -- test examples/
+# When modifying `integrations/channels` (standalone Cargo workspace):
+(cd integrations/channels && cargo clippy --all-targets -- -D warnings && cargo test)
 ```
 
 ## Repo Conventions
@@ -23,6 +25,7 @@ cargo run -q -p starness-cli -- test examples/
 - **`serde_json/arbitrary_precision`**: Enabled workspace-wide by `starlark 0.14` — avoid `#[serde(flatten)]` on deserialized structs with numeric fields (`serde-rs/json#505`).
 - **Conversation IR**: `CanonicalMessage` (`{ role, parts }`) in `crates/starness-ir/src/conversation.rs` owns the persisted/wire shape; keep `genai` isolated to the lossless adapter in `crates/starness-runtime/src/builtins/llm.rs` (including `ContentPart::Custom` for provider-opaque blocks) with exhaustive `match`es (no `_ =>` wildcards).
 - **Clock & timers**: Read wall time through `@starness/clock` / `ExecCtx::clock()` instead of shelling out to OS `date`. Keep persisted `WallEpochMs` deadlines immutable on `PendingTimer` (and derive `next_wake_at_epoch_ms` from `pending_timers`/`pending_raises`) so `TimerScheduler` stays jitter-free and idempotent.
+- **Channels boundary**: Keep messaging-channel concepts out of `starness-ir` and `starness-runtime`. `integrations/channels` stays strictly an optional HTTP/SSE client over generic `/machines/:m/instances`, `/events`, and `/trace?after=` / `Last-Event-ID`, owns any restart cursor state locally (`routing.state_path`), and dispatches `MESSAGE` without hardcoded workflow slash-command interception.
 - **Logical commits**: Split changes cleanly by layer (`starlark`, `runtime`, `examples/tests/docs`).
 - **Model IDs**: Never guess or invent model IDs when editing code, examples, or docs. Verify valid LLM and decision models against `crates/starness-runtime/data/models.dev.json`, `crates/starness-runtime/src/pricing.rs`, or `cargo run -q -p starness-cli -- models list` (note that `gpt-6-luna` is a dual-mode OpenAI model valid for both `invoke_llm` and `invoke_decision`).
 - **Local preview servers**: When starting a local dev or preview server (e.g., `docs/` Astro preview or `starness serve` for manual inspection), bind to the host's Tailscale IPv4 address (`tailscale ip -4`, or fallback `ifconfig` `100.x.y.z`) and share `http://<tailscale-ip>:<port>/` links so the preview works from any device on Tailscale.

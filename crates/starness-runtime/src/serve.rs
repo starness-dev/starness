@@ -195,6 +195,7 @@ struct ServerState {
     clock: Arc<dyn EngineClock>,
     scheduled_timers: Mutex<HashMap<(String, String), HashMap<String, i64>>>,
     live_instances: Mutex<HashMap<(String, String), Arc<LiveInstance>>>,
+    instance_notifies: Mutex<HashMap<(String, String), Arc<Notify>>>,
     create_lock: AsyncMutex<()>,
     next_id_counter: AtomicU64,
     global_trace_notify: Notify,
@@ -289,6 +290,18 @@ impl ServerState {
         guard
             .get(&(machine_id.to_owned(), instance_id.to_owned()))
             .cloned()
+    }
+
+    fn notify_instance_waiters(&self, machine_id: &str, instance_id: &str) {
+        let notify = self
+            .instance_notifies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&(machine_id.to_owned(), instance_id.to_owned()))
+            .cloned();
+        if let Some(n) = notify {
+            n.notify_waiters();
+        }
     }
 
     fn remove_live(&self, machine_id: &str, instance_id: &str) -> Option<Arc<LiveInstance>> {
@@ -415,6 +428,7 @@ pub async fn serve_charts_http(
         clock,
         scheduled_timers: Mutex::new(HashMap::new()),
         live_instances: Mutex::new(HashMap::new()),
+        instance_notifies: Mutex::new(HashMap::new()),
         create_lock: AsyncMutex::new(()),
         next_id_counter: AtomicU64::new(0),
         global_trace_notify: Notify::new(),
@@ -688,6 +702,7 @@ async fn spawn_or_rehydrate_instance(
             .store
             .insert_trace_records(&machine_id, &instance_id, &initial_traces);
         live.trace_notify.notify_waiters();
+        server.notify_instance_waiters(&machine_id, &instance_id);
         server.global_trace_notify.notify_waiters();
     }
 
@@ -704,6 +719,7 @@ async fn spawn_or_rehydrate_instance(
         }
         live.trace_closed.store(true, Ordering::SeqCst);
         live.trace_notify.notify_waiters();
+        server.notify_instance_waiters(&machine_id, &instance_id);
         server.global_trace_notify.notify_waiters();
         return Ok(initial_snap);
     }
@@ -715,6 +731,8 @@ async fn spawn_or_rehydrate_instance(
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         map.insert((machine_id.clone(), instance_id.clone()), Arc::clone(&live));
     }
+    server.notify_instance_waiters(&machine_id, &instance_id);
+    server.global_trace_notify.notify_waiters();
 
     // Background task 1: stream `TraceRecord`s into SQLite `trace_events` and persist
     // `instance_usage` whenever a `UsageRecorded` record is observed.
@@ -747,6 +765,7 @@ async fn spawn_or_rehydrate_instance(
         trace_live.trace_closed.store(true, Ordering::SeqCst);
         trace_server.remove_live(&trace_live.machine_id, &trace_live.instance_id);
         trace_live.trace_notify.notify_waiters();
+        trace_server.notify_instance_waiters(&trace_live.machine_id, &trace_live.instance_id);
         trace_server.global_trace_notify.notify_waiters();
     });
 
@@ -859,6 +878,7 @@ async fn handle_http_connection(
     let mut content_length: usize = 0;
     let mut accept_header = String::new();
     let mut last_event_id: Option<u64> = None;
+    let mut last_event_id_invalid = false;
     let mut raw_headers: Vec<(String, String)> = Vec::new();
     let mut line = String::new();
     loop {
@@ -877,7 +897,18 @@ async fn handle_http_connection(
             match key.as_str() {
                 "content-length" => content_length = val.parse::<usize>().unwrap_or(0),
                 "accept" => accept_header = val.to_ascii_lowercase(),
-                "last-event-id" => last_event_id = val.parse::<u64>().ok(),
+                "last-event-id" => {
+                    let trimmed_id = val.trim();
+                    if !trimmed_id.is_empty() {
+                        match trimmed_id.parse::<u64>() {
+                            Ok(n) => {
+                                last_event_id = Some(n);
+                                last_event_id_invalid = false;
+                            }
+                            Err(_) => last_event_id_invalid = true,
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -998,11 +1029,33 @@ async fn handle_http_connection(
         ("GET", ["trace"]) => {
             let wants_jsonl = query_params.get("format").is_some_and(|v| v == "jsonl")
                 || accept_header.contains("application/x-ndjson");
+            let after_rowid = match query_params.get("after") {
+                Some(raw) => match raw.trim().parse::<u64>() {
+                    Ok(n) => i64::try_from(n).unwrap_or(i64::MAX),
+                    Err(_) => {
+                        return write_json_response(
+                            &mut write_half,
+                            "400 Bad Request",
+                            &json!({ "error": format!("invalid `after` query parameter `{raw}`: expected non-negative integer") }),
+                        )
+                        .await;
+                    }
+                },
+                None if last_event_id_invalid => {
+                    return write_json_response(
+                        &mut write_half,
+                        "400 Bad Request",
+                        &json!({ "error": "invalid `Last-Event-ID` header: expected non-negative integer" }),
+                    )
+                    .await;
+                }
+                None => last_event_id.and_then(|n| i64::try_from(n).ok()).unwrap_or(0),
+            };
             let follow = query_params
                 .get("follow")
                 .map(|v| v != "false" && v != "0")
                 .unwrap_or(true);
-            stream_global_trace(&mut write_half, &state, wants_jsonl, follow).await?;
+            stream_global_trace(&mut write_half, &state, after_rowid, wants_jsonl, follow).await?;
         }
 
         // GET /machines — list registered machine definitions
@@ -1717,6 +1770,8 @@ async fn handle_http_connection(
                     .delete_for_instance(machine_id, instance_id)
                     .await?;
                 state.store.delete_instance(machine_id, instance_id)?;
+                state.notify_instance_waiters(machine_id, instance_id);
+                state.global_trace_notify.notify_waiters();
                 return write_json_response(
                     &mut write_half,
                     "200 OK",
@@ -1736,6 +1791,8 @@ async fn handle_http_connection(
                 existing.next_wake_at_epoch_ms = None;
                 existing.updated_at_ms = now_epoch_ms();
                 state.store.upsert_instance(&existing)?;
+                state.notify_instance_waiters(machine_id, instance_id);
+                state.global_trace_notify.notify_waiters();
             }
             write_json_response(
                 &mut write_half,
@@ -1768,11 +1825,32 @@ async fn handle_http_connection(
 
             let wants_jsonl = query_params.get("format").is_some_and(|v| v == "jsonl")
                 || accept_header.contains("application/x-ndjson");
-            let after_seq = query_params
-                .get("after")
-                .and_then(|s| s.parse::<u64>().ok())
-                .or(last_event_id)
-                .unwrap_or(0);
+            let after_seq = match query_params.get("after") {
+                Some(raw) => match raw.parse::<u64>() {
+                    Ok(seq) => seq,
+                    Err(_) => {
+                        return write_json_response(
+                            &mut write_half,
+                            "400 Bad Request",
+                            &json!({
+                                "error": format!(
+                                    "invalid `after` query parameter `{raw}`: expected a non-negative integer"
+                                )
+                            }),
+                        )
+                        .await;
+                    }
+                },
+                None if last_event_id_invalid => {
+                    return write_json_response(
+                        &mut write_half,
+                        "400 Bad Request",
+                        &json!({ "error": "invalid `Last-Event-ID` header: expected non-negative integer" }),
+                    )
+                    .await;
+                }
+                None => last_event_id.unwrap_or(0),
+            };
             let follow = query_params
                 .get("follow")
                 .map(|v| v != "false" && v != "0")
@@ -2305,6 +2383,29 @@ fn parse_http_event(path_event: Option<&str>, body: &[u8]) -> anyhow::Result<(St
     }
 }
 
+async fn drain_instance_traces<W: AsyncWriteExt + Unpin>(
+    writer: &mut W,
+    state: &Arc<ServerState>,
+    machine_id: &str,
+    instance_id: &str,
+    cursor_seq: &mut u64,
+    as_jsonl: bool,
+) -> anyhow::Result<()> {
+    loop {
+        let batch = state
+            .store
+            .read_instance_traces_after(machine_id, instance_id, *cursor_seq, 256)?;
+        if batch.is_empty() {
+            break;
+        }
+        for (seq, json_line) in batch {
+            write_raw_trace_frame(writer, seq, &json_line, as_jsonl).await?;
+            *cursor_seq = seq;
+        }
+    }
+    Ok(())
+}
+
 async fn stream_instance_trace<W: AsyncWriteExt + Unpin>(
     writer: &mut W,
     state: &Arc<ServerState>,
@@ -2316,27 +2417,37 @@ async fn stream_instance_trace<W: AsyncWriteExt + Unpin>(
 ) -> anyhow::Result<()> {
     write_stream_headers(writer, as_jsonl).await?;
 
+    let key = (machine_id.to_owned(), instance_id.to_owned());
     loop {
-        // Register the notification future BEFORE reading SQLite so we never miss a wakeup!
+        // Register and enable notification futures BEFORE reading SQLite so we never miss a wakeup
+        // while `drain_instance_traces` awaits socket I/O or `get_instance` checks SQLite.
+        let parked_notify = {
+            let mut map = state
+                .instance_notifies
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Arc::clone(map.entry(key.clone()).or_insert_with(|| Arc::new(Notify::new())))
+        };
+        let parked_notified = parked_notify.notified();
+        tokio::pin!(parked_notified);
+        parked_notified.as_mut().enable();
+
         let live_opt = state.get_live(machine_id, instance_id);
         let notify_arc = live_opt.as_ref().map(|l| Arc::clone(&l.trace_notify));
-        let notified_fut = notify_arc.as_ref().map(|n| n.notified());
-
-        loop {
-            let batch = state.store.read_instance_traces_after(
-                machine_id,
-                instance_id,
-                cursor_seq,
-                256,
-            )?;
-            if batch.is_empty() {
-                break;
-            }
-            for (seq, json_line) in batch {
-                write_raw_trace_frame(writer, seq, &json_line, as_jsonl).await?;
-                cursor_seq = seq;
-            }
+        let mut notified_fut = notify_arc.as_ref().map(|n| Box::pin(n.notified()));
+        if let Some(ref mut f) = notified_fut {
+            f.as_mut().enable();
         }
+
+        drain_instance_traces(
+            writer,
+            state,
+            machine_id,
+            instance_id,
+            &mut cursor_seq,
+            as_jsonl,
+        )
+        .await?;
 
         if !follow {
             break;
@@ -2345,35 +2456,65 @@ async fn stream_instance_trace<W: AsyncWriteExt + Unpin>(
         match (live_opt, notified_fut) {
             (Some(live), Some(notified)) => {
                 if live.trace_closed.load(Ordering::SeqCst) {
-                    // Drain once more after `trace_closed` in case final records landed right before load.
-                    for (seq, json_line) in state.store.read_instance_traces_after(
+                    drain_instance_traces(
+                        writer,
+                        state,
                         machine_id,
                         instance_id,
-                        cursor_seq,
-                        256,
-                    )? {
-                        write_raw_trace_frame(writer, seq, &json_line, as_jsonl).await?;
-                    }
+                        &mut cursor_seq,
+                        as_jsonl,
+                    )
+                    .await?;
                     break;
                 }
                 tokio::select! {
                     _ = state.shutdown.notified() => break,
                     _ = notified => {}
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {
+                        if !as_jsonl {
+                            writer.write_all(b": keepalive\n\n").await?;
+                            writer.flush().await?;
+                        }
+                    }
                 }
             }
             _ => {
-                // Instance is no longer live (completed, failed, cancelled, or purged).
-                // Perform one final read in case the trace task committed right after `get_live` returned `None`.
-                for (seq, json_line) in state.store.read_instance_traces_after(
-                    machine_id,
-                    instance_id,
-                    cursor_seq,
-                    256,
-                )? {
-                    write_raw_trace_frame(writer, seq, &json_line, as_jsonl).await?;
+                let is_non_terminal = state
+                    .store
+                    .get_instance(machine_id, instance_id)?
+                    .is_some_and(|snap| !snap.status.is_terminal());
+                if !is_non_terminal {
+                    drain_instance_traces(
+                        writer,
+                        state,
+                        machine_id,
+                        instance_id,
+                        &mut cursor_seq,
+                        as_jsonl,
+                    )
+                    .await?;
+                    break;
                 }
-                break;
+                tokio::select! {
+                    _ = state.shutdown.notified() => break,
+                    _ = parked_notified => {}
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {
+                        if !as_jsonl {
+                            writer.write_all(b": keepalive\n\n").await?;
+                            writer.flush().await?;
+                        }
+                    }
+                }
             }
+        }
+    }
+    {
+        let mut map = state
+            .instance_notifies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if map.get(&key).is_some_and(|n| Arc::strong_count(n) == 1) {
+            map.remove(&key);
         }
     }
 
@@ -2384,14 +2525,16 @@ async fn stream_instance_trace<W: AsyncWriteExt + Unpin>(
 async fn stream_global_trace<W: AsyncWriteExt + Unpin>(
     writer: &mut W,
     state: &Arc<ServerState>,
+    mut cursor_rowid: i64,
     as_jsonl: bool,
     follow: bool,
 ) -> anyhow::Result<()> {
     write_stream_headers(writer, as_jsonl).await?;
-    let mut cursor_rowid: i64 = 0;
 
     loop {
         let notified = state.global_trace_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         loop {
             let batch = state.store.read_global_traces_after(cursor_rowid, 256)?;
             if batch.is_empty() {
@@ -2411,6 +2554,12 @@ async fn stream_global_trace<W: AsyncWriteExt + Unpin>(
         tokio::select! {
             _ = state.shutdown.notified() => break,
             _ = notified => {}
+            _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {
+                if !as_jsonl {
+                    writer.write_all(b": keepalive\n\n").await?;
+                    writer.flush().await?;
+                }
+            }
         }
     }
 
@@ -4681,6 +4830,426 @@ chart = statechart(
         .await;
         assert_eq!(st_c, 200);
         assert!(scheduler.pending().is_empty());
+
+        shutdown.notify_waiters();
+        task.await.unwrap().unwrap();
+    }
+
+    async fn read_sse_events(
+        addr: SocketAddr,
+        path_and_query: &str,
+        extra_headers: &[(&str, &str)],
+    ) -> (u16, Vec<(Option<u64>, Value)>) {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let mut req = format!("GET {path_and_query} HTTP/1.1\r\nHost: {addr}\r\nAccept: text/event-stream\r\nConnection: close\r\n");
+        for (k, v) in extra_headers {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
+        req.push_str("\r\n");
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).await.unwrap();
+        let (head, body) = raw.split_once("\r\n\r\n").expect("valid HTTP response");
+        let status = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap();
+        let mut events = Vec::new();
+        let mut cur_id: Option<u64> = None;
+        let mut cur_data: Vec<String> = Vec::new();
+        for line in body.lines() {
+            let line = line.trim_end_matches('\r');
+            if line.is_empty() {
+                if !cur_data.is_empty() {
+                    let parsed: Value = serde_json::from_str(&cur_data.join("\n")).unwrap();
+                    events.push((cur_id, parsed));
+                    cur_id = None;
+                    cur_data.clear();
+                }
+            } else if let Some(rest) = line.strip_prefix("id:") {
+                cur_id = rest.trim().parse::<u64>().ok();
+            } else if let Some(rest) = line.strip_prefix("data:") {
+                cur_data.push(rest.trim_start().to_owned());
+            }
+        }
+        (status, events)
+    }
+
+    #[tokio::test]
+    async fn sse_after_and_last_event_id_resume_without_gaps_or_duplicates() {
+        let src = r#"
+S = state_space("idle", "stepping", "done")
+chart = statechart(
+    id = "sse_m",
+    initial = S.idle,
+    context = {"count": 0},
+    states = {
+        S.idle: state(on = [transition(event = "PING", target = S.stepping)]),
+        S.stepping: state(on = [
+            transition(event = "PING", target = S.stepping, reenter = True),
+            transition(event = "FINISH", target = S.done),
+        ]),
+        S.done: final_state(output = {"ok": True}),
+    },
+)
+"#;
+        let chart =
+            starness_starlark::compile_starlark_str("sse_m.star", src, Some("chart")).unwrap();
+        let (listener, addr) = bind_serve_listener("127.0.0.1:0").await.unwrap();
+        let shutdown = Arc::new(Notify::new());
+        let task = tokio::spawn(serve_charts_http(
+            vec![ServeDefinition {
+                chart,
+                callbacks: HostCallbacks::default(),
+                ui_sheet: None,
+            }],
+            listener,
+            ServeOptions {
+                bind_addr: addr.to_string(),
+                db: ":memory:".to_owned(),
+                shutdown: Some(Arc::clone(&shutdown)),
+                ..ServeOptions::default()
+            },
+        ));
+
+        // Create instance via the generic instances endpoint.
+        let (st_create, created) = send_http_raw(
+            addr,
+            "POST",
+            "/machines/sse_m/instances",
+            Some(&json!({
+                "id": "inst-sse-1",
+                "idempotent": true,
+                "context": {"count": 1},
+            })),
+        )
+        .await;
+        assert_eq!(st_create, 201);
+        let inst_id = created["id"].as_str().unwrap().to_owned();
+
+        // Generate several trace records.
+        for ev in ["PING", "PING", "FINISH"] {
+            let (st_ev, _) = send_http_raw(
+                addr,
+                "POST",
+                &format!("/machines/sse_m/instances/{inst_id}/events/{ev}"),
+                None,
+            )
+            .await;
+            assert_eq!(st_ev, 200);
+        }
+
+        // Wait briefly for the async trace writer task to flush all records.
+        let (st_all, all_events) = {
+            let mut last = (0, Vec::new());
+            for _ in 0..40 {
+                last = read_sse_events(
+                    addr,
+                    &format!("/machines/sse_m/instances/{inst_id}/trace?follow=false"),
+                    &[],
+                )
+                .await;
+                if last.1.len() >= 4 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            }
+            last
+        };
+        assert_eq!(st_all, 200);
+        assert!(all_events.len() >= 4, "got events: {all_events:?}");
+        for (id_opt, rec) in &all_events {
+            assert_eq!(*id_opt, rec["seq"].as_u64(), "SSE id must match record seq");
+        }
+        let all_seqs: Vec<u64> = all_events.iter().map(|(id, _)| id.unwrap()).collect();
+        let split_seq = all_seqs[1];
+
+        // Resume via `?after=` and assert exact suffix with zero duplicates or gaps.
+        let expected_tail: Vec<u64> = all_seqs.into_iter().filter(|&s| s > split_seq).collect();
+        let (st_after, after_events) = read_sse_events(
+            addr,
+            &format!("/machines/sse_m/instances/{inst_id}/trace?follow=false&after={split_seq}"),
+            &[],
+        )
+        .await;
+        assert_eq!(st_after, 200);
+        let after_seqs: Vec<u64> = after_events.iter().map(|(id, _)| id.unwrap()).collect();
+        assert_eq!(after_seqs, expected_tail);
+
+        // Resume via `Last-Event-ID` header.
+        let (st_hdr, hdr_events) = read_sse_events(
+            addr,
+            &format!("/machines/sse_m/instances/{inst_id}/trace?follow=false"),
+            &[("Last-Event-ID", &split_seq.to_string())],
+        )
+        .await;
+        assert_eq!(st_hdr, 200);
+        let hdr_seqs: Vec<u64> = hdr_events.iter().map(|(id, _)| id.unwrap()).collect();
+        assert_eq!(hdr_seqs, expected_tail);
+
+        // `?after=` takes precedence over `Last-Event-ID`.
+        let higher_seq = expected_tail[0];
+        let (st_prec, prec_events) = read_sse_events(
+            addr,
+            &format!("/machines/sse_m/instances/{inst_id}/trace?follow=false&after={higher_seq}"),
+            &[("Last-Event-ID", "0")],
+        )
+        .await;
+        assert_eq!(st_prec, 200);
+        let prec_seqs: Vec<u64> = prec_events.iter().map(|(id, _)| id.unwrap()).collect();
+        assert_eq!(
+            prec_seqs,
+            expected_tail
+                .iter()
+                .copied()
+                .filter(|&s| s > higher_seq)
+                .collect::<Vec<_>>()
+        );
+
+        // JSONL parity: `?format=jsonl&after=<split_seq>` returns the exact same suffix.
+        let mut jsonl_stream = TcpStream::connect(addr).await.unwrap();
+        let jsonl_req = format!(
+            "GET /machines/sse_m/instances/{inst_id}/trace?follow=false&format=jsonl&after={split_seq} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+        );
+        jsonl_stream.write_all(jsonl_req.as_bytes()).await.unwrap();
+        let mut raw_jsonl = String::new();
+        jsonl_stream.read_to_string(&mut raw_jsonl).await.unwrap();
+        let (j_head, j_body) = raw_jsonl.split_once("\r\n\r\n").unwrap();
+        assert!(j_head.starts_with("HTTP/1.1 200 OK"), "got: {j_head}");
+        let jsonl_seqs: Vec<u64> = j_body
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str::<Value>(l).unwrap()["seq"].as_u64().unwrap())
+            .collect();
+        assert_eq!(jsonl_seqs, expected_tail);
+
+        // Malformed `?after=` fails closed with 400 Bad Request instead of silently falling back to 0.
+        for bad in ["not-a-number", "-1", ""] {
+            let (st_bad, body_bad) = send_http_raw(
+                addr,
+                "GET",
+                &format!("/machines/sse_m/instances/{inst_id}/trace?follow=false&after={bad}"),
+                None,
+            )
+            .await;
+            assert_eq!(st_bad, 400, "bad after={bad:?} returned {st_bad}: {body_bad}");
+        }
+
+        shutdown.notify_waiters();
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn sse_trace_follows_parked_non_terminal_instance_until_woken_and_completed() {
+        let src = r#"
+S = state_space("waiting", "done")
+chart = statechart(
+    id = "parked_sse",
+    initial = S.waiting,
+    context = {"step": 0},
+    states = {
+        S.waiting: state(on = [transition(event = "COMPLETE", target = S.done)]),
+        S.done: final_state(output = {"ok": True}),
+    },
+)
+"#;
+        let chart =
+            starness_starlark::compile_starlark_str("parked_sse.star", src, Some("chart")).unwrap();
+        let store = Arc::new(SqliteStore::open(":memory:").unwrap());
+        let (listener, addr) = bind_serve_listener("127.0.0.1:0").await.unwrap();
+        let shutdown = Arc::new(Notify::new());
+        let task = tokio::spawn(serve_charts_http(
+            vec![ServeDefinition {
+                chart,
+                callbacks: HostCallbacks::default(),
+                ui_sheet: None,
+            }],
+            listener,
+            ServeOptions {
+                bind_addr: addr.to_string(),
+                db: ":memory:".to_owned(),
+                instance_store: Some(Arc::clone(&store) as Arc<dyn InstanceStore>),
+                shutdown: Some(Arc::clone(&shutdown)),
+                ..ServeOptions::default()
+            },
+        ));
+
+        // Wait until the server is accepting requests so startup rehydration has finished.
+        for _ in 0..40 {
+            if TcpStream::connect(addr).await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let (st_health, _) = send_http_raw(addr, "GET", "/health", None).await;
+        assert_eq!(st_health, 200);
+
+        // Insert parked instance after startup so it exists in SQLite but NOT in `live_instances`.
+        let parked = InstanceSnapshot {
+            machine: "parked_sse".to_owned(),
+            id: "parked-1".to_owned(),
+            status: InstanceStatus::Waiting,
+            active_states: vec!["waiting".to_owned()],
+            context: json!({"step": 1}),
+            output: Value::Null,
+            error: None,
+            done: false,
+            history: std::collections::HashMap::new(),
+            deep_history: std::collections::HashMap::new(),
+            pending_timers: Vec::new(),
+            pending_raises: Vec::new(),
+            next_wake_at_epoch_ms: None,
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+        };
+        store.upsert_instance(&parked).unwrap();
+
+        // Open SSE stream BEFORE the parked instance is rehydrated into `live_instances`.
+        let sse_task = tokio::spawn(read_sse_events(
+            addr,
+            "/machines/parked_sse/instances/parked-1/trace",
+            &[],
+        ));
+
+        // Give the server a moment to accept the SSE stream and wait on the parked instance.
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        assert!(!sse_task.is_finished(), "SSE stream must stay open for parked non-terminal instance");
+
+        // Send COMPLETE event, waking/rehydrating the instance and finishing it.
+        let (st_ev, _) = send_http_raw(
+            addr,
+            "POST",
+            "/machines/parked_sse/instances/parked-1/events/COMPLETE",
+            None,
+        )
+        .await;
+        assert_eq!(st_ev, 200);
+
+        let (status, events) = tokio::time::timeout(std::time::Duration::from_secs(5), sse_task)
+            .await
+            .expect("SSE stream should close once instance completes")
+            .unwrap();
+        assert_eq!(status, 200);
+        assert!(!events.is_empty(), "expected live trace frames after wakeup");
+        assert!(
+            events.iter().any(|(_, rec)| rec["kind"] == "stopped" || rec["to"] == json!(["done"])),
+            "expected completion trace frame, got: {events:?}"
+        );
+
+        shutdown.notify_waiters();
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn sse_trace_closes_parked_follower_on_non_live_cancel_and_purge() {
+        let src = r#"
+S = state_space("waiting", "done")
+chart = statechart(
+    id = "parked_close",
+    initial = S.waiting,
+    context = {},
+    states = {
+        S.waiting: state(on = [transition(event = "DONE", target = S.done)]),
+        S.done: final_state(output = {"ok": True}),
+    },
+)
+"#;
+        let chart =
+            starness_starlark::compile_starlark_str("parked_close.star", src, Some("chart"))
+                .unwrap();
+        let store = Arc::new(SqliteStore::open(":memory:").unwrap());
+        let (listener, addr) = bind_serve_listener("127.0.0.1:0").await.unwrap();
+        let shutdown = Arc::new(Notify::new());
+        let task = tokio::spawn(serve_charts_http(
+            vec![ServeDefinition {
+                chart,
+                callbacks: HostCallbacks::default(),
+                ui_sheet: None,
+            }],
+            listener,
+            ServeOptions {
+                bind_addr: addr.to_string(),
+                db: ":memory:".to_owned(),
+                instance_store: Some(Arc::clone(&store) as Arc<dyn InstanceStore>),
+                shutdown: Some(Arc::clone(&shutdown)),
+                ..ServeOptions::default()
+            },
+        ));
+
+        for _ in 0..40 {
+            if TcpStream::connect(addr).await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(send_http_raw(addr, "GET", "/health", None).await.0, 200);
+
+        for id in ["parked-cancel", "parked-purge"] {
+            store
+                .upsert_instance(&InstanceSnapshot {
+                    machine: "parked_close".to_owned(),
+                    id: id.to_owned(),
+                    status: InstanceStatus::Waiting,
+                    active_states: vec!["waiting".to_owned()],
+                    context: json!({}),
+                    output: Value::Null,
+                    error: None,
+                    done: false,
+                    history: std::collections::HashMap::new(),
+                    deep_history: std::collections::HashMap::new(),
+                    pending_timers: Vec::new(),
+                    pending_raises: Vec::new(),
+                    next_wake_at_epoch_ms: None,
+                    created_at_ms: 1_000,
+                    updated_at_ms: 1_000,
+                })
+                .unwrap();
+        }
+
+        let sse_cancel = tokio::spawn(read_sse_events(
+            addr,
+            "/machines/parked_close/instances/parked-cancel/trace",
+            &[],
+        ));
+        let sse_purge = tokio::spawn(read_sse_events(
+            addr,
+            "/machines/parked_close/instances/parked-purge/trace",
+            &[],
+        ));
+
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        assert!(!sse_cancel.is_finished());
+        assert!(!sse_purge.is_finished());
+
+        let (st_c, _) = send_http_raw(
+            addr,
+            "DELETE",
+            "/machines/parked_close/instances/parked-cancel",
+            None,
+        )
+        .await;
+        assert_eq!(st_c, 200);
+        let (st_p, _) = send_http_raw(
+            addr,
+            "DELETE",
+            "/machines/parked_close/instances/parked-purge?purge=true",
+            None,
+        )
+        .await;
+        assert_eq!(st_p, 200);
+
+        let (st_sse_c, _) = tokio::time::timeout(std::time::Duration::from_secs(3), sse_cancel)
+            .await
+            .expect("parked SSE follower must close on non-live cancel")
+            .unwrap();
+        assert_eq!(st_sse_c, 200);
+        let (st_sse_p, _) = tokio::time::timeout(std::time::Duration::from_secs(3), sse_purge)
+            .await
+            .expect("parked SSE follower must close on non-live purge")
+            .unwrap();
+        assert_eq!(st_sse_p, 200);
 
         shutdown.notify_waiters();
         task.await.unwrap().unwrap();
