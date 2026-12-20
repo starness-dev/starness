@@ -799,6 +799,7 @@ chart: StateMachine = machine(
         .arg(&flag_star)
         .arg("--bind")
         .arg("127.0.0.1:0")
+        .arg("--allow-purge")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -3370,6 +3371,7 @@ fn serve_instance_file_upload_sanitizes_name_infers_mime_and_cleans_up_on_purge(
         .arg(format!("127.0.0.1:{port}"))
         .arg("--db")
         .arg(&db_path)
+        .arg("--allow-purge")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -3439,7 +3441,20 @@ fn serve_instance_file_upload_sanitizes_name_infers_mime_and_cleans_up_on_purge(
     assert!(saved_path.is_file(), "uploaded object missing at {}", saved_path.display());
     assert_eq!(std::fs::read(&saved_path).unwrap(), png_bytes);
 
-    // 3. Purge instance and verify uploaded object is removed from LocalFileSystem ObjectStore
+    // 3. Enforce cancel-before-purge (`409` on live instance -> cancel -> `200` purge)
+    let live_purge_req = format!(
+        "DELETE /machines/chat_harness/instances/{inst_id}?purge=true HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+    );
+    let (live_del_status, _) = raw_http(live_purge_req.as_bytes());
+    assert_eq!(live_del_status, 409, "live instance purge must return 409");
+    assert!(saved_path.is_file(), "blob must stay intact after rejected purge");
+
+    let cancel_req = format!(
+        "DELETE /machines/chat_harness/instances/{inst_id} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+    );
+    let (cancel_status, cancel_body) = raw_http(cancel_req.as_bytes());
+    assert_eq!(cancel_status, 200, "cancel failed: {cancel_body}");
+
     let del_req = format!(
         "DELETE /machines/chat_harness/instances/{inst_id}?purge=true HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
     );
@@ -5453,4 +5468,91 @@ suite = eval_suite(name = "ok_s", machine = chart, trials = 1, dataset = [eval_c
     assert!(t_err["error"].as_str().is_some_and(|s| s.contains("*_test.star")));
 
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn serve_refuses_unauthenticated_non_loopback_bind_and_honors_env_token() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpStream;
+    use std::process::Stdio;
+
+    let chart_path = workspace_file("examples/01_chat_harness.star");
+
+    // 1. Real binary refuses non-loopback bind without STARNESS_SERVE_TOKEN / --auth-token.
+    let failed = Command::new(bin_path())
+        .arg("serve")
+        .arg(&chart_path)
+        .arg("--bind")
+        .arg("0.0.0.0:0")
+        .env_remove("STARNESS_SERVE_TOKEN")
+        .output()
+        .expect("run starness serve 0.0.0.0:0");
+    assert!(
+        !failed.status.success(),
+        "expected non-zero exit for unauthenticated non-loopback bind"
+    );
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(
+        stderr.contains("STARNESS_SERVE_TOKEN"),
+        "expected clear error mentioning STARNESS_SERVE_TOKEN: {stderr}"
+    );
+
+    // 2. Real binary with STARNESS_SERVE_TOKEN rejects unauthenticated (401) and accepts Bearer token.
+    let mut child = Command::new(bin_path())
+        .arg("serve")
+        .arg(&chart_path)
+        .arg("--bind")
+        .arg("127.0.0.1:0")
+        .env("STARNESS_SERVE_TOKEN", "cli-e2e-secret")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn authenticated starness serve");
+
+    let mut stdout_reader = BufReader::new(child.stdout.take().expect("stdout"));
+    let mut line = String::new();
+    stdout_reader.read_line(&mut line).expect("read bind line");
+    let addr = line
+        .split("http://")
+        .nth(1)
+        .expect("http:// URL in stdout")
+        .trim()
+        .to_owned();
+
+    let send_raw = |req: &str| -> (u16, String) {
+        let mut stream = TcpStream::connect(&addr).expect("connect serve");
+        stream.write_all(req.as_bytes()).unwrap();
+        stream.flush().unwrap();
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).unwrap();
+        let code = resp
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        (code, resp)
+    };
+
+    let (h_code, _) = send_raw(&format!(
+        "GET /health HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+    ));
+    assert_eq!(h_code, 200, "/health must remain public");
+
+    let (unauth_code, unauth_resp) = send_raw(&format!(
+        "GET /machines HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+    ));
+    assert_eq!(unauth_code, 401, "expected 401 without token: {unauth_resp}");
+    assert!(
+        unauth_resp.to_ascii_lowercase().contains("www-authenticate: bearer"),
+        "expected WWW-Authenticate header: {unauth_resp}"
+    );
+
+    let (auth_code, auth_resp) = send_raw(&format!(
+        "GET /machines HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer cli-e2e-secret\r\nConnection: close\r\n\r\n"
+    ));
+    assert_eq!(auth_code, 200, "expected 200 with valid Bearer token: {auth_resp}");
+
+    let _ = child.kill();
+    let _ = child.wait();
 }
