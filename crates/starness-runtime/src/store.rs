@@ -715,9 +715,12 @@ mod tests {
             done: true,
             active_states: vec!["done".into()],
             history: HashMap::new(),
+            deep_history: HashMap::new(),
             context: json!({}),
             output: Value::Null,
             error: None,
+            pending_timers: Vec::new(),
+            pending_raises: Vec::new(),
             created_at_ms: 100,
             updated_at_ms: 200,
         };

@@ -187,6 +187,7 @@ chart = statechart(
             "inst-1",
             0,
             instance_to_engine_snapshot(&saved),
+            None,
         )
         .unwrap();
         assert_eq!(rehydrate_entries.load(Ordering::SeqCst), 0);
@@ -272,6 +273,7 @@ chart = statechart(
             "dh-1",
             0,
             instance_to_engine_snapshot(&saved),
+            None,
         )
         .unwrap();
         actor.send("RESUME_DEEP").await.unwrap();
@@ -335,6 +337,7 @@ chart = statechart(
         "alw-1",
         0,
         instance_to_engine_snapshot(&loaded),
+        None,
     )
     .unwrap();
     actor.wait_done().await.unwrap();
@@ -390,6 +393,7 @@ chart = statechart(
         "aft-1",
         0,
         instance_to_engine_snapshot(&loaded),
+        None,
     )
     .unwrap();
 
@@ -449,6 +453,7 @@ chart = statechart(
         "t-1",
         0,
         instance_to_engine_snapshot(&loaded),
+        None,
     )
     .unwrap();
     tokio::time::timeout(Duration::from_millis(500), actor2.wait_done())
@@ -466,6 +471,7 @@ chart = statechart(
         "t-2",
         0,
         overdue_es,
+        None,
     )
     .unwrap();
     tokio::time::timeout(Duration::from_millis(300), actor3.wait_done())
@@ -528,6 +534,7 @@ chart = statechart(
         "r-1",
         0,
         instance_to_engine_snapshot(&loaded),
+        None,
     )
     .unwrap();
     tokio::time::timeout(Duration::from_millis(500), actor2.wait_done())
@@ -547,6 +554,7 @@ chart = statechart(
         "r-2",
         0,
         cancel_es,
+        None,
     )
     .unwrap();
     actor3.send("DEFUSE").await.unwrap();

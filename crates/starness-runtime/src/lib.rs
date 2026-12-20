@@ -1812,7 +1812,7 @@ impl StarnessActor {
             parent_usage,
             None,
         );
-        Self::spawn_with_channel(chart, callbacks, hub, 0, None, sender, receiver)
+        Self::spawn_with_channel(chart, callbacks, hub, 0, None, None, sender, receiver)
     }
 
     pub(crate) fn spawn_with_parent_and_depth(

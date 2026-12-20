@@ -2384,10 +2384,11 @@ chart = statechart(
         let engine_snap = EngineSnapshot {
             active_states: vec!["rehydrate_budget.idle".into()],
             history: HashMap::new(),
+            deep_history: HashMap::new(),
             context: json!({}),
-            status: Status::Running,
-            output: Value::Null,
-            error: None,
+            lifecycle: EngineLifecycle::Running,
+            pending_timers: Vec::new(),
+            pending_raises: Vec::new(),
         };
         let actor = StarnessActor::spawn_instance_from_snapshot(
             &chart,

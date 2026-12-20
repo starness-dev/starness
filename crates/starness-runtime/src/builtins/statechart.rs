@@ -634,7 +634,7 @@ chart = statechart(
                     exec.report_usage(UsageSample {
                         provider: "test".to_owned(),
                         model: "model-a".to_owned(),
-                        billing: BillingMode::Api,
+                        billing: ResolvedBilling::Api,
                         tokens: TokenUsage {
                             input_tokens: 120,
                             output_tokens: 30,
@@ -651,7 +651,7 @@ chart = statechart(
                     exec.report_usage(UsageSample {
                         provider: "test".to_owned(),
                         model: "model-b".to_owned(),
-                        billing: BillingMode::Api,
+                        billing: ResolvedBilling::Api,
                         tokens: TokenUsage {
                             input_tokens: 400,
                             output_tokens: 100,
