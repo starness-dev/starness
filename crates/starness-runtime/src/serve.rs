@@ -439,14 +439,42 @@ pub async fn serve_charts_http(
     };
     for live in remaining {
         let _ev_guard = live.event_lock.lock().await;
-        let _p_guard = live.persist_lock.lock().await;
-        let snap = live.capture_snapshot(None).await;
-        let _ = state.store.upsert_instance(&snap);
+        {
+            let _p_guard = live.persist_lock.lock().await;
+            if !live.finalized.swap(true, Ordering::SeqCst) {
+                let snap = live.capture_snapshot(None).await;
+                let _ = state.store.upsert_instance(&snap);
+                let usage_snap = live.actor.usage_snapshot();
+                if usage_snap.report.totals.calls > 0 || usage_snap.exceeded.is_some() {
+                    let _ = state.store.upsert_instance_usage(
+                        &live.machine_id,
+                        &live.instance_id,
+                        &usage_snap,
+                        snap.updated_at_ms,
+                    );
+                }
+            }
+        }
         live.actor.stop().await;
         live.actor.trace_hub().close();
     }
 
     Ok(())
+}
+
+#[derive(Debug)]
+struct InvalidLaunchInputError(anyhow::Error);
+
+impl std::fmt::Display for InvalidLaunchInputError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl std::error::Error for InvalidLaunchInputError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.0.as_ref())
+    }
 }
 
 async fn spawn_or_rehydrate_instance(
@@ -475,11 +503,24 @@ async fn spawn_or_rehydrate_instance(
             (saved.created_at_ms, Some(snap))
         }
         None => {
-            if let Some(patch) = context_patch
-                && let Value::Object(ctx_map) = &mut chart.ir.context
-            {
-                for (k, v) in patch {
-                    ctx_map.insert(k.clone(), v.clone());
+            if chart.context_init_callable.is_some() || chart.input_record_type.is_some() {
+                let raw_input_val = context_patch.map(|m| Value::Object(m.clone()));
+                chart.ir.context =
+                    crate::eval_initial_context_for_input(&chart, raw_input_val.as_ref())
+                        .map_err(InvalidLaunchInputError)?;
+            } else if let Some(patch) = context_patch {
+                let patch_val = Value::Object(patch.clone());
+                if let Some(secret_path) = starness_ir::find_secret_marker_path(&patch_val) {
+                    return Err(InvalidLaunchInputError(anyhow::anyhow!(
+                        "secret descriptor at `{secret_path}` cannot be passed into statechart `{}` launch input",
+                        chart.ir.id
+                    ))
+                    .into());
+                }
+                if let Value::Object(ctx_map) = &mut chart.ir.context {
+                    for (k, v) in patch {
+                        ctx_map.insert(k.clone(), v.clone());
+                    }
                 }
             }
             (now_epoch_ms(), None)
@@ -619,6 +660,9 @@ async fn spawn_or_rehydrate_instance(
     tokio::spawn(async move {
         let mut rx = watch_live.actor.subscribe();
         while rx.changed().await.is_ok() {
+            if watch_live.finalized.load(Ordering::SeqCst) {
+                break;
+            }
             let Ok(snap) = sync_and_maybe_finalize(&watch_server, &watch_live, None).await else {
                 continue;
             };
@@ -638,6 +682,14 @@ async fn sync_and_maybe_finalize(
 ) -> anyhow::Result<InstanceSnapshot> {
     let snap = {
         let _p_guard = live.persist_lock.lock().await;
+        if forced_status.is_none()
+            && live.finalized.load(Ordering::SeqCst)
+            && let Some(existing) = server
+                .store
+                .get_instance(&live.machine_id, &live.instance_id)?
+        {
+            return Ok(existing);
+        }
         let snap = live.capture_snapshot(forced_status).await;
         server.store.upsert_instance(&snap)?;
         let usage_snap = live.actor.usage_snapshot();
@@ -664,6 +716,8 @@ async fn sync_and_maybe_finalize(
 struct CreateInstanceBody {
     #[serde(default)]
     id: Option<String>,
+    #[serde(default)]
+    input: Option<Value>,
     #[serde(default)]
     context: Option<Value>,
     #[serde(default)]
@@ -921,10 +975,26 @@ async fn handle_http_connection(
                 }
             };
 
-            let context_patch = match &req_body.context {
-                None | Some(Value::Null) => None,
-                Some(Value::Object(map)) => Some(map),
-                Some(_) => {
+            let context_patch = match (&req_body.input, &req_body.context) {
+                (Some(inp), Some(ctx)) if !inp.is_null() && !ctx.is_null() => {
+                    return write_json_response(
+                        &mut write_half,
+                        "400 Bad Request",
+                        &json!({"error": "specify either `input` or `context`, not both"}),
+                    )
+                    .await;
+                }
+                (Some(Value::Object(map)), _) => Some(map),
+                (Some(v), _) if !v.is_null() => {
+                    return write_json_response(
+                        &mut write_half,
+                        "400 Bad Request",
+                        &json!({"error": "`input` must be a JSON object"}),
+                    )
+                    .await;
+                }
+                (_, Some(Value::Object(map))) => Some(map),
+                (_, Some(v)) if !v.is_null() => {
                     return write_json_response(
                         &mut write_half,
                         "400 Bad Request",
@@ -932,6 +1002,7 @@ async fn handle_http_connection(
                     )
                     .await;
                 }
+                _ => None,
             };
 
             let instance_id = match req_body.id {
@@ -989,9 +1060,14 @@ async fn handle_http_connection(
             {
                 Ok(snap) => snap,
                 Err(err) => {
+                    let status = if err.downcast_ref::<InvalidLaunchInputError>().is_some() {
+                        "400 Bad Request"
+                    } else {
+                        "500 Internal Server Error"
+                    };
                     return write_json_response(
                         &mut write_half,
-                        "500 Internal Server Error",
+                        status,
                         &json!({"error": format!("{err:#}")}),
                     )
                     .await;
@@ -2403,5 +2479,636 @@ chart = statechart(
         assert_eq!(actor.usage_report().totals.calls, 1);
         assert!(actor.trace_hub().usage_tracker().check_before_invoke().is_err());
         actor.stop().await;
+    }
+
+    async fn send_http_raw(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+    ) -> (u16, Value) {
+        let mut stream = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("connect to serve listener");
+        let payload = body
+            .map(|v| serde_json::to_string(v).expect("serialize request body"))
+            .unwrap_or_default();
+        let req = if payload.is_empty() {
+            format!(
+                "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+            )
+        } else {
+            format!(
+                "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                payload.len()
+            )
+        };
+        stream
+            .write_all(req.as_bytes())
+            .await
+            .expect("write HTTP request");
+        let mut buf = Vec::new();
+        stream
+            .read_to_end(&mut buf)
+            .await
+            .expect("read HTTP response");
+        let raw = String::from_utf8(buf).expect("utf8 HTTP response");
+        let (head, body_str) = raw
+            .split_once("\r\n\r\n")
+            .expect("HTTP response header/body separator");
+        let status_line = head.lines().next().expect("HTTP status line");
+        let status: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .expect("HTTP status code");
+        let parsed: Value = serde_json::from_str(body_str)
+            .unwrap_or_else(|e| panic!("invalid JSON body ({e}): {body_str}"));
+        (status, parsed)
+    }
+
+    #[tokio::test]
+    async fn http_usage_persists_across_restarts_and_completed_instance() {
+        use std::time::Duration;
+        use starness_ir::{CostSource, ResolvedBilling, TokenUsage};
+
+        let src = r#"
+S = state_space("step1", "waiting", "step2", "done", "failed")
+chart = statechart(
+    id = "usage_e2e",
+    initial = S.step1,
+    budget = budget(max_cost_usd = 0.05, on_exceeded = "fail"),
+    states = {
+        S.step1: state(
+            invoke = invoke(
+                src = "bill",
+                on_done = S.waiting,
+                on_error = S.failed,
+            ),
+        ),
+        S.waiting: state(
+            on = [transition(event = "NEXT", target = S.step2)],
+        ),
+        S.step2: state(
+            invoke = invoke(
+                src = "bill",
+                on_done = S.done,
+                on_error = S.failed,
+            ),
+        ),
+        S.done: final_state(),
+        S.failed: final_state(),
+    },
+)
+"#;
+        let chart = starness_starlark::compile_starlark_str("usage_e2e.star", src, Some("chart"))
+            .expect("compile usage_e2e chart");
+
+        let make_callbacks = || {
+            HostCallbacks::default().on_async_service("bill", |exec, _ctx, _inp| async move {
+                exec.report_usage(crate::UsageSample {
+                    provider: "openai".into(),
+                    model: "gpt-5".into(),
+                    billing: ResolvedBilling::Api,
+                    tokens: TokenUsage {
+                        input_tokens: 10,
+                        output_tokens: 5,
+                        total_tokens: 15,
+                        ..TokenUsage::default()
+                    },
+                    metered_cost_usd: Some(0.04),
+                    equivalent_cost_usd: None,
+                    cost_source: CostSource::ProviderReported,
+                })?;
+                Ok(json!({"ok": true}))
+            })
+        };
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let db_path = std::env::temp_dir().join(format!(
+            "starness_serve_usage_e2e_{}_{nanos}.sqlite",
+            std::process::id()
+        ));
+        let db_str = db_path.to_string_lossy().into_owned();
+
+        let boot = |db: String, chart: CompiledChart, cbs: HostCallbacks| async move {
+            let (listener, addr) = bind_serve_listener("127.0.0.1:0")
+                .await
+                .expect("bind serve listener");
+            let shutdown = Arc::new(Notify::new());
+            let task = tokio::spawn(serve_charts_http(
+                vec![ServeDefinition {
+                    chart,
+                    callbacks: cbs,
+                    ui_sheet: None,
+                }],
+                listener,
+                ServeOptions {
+                    bind_addr: addr.to_string(),
+                    db,
+                    shutdown: Some(Arc::clone(&shutdown)),
+                    default_budget: None,
+                },
+            ));
+            (addr, shutdown, task)
+        };
+
+        // Server 1: create inst-1, wait for `waiting`, inspect live `/usage`.
+        let (addr1, shutdown1, task1) = boot(db_str.clone(), chart.clone(), make_callbacks()).await;
+        let (st, created) = send_http_raw(
+            addr1,
+            "POST",
+            "/machines/usage_e2e/instances",
+            Some(&json!({"id": "inst-1"})),
+        )
+        .await;
+        assert!(st == 200 || st == 201, "create failed ({st}): {created}");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let (gst, inst) =
+                send_http_raw(addr1, "GET", "/machines/usage_e2e/instances/inst-1", None).await;
+            assert_eq!(gst, 200, "get instance failed: {inst}");
+            if inst["status"] == "waiting"
+                || inst["state_ids"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|s| s == "usage_e2e.waiting" || s == "waiting"))
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for `waiting` state; last snapshot: {inst}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let (ust1, usage1) = send_http_raw(
+            addr1,
+            "GET",
+            "/machines/usage_e2e/instances/inst-1/usage",
+            None,
+        )
+        .await;
+        assert_eq!(ust1, 200, "usage1 failed: {usage1}");
+        assert_eq!(usage1["totals"]["calls"], 1);
+        assert!(
+            (usage1["totals"]["metered_cost_usd"].as_f64().unwrap() - 0.04).abs() < 1e-9,
+            "unexpected usage1 cost: {usage1}"
+        );
+        assert_eq!(usage1["budget_exceeded"], false);
+
+        shutdown1.notify_waiters();
+        task1.await.expect("server 1 join").expect("server 1 exit");
+
+        // Server 2: rehydrate inst-1 from SQLite and verify budget did not reset.
+        let (addr2, shutdown2, task2) = boot(db_str.clone(), chart.clone(), make_callbacks()).await;
+        let (ust2, usage2) = send_http_raw(
+            addr2,
+            "GET",
+            "/machines/usage_e2e/instances/inst-1/usage",
+            None,
+        )
+        .await;
+        assert_eq!(ust2, 200, "usage2 failed: {usage2}");
+        assert_eq!(usage2["totals"]["calls"], 1);
+        assert!(
+            (usage2["totals"]["metered_cost_usd"].as_f64().unwrap() - 0.04).abs() < 1e-9,
+            "unexpected usage2 cost after restart: {usage2}"
+        );
+        assert_eq!(usage2["budget_exceeded"], false);
+
+        // Send NEXT so step2 records another $0.04 (crossing $0.05 cap) and terminates.
+        let (est, ev_resp) = send_http_raw(
+            addr2,
+            "POST",
+            "/machines/usage_e2e/instances/inst-1/events/NEXT",
+            None,
+        )
+        .await;
+        assert_eq!(est, 200, "send NEXT failed: {ev_resp}");
+
+        let deadline2 = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let (gst, inst) =
+                send_http_raw(addr2, "GET", "/machines/usage_e2e/instances/inst-1", None).await;
+            assert_eq!(gst, 200, "get instance failed: {inst}");
+            let status = inst["status"].as_str().unwrap_or("");
+            if status == "completed" || status == "failed" || status == "done" {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline2,
+                "timed out waiting for terminal status; last snapshot: {inst}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        shutdown2.notify_waiters();
+        task2.await.expect("server 2 join").expect("server 2 exit");
+
+        // Server 3: fresh server where completed instance is NOT live in RAM (`store.load_instance_usage`).
+        let (addr3, shutdown3, task3) = boot(db_str.clone(), chart, make_callbacks()).await;
+        let (ust3, usage3) = send_http_raw(
+            addr3,
+            "GET",
+            "/machines/usage_e2e/instances/inst-1/usage",
+            None,
+        )
+        .await;
+        assert_eq!(ust3, 200, "usage3 failed: {usage3}");
+        assert_eq!(usage3["totals"]["calls"], 2, "unexpected usage3: {usage3}");
+        assert!(
+            (usage3["totals"]["metered_cost_usd"].as_f64().unwrap() - 0.08).abs() < 1e-9,
+            "unexpected usage3 cost: {usage3}"
+        );
+        assert_eq!(usage3["budget_exceeded"], true, "unexpected usage3: {usage3}");
+
+        shutdown3.notify_waiters();
+        task3.await.expect("server 3 join").expect("server 3 exit");
+
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(format!("{db_str}-wal"));
+        let _ = std::fs::remove_file(format!("{db_str}-shm"));
+    }
+
+    #[tokio::test]
+    async fn serve_http_cancel_persists_cancelled_and_typed_input_validates_launch() {
+        let wait_src = r#"
+S = state_space("waiting", "done")
+chart = statechart(
+    id = "cancel_me",
+    initial = S.waiting,
+    states = {
+        S.waiting: state(on = [transition(event = "FINISH", target = S.done)]),
+        S.done: final_state(),
+    },
+)
+"#;
+        let typed_src = r#"
+In = record(
+    item = str,
+    count = int,
+)
+Ctx = record(
+    label = str,
+    count = int,
+)
+S = state_space("ready", "done")
+chart = statechart(
+    id = "typed_http",
+    input = In,
+    context = lambda inp: Ctx(label = "item:" + inp.item, count = inp.count),
+    initial = S.ready,
+    states = {
+        S.ready: state(on = [transition(event = "FINISH", target = S.done)]),
+        S.done: final_state(),
+    },
+)
+"#;
+        let wait_chart = starness_starlark::compile_starlark_str("cancel.star", wait_src, Some("chart"))
+            .expect("compile cancel chart");
+        let typed_chart = starness_starlark::compile_starlark_str("typed.star", typed_src, Some("chart"))
+            .expect("compile typed chart");
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let db_path = std::env::temp_dir().join(format!(
+            "starness_serve_cancel_input_{}_{nanos}.sqlite",
+            std::process::id()
+        ));
+        let db_str = db_path.to_string_lossy().into_owned();
+
+        let (listener, addr) = bind_serve_listener("127.0.0.1:0")
+            .await
+            .expect("bind listener");
+        let shutdown = Arc::new(Notify::new());
+        let task = tokio::spawn(serve_charts_http(
+            vec![
+                ServeDefinition {
+                    chart: wait_chart,
+                    callbacks: HostCallbacks::default(),
+                    ui_sheet: None,
+                },
+                ServeDefinition {
+                    chart: typed_chart,
+                    callbacks: HostCallbacks::default(),
+                    ui_sheet: None,
+                },
+            ],
+            listener,
+            ServeOptions {
+                bind_addr: addr.to_string(),
+                db: db_str.clone(),
+                shutdown: Some(Arc::clone(&shutdown)),
+                default_budget: None,
+            },
+        ));
+
+        // 1. Cancel endpoint persists InstanceStatus::Cancelled in SQLite.
+        let (st, created) = send_http_raw(
+            addr,
+            "POST",
+            "/machines/cancel_me/instances",
+            Some(&json!({"id": "c-1"})),
+        )
+        .await;
+        assert_eq!(st, 201, "create cancel_me failed: {created}");
+
+        let (cst, cancelled) = send_http_raw(
+            addr,
+            "POST",
+            "/machines/cancel_me/instances/c-1/cancel",
+            None,
+        )
+        .await;
+        assert_eq!(cst, 200, "cancel failed: {cancelled}");
+        assert_eq!(cancelled["status"], "cancelled");
+
+        // 2. Typed input via `input` and `context` run initializer; invalid / secret return 400.
+        let (tst, typed_ok) = send_http_raw(
+            addr,
+            "POST",
+            "/machines/typed_http/instances",
+            Some(&json!({"id": "t-1", "input": {"item": "bolt", "count": 4}})),
+        )
+        .await;
+        assert_eq!(tst, 201, "typed input create failed: {typed_ok}");
+        assert_eq!(typed_ok["context"]["label"], "item:bolt");
+        assert_eq!(typed_ok["context"]["count"], 4);
+
+        let (tst2, typed_ctx_ok) = send_http_raw(
+            addr,
+            "POST",
+            "/machines/typed_http/instances",
+            Some(&json!({"id": "t-2", "context": {"item": "nut", "count": 7}})),
+        )
+        .await;
+        assert_eq!(tst2, 201, "typed context create failed: {typed_ctx_ok}");
+        assert_eq!(typed_ctx_ok["context"]["label"], "item:nut");
+        assert_eq!(typed_ctx_ok["context"]["count"], 7);
+
+        let (bad_type_st, bad_type_body) = send_http_raw(
+            addr,
+            "POST",
+            "/machines/typed_http/instances",
+            Some(&json!({"id": "t-bad-type", "input": {"item": "bolt", "count": "oops"}})),
+        )
+        .await;
+        assert_eq!(bad_type_st, 400, "expected 400 for bad type: {bad_type_body}");
+
+        let (secret_st, secret_body) = send_http_raw(
+            addr,
+            "POST",
+            "/machines/typed_http/instances",
+            Some(&json!({
+                "id": "t-secret",
+                "input": {
+                    "item": {"$starness_secret": {"source": "env", "name": "SECRET_KEY"}},
+                    "count": 1
+                }
+            })),
+        )
+        .await;
+        assert_eq!(secret_st, 400, "expected 400 for secret in input: {secret_body}");
+
+        let (both_st, both_body) = send_http_raw(
+            addr,
+            "POST",
+            "/machines/typed_http/instances",
+            Some(&json!({
+                "id": "t-both",
+                "input": {"item": "a", "count": 1},
+                "context": {"item": "b", "count": 2}
+            })),
+        )
+        .await;
+        assert_eq!(both_st, 400, "expected 400 when both input & context given: {both_body}");
+
+        shutdown.notify_waiters();
+        task.await.expect("serve join").expect("serve exit");
+
+        // Verify persisted Cancelled status survives daemon shutdown (regression guard on e08ec4d).
+        let store = SqliteStore::open(&db_str).expect("open sqlite store");
+        let saved = store
+            .get_instance("cancel_me", "c-1")
+            .expect("query")
+            .expect("c-1 persisted");
+        assert_eq!(saved.status, InstanceStatus::Cancelled);
+
+        drop(store);
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(format!("{db_str}-wal"));
+        let _ = std::fs::remove_file(format!("{db_str}-shm"));
+    }
+
+    #[tokio::test]
+    async fn serve_budget_on_exceeded_event_does_not_duplicate_warning_or_exceeded_after_restart() {
+        use std::time::Duration;
+        use starness_ir::{CostSource, ResolvedBilling, TokenUsage};
+
+        let src = r#"
+Ctx = record(warns = field(int, 0), hits = field(int, 0))
+S = state_space("active", "step1", "waiting", "step2", "done", "failed")
+chart = statechart(
+    id = "budget_dedup",
+    context = Ctx(),
+    initial = S.active,
+    budget = budget(
+        max_cost_usd = 0.05,
+        warn_at_ratio = 0.5,
+        on_exceeded = "event",
+    ),
+    states = {
+        S.active: compound_state(
+            initial = S.step1,
+            on = [
+                transition(
+                    event = "starness.budget.warning",
+                    assign = lambda ctx, _ev: update(ctx, warns = ctx.warns + 1),
+                ),
+                transition(
+                    event = "starness.budget.exceeded",
+                    assign = lambda ctx, _ev: update(ctx, hits = ctx.hits + 1),
+                ),
+                transition(event = "FINISH", target = S.done),
+            ],
+            states = {
+                S.step1: state(
+                    invoke = invoke(src = "bill_step", input = {}, on_done = S.waiting, on_error = S.failed),
+                ),
+                S.waiting: state(
+                    on = [
+                        transition(event = "NEXT", target = S.step2),
+                    ],
+                ),
+                S.step2: state(
+                    invoke = invoke(src = "bill_step", input = {}, on_done = S.waiting, on_error = S.failed),
+                ),
+            },
+        ),
+        S.done: final_state(),
+        S.failed: final_state(),
+    },
+)
+"#;
+        let chart = starness_starlark::compile_starlark_str("budget_dedup.star", src, Some("chart"))
+            .expect("compile budget_dedup chart");
+        let make_callbacks = || {
+            HostCallbacks::default().on_async_service("bill_step", |exec, _ctx, _inp| async move {
+                exec.report_usage(crate::UsageSample {
+                    provider: "openai".into(),
+                    model: "gpt-5".into(),
+                    billing: ResolvedBilling::Api,
+                    tokens: TokenUsage {
+                        input_tokens: 10,
+                        output_tokens: 5,
+                        total_tokens: 15,
+                        ..TokenUsage::default()
+                    },
+                    metered_cost_usd: Some(0.04),
+                    equivalent_cost_usd: None,
+                    cost_source: CostSource::ProviderReported,
+                })?;
+                Ok(json!({"ok": true}))
+            })
+        };
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let db_path = std::env::temp_dir().join(format!(
+            "starness_serve_budget_dedup_{}_{nanos}.sqlite",
+            std::process::id()
+        ));
+        let db_str = db_path.to_string_lossy().into_owned();
+
+        let boot = |db: String, chart: CompiledChart, cbs: HostCallbacks| async move {
+            let (listener, addr) = bind_serve_listener("127.0.0.1:0")
+                .await
+                .expect("bind listener");
+            let shutdown = Arc::new(Notify::new());
+            let task = tokio::spawn(serve_charts_http(
+                vec![ServeDefinition {
+                    chart,
+                    callbacks: cbs,
+                    ui_sheet: None,
+                }],
+                listener,
+                ServeOptions {
+                    bind_addr: addr.to_string(),
+                    db,
+                    shutdown: Some(Arc::clone(&shutdown)),
+                    default_budget: None,
+                },
+            ));
+            (addr, shutdown, task)
+        };
+
+        let (addr1, shutdown1, task1) = boot(db_str.clone(), chart.clone(), make_callbacks()).await;
+        let (st, created) = send_http_raw(
+            addr1,
+            "POST",
+            "/machines/budget_dedup/instances",
+            Some(&json!({"id": "b-1"})),
+        )
+        .await;
+        assert_eq!(st, 201, "create failed: {created}");
+
+        // Wait until first bill_step completes (0.04 -> warning_emitted = true, warns = 1).
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let (_, inst) =
+                send_http_raw(addr1, "GET", "/machines/budget_dedup/instances/b-1", None).await;
+            if inst["status"] == "waiting" && inst["context"]["warns"] == 1 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for warning on b-1: {inst}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Send NEXT -> second bill_step takes spend to 0.08 -> exceeded_event_emitted = true, hits = 1.
+        let (est, _) = send_http_raw(
+            addr1,
+            "POST",
+            "/machines/budget_dedup/instances/b-1/events/NEXT",
+            None,
+        )
+        .await;
+        assert_eq!(est, 200);
+        let deadline2 = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let (_, inst) =
+                send_http_raw(addr1, "GET", "/machines/budget_dedup/instances/b-1", None).await;
+            if inst["status"] == "waiting" && inst["context"]["hits"] == 1 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline2,
+                "timed out waiting for exceeded event on b-1: {inst}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        shutdown1.notify_waiters();
+        task1.await.expect("s1 join").expect("s1 exit");
+
+        // Restart server, rehydrate b-1 (already warned=true, exceeded_event_emitted=true),
+        // and send NEXT once more (spend 0.12). Neither warning nor exceeded may re-fire!
+        let (addr2, shutdown2, task2) = boot(db_str.clone(), chart, make_callbacks()).await;
+        let (est2, _) = send_http_raw(
+            addr2,
+            "POST",
+            "/machines/budget_dedup/instances/b-1/events/NEXT",
+            None,
+        )
+        .await;
+        assert_eq!(est2, 200);
+        let deadline3 = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let (_, usage) = send_http_raw(
+                addr2,
+                "GET",
+                "/machines/budget_dedup/instances/b-1/usage",
+                None,
+            )
+            .await;
+            if usage["totals"]["calls"] == 3 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline3,
+                "timed out waiting for 3rd call on b-1: {usage}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Wait briefly for any queued internal events to settle.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let (_, inst_after) =
+            send_http_raw(addr2, "GET", "/machines/budget_dedup/instances/b-1", None).await;
+        assert_eq!(
+            inst_after["context"]["warns"], 1,
+            "warning must NOT duplicate after restart: {inst_after}"
+        );
+        assert_eq!(
+            inst_after["context"]["hits"], 1,
+            "exceeded event must NOT duplicate after restart: {inst_after}"
+        );
+
+        shutdown2.notify_waiters();
+        task2.await.expect("s2 join").expect("s2 exit");
+
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(format!("{db_str}-wal"));
+        let _ = std::fs::remove_file(format!("{db_str}-shm"));
     }
 }

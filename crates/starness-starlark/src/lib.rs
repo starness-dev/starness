@@ -1463,6 +1463,81 @@ chart = statechart(
     }
 
     #[test]
+    fn invoke_statechart_validates_static_input_against_declared_input_schema() {
+        let child_src = r#"
+ChildIn = record(path = str, retries = field(int, 1))
+ChildCtx = record(internal_state = str, count = int)
+S = state_space("go", "done")
+chart = statechart(
+    id = "typed_child",
+    initial = S.go,
+    input = ChildIn,
+    context = lambda inp: ChildCtx(internal_state = inp.path, count = inp.retries),
+    states = {
+        S.go: state(always = outcome(target = S.done)),
+        S.done: final_state(),
+    },
+)
+"#;
+        let compile_parent = |parent_input: &str| {
+            let parent_src = format!(
+                r#"
+load("child.star", child_chart = "chart")
+S = state_space("run", "done")
+chart = statechart(
+    id = "parent",
+    initial = S.run,
+    states = {{
+        S.run: state(invoke = invoke_statechart(chart = child_chart, input = {parent_input}, on_done = S.done)),
+        S.done: final_state(),
+    }},
+)
+"#
+            );
+            let resolver = InMemoryResolver::new(HashMap::from([(
+                "child.star".to_owned(),
+                child_src.to_owned(),
+            )]));
+            compile_with_resolver("parent.star", &parent_src, "chart", &resolver)
+        };
+
+        // Valid dict matching `ChildIn` (NOT `ChildCtx`) passes static validation.
+        assert!(
+            compile_parent(r#"{"path": "src/", "retries": 3}"#).is_ok(),
+            "valid dict matching ChildIn should compile"
+        );
+
+        // Passing a `ChildCtx` field name fails because `child.ir.schema.input` takes precedence.
+        let ctx_field_err = compile_parent(r#"{"internal_state": "src/"}"#)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            ctx_field_err.contains("unknown input field `internal_state`")
+                && ctx_field_err.contains("ChildIn"),
+            "got: {ctx_field_err}"
+        );
+
+        // Wrong field type in static dict fails.
+        let wrong_type_err = compile_parent(r#"{"path": "src/", "retries": "three"}"#)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            wrong_type_err.contains("invalid input field `retries`")
+                && wrong_type_err.contains("ChildIn"),
+            "got: {wrong_type_err}"
+        );
+
+        // Non-dict literal fails.
+        let non_dict_err = compile_parent(r#"["not", "a", "dict"]"#)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            non_dict_err.contains("must be `ChildIn` or a dict matching its fields"),
+            "got: {non_dict_err}"
+        );
+    }
+
+    #[test]
     fn invoke_statechart_rejects_unbounded_cycles_and_allows_max_depth() {
         let cycle_src = r#"
 S = state_space("run", "done")
@@ -1494,6 +1569,116 @@ outer = statechart(
         );
         compile_starlark_str("bounded.star", &bounded_src, Some("outer"))
             .expect("bounded recursive statechart with max_depth should compile");
+    }
+
+    #[test]
+    fn invoke_statechart_on_final_validates_child_final_states() {
+        let child_src = r#"
+S = state_space("work", "approved", "rejected")
+chart = statechart(
+    id = "review",
+    initial = S.work,
+    states = {
+        S.work: state(on = [transition(event = "OK", target = S.approved), transition(event = "NO", target = S.rejected)]),
+        S.approved: final_state(),
+        S.rejected: final_state(),
+    },
+)
+"#;
+        let resolver = InMemoryResolver::new(HashMap::from([(
+            "review.star".to_owned(),
+            child_src.to_owned(),
+        )]));
+
+        let ok_parent = r#"
+load("review.star", ChildS = "S", review_chart = "chart")
+S = state_space("run", "ship", "rework", "other")
+chart = statechart(
+    id = "parent_ok",
+    initial = S.run,
+    states = {
+        S.run: state(
+            invoke = invoke_statechart(
+                chart = review_chart,
+                on_final = {
+                    ChildS.approved: outcome(target = S.ship),
+                    "rejected": S.rework,
+                },
+                on_done = S.other,
+            ),
+        ),
+        S.ship: final_state(),
+        S.rework: final_state(),
+        S.other: final_state(),
+    },
+)
+"#;
+        let compiled = compile_with_resolver("parent.star", ok_parent, "chart", &resolver)
+            .expect("valid on_final should compile");
+        let run_node = compiled
+            .ir
+            .states
+            .get(&starness_ir::StateId::from("run"))
+            .expect("run state");
+        let on_done = &run_node.invoke()[0].on_done;
+        assert_eq!(on_done.len(), 3);
+        assert_eq!(
+            on_done[0].guard,
+            Some(GuardRef::ChildFinalState(starness_ir::StateId::from(
+                "approved"
+            )))
+        );
+        assert_eq!(
+            on_done[1].guard,
+            Some(GuardRef::ChildFinalState(starness_ir::StateId::from(
+                "rejected"
+            )))
+        );
+        assert!(on_done[2].guard.is_none());
+
+        let non_final_parent = r#"
+load("review.star", ChildS = "S", review_chart = "chart")
+S = state_space("run", "ship")
+chart = statechart(
+    id = "parent_bad",
+    initial = S.run,
+    states = {
+        S.run: state(
+            invoke = invoke_statechart(
+                chart = review_chart,
+                on_final = { ChildS.work: S.ship },
+            ),
+        ),
+        S.ship: final_state(),
+    },
+)
+"#;
+        let err = compile_with_resolver("bad.star", non_final_parent, "chart", &resolver)
+            .expect_err("non-final state key should be rejected")
+            .to_string();
+        assert!(err.contains("is not a `final_state`"), "unexpected: {err}");
+
+        let unknown_parent = r#"
+load("review.star", review_chart = "chart")
+S = state_space("run", "ship")
+chart = statechart(
+    id = "parent_ghost",
+    initial = S.run,
+    states = {
+        S.run: state(
+            invoke = invoke_statechart(
+                chart = review_chart,
+                on_final = { "aproved": S.ship },
+            ),
+        ),
+        S.ship: final_state(),
+    },
+)
+"#;
+        let err = compile_with_resolver("ghost.star", unknown_parent, "chart", &resolver)
+            .expect_err("unknown state key should be rejected")
+            .to_string();
+        assert!(err.contains("did you mean `approved`?"), "unexpected: {err}");
     }
 
     #[test]

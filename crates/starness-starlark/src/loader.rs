@@ -132,6 +132,10 @@ pub struct CompiledChart {
     pub type_registry: TypeRegistry,
     /// Optional frozen `RecordType` constructor if `machine(context = ...)` used a Starlark `record(...)`.
     pub context_record_type: Option<OwnedFrozenValue>,
+    /// Optional frozen `RecordType` constructor if `statechart(input = ...)` declared a typed launch input.
+    pub input_record_type: Option<OwnedFrozenValue>,
+    /// Optional callable slot (`lambda inp: Ctx(...)`) mapping typed launch input to initial mutable context.
+    pub context_init_callable: Option<CallableId>,
     /// Static AST metadata (imported `@starness/*` modules, `secret(...)` sites, capability hints).
     pub ast_scan: AstScan,
     /// Loaded user `.star` source text keyed by module identifier for diagnostic snippets.
@@ -1205,12 +1209,26 @@ fn compile_frozen_machine_inner(
         tools.push(compiled_tool);
     }
 
+    let input_record_type = machine
+        .input_record_type
+        .map(|fv| unsafe { OwnedFrozenValue::new(heap.dupe(), fv) });
+    let context_init_callable = machine.context_init_slot;
+
     let context_record_type = machine
         .initial_record_context
-        .and_then(|initial_rec| find_matching_record_type(initial_rec, loaded_modules));
+        .and_then(|initial_rec| find_matching_record_type(initial_rec, loaded_modules))
+        .or_else(|| {
+            context_init_callable?;
+            let ctor_name = ast_scan.statechart_context_ctors.get(&machine.ir.0.id)?;
+            let resolved_name = ast_scan.fn_return_ctors.get(ctor_name).unwrap_or(ctor_name);
+            find_record_type_by_name(resolved_name, loaded_modules)
+        });
 
     let mut ir = machine.ir.0.clone();
     ir.schema.types = type_registry.shapes.clone();
+    ir.schema.input = input_record_type
+        .as_ref()
+        .and_then(|ctor| resolve_record_type_from_ctor_value(ctor.value(), &type_registry));
     ir.schema.context = context_record_type
         .as_ref()
         .and_then(|ctor| resolve_record_type_from_ctor_value(ctor.value(), &type_registry));
@@ -1308,6 +1326,8 @@ fn compile_frozen_machine_inner(
         child_charts_by_id,
         type_registry,
         context_record_type,
+        input_record_type,
+        context_init_callable,
         ast_scan,
         loaded_sources: loaded_sources.clone(),
     };
@@ -1504,12 +1524,23 @@ fn validate_statechart_invokes(compiled: &CompiledChart) -> Result<(), ChartComp
                     continue;
                 };
 
-                // 1. Validate static `input` against child's context Record schema (partial dict or full Record).
+                // 1. Validate static `input` against child's typed `input` schema (or legacy `context` Record schema).
+                let expected_input_schema = child
+                    .ir
+                    .schema
+                    .input
+                    .as_ref()
+                    .or(child.ir.schema.context.as_ref());
+                let input_kind_label = if child.ir.schema.input.is_some() {
+                    "input"
+                } else {
+                    "context"
+                };
                 if let Some(NamedTypeSchema {
                     name: ctx_rec_name,
                     shape: TypeShape::Record(fields),
                     ..
-                }) = child.ir.schema.context.as_ref()
+                }) = expected_input_schema
                     && let Some(raw_input) = input.as_literal()
                     && !raw_input.is_null()
                 {
@@ -1591,12 +1622,12 @@ fn validate_statechart_invokes(compiled: &CompiledChart) -> Result<(), ChartComp
                     .collect();
 
                 for hint in matching_hints {
-                    // Check dynamic input constructor / dict keys if child has a typed context Record.
+                    // Check dynamic input constructor / dict keys if child has a typed input or context Record.
                     if let Some(NamedTypeSchema {
                         name: ctx_rec_name,
                         shape: TypeShape::Record(fields),
                         ..
-                    }) = child.ir.schema.context.as_ref()
+                    }) = expected_input_schema
                     {
                         if let Some(ctor_or_fn) = &hint.input_ctor {
                             let resolved_ctor = compiled
@@ -1611,7 +1642,7 @@ fn validate_statechart_invokes(compiled: &CompiledChart) -> Result<(), ChartComp
                                     diagnostics,
                                     state_id,
                                     format!(
-                                        "`input` produces `{resolved_ctor}`, but child statechart `{}` expects context record `{ctx_rec_name}`",
+                                        "`input` produces `{resolved_ctor}`, but child statechart `{}` expects {input_kind_label} record `{ctx_rec_name}`",
                                         child.ir.id
                                     ),
                                     inv_span.clone(),
@@ -1711,6 +1742,17 @@ fn validate_statechart_invokes(compiled: &CompiledChart) -> Result<(), ChartComp
             sources: compiled.loaded_sources.clone(),
         })
     }
+}
+
+fn find_record_type_by_name(name: &str, modules: &[FrozenModule]) -> Option<OwnedFrozenValue> {
+    for m in modules {
+        if let Ok(Some(owned)) = m.get_option(name)
+            && owned.value().to_string().starts_with("record(")
+        {
+            return Some(owned);
+        }
+    }
+    None
 }
 
 fn find_matching_record_type(

@@ -196,6 +196,7 @@ mod tests {
                 state: "fetch".to_owned(),
                 src: "__starness_builtin_http__".to_owned(),
                 ordinal: 0,
+                branch_name: None,
             }),
         );
         let ok_input = json!({
@@ -238,5 +239,138 @@ mod tests {
         assert!(err_str.contains("<secret:"), "{err_str}");
 
         let _ = std::fs::remove_file(&secret_file);
+    }
+
+    #[tokio::test]
+    async fn query_and_body_secret_templates_send_real_secret_on_wire_and_scrub_all_traces() {
+        let query_secret = "q_real_secret_99887766";
+        let body_secret = "b_real_secret_44332211";
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let q_file = std::env::temp_dir().join(format!(
+            "starness_http_q_{}_{nanos}.txt",
+            std::process::id()
+        ));
+        let b_file = std::env::temp_dir().join(format!(
+            "starness_http_b_{}_{nanos}.txt",
+            std::process::id()
+        ));
+        std::fs::write(&q_file, query_secret).unwrap();
+        std::fs::write(&b_file, body_secret).unwrap();
+
+        let q_desc = json!({
+            "$starness_secret": {
+                "source": "file",
+                "name": q_file.to_string_lossy(),
+                "prefix": "",
+                "optional": false
+            }
+        });
+        let b_desc = json!({
+            "$starness_secret": {
+                "source": "file",
+                "name": b_file.to_string_lossy(),
+                "prefix": "",
+                "optional": false
+            }
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (wire_tx, wire_rx) = tokio::sync::oneshot::channel::<String>();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let n = stream.read(&mut buf).await.unwrap();
+            let req_text = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let body = serde_json::json!({ "echoed": req_text }).to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(resp.as_bytes()).await.unwrap();
+            let _ = wire_tx.send(req_text);
+        });
+
+        let hub = Arc::new(TraceHub::new("http_qb_scrub", std::collections::HashMap::new()));
+        let exec = ExecCtx::new(
+            Some(Arc::clone(&hub)),
+            Some(InvokeMeta {
+                invoke_id: "inv_qb".to_owned(),
+                state: "send".to_owned(),
+                src: "__starness_builtin_http__".to_owned(),
+                ordinal: 0,
+                branch_name: None,
+            }),
+        );
+        let ok_input = json!({
+            "method": "POST",
+            "url": format!("http://{addr}/submit"),
+            "query": { "api_key": q_desc.clone() },
+            "body": ["payload=", b_desc.clone()],
+            "timeout_ms": 5000
+        });
+        exec.started(&ok_input);
+        let ok_res = execute_http_request(&exec, Value::Null, ok_input).await;
+        exec.report_progress(
+            crate::trace::ProgressKind::Log,
+            format!("debug query={query_secret} body={body_secret}"),
+        );
+        exec.finished(
+            ok_res.as_ref().map_err(|e| format!("{e:#}")),
+            std::time::Instant::now(),
+        );
+        let _ = server.await;
+
+        // 1. Real secrets MUST appear on the HTTP wire.
+        let wire = wire_rx.await.expect("wire capture");
+        assert!(
+            wire.contains(query_secret),
+            "query secret missing on wire: {wire}"
+        );
+        assert!(
+            wire.contains(body_secret),
+            "body secret missing on wire: {wire}"
+        );
+
+        // 2. Ok return value MUST be scrubbed.
+        let ok_str = serde_json::to_string(&ok_res.expect("http ok")).unwrap();
+        assert!(!ok_str.contains(query_secret), "query secret leaked in Ok: {ok_str}");
+        assert!(!ok_str.contains(body_secret), "body secret leaked in Ok: {ok_str}");
+        assert!(ok_str.contains("<secret:"), "expected redaction marker in Ok: {ok_str}");
+
+        // 3. ServiceStarted, ServiceProgress, and ServiceFinished MUST all be scrubbed.
+        let history = hub.history();
+        assert!(history.iter().any(|r| matches!(r.event, crate::trace::TraceEvent::ServiceStarted { .. })));
+        assert!(history.iter().any(|r| matches!(r.event, crate::trace::TraceEvent::ServiceProgress { .. })));
+        assert!(history.iter().any(|r| matches!(r.event, crate::trace::TraceEvent::ServiceFinished { .. })));
+        for rec in &history {
+            let s = serde_json::to_string(rec).unwrap();
+            assert!(!s.contains(query_secret), "query secret leaked in trace seq {}: {s}", rec.seq);
+            assert!(!s.contains(body_secret), "body secret leaked in trace seq {}: {s}", rec.seq);
+        }
+
+        // 4. Err path with query/body secrets MUST also be scrubbed.
+        let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed.local_addr().unwrap();
+        drop(closed);
+        let err_input = json!({
+            "method": "POST",
+            "url": format!("http://{closed_addr}/fail"),
+            "query": { "api_key": q_desc },
+            "body": ["payload=", b_desc],
+            "timeout_ms": 2000
+        });
+        let err = execute_http_request(&exec, Value::Null, err_input)
+            .await
+            .expect_err("expected connect failure");
+        let err_str = format!("{err:#}");
+        assert!(!err_str.contains(query_secret), "query secret leaked in Err: {err_str}");
+        assert!(!err_str.contains(body_secret), "body secret leaked in Err: {err_str}");
+
+        let _ = std::fs::remove_file(&q_file);
+        let _ = std::fs::remove_file(&b_file);
     }
 }

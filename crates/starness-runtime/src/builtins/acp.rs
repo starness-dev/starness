@@ -1396,6 +1396,7 @@ fn jsonrpc_err(id: &Value, code: i64, message: &str) -> Value {
 struct SessionState {
     _cwd: PathBuf,
     config: HashMap<String, String>,
+    actor: Option<StarnessActor>,
 }
 
 /// Serves a [`CompiledChart`] over `reader`/`writer` (`stdio`) as a compliant ACP v1 Agent.
@@ -1421,8 +1422,16 @@ where
         if trimmed.is_empty() {
             continue;
         }
-        let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
+        let msg: Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(err) => {
+                send_jsonrpc(
+                    &mut writer,
+                    &jsonrpc_err(&Value::Null, -32700, &format!("parse error: {err}")),
+                )
+                .await?;
+                continue;
+            }
         };
 
         let Some(method) = msg.get("method").and_then(Value::as_str) else {
@@ -1476,6 +1485,7 @@ where
                         SessionState {
                             _cwd: cwd,
                             config: HashMap::new(),
+                            actor: None,
                         },
                     );
                     send_jsonrpc(
@@ -1526,10 +1536,19 @@ where
                     .to_owned();
                 let prompt_text = extract_prompt_blocks(params);
 
+                let session = sessions.entry(session_id.clone()).or_insert_with(|| {
+                    SessionState {
+                        _cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+                        config: HashMap::new(),
+                        actor: None,
+                    }
+                });
+
                 match execute_chart_prompt_turn(
                     &chart,
                     &session_id,
                     &prompt_text,
+                    &mut session.actor,
                     &mut lines,
                     &mut writer,
                 )
@@ -1614,10 +1633,30 @@ async fn send_agent_chunk<W: AsyncWrite + Unpin>(
     .await
 }
 
+fn build_acp_chart_input(chart: &CompiledChart, prompt_text: &str) -> Option<Value> {
+    if let Some(props) = chart
+        .ir
+        .schema
+        .input
+        .as_ref()
+        .and_then(|s| s.json_schema.get("properties"))
+        .and_then(Value::as_object)
+    {
+        if props.contains_key("prompt") {
+            return Some(json!({ "prompt": prompt_text }));
+        }
+        if props.contains_key("task") {
+            return Some(json!({ "task": prompt_text }));
+        }
+    }
+    None
+}
+
 async fn execute_chart_prompt_turn<R, W>(
     base_chart: &CompiledChart,
     session_id: &str,
     prompt_text: &str,
+    session_actor: &mut Option<StarnessActor>,
     lines: &mut tokio::io::Lines<BufReader<R>>,
     writer: &mut W,
 ) -> anyhow::Result<&'static str>
@@ -1625,19 +1664,33 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let mut turn_chart = base_chart.clone();
-    if let Value::Object(ctx_map) = &mut turn_chart.ir.context {
-        if ctx_map.contains_key("prompt") {
-            ctx_map.insert("prompt".to_owned(), Value::String(prompt_text.to_owned()));
-        } else if ctx_map.contains_key("task") {
-            ctx_map.insert("task".to_owned(), Value::String(prompt_text.to_owned()));
-        }
-    }
+    let reused_live = session_actor
+        .as_ref()
+        .is_some_and(|a| !a.is_done() && a.subscribe().borrow().status() == Status::Running);
 
-    let actor = StarnessActor::spawn(&turn_chart, HostCallbacks::with_builtins())?;
+    let actor = if reused_live {
+        session_actor.take().expect("checked Some above")
+    } else {
+        if let Some(prev) = session_actor.take() {
+            prev.stop().await;
+        }
+        let mut turn_chart = base_chart.clone();
+        if turn_chart.context_init_callable.is_some() || turn_chart.input_record_type.is_some() {
+            let raw_input = build_acp_chart_input(&turn_chart, prompt_text);
+            turn_chart.ir.context =
+                crate::eval_initial_context_for_input(&turn_chart, raw_input.as_ref())?;
+        } else if let Value::Object(ctx_map) = &mut turn_chart.ir.context {
+            if ctx_map.contains_key("prompt") {
+                ctx_map.insert("prompt".to_owned(), Value::String(prompt_text.to_owned()));
+            } else if ctx_map.contains_key("task") {
+                ctx_map.insert("task".to_owned(), Value::String(prompt_text.to_owned()));
+            }
+        }
+        StarnessActor::spawn(&turn_chart, HostCallbacks::with_builtins())?
+    };
     let mut rx = actor.subscribe();
 
-    // Also dispatch `PROMPT` in case the initial state transitions on an explicit `PROMPT` event.
+    // Dispatch `PROMPT` to advance a live multi-turn session or an initial state listening on `PROMPT`.
     if !actor.is_done() {
         let _ = actor
             .send_with_payload("PROMPT", json!({ "text": prompt_text }))
@@ -1651,13 +1704,13 @@ where
         if view.state_ids != last_states {
             last_states.clone_from(&view.state_ids);
             let active = actor.active_states().join(", ");
-            send_agent_chunk(writer, session_id, &format!("[{}] -> {}\n", turn_chart.ir.id, active))
+            send_agent_chunk(writer, session_id, &format!("[{}] -> {}\n", base_chart.ir.id, active))
                 .await?;
         }
 
         if view.status() != Status::Running {
             if let Some(err_msg) = view.error() {
-                bail!("statechart `{}` errored: {err_msg}", turn_chart.ir.id);
+                bail!("statechart `{}` errored: {err_msg}", base_chart.ir.id);
             }
             let final_ctx = actor.context().await.unwrap_or(Value::Null);
             let output = view.output();
@@ -1677,6 +1730,20 @@ where
             return Ok("end_turn");
         }
 
+        if view.in_flight_invokes == 0
+            && !crate::active_states_have_autonomous_work(&base_chart.ir, &actor.active_states())
+        {
+            let ctx = actor.context().await.unwrap_or(Value::Null);
+            let summary = if let Some(s) = ctx.get("result").and_then(Value::as_str) {
+                s.to_owned()
+            } else {
+                ctx.to_string()
+            };
+            send_agent_chunk(writer, session_id, &summary).await?;
+            *session_actor = Some(actor);
+            return Ok("end_turn");
+        }
+
         tokio::select! {
             changed = rx.changed() => {
                 if changed.is_err() {
@@ -1693,5 +1760,386 @@ where
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn multi_turn_acp_session_preserves_actor_context_across_turns() {
+        let src = r#"
+Ctx = record(
+    turns = field(int, 0),
+    history = field(str, ""),
+    result = field(str, ""),
+)
+S = state_space("ready", "done")
+
+def handle_prompt(ctx: Ctx, ev: dict) -> Ctx:
+    text = ev["text"]
+    next_turns = ctx.turns + 1
+    next_hist = text if ctx.history == "" else ctx.history + ";" + text
+    return update(ctx, turns = next_turns, history = next_hist, result = str(next_turns) + ":" + next_hist)
+
+chart = statechart(
+    id = "chat_agent",
+    initial = S.ready,
+    context = Ctx(),
+    states = {
+        S.ready: state(
+            on = [
+                transition(event = "PROMPT", target = S.ready, assign = handle_prompt),
+                transition(event = "CLOSE", target = S.done),
+            ],
+        ),
+        S.done: final_state(),
+    },
+)
+"#;
+        let chart = starness_starlark::compile_starlark_str("chat.star", src, Some("chart"))
+            .expect("chat chart compiles");
+
+        let input = [
+            json!({"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":"."}}).to_string(),
+            json!({
+                "jsonrpc":"2.0","id":2,"method":"session/prompt",
+                "params":{"sessionId":"sess_1","prompt":[{"type":"text","text":"first"}]}
+            })
+            .to_string(),
+            json!({
+                "jsonrpc":"2.0","id":3,"method":"session/prompt",
+                "params":{"sessionId":"sess_1","prompt":[{"type":"text","text":"second"}]}
+            })
+            .to_string(),
+        ]
+        .join("\n")
+            + "\n";
+
+        let mut output = Vec::new();
+        serve_chart_as_acp_agent(chart, input.as_bytes(), &mut output)
+            .await
+            .expect("acp server should exit cleanly");
+        let text = String::from_utf8(output).expect("utf8 output");
+        assert!(
+            text.contains("1:first"),
+            "expected first turn reply in output:\n{text}"
+        );
+        assert!(
+            text.contains("2:first;second"),
+            "expected preserved multi-turn history in output:\n{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn multi_turn_acp_agent_over_duplex_streams_handles_init_turns_and_cancel() {
+        let src = r#"
+Ctx = record(
+    turns = field(int, 0),
+    history = field(str, ""),
+    result = field(str, ""),
+)
+S = state_space("ready", "waiting", "done")
+
+def handle_prompt(ctx: Ctx, ev: dict) -> Ctx:
+    text = ev["text"]
+    next_turns = ctx.turns + 1
+    next_hist = text if ctx.history == "" else ctx.history + ";" + text
+    return update(ctx, turns = next_turns, history = next_hist, result = str(next_turns) + ":" + next_hist)
+
+chart = statechart(
+    id = "duplex_agent",
+    initial = S.ready,
+    context = Ctx(),
+    states = {
+        S.ready: state(
+            on = [
+                transition(
+                    event = "PROMPT",
+                    guard = lambda _ctx, ev: ev["text"] == "slow",
+                    target = S.waiting,
+                ),
+                transition(event = "PROMPT", target = S.ready, assign = handle_prompt),
+                transition(event = "CLOSE", target = S.done),
+            ],
+        ),
+        S.waiting: state(
+            after = [after(delay = 30000, target = S.ready)],
+        ),
+        S.done: final_state(),
+    },
+)
+"#;
+        let chart = starness_starlark::compile_starlark_str("duplex.star", src, Some("chart"))
+            .expect("duplex chart compiles");
+
+        let (client_tx, srv_rx) = tokio::io::duplex(64 * 1024);
+        let (srv_tx, client_rx) = tokio::io::duplex(64 * 1024);
+
+        let server_task = tokio::spawn(serve_chart_as_acp_agent(chart, srv_rx, srv_tx));
+
+        let mut writer = client_tx;
+        let mut reader = BufReader::new(client_rx).lines();
+
+        async fn send_line(w: &mut tokio::io::DuplexStream, v: &Value) {
+            let mut s = serde_json::to_string(v).unwrap();
+            s.push('\n');
+            w.write_all(s.as_bytes()).await.expect("write jsonrpc");
+            w.flush().await.expect("flush jsonrpc");
+        }
+
+        async fn recv_until_id(
+            lines: &mut tokio::io::Lines<BufReader<tokio::io::DuplexStream>>,
+            want_id: i64,
+        ) -> (Vec<String>, Value) {
+            let mut chunks = Vec::new();
+            loop {
+                let line = tokio::time::timeout(std::time::Duration::from_secs(5), lines.next_line())
+                    .await
+                    .expect("timed out waiting for JSON-RPC response")
+                    .expect("read error")
+                    .expect("unexpected EOF from ACP server");
+                let msg: Value = serde_json::from_str(&line).expect("valid JSON-RPC message");
+                if msg.get("id").and_then(Value::as_i64) == Some(want_id) {
+                    return (chunks, msg);
+                }
+                if msg.get("method").and_then(Value::as_str) == Some("session/update")
+                    && let Some(text) = msg
+                        .pointer("/params/update/content/text")
+                        .and_then(Value::as_str)
+                {
+                    chunks.push(text.to_owned());
+                }
+            }
+        }
+
+        // 1. initialize
+        send_line(
+            &mut writer,
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}}),
+        )
+        .await;
+        let (_, init_resp) = recv_until_id(&mut reader, 1).await;
+        assert_eq!(init_resp["result"]["protocolVersion"], 1);
+        assert_eq!(init_resp["result"]["agentInfo"]["name"], "duplex_agent");
+
+        // 2. session/new
+        send_line(
+            &mut writer,
+            &json!({"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {"cwd": "."}}),
+        )
+        .await;
+        let (_, new_resp) = recv_until_id(&mut reader, 2).await;
+        let session_id = new_resp["result"]["sessionId"]
+            .as_str()
+            .expect("sessionId string")
+            .to_owned();
+
+        // 3. session/prompt turn 1
+        send_line(
+            &mut writer,
+            &json!({
+                "jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+                "params": {"sessionId": session_id, "prompt": [{"type": "text", "text": "alpha"}]}
+            }),
+        )
+        .await;
+        let (chunks1, resp1) = recv_until_id(&mut reader, 3).await;
+        assert_eq!(resp1["result"]["stopReason"], "end_turn");
+        assert!(
+            chunks1.iter().any(|c| c.contains("1:alpha")),
+            "expected turn 1 result in chunks: {chunks1:?}"
+        );
+
+        // 4. session/prompt turn 2 on same sessionId
+        send_line(
+            &mut writer,
+            &json!({
+                "jsonrpc": "2.0", "id": 4, "method": "session/prompt",
+                "params": {"sessionId": session_id, "prompt": [{"type": "text", "text": "beta"}]}
+            }),
+        )
+        .await;
+        let (chunks2, resp2) = recv_until_id(&mut reader, 4).await;
+        assert_eq!(resp2["result"]["stopReason"], "end_turn");
+        assert!(
+            chunks2.iter().any(|c| c.contains("2:alpha;beta")),
+            "expected turn 2 accumulated state in chunks: {chunks2:?}"
+        );
+
+        // 5. Enter autonomous waiting state, then send session/cancel and verify clean cancellation.
+        send_line(
+            &mut writer,
+            &json!({
+                "jsonrpc": "2.0", "id": 5, "method": "session/prompt",
+                "params": {"sessionId": session_id, "prompt": [{"type": "text", "text": "slow"}]}
+            }),
+        )
+        .await;
+        // Wait until the server announces entering `waiting`.
+        loop {
+            let line = tokio::time::timeout(std::time::Duration::from_secs(5), reader.next_line())
+                .await
+                .expect("timed out waiting for waiting chunk")
+                .expect("read error")
+                .expect("unexpected EOF");
+            if line.contains("waiting") {
+                break;
+            }
+        }
+        send_line(
+            &mut writer,
+            &json!({
+                "jsonrpc": "2.0", "method": "session/cancel",
+                "params": {"sessionId": session_id}
+            }),
+        )
+        .await;
+        let (_, cancel_resp) = recv_until_id(&mut reader, 5).await;
+        assert_eq!(cancel_resp["result"]["stopReason"], "cancelled");
+
+        // Close client stream so server exits cleanly.
+        drop(writer);
+        server_task
+            .await
+            .expect("acp server join")
+            .expect("acp server clean exit");
+    }
+
+    #[tokio::test]
+    async fn acp_server_respawns_after_final_state_and_survives_malformed_json_and_unknown_method() {
+        let src = r#"
+In = record(prompt = field(str, ""))
+Ctx = record(prompt = field(str, ""), seen = field(str, ""))
+S = state_space("ready", "done")
+chart = statechart(
+    id = "oneshot_typed",
+    input = In,
+    context = lambda inp: Ctx(prompt = inp.prompt, seen = "init:" + inp.prompt),
+    initial = S.ready,
+    states = {
+        S.ready: state(
+            always = [outcome(target = S.done)],
+        ),
+        S.done: final_state(output = lambda ctx: {"text": ctx.seen}),
+    },
+)
+"#;
+        let chart = starness_starlark::compile_starlark_str("oneshot.star", src, Some("chart"))
+            .expect("oneshot typed chart compiles");
+
+        let (mut writer, srv_rx) = tokio::io::duplex(64 * 1024);
+        let (srv_tx, client_rx) = tokio::io::duplex(64 * 1024);
+        let server_task = tokio::spawn(serve_chart_as_acp_agent(chart, srv_rx, srv_tx));
+        let mut reader = BufReader::new(client_rx).lines();
+
+        async fn send_raw(w: &mut tokio::io::DuplexStream, line: &str) {
+            w.write_all(line.as_bytes()).await.expect("write raw");
+            w.write_all(b"\n").await.expect("write nl");
+            w.flush().await.expect("flush raw");
+        }
+        async fn send_json(w: &mut tokio::io::DuplexStream, v: &Value) {
+            send_raw(w, &serde_json::to_string(v).unwrap()).await;
+        }
+        async fn recv_until_id_opt(
+            lines: &mut tokio::io::Lines<BufReader<tokio::io::DuplexStream>>,
+            want_id: Option<i64>,
+        ) -> (Vec<String>, Value) {
+            let mut chunks = Vec::new();
+            loop {
+                let line = tokio::time::timeout(std::time::Duration::from_secs(5), lines.next_line())
+                    .await
+                    .expect("timed out waiting for ACP response")
+                    .expect("read error")
+                    .expect("unexpected EOF");
+                let msg: Value = serde_json::from_str(&line).expect("valid JSON-RPC");
+                let msg_id = msg.get("id").and_then(Value::as_i64);
+                if want_id.is_some() && msg_id == want_id {
+                    return (chunks, msg);
+                }
+                if want_id.is_none() && msg.get("error").is_some() {
+                    return (chunks, msg);
+                }
+                if msg.get("method").and_then(Value::as_str) == Some("session/update")
+                    && let Some(text) = msg
+                        .pointer("/params/update/content/text")
+                        .and_then(Value::as_str)
+                {
+                    chunks.push(text.to_owned());
+                }
+            }
+        }
+
+        // 1. initialize + malformed JSON + unknown method must not kill the session.
+        send_json(
+            &mut writer,
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}}),
+        )
+        .await;
+        let (_, init_resp) = recv_until_id_opt(&mut reader, Some(1)).await;
+        assert_eq!(init_resp["result"]["agentInfo"]["name"], "oneshot_typed");
+
+        send_raw(&mut writer, "{ this is not valid json").await;
+        let (_, parse_err) = recv_until_id_opt(&mut reader, None).await;
+        assert!(parse_err.get("error").is_some(), "expected parse error: {parse_err}");
+
+        send_json(
+            &mut writer,
+            &json!({"jsonrpc": "2.0", "id": 2, "method": "nonexistent/method", "params": {}}),
+        )
+        .await;
+        let (_, method_err) = recv_until_id_opt(&mut reader, Some(2)).await;
+        assert!(method_err.get("error").is_some(), "expected method error: {method_err}");
+
+        // 2. session/new
+        send_json(
+            &mut writer,
+            &json!({"jsonrpc": "2.0", "id": 3, "method": "session/new", "params": {"cwd": "."}}),
+        )
+        .await;
+        let (_, new_resp) = recv_until_id_opt(&mut reader, Some(3)).await;
+        let session_id = new_resp["result"]["sessionId"]
+            .as_str()
+            .expect("sessionId")
+            .to_owned();
+
+        // 3. Turn 1 hits Final state (`done`) using typed `input` initializer.
+        send_json(
+            &mut writer,
+            &json!({
+                "jsonrpc": "2.0", "id": 4, "method": "session/prompt",
+                "params": {"sessionId": session_id, "prompt": [{"type": "text", "text": "first"}]}
+            }),
+        )
+        .await;
+        let (chunks1, resp1) = recv_until_id_opt(&mut reader, Some(4)).await;
+        assert_eq!(resp1["result"]["stopReason"], "end_turn");
+        assert!(
+            chunks1.iter().any(|c| c.contains("init:first")),
+            "expected turn 1 typed-input output in {chunks1:?}"
+        );
+
+        // 4. Turn 2 on SAME sessionId respawns cleanly after Turn 1 hit Final!
+        send_json(
+            &mut writer,
+            &json!({
+                "jsonrpc": "2.0", "id": 5, "method": "session/prompt",
+                "params": {"sessionId": session_id, "prompt": [{"type": "text", "text": "second"}]}
+            }),
+        )
+        .await;
+        let (chunks2, resp2) = recv_until_id_opt(&mut reader, Some(5)).await;
+        assert_eq!(resp2["result"]["stopReason"], "end_turn");
+        assert!(
+            chunks2.iter().any(|c| c.contains("init:second")),
+            "expected turn 2 respawned output in {chunks2:?}"
+        );
+
+        drop(writer);
+        server_task
+            .await
+            .expect("acp server join")
+            .expect("acp server clean exit");
     }
 }

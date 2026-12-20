@@ -676,23 +676,138 @@ mod tests {
         .validate()
         .is_err());
         assert!(BudgetDef {
-            max_cost_usd: Some(-1.0),
+            max_input_tokens: Some(0),
             ..BudgetDef::default()
         }
         .validate()
         .is_err());
         assert!(BudgetDef {
-            warn_at_ratio: Some(1.0),
+            max_output_tokens: Some(0),
             ..BudgetDef::default()
         }
         .validate()
         .is_err());
+        for bad_cost in [0.0, -0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(
+                BudgetDef {
+                    max_cost_usd: Some(bad_cost),
+                    ..BudgetDef::default()
+                }
+                .validate()
+                .is_err(),
+                "expected max_cost_usd={bad_cost} to fail BudgetDef::validate"
+            );
+            assert!(
+                BudgetOverride {
+                    max_cost_usd: Some(bad_cost),
+                    ..BudgetOverride::default()
+                }
+                .validate()
+                .is_err(),
+                "expected max_cost_usd={bad_cost} to fail BudgetOverride::validate"
+            );
+        }
+        for bad_ratio in [0.0, -0.1, 1.0, 1.1, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(
+                BudgetDef {
+                    warn_at_ratio: Some(bad_ratio),
+                    ..BudgetDef::default()
+                }
+                .validate()
+                .is_err(),
+                "expected warn_at_ratio={bad_ratio} to fail BudgetDef::validate"
+            );
+            assert!(
+                BudgetOverride {
+                    warn_at_ratio: Some(bad_ratio),
+                    ..BudgetOverride::default()
+                }
+                .validate()
+                .is_err(),
+                "expected warn_at_ratio={bad_ratio} to fail BudgetOverride::validate"
+            );
+        }
+        assert!(BudgetOverride {
+            max_tokens: Some(0),
+            ..BudgetOverride::default()
+        }
+        .validate()
+        .is_err());
+        assert!(BudgetOverride {
+            max_input_tokens: Some(0),
+            ..BudgetOverride::default()
+        }
+        .validate()
+        .is_err());
+        assert!(BudgetOverride {
+            max_output_tokens: Some(0),
+            ..BudgetOverride::default()
+        }
+        .validate()
+        .is_err());
         assert!(BudgetDef {
+            max_tokens: Some(1),
+            max_input_tokens: Some(1),
+            max_output_tokens: Some(1),
             max_cost_usd: Some(1.5),
             warn_at_ratio: Some(0.8),
             ..BudgetDef::default()
         }
         .validate()
         .is_ok());
+        assert!(BudgetOverride {
+            max_tokens: Some(1),
+            max_cost_usd: Some(0.01),
+            warn_at_ratio: Some(0.5),
+            ..BudgetOverride::default()
+        }
+        .validate()
+        .is_ok());
+    }
+
+    #[test]
+    fn budget_override_apply_override_handles_edge_bounds_and_none() {
+        let base = BudgetDef::default();
+        let over = BudgetOverride {
+            max_tokens: Some(200),
+            max_input_tokens: Some(120),
+            max_output_tokens: Some(80),
+            max_cost_usd: Some(0.75),
+            warn_at_ratio: Some(0.9),
+            on_exceeded: Some(BudgetExceededAction::Event),
+            require_pricing: Some(true),
+        };
+        let merged = base.apply_override(&over);
+        assert_eq!(merged.max_tokens, Some(200));
+        assert_eq!(merged.max_input_tokens, Some(120));
+        assert_eq!(merged.max_output_tokens, Some(80));
+        assert_eq!(merged.max_cost_usd, Some(0.75));
+        assert_eq!(merged.warn_at_ratio, Some(0.9));
+        // `BudgetDef::default()` has `on_exceeded = Fail`, so `apply_override` refuses to loosen it
+        // to `Event`, whereas `to_budget_def()` preserves `Event` when no base budget exists.
+        assert_eq!(merged.on_exceeded, BudgetExceededAction::Fail);
+        assert!(merged.require_pricing);
+        assert_eq!(over.to_budget_def().on_exceeded, BudgetExceededAction::Event);
+
+        // Chaining overrides keeps the stricter numeric cap and sticky fail / require_pricing.
+        let looser = BudgetOverride {
+            max_tokens: Some(500),
+            max_cost_usd: Some(5.0),
+            on_exceeded: Some(BudgetExceededAction::Event),
+            require_pricing: Some(false),
+            ..BudgetOverride::default()
+        };
+        let stricter = BudgetOverride {
+            max_tokens: Some(100),
+            max_cost_usd: Some(0.25),
+            on_exceeded: Some(BudgetExceededAction::Fail),
+            require_pricing: Some(true),
+            ..BudgetOverride::default()
+        };
+        let combined = stricter.merge_stricter(&looser);
+        assert_eq!(combined.max_tokens, Some(100));
+        assert_eq!(combined.max_cost_usd, Some(0.25));
+        assert_eq!(combined.on_exceeded, Some(BudgetExceededAction::Fail));
+        assert_eq!(combined.require_pricing, Some(true));
     }
 }

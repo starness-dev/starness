@@ -404,6 +404,31 @@ impl<'v> StarlarkValue<'v> for StarlarkStateId {
     }
 }
 
+/// StateId or plain string key accepted by `invoke_statechart(..., on_final = { ... })`.
+pub struct StateIdOrStr(pub StateId);
+
+impl StarlarkTypeRepr for StateIdOrStr {
+    type Canonical = Self;
+
+    fn starlark_type_repr() -> Ty {
+        Ty::union2(StarlarkStateId::starlark_type_repr(), Ty::string())
+    }
+}
+
+impl<'v> UnpackValue<'v> for StateIdOrStr {
+    type Error = starlark::Error;
+
+    fn unpack_value_impl(value: Value<'v>) -> Result<Option<Self>, Self::Error> {
+        if let Some(sid) = StarlarkStateId::from_value(value) {
+            return Ok(Some(Self(sid.0.clone())));
+        }
+        if let Some(s) = value.unpack_str() {
+            return Ok(Some(Self(StateId::new(s))));
+        }
+        Ok(None)
+    }
+}
+
 /// Late-bound secret handle constructed via `@starness/secrets` (`secret("API_KEY", ...)`).
 /// Budget specification constructed by `budget(...)` and attached to `statechart(..., budget = ...)`.
 #[derive(Debug, Clone, PartialEq, ProvidesStaticType)]
@@ -691,6 +716,7 @@ pub enum GuardExprGen<V: ValueLifetimeless> {
         #[trace(unsafe_ignore)]
         span: SpanHolder,
     },
+    ChildFinalState(String),
     AllOf(Vec<GuardExprGen<V>>),
     AnyOf(Vec<GuardExprGen<V>>),
     Not(Box<GuardExprGen<V>>),
@@ -761,6 +787,7 @@ pub fn clone_guard_expr_to_value<'v, V: ValueLike<'v>>(
             state_id: state_id.clone(),
             span: span.clone(),
         },
+        GuardExprGen::ChildFinalState(state_id) => GuardExprGen::ChildFinalState(state_id.clone()),
         GuardExprGen::AllOf(items) => {
             GuardExprGen::AllOf(items.iter().map(clone_guard_expr_to_value).collect())
         }
@@ -1567,6 +1594,7 @@ pub struct InvokeDataGen<V: ValueLifetimeless> {
     pub on_done: Vec<OutcomeDataGen<V>>,
     pub on_error: Vec<OutcomeDataGen<V>>,
     pub auto_forward: bool,
+    pub branch_name: Option<String>,
     #[trace(unsafe_ignore)]
     pub span: SpanHolder,
 }
@@ -1583,6 +1611,7 @@ pub fn clone_invoke_to_value<'v, V: ValueLike<'v>>(
         on_done: inv.on_done.iter().map(clone_outcome_to_value).collect(),
         on_error: inv.on_error.iter().map(clone_outcome_to_value).collect(),
         auto_forward: inv.auto_forward,
+        branch_name: inv.branch_name.clone(),
         span: inv.span.clone(),
     }
 }
@@ -1789,6 +1818,12 @@ pub struct StarlarkMachineGen<V: ValueLifetimeless> {
     pub final_output_meta: Vec<FinalOutputMetaGen<V>>,
     /// Preserved initial context value if constructed from a Starlark `record(...)` type.
     pub initial_record_context: Option<V>,
+    /// Optional frozen `RecordType` constructor declared via `statechart(input = ...)`.
+    pub input_record_type: Option<V>,
+    /// Optional callable slot (`lambda inp: Ctx(...)`) declared via `statechart(input = ..., context = ...)`.
+    #[trace(unsafe_ignore)]
+    #[allocative(skip)]
+    pub context_init_slot: Option<CallableId>,
 }
 
 unsafe impl<'v> Coerce<StarlarkMachineGen<Value<'v>>> for StarlarkMachineGen<FrozenValue> {}
@@ -1804,6 +1839,8 @@ impl<'v> Freeze for StarlarkMachineGen<Value<'v>> {
             child_chart_slots: self.child_chart_slots.freeze(freezer)?,
             final_output_meta: self.final_output_meta.freeze(freezer)?,
             initial_record_context: self.initial_record_context.freeze(freezer)?,
+            input_record_type: self.input_record_type.freeze(freezer)?,
+            context_init_slot: self.context_init_slot,
         })
     }
 }
@@ -1842,6 +1879,8 @@ pub fn build_and_validate_machine<'v>(
     initial: StateId,
     context: serde_json::Value,
     initial_record_context: Option<Value<'v>>,
+    input_record_type: Option<Value<'v>>,
+    context_init_callable: Option<Value<'v>>,
     output: Option<serde_json::Value>,
     description: Option<String>,
     budget: Option<starness_ir::BudgetDef>,
@@ -1858,6 +1897,8 @@ pub fn build_and_validate_machine<'v>(
         budget: budget_span,
         state_in: HashMap::new(),
     };
+
+    let context_init_slot = context_init_callable.map(|f| push_callable(&mut callable_slots, f));
 
     let mut states = IndexMap::new();
     for (state_id, node_data) in entries {
@@ -1915,6 +1956,8 @@ pub fn build_and_validate_machine<'v>(
         child_chart_slots,
         final_output_meta,
         initial_record_context,
+        input_record_type,
+        context_init_slot,
     })
 }
 
@@ -1940,6 +1983,7 @@ fn lower_guard<'v>(
             }
             GuardRef::StateIn(target_id)
         }
+        GuardExprGen::ChildFinalState(state_id) => GuardRef::ChildFinalState(StateId(state_id)),
         GuardExprGen::AllOf(items) => GuardRef::AllOf(
             items
                 .into_iter()
@@ -2169,6 +2213,7 @@ fn lower_invoke<'v>(
             .map(|o| lower_outcome(from_state, o, callable_slots, tool_slots, child_chart_slots, spans))
             .collect(),
         auto_forward: inv.auto_forward,
+        branch_name: inv.branch_name,
         span: inv.span.0,
     }
 }

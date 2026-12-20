@@ -896,4 +896,45 @@ mod tests {
         let _ = std::fs::remove_file(&mock_path);
         let _ = std::fs::remove_file(&file_path);
     }
+
+    #[test]
+    fn secret_source_file_missing_optional_vs_required() {
+        let missing_path = std::env::temp_dir().join(format!(
+            "starness_definitely_missing_secret_{}_{}.txt",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let missing_name = missing_path.to_string_lossy().into_owned();
+        let mut scrubber = SecretScrubber::new();
+
+        let optional_desc = SecretDescriptor {
+            source: SecretSource::File,
+            name: missing_name.clone(),
+            service: DEFAULT_KEYCHAIN_SERVICE.to_owned(),
+            prefix: String::new(),
+            optional: true,
+        };
+        assert!(
+            resolve_secret_descriptor(&optional_desc, &mut scrubber)
+                .expect("missing optional file secret must return Ok(None)")
+                .is_none()
+        );
+
+        let required_desc = SecretDescriptor {
+            source: SecretSource::File,
+            name: missing_name.clone(),
+            service: DEFAULT_KEYCHAIN_SERVICE.to_owned(),
+            prefix: String::new(),
+            optional: false,
+        };
+        let err = resolve_secret_descriptor(&required_desc, &mut scrubber)
+            .expect_err("missing required file secret must return Err");
+        assert!(
+            format!("{err:#}").contains(&missing_name),
+            "error should mention missing path: {err:#}"
+        );
+    }
 }

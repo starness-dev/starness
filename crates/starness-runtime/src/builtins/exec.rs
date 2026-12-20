@@ -279,6 +279,7 @@ mod tests {
                 state: "run".to_owned(),
                 src: "__starness_builtin_exec__".to_owned(),
                 ordinal: 0,
+                branch_name: None,
             }),
         );
         let input = json!({

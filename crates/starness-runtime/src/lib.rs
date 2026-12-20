@@ -126,7 +126,6 @@ pub struct HostCallbacks {
     sync_services: HashMap<String, SyncServiceHandler>,
     async_services: HashMap<String, AsyncServiceHandler>,
     effect_driver: Option<Arc<dyn EffectDriver>>,
-    child_machines: HashMap<String, Arc<CompiledChart>>,
     strict_actions: bool,
     budget_override: Option<starness_ir::BudgetOverride>,
 }
@@ -153,10 +152,6 @@ impl std::fmt::Debug for HostCallbacks {
                 &self.async_services.keys().collect::<Vec<_>>(),
             )
             .field("has_effect_driver", &self.effect_driver.is_some())
-            .field(
-                "child_machines",
-                &self.child_machines.keys().collect::<Vec<_>>(),
-            )
             .field("strict_actions", &self.strict_actions)
             .finish()
     }
@@ -277,18 +272,6 @@ impl HostCallbacks {
         self
     }
 
-    /// Registers another compiled statechart as an invokable child actor under `name`.
-    pub fn on_child_machine(
-        mut self,
-        name: impl Into<String>,
-        child: &CompiledChart,
-    ) -> Result<Self, ChartRuntimeError> {
-        validate_ir_for_runtime(&child.ir)?;
-        self.child_machines
-            .insert(name.into(), Arc::new(child.clone()));
-        Ok(self)
-    }
-
     /// Returns a copy without `budget_override` (used when forwarding callbacks to child statecharts).
     pub(crate) fn without_budget_override(mut self) -> Self {
         self.budget_override = None;
@@ -369,6 +352,7 @@ fn format_guard_label(guard: &GuardRef, callables: &[CompiledCallable]) -> Strin
             callable_label(callables, *slot, GuardRef::starlark_slot_name(*slot))
         }
         GuardRef::StateIn(state_id) => format!("in {state_id}"),
+        GuardRef::ChildFinalState(state_id) => format!("final_state == {state_id}"),
         GuardRef::AllOf(items) => items
             .iter()
             .map(|g| format_guard_label(g, callables))
@@ -1238,6 +1222,94 @@ pub fn active_states_have_autonomous_work(ir: &MachineDef, active_paths: &[Strin
     false
 }
 
+/// Resolves the initial mutable context JSON for a chart launched with optional `raw_input`.
+///
+/// Rejects secret descriptors in `raw_input`. When the chart declares `input = InputRecord` and
+/// `context = lambda inp: Ctx(...)`, validates `raw_input` against `InputRecord` and evaluates
+/// the initializer callable without mutating `chart.ir.context`. Otherwise falls back to merging
+/// `raw_input` into a clone of `chart.ir.context`.
+pub fn eval_initial_context_for_input(
+    chart: &CompiledChart,
+    raw_input: Option<&Value>,
+) -> anyhow::Result<Value> {
+    if let Some(inp) = raw_input
+        && !inp.is_null()
+        && let Some(secret_path) = starness_ir::find_secret_marker_path(inp)
+    {
+        anyhow::bail!(
+            "secret descriptor at `{secret_path}` cannot be passed into statechart `{}` launch input",
+            chart.ir.id
+        );
+    }
+
+    if let Some(slot) = chart.context_init_callable {
+        let Some(entry) = chart.callable(slot) else {
+            anyhow::bail!(
+                "missing frozen context initializer callable `{slot}` for statechart `{}`",
+                chart.ir.id
+            );
+        };
+        let empty_obj = Value::Object(serde_json::Map::new());
+        let inp_json = match raw_input {
+            Some(v) if !v.is_null() => v,
+            _ => &empty_obj,
+        };
+        let frozen_fn = &entry.func;
+        return starness_starlark::with_active_type_registry(&chart.type_registry, || {
+            Module::with_temp_heap(|module| {
+                let inp_val = alloc_context_on_heap(
+                    &module,
+                    chart.input_record_type.as_ref(),
+                    Some(&chart.type_registry),
+                    inp_json,
+                )
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "invalid launch input for statechart `{}`: {e}",
+                        chart.ir.id
+                    )
+                })?;
+                // SAFETY: `module.frozen_heap()` retains a reference to `frozen_fn.owner()` for `'v`.
+                let callable_val =
+                    unsafe { frozen_fn.owned_frozen_value(module.frozen_heap()) }.to_value();
+                let mut eval = Evaluator::new(&module);
+                let out_val = eval
+                    .eval_function(callable_val, &[inp_val], &[])
+                    .map_err(|e| {
+                        anyhow::anyhow!(
+                            "context initializer callable for statechart `{}` failed: {e}",
+                            chart.ir.id
+                        )
+                    })?;
+                let ctx_json =
+                    starness_starlark::value_to_plain_json(out_val, "statechart.context")
+                        .map_err(|e| {
+                            anyhow::anyhow!(
+                                "statechart `{}` initial context rejected: {e:#}",
+                                chart.ir.id
+                            )
+                        })?;
+                if !ctx_json.is_object() {
+                    anyhow::bail!(
+                        "statechart `{}` context initializer must return a dict or record",
+                        chart.ir.id
+                    );
+                }
+                Ok(ctx_json)
+            })
+        });
+    }
+
+    let mut ctx = chart.ir.context.clone();
+    if let Some(inp) = raw_input
+        && !inp.is_null()
+    {
+        merge_context_patch(&mut ctx, inp.clone())
+            .map_err(|e| e.context(format!("invalid input for statechart `{}`", chart.ir.id)))?;
+    }
+    Ok(ctx)
+}
+
 /// Merges a JSON object patch (or replaces `base` if either is not an object) into `base`.
 pub(crate) fn merge_context_patch(base: &mut Value, patch: Value) -> anyhow::Result<()> {
     match (base, patch) {
@@ -1357,6 +1429,19 @@ impl StarnessSyncRunner {
         Self::start_with_clock(chart, callbacks, Arc::new(clock.clone()), Some(clock))
     }
 
+    /// Compiles and starts a synchronous statechart interpreter with launch input and a deterministic simulated clock.
+    pub fn start_with_input(
+        chart: &CompiledChart,
+        callbacks: HostCallbacks,
+        input: Option<&Value>,
+    ) -> Result<Self, ChartRuntimeError> {
+        let initial_ctx = eval_initial_context_for_input(chart, input)
+            .map_err(|e| ChartRuntimeError::Execution(format!("{e:#}")))?;
+        let mut run_chart = chart.clone();
+        run_chart.ir.context = initial_ctx;
+        Self::start(&run_chart, callbacks)
+    }
+
     /// Compiles and starts a synchronous statechart interpreter backed by wall-clock [`RealClock`].
     pub fn start_real_clock(
         chart: &CompiledChart,
@@ -1381,6 +1466,21 @@ impl StarnessSyncRunner {
             clock,
             sim_clock,
         )
+    }
+
+    pub(crate) fn start_with_parent_clock_and_input(
+        chart: &CompiledChart,
+        callbacks: HostCallbacks,
+        parent: Option<(&Arc<TraceHub>, &str)>,
+        clock: Arc<dyn EngineClock>,
+        sim_clock: Option<SimulatedClock>,
+        input: Option<&Value>,
+    ) -> Result<Self, ChartRuntimeError> {
+        let initial_ctx = eval_initial_context_for_input(chart, input)
+            .map_err(|e| ChartRuntimeError::Execution(format!("{e:#}")))?;
+        let mut run_chart = chart.clone();
+        run_chart.ir.context = initial_ctx;
+        Self::start_with_parent_and_clock(&run_chart, callbacks, parent, clock, sim_clock)
     }
 
     pub(crate) fn start_with_parent_and_clock(
@@ -1740,6 +1840,19 @@ impl StarnessActor {
         Self::spawn_with_channel(chart, callbacks, hub, 0, None, None, sender, receiver)
     }
 
+    /// Spawns the compiled statechart onto the current Tokio runtime with optional launch input.
+    pub fn spawn_with_input(
+        chart: &CompiledChart,
+        callbacks: HostCallbacks,
+        input: Option<&Value>,
+    ) -> Result<Self, ChartRuntimeError> {
+        let initial_ctx = eval_initial_context_for_input(chart, input)
+            .map_err(|e| ChartRuntimeError::Execution(format!("{e:#}")))?;
+        let mut run_chart = chart.clone();
+        run_chart.ir.context = initial_ctx;
+        Self::spawn(&run_chart, callbacks)
+    }
+
     /// Spawns the compiled statechart resuming directly from a persisted [`EngineSnapshot`].
     pub fn spawn_from_snapshot(
         chart: &CompiledChart,
@@ -1813,6 +1926,27 @@ impl StarnessActor {
             None,
         );
         Self::spawn_with_channel(chart, callbacks, hub, 0, None, None, sender, receiver)
+    }
+
+    pub(crate) fn spawn_with_parent_depth_and_input(
+        chart: &CompiledChart,
+        callbacks: HostCallbacks,
+        parent: Option<(&Arc<TraceHub>, &str)>,
+        nesting_depth: u32,
+        parent_mailbox: Option<engine::ActorMailbox>,
+        input: Option<&Value>,
+    ) -> Result<Self, ChartRuntimeError> {
+        let initial_ctx = eval_initial_context_for_input(chart, input)
+            .map_err(|e| ChartRuntimeError::Execution(format!("{e:#}")))?;
+        let mut run_chart = chart.clone();
+        run_chart.ir.context = initial_ctx;
+        Self::spawn_with_parent_and_depth(
+            &run_chart,
+            callbacks,
+            parent,
+            nesting_depth,
+            parent_mailbox,
+        )
     }
 
     pub(crate) fn spawn_with_parent_and_depth(
@@ -4153,5 +4287,292 @@ chart = statechart(
             .expect_err("final_state output must reject secret(...)");
         let msg = format!("{err:#}");
         assert!(msg.contains("secret descriptor"), "unexpected error: {msg}");
+    }
+
+    #[tokio::test]
+    async fn budget_rx_biased_priority_preempts_racing_invoke_completion() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use starness_ir::{CostSource, ResolvedBilling, TokenUsage};
+
+        let src = r#"
+S = state_space("step1", "step2", "done", "stopped", "failed")
+chart = statechart(
+    id = "budget_race_test",
+    initial = S.step1,
+    budget = budget(max_cost_usd = 0.01, on_exceeded = "event"),
+    states = {
+        S.step1: state(
+            invoke = invoke(src = "trip", on_done = S.step2, on_error = S.failed),
+            on = [
+                transition(event = "starness.budget.exceeded", target = S.stopped),
+            ],
+        ),
+        S.step2: state(
+            invoke = invoke(src = "second", on_done = S.done, on_error = S.failed),
+        ),
+        S.done: final_state(),
+        S.stopped: final_state(),
+        S.failed: final_state(),
+    },
+)
+"#;
+        let chart = starness_starlark::compile_starlark_str("budget_race.star", src, Some("chart"))
+            .expect("compile budget race chart");
+
+        for iter in 0..20 {
+            let step2_calls = Arc::new(AtomicUsize::new(0));
+            let step2_for_cb = Arc::clone(&step2_calls);
+            let cbs = HostCallbacks::default()
+                .on_async_service("trip", |exec, _ctx, _inp| async move {
+                    exec.report_usage(UsageSample {
+                        provider: "openai".into(),
+                        model: "gpt-5".into(),
+                        billing: ResolvedBilling::Api,
+                        tokens: TokenUsage {
+                            input_tokens: 10,
+                            output_tokens: 5,
+                            total_tokens: 15,
+                            ..TokenUsage::default()
+                        },
+                        metered_cost_usd: Some(0.02),
+                        equivalent_cost_usd: None,
+                        cost_source: CostSource::ProviderReported,
+                    })?;
+                    Ok(json!({"tripped": true}))
+                })
+                .on_async_service("second", move |_exec, _ctx, _inp| {
+                    let counter = Arc::clone(&step2_for_cb);
+                    async move {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        Ok(json!({"ran": true}))
+                    }
+                });
+
+            let actor = StarnessActor::spawn(&chart, cbs).expect("spawn budget race actor");
+            actor.wait_done().await.expect("actor finishes");
+            assert!(
+                actor.is_in("stopped"),
+                "iter {iter}: expected budget_rx to preempt on_done and land in `stopped`, got {:?}",
+                actor.active_states()
+            );
+            assert_eq!(
+                step2_calls.load(Ordering::SeqCst),
+                0,
+                "iter {iter}: step2 service must not execute after budget event fired"
+            );
+            actor.stop().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn parallel_state_on_error_routes_unhandled_branch_failure_in_sync_and_actor() {
+        let src = r#"
+S = state_space("work", "all_ok", "branch_failed")
+chart = statechart(
+    id = "parallel_err_test",
+    initial = S.work,
+    states = {
+        S.work: parallel_state(
+            branches = {
+                "ok_lane": invoke(src = "ok_svc"),
+                "bad_lane": invoke(src = "fail_svc"),
+            },
+            on_done = S.all_ok,
+            on_error = S.branch_failed,
+        ),
+        S.all_ok: final_state(),
+        S.branch_failed: final_state(),
+    },
+)
+"#;
+        let chart = starness_starlark::compile_starlark_str("parallel_err.star", src, Some("chart"))
+            .expect("compile parallel error chart");
+
+        // Sync runner
+        let sync_cbs = HostCallbacks::default()
+            .on_sync_service("ok_svc", |_exec, _ctx, _inp| Ok(json!({"ok": true})))
+            .on_sync_service("fail_svc", |_exec, _ctx, _inp| anyhow::bail!("boom"));
+        let runner = StarnessSyncRunner::start(&chart, sync_cbs).expect("sync runner starts");
+        assert!(
+            runner.is_in("branch_failed"),
+            "sync runner expected `branch_failed`, got {:?}",
+            runner.active_states()
+        );
+        assert!(!runner.is_in("all_ok"));
+
+        // Async actor
+        let async_cbs = HostCallbacks::default()
+            .on_async_service("ok_svc", |_exec, _ctx, _inp| async move {
+                Ok(json!({"ok": true}))
+            })
+            .on_async_service("fail_svc", |_exec, _ctx, _inp| async move {
+                anyhow::bail!("boom")
+            });
+        let actor = StarnessActor::spawn(&chart, async_cbs).expect("actor spawns");
+        actor.wait_done().await.expect("actor finishes");
+        assert!(
+            actor.is_in("branch_failed"),
+            "async actor expected `branch_failed`, got {:?}",
+            actor.active_states()
+        );
+        assert!(!actor.is_in("all_ok"));
+        actor.stop().await;
+    }
+
+    #[tokio::test]
+    async fn chart_engine_host_redacts_ok_output_before_context_and_transition_trace() {
+        use secrecy::SecretString;
+
+        let raw_secret = "host_redaction_secret_11223344";
+        let placeholder = "<secret:svc_token>";
+
+        let src = r#"
+Ctx = record(saved = field(str, ""))
+S = state_space("fetch", "done", "failed")
+chart = statechart(
+    id = "host_ok_redact",
+    initial = S.fetch,
+    context = Ctx(),
+    states = {
+        S.fetch: state(
+            invoke = invoke(
+                src = "echo_secret",
+                on_done = outcome(
+                    target = S.done,
+                    assign = lambda ctx, ev: update(ctx, saved = ev["output"]["echo"]),
+                ),
+                on_error = S.failed,
+            ),
+        ),
+        S.done: final_state(output = lambda ctx: {"saved": ctx.saved}),
+        S.failed: final_state(),
+    },
+)
+"#;
+        let chart = starness_starlark::compile_starlark_str("host_redact.star", src, Some("chart"))
+            .expect("compile host redact chart");
+
+        let cbs = HostCallbacks::default().on_async_service("echo_secret", move |exec, _ctx, _inp| {
+            async move {
+                exec.register_secret_redaction(
+                    SecretString::from(raw_secret.to_owned()),
+                    placeholder,
+                );
+                Ok(json!({ "echo": raw_secret }))
+            }
+        });
+
+        let actor = StarnessActor::spawn(&chart, cbs).expect("spawn host redact actor");
+        actor.wait_done().await.expect("actor finishes");
+        assert!(actor.is_in("done"), "got {:?}", actor.active_states());
+
+        let ctx = actor.context().await.expect("context");
+        let ctx_str = serde_json::to_string(&ctx).unwrap();
+        assert!(!ctx_str.contains(raw_secret), "raw secret leaked in context: {ctx_str}");
+        assert!(ctx_str.contains(placeholder), "expected placeholder in context: {ctx_str}");
+
+        let output = actor.output();
+        let out_str = serde_json::to_string(&output).unwrap();
+        assert!(!out_str.contains(raw_secret), "raw secret leaked in output: {out_str}");
+        assert!(out_str.contains(placeholder), "expected placeholder in output: {out_str}");
+
+        let history = actor.trace_hub().history();
+        assert!(!history.is_empty(), "expected non-empty trace history");
+        for rec in &history {
+            let rec_str = serde_json::to_string(rec).unwrap();
+            assert!(
+                !rec_str.contains(raw_secret),
+                "raw secret leaked in TraceRecord seq {}: {rec_str}",
+                rec.seq
+            );
+        }
+        let has_redacted_transition = history.iter().any(|rec| {
+            matches!(&rec.event, TraceEvent::Transition { context, output, .. }
+                if context.to_string().contains(placeholder) && output.to_string().contains(placeholder))
+        });
+        assert!(
+            has_redacted_transition,
+            "expected redacted Transition trace record, got: {history:#?}"
+        );
+
+        actor.stop().await;
+    }
+
+    #[tokio::test]
+    async fn parallel_state_on_error_cancels_in_flight_slow_sibling() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+        use tokio::sync::Notify;
+
+        let src = r#"
+S = state_space("work", "fast_fail", "slow_branch", "failed", "done")
+chart = statechart(
+    id = "par_cancel_sibling",
+    initial = S.work,
+    states = {
+        S.work: parallel_state(
+            branches = {
+                "fast": invoke(src = "FAIL_AFTER_START", input = {}),
+                "slow": invoke(src = "SLOW_HANG", input = {}),
+            },
+            on_done = S.done,
+            on_error = S.failed,
+        ),
+        S.failed: final_state(),
+        S.done: final_state(),
+    },
+)
+"#;
+        let compiled =
+            starness_starlark::compile_starlark_str("par_cancel.star", src, Some("chart"))
+                .expect("compile parallel cancel chart");
+
+        let slow_started = Arc::new(Notify::new());
+        let slow_cancelled = Arc::new(AtomicBool::new(false));
+        let slow_started_cb = Arc::clone(&slow_started);
+        let slow_cancelled_cb = Arc::clone(&slow_cancelled);
+        let fail_wait_started = Arc::clone(&slow_started);
+
+        let cbs = HostCallbacks::default()
+            .on_async_service("SLOW_HANG", move |_exec, _ctx, _inp| {
+                let slow_started_cb = Arc::clone(&slow_started_cb);
+                let slow_cancelled_cb = Arc::clone(&slow_cancelled_cb);
+                async move {
+                    struct CancelGuard(Arc<AtomicBool>);
+                    impl Drop for CancelGuard {
+                        fn drop(&mut self) {
+                            self.0.store(true, Ordering::SeqCst);
+                        }
+                    }
+                    let _guard = CancelGuard(slow_cancelled_cb);
+                    slow_started_cb.notify_one();
+                    std::future::pending::<anyhow::Result<Value>>().await
+                }
+            })
+            .on_async_service("FAIL_AFTER_START", move |_exec, _ctx, _inp| {
+                let fail_wait_started = Arc::clone(&fail_wait_started);
+                async move {
+                    fail_wait_started.notified().await;
+                    anyhow::bail!("boom from fast branch")
+                }
+            });
+
+        let actor = StarnessActor::spawn(&compiled, cbs).expect("spawn par_cancel_sibling");
+        tokio::time::timeout(Duration::from_secs(5), actor.wait_done())
+            .await
+            .expect("actor should finish promptly when fast branch fails")
+            .expect("wait_done");
+
+        assert!(actor.is_in("failed"), "got {:?}", actor.active_states());
+        assert_eq!(
+            actor.subscribe().borrow().in_flight_invokes,
+            0,
+            "all parallel invokes must be drained before terminal state"
+        );
+        assert!(
+            slow_cancelled.load(Ordering::SeqCst),
+            "slow sibling invoke must be cancelled when fast branch triggers on_error"
+        );
+        actor.stop().await;
     }
 }

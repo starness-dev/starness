@@ -220,4 +220,138 @@ mod tests {
         assert_eq!(results[2]["ok"], true);
         assert_eq!(results[2]["output"]["stdout"], "three");
     }
+
+    #[tokio::test]
+    async fn concurrent_http_batch_propagates_exec_ctx_and_scrubs_secrets() {
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use crate::exec_ctx::InvokeMeta;
+        use crate::trace::{TraceEvent, TraceHub};
+
+        let secret_val = "batch_tok_9988776655";
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let secret_file = std::env::temp_dir().join(format!(
+            "starness_batch_secret_{}_{nanos}.txt",
+            std::process::id()
+        ));
+        std::fs::write(&secret_file, secret_val).unwrap();
+        let secret_desc = json!({
+            "$starness_secret": {
+                "source": "file",
+                "name": secret_file.to_string_lossy(),
+                "prefix": "",
+                "optional": false
+            }
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..3 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req_text = String::from_utf8_lossy(&buf[..n]);
+                    let body = json!({ "echo": req_text }).to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let hub = Arc::new(TraceHub::new("batch_exec_ctx_test", std::collections::HashMap::new()));
+        let exec = ExecCtx::new(
+            Some(Arc::clone(&hub)),
+            Some(InvokeMeta {
+                invoke_id: "inv_batch_1".to_owned(),
+                state: "fanout".to_owned(),
+                src: "__starness_builtin_batch__".to_owned(),
+                ordinal: 0,
+                branch_name: None,
+            }),
+        );
+
+        let input = json!({
+            "max_concurrency": 3,
+            "items": [
+                {
+                    "id": "url_secret",
+                    "spec": {
+                        "method": "GET",
+                        "url": [format!("http://{addr}/item/"), secret_desc.clone()],
+                        "headers": { "X-Api-Key": secret_desc.clone() },
+                        "timeout_ms": 5000
+                    }
+                },
+                {
+                    "id": "hdr_secret",
+                    "spec": {
+                        "method": "GET",
+                        "url": format!("http://{addr}/second"),
+                        "headers": { "Authorization": secret_desc },
+                        "timeout_ms": 5000
+                    }
+                },
+                {
+                    "id": "plain",
+                    "spec": {
+                        "method": "GET",
+                        "url": format!("http://{addr}/third"),
+                        "timeout_ms": 5000
+                    }
+                }
+            ]
+        });
+
+        let out = execute_batch(&exec, Value::Null, input)
+            .await
+            .expect("concurrent http batch should succeed");
+        let _ = server.await;
+
+        assert_eq!(out["all_ok"], true, "batch output: {out}");
+        assert_eq!(out["ok_count"], 3);
+
+        let out_str = serde_json::to_string(&out).unwrap();
+        assert!(!out_str.contains(secret_val), "raw secret leaked in batch Ok output: {out_str}");
+        assert!(out_str.contains("<secret:"), "expected redacted placeholder in batch Ok output: {out_str}");
+
+        let history = hub.history();
+        let progress_events: Vec<_> = history
+            .iter()
+            .filter_map(|rec| match &rec.event {
+                TraceEvent::ServiceProgress {
+                    invoke_id,
+                    state,
+                    stream,
+                    chunk,
+                    ..
+                } => Some((invoke_id.as_str(), state.as_str(), *stream, chunk.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            progress_events.iter().any(|(_, _, s, _)| *s == ProgressKind::Http),
+            "expected HTTP ServiceProgress events from concurrent sub-items, got: {progress_events:?}"
+        );
+        for (inv_id, st, _, _) in &progress_events {
+            assert_eq!(*inv_id, "inv_batch_1", "progress event missing parent invoke_id");
+            assert_eq!(*st, "fanout", "progress event missing parent state");
+        }
+
+        let trace_str = serde_json::to_string(&history).unwrap();
+        assert!(!trace_str.contains(secret_val), "raw secret leaked in TraceEvents: {trace_str}");
+        assert!(trace_str.contains("<secret:"), "expected redacted placeholder in TraceEvents: {trace_str}");
+
+        let _ = std::fs::remove_file(&secret_file);
+    }
 }

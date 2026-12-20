@@ -98,6 +98,8 @@ pub struct AstScan {
     pub fn_statechart_final_states: BTreeMap<String, BTreeSet<String>>,
     /// Best-effort `final_state(output = lambda ctx: OutputRecord(...))` hints.
     pub final_state_output_ctors: Vec<FinalStateOutputAstHint>,
+    /// Best-effort `statechart(id = "...", context = lambda inp: Ctx(...))` return constructor hints.
+    pub statechart_context_ctors: BTreeMap<String, String>,
     /// Best-effort `invoke_statechart(...)` call-site hints.
     pub statechart_invoke_sites: Vec<StateChartInvokeAstHint>,
     /// Literal `@starness/decide` `(provider, model)` call sites for static validation.
@@ -138,6 +140,11 @@ impl AstScan {
                 .entry(k.clone())
                 .or_default()
                 .extend(v.iter().cloned());
+        }
+        for (k, v) in &other.statechart_context_ctors {
+            self.statechart_context_ctors
+                .entry(k.clone())
+                .or_insert_with(|| v.clone());
         }
         self.final_state_output_ctors
             .extend(other.final_state_output_ctors.iter().cloned());
@@ -663,6 +670,15 @@ fn walk_expr(expr: &AstExpr, ctx: &CallScanCtx, scan: &mut AstScan) {
         && let ExprP::Identifier(ident) = &callee.node
     {
         let fn_name = ident.node.ident.as_str();
+        if matches!(fn_name, "statechart" | "machine")
+            && let Some(id_expr) = find_named_arg(&call_args.args, "id")
+            && let Some(chart_id) = expr_as_str(id_expr)
+            && let Some(ctx_expr) = find_named_arg(&call_args.args, "context")
+            && let Some(ctor) = extract_expr_ctor_ident(ctx_expr)
+        {
+            scan.statechart_context_ctors
+                .insert(chart_id.to_owned(), ctor);
+        }
         if fn_name == "invoke_statechart"
             && let Some(chart_expr) = find_named_arg(&call_args.args, "chart")
             && let ExprP::Identifier(cid) = &chart_expr.node

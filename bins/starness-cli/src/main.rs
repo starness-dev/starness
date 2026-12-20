@@ -2310,7 +2310,29 @@ fn run_execute(
         None
     };
 
-    if let Some(patch_str) = context_override {
+    if compiled.context_init_callable.is_some() || compiled.input_record_type.is_some() {
+        let raw_input: Option<Value> = match context_override {
+            Some(patch_str) => match serde_json::from_str::<Value>(patch_str) {
+                Ok(v @ Value::Object(_)) => Some(v),
+                Ok(_) => {
+                    eprintln!("ERROR `--context` must be a JSON object");
+                    return ExitCode::from(1);
+                }
+                Err(err) => {
+                    eprintln!("ERROR invalid `--context` JSON: {err}");
+                    return ExitCode::from(1);
+                }
+            },
+            None => None,
+        };
+        match starness_runtime::eval_initial_context_for_input(&compiled, raw_input.as_ref()) {
+            Ok(ctx) => compiled.ir.context = ctx,
+            Err(err) => {
+                eprintln!("ERROR {err:#}");
+                return ExitCode::from(1);
+            }
+        }
+    } else if let Some(patch_str) = context_override {
         match serde_json::from_str::<Value>(patch_str) {
             Ok(Value::Object(patch_map)) => {
                 if let Value::Object(ctx_map) = &mut compiled.ir.context {
@@ -3159,6 +3181,19 @@ fn drive_sync(
         for emitted in runner.take_emitted() {
             say!("  -> emitted {emitted}");
         }
+    }
+
+    if raw_events.is_empty() && runner.is_done() {
+        say!(
+            "[done] machine=`{}` active={:?} done={} output={} context={}",
+            compiled.ir.id,
+            runner.active_states(),
+            runner.is_done(),
+            runner
+                .resolved_output()
+                .unwrap_or_else(|_| runner.output().clone()),
+            runner.context()
+        );
     }
 
     ExitCode::SUCCESS

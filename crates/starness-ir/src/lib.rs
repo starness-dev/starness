@@ -77,6 +77,8 @@ pub enum GuardRef {
     StarlarkSlot(CallableId),
     /// Built-in Harel `In(state)` predicate checking whether another state is currently active.
     StateIn(StateId),
+    /// Matches the terminal `final_state` reported by an invoked child statechart.
+    ChildFinalState(StateId),
     /// Logical AND over child guards (short-circuiting).
     AllOf(Vec<GuardRef>),
     /// Logical OR over child guards (short-circuiting).
@@ -97,6 +99,7 @@ impl GuardRef {
             Self::Named(name) => name.clone(),
             Self::StarlarkSlot(slot) => Self::starlark_slot_name(*slot),
             Self::StateIn(state_id) => format!("stateIn(#{state_id})"),
+            Self::ChildFinalState(state_id) => format!("childFinalState({state_id})"),
             Self::AllOf(children) => {
                 let inner: Vec<String> = children.iter().map(Self::runtime_name).collect();
                 format!("__guard_all_of({})", inner.join(","))
@@ -423,6 +426,9 @@ pub struct InvokeDef {
     /// When `true`, forwards external events received by the parent actor into this invoked child actor.
     #[serde(default)]
     pub auto_forward: bool,
+    /// Explicit branch name when synthesized from `parallel_state(branches = { ... })`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_name: Option<String>,
     /// Source call-site span captured when compiling from Starlark.
     #[serde(skip)]
     pub span: Option<SourceSpan>,
@@ -1558,7 +1564,7 @@ impl MachineDef {
             GuardRef::Not(inner) => {
                 self.validate_guard_refs(scope_idx, from, inner, fallback_span, graph, errors);
             }
-            GuardRef::Named(_) | GuardRef::StarlarkSlot(_) => {}
+            GuardRef::Named(_) | GuardRef::StarlarkSlot(_) | GuardRef::ChildFinalState(_) => {}
         }
     }
 
@@ -2442,6 +2448,7 @@ mod tests {
                         span: None,
                     }],
                     auto_forward: false,
+                    branch_name: None,
                     span: None,
                 }],
                 ..ActiveStateBody::default()
@@ -2945,5 +2952,188 @@ mod tests {
 
         assert_eq!(spans.first_state_in(&from, &target), Some(&first));
         assert_eq!(spans.state_in_all(&from, &target), &[first, second]);
+    }
+
+    #[test]
+    fn multi_target_transition_reports_invalid_and_ambiguous_targets() {
+        let mut r1_children = IndexMap::new();
+        r1_children.insert(StateId::from("done"), StateNodeDef::atomic());
+        let mut r2_children = IndexMap::new();
+        r2_children.insert(StateId::from("done"), StateNodeDef::atomic());
+
+        let mut regions = IndexMap::new();
+        regions.insert(
+            StateId::from("r1"),
+            StateNodeDef {
+                kind: StateKind::Compound {
+                    initial: StateId::from("done"),
+                    states: r1_children,
+                    body: ActiveStateBody::default(),
+                    on_done: vec![],
+                },
+                ..StateNodeDef::atomic()
+            },
+        );
+        regions.insert(
+            StateId::from("r2"),
+            StateNodeDef {
+                kind: StateKind::Compound {
+                    initial: StateId::from("done"),
+                    states: r2_children,
+                    body: ActiveStateBody::default(),
+                    on_done: vec![],
+                },
+                ..StateNodeDef::atomic()
+            },
+        );
+
+        let mut states = IndexMap::new();
+        states.insert(
+            StateId::from("idle"),
+            atomic_with(ActiveStateBody {
+                on: vec![
+                    TransitionDef {
+                        event: "GO_UNKNOWN".into(),
+                        kind: TransitionKind::Transition {
+                            targets: vec![StateId::from("par"), StateId::from("missing")],
+                            guard: None,
+                            actions: vec![],
+                            assign: None,
+                            reenter: false,
+                        },
+                        description: None,
+                        span: None,
+                    },
+                    TransitionDef {
+                        event: "GO_AMBIGUOUS".into(),
+                        kind: TransitionKind::Transition {
+                            targets: vec![StateId::from("ok"), StateId::from("done")],
+                            guard: None,
+                            actions: vec![],
+                            assign: None,
+                            reenter: false,
+                        },
+                        description: None,
+                        span: None,
+                    },
+                ],
+                ..ActiveStateBody::default()
+            }),
+        );
+        states.insert(StateId::from("ok"), StateNodeDef::atomic());
+        states.insert(
+            StateId::from("par"),
+            StateNodeDef {
+                kind: StateKind::Parallel {
+                    states: regions,
+                    body: ActiveStateBody::default(),
+                    on_done: vec![],
+                },
+                ..StateNodeDef::atomic()
+            },
+        );
+
+        let machine = MachineDef {
+            id: "multi_invalid".into(),
+            initial: StateId::from("idle"),
+            context: json!({}),
+            states,
+            output: None,
+            description: None,
+            budget: None,
+            schema: MachineSchema::default(),
+            span: None,
+            spans: MachineSpans::default(),
+        };
+
+        let errs = machine.validate().expect_err("expected multi-target errors");
+        assert!(
+            errs.contains(&IrValidationError::UnknownTargetState {
+                from: StateId::from("idle"),
+                origin: TransitionOrigin::Event("GO_UNKNOWN".into()),
+                target: StateId::from("missing"),
+            }),
+            "got: {errs:?}"
+        );
+        assert!(
+            errs.iter().any(|e| matches!(
+                e,
+                IrValidationError::AmbiguousTarget { from, origin, target, candidates }
+                    if from.as_str() == "idle"
+                        && *origin == TransitionOrigin::Event("GO_AMBIGUOUS".into())
+                        && target.as_str() == "done"
+                        && candidates.len() == 2
+            )),
+            "got: {errs:?}"
+        );
+    }
+
+    #[test]
+    fn history_rejects_invalid_default_target_and_non_compound_placement() {
+        let mut children = IndexMap::new();
+        children.insert(
+            StateId::from("hist_bad_default"),
+            StateNodeDef {
+                kind: StateKind::History {
+                    deep: false,
+                    default_target: Some(StateId::from("ghost_step")),
+                },
+                ..StateNodeDef::atomic()
+            },
+        );
+        children.insert(StateId::from("step_a"), StateNodeDef::atomic());
+
+        let mut states = IndexMap::new();
+        states.insert(
+            StateId::from("wizard"),
+            StateNodeDef {
+                kind: StateKind::Compound {
+                    initial: StateId::from("step_a"),
+                    states: children,
+                    body: ActiveStateBody::default(),
+                    on_done: vec![],
+                },
+                ..StateNodeDef::atomic()
+            },
+        );
+        states.insert(
+            StateId::from("root_hist"),
+            StateNodeDef {
+                kind: StateKind::History {
+                    deep: true,
+                    default_target: None,
+                },
+                ..StateNodeDef::atomic()
+            },
+        );
+
+        let machine = MachineDef {
+            id: "bad_history".into(),
+            initial: StateId::from("wizard"),
+            context: json!({}),
+            states,
+            output: None,
+            description: None,
+            budget: None,
+            schema: MachineSchema::default(),
+            span: None,
+            spans: MachineSpans::default(),
+        };
+
+        let errs = machine.validate().expect_err("expected history errors");
+        assert!(
+            errs.contains(&IrValidationError::UnknownTargetState {
+                from: StateId::from("hist_bad_default"),
+                origin: TransitionOrigin::HistoryDefault,
+                target: StateId::from("ghost_step"),
+            }),
+            "got: {errs:?}"
+        );
+        assert!(
+            errs.contains(&IrValidationError::InvalidHistoryPlacement {
+                state: StateId::from("root_hist"),
+            }),
+            "got: {errs:?}"
+        );
     }
 }

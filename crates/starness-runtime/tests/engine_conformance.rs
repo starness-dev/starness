@@ -407,6 +407,7 @@ fn inv(id: &str, on_done: Vec<OutcomeDef>, on_error: Vec<OutcomeDef>) -> InvokeD
         on_done,
         on_error,
         auto_forward: false,
+        branch_name: None,
         span: None,
     }
 }
@@ -2027,4 +2028,268 @@ chart = statechart(
     assert_eq!(actor3.subscribe().borrow().in_flight_invokes, 1);
     actor3.stop().await;
     assert_eq!(actor3.subscribe().borrow().in_flight_invokes, 0);
+}
+
+#[tokio::test]
+async fn dynamic_spawn_child_auto_forward_bidirectional_send_and_parent_stop_cascade() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::sync::Notify;
+
+    let worker_src = r#"
+WorkerCtx = record(pokes = field(int, 0), broadcasts = field(int, 0))
+S = state_space("running", "hanging", "done")
+chart = statechart(
+    id = "af_worker",
+    initial = S.running,
+    context = WorkerCtx(),
+    states = {
+        S.running: state(
+            on = [
+                transition(
+                    event = "POKE",
+                    assign = lambda ctx, _ev: update(ctx, pokes = ctx.pokes + 1),
+                    actions = [send_parent(event = "CHILD_PONG")],
+                ),
+                transition(
+                    event = "BROADCAST",
+                    assign = lambda ctx, _ev: update(ctx, broadcasts = ctx.broadcasts + 1),
+                    actions = [send_parent(event = "CHILD_BC")],
+                ),
+                transition(event = "HANG", target = S.hanging),
+                transition(event = "STOP", target = S.done),
+            ],
+        ),
+        S.hanging: state(
+            invoke = invoke(src = "BLOCK_CHILD", input = {}, on_done = S.done),
+        ),
+        S.done: final_state(output = lambda ctx: {"pokes": ctx.pokes, "broadcasts": ctx.broadcasts}),
+    },
+)
+"#;
+    let parent_src = r#"
+load("worker.star", worker_chart = "chart")
+ParentCtx = record(pongs = field(int, 0), bcs = field(int, 0))
+S = state_space("active", "done")
+chart = statechart(
+    id = "af_parent",
+    initial = S.active,
+    context = ParentCtx(),
+    states = {
+        S.active: state(
+            entry = [spawn_child(id = "bg", chart = worker_chart, auto_forward = True)],
+            on = [
+                transition(event = "PING_BG", actions = [send_to(to = "bg", event = "POKE")]),
+                transition(
+                    event = "CHILD_PONG",
+                    assign = lambda ctx, _ev: update(ctx, pongs = ctx.pongs + 1),
+                ),
+                transition(
+                    event = "CHILD_BC",
+                    assign = lambda ctx, _ev: update(ctx, bcs = ctx.bcs + 1),
+                ),
+                transition(event = "HANG_BG", actions = [send_to(to = "bg", event = "HANG")]),
+                transition(event = "starness.done.actor.bg", target = S.done),
+            ],
+        ),
+        S.done: final_state(),
+    },
+)
+"#;
+    let resolver = starness_starlark::InMemoryResolver::new(HashMap::from([(
+        "worker.star".to_owned(),
+        worker_src.to_owned(),
+    )]));
+    let compiled =
+        starness_starlark::compile_with_resolver("parent.star", parent_src, "chart", &resolver)
+            .expect("compile af_parent");
+
+    let block_started = Arc::new(Notify::new());
+    let block_dropped = Arc::new(AtomicBool::new(false));
+    let bs = Arc::clone(&block_started);
+    let bd = Arc::clone(&block_dropped);
+    let cbs = HostCallbacks::with_builtins().on_async_service("BLOCK_CHILD", move |_exec, _ctx, _inp| {
+        let bs = Arc::clone(&bs);
+        let bd = Arc::clone(&bd);
+        async move {
+            struct Guard(Arc<AtomicBool>);
+            impl Drop for Guard {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::SeqCst);
+                }
+            }
+            let _g = Guard(bd);
+            bs.notify_one();
+            std::future::pending::<anyhow::Result<Value>>().await
+        }
+    });
+
+    let actor = StarnessActor::spawn(&compiled, cbs).expect("spawn af_parent");
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    // Direct parent -> child -> parent roundtrip AND auto_forward broadcast.
+    actor.send("PING_BG").await.expect("PING_BG");
+    actor.send("BROADCAST").await.expect("BROADCAST");
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let ctx = actor.context().await.unwrap();
+            if ctx["pongs"] == 1 && ctx["bcs"] == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("bidirectional send_to + auto_forward must deliver both replies");
+
+    // Put spawned child into a blocking invoke, then stop parent -> must cascade synchronously.
+    actor.send("HANG_BG").await.expect("HANG_BG");
+    tokio::time::timeout(Duration::from_secs(2), block_started.notified())
+        .await
+        .expect("BLOCK_CHILD should start");
+    actor.stop().await;
+    assert!(
+        block_dropped.load(Ordering::SeqCst),
+        "stopping parent must cascade cancellation to dynamically spawned child invoke"
+    );
+    assert_eq!(actor.subscribe().borrow().in_flight_invokes, 0);
+}
+
+#[test]
+fn deeply_nested_parallel_compound_parallel_lca_multi_target_and_history() {
+    let src = r#"
+Ctx = record(log = field(list[str], []))
+S = state_space(
+    "outer",
+    "left",
+    "right",
+    "box",
+    "inner",
+    "rx",
+    "ry",
+    "x1",
+    "x2",
+    "y1",
+    "y2",
+    "box_hist",
+    "aux_a",
+    "aux_b",
+    "outside",
+)
+chart = statechart(
+    id = "deep_lca",
+    context = Ctx(),
+    initial = S.outer,
+    states = {
+        S.outer: parallel_state(
+            states = {
+                S.left: compound_state(
+                    initial = S.box,
+                    states = {
+                        S.box: compound_state(
+                            initial = S.inner,
+                            entry = [assign(lambda ctx, _ev: update(ctx, log = ctx.log + ["+box"]))],
+                            exit = [assign(lambda ctx, _ev: update(ctx, log = ctx.log + ["-box"]))],
+                            states = {
+                                S.box_hist: deep_history(target = S.inner),
+                                S.inner: parallel_state(
+                                    entry = [assign(lambda ctx, _ev: update(ctx, log = ctx.log + ["+inner"]))],
+                                    exit = [assign(lambda ctx, _ev: update(ctx, log = ctx.log + ["-inner"]))],
+                                    states = {
+                                        S.rx: compound_state(
+                                            initial = S.x1,
+                                            states = {
+                                                S.x1: state(
+                                                    entry = [assign(lambda ctx, _ev: update(ctx, log = ctx.log + ["+x1"]))],
+                                                    exit = [assign(lambda ctx, _ev: update(ctx, log = ctx.log + ["-x1"]))],
+                                                ),
+                                                S.x2: state(
+                                                    entry = [assign(lambda ctx, _ev: update(ctx, log = ctx.log + ["+x2"]))],
+                                                    exit = [assign(lambda ctx, _ev: update(ctx, log = ctx.log + ["-x2"]))],
+                                                ),
+                                            },
+                                        ),
+                                        S.ry: compound_state(
+                                            initial = S.y1,
+                                            states = {
+                                                S.y1: state(
+                                                    entry = [assign(lambda ctx, _ev: update(ctx, log = ctx.log + ["+y1"]))],
+                                                    exit = [assign(lambda ctx, _ev: update(ctx, log = ctx.log + ["-y1"]))],
+                                                ),
+                                                S.y2: state(
+                                                    entry = [assign(lambda ctx, _ev: update(ctx, log = ctx.log + ["+y2"]))],
+                                                    exit = [assign(lambda ctx, _ev: update(ctx, log = ctx.log + ["-y2"]))],
+                                                ),
+                                            },
+                                        ),
+                                    },
+                                ),
+                            },
+                            on = [
+                                transition(event = "JUMP_XY", target = [S.x2, S.y2]),
+                                transition(event = "LEAVE", target = S.outside),
+                            ],
+                        ),
+                    },
+                ),
+                S.right: compound_state(
+                    initial = S.aux_a,
+                    states = {
+                        S.aux_a: state(
+                            entry = [assign(lambda ctx, _ev: update(ctx, log = ctx.log + ["+aux_a"]))],
+                            exit = [assign(lambda ctx, _ev: update(ctx, log = ctx.log + ["-aux_a"]))],
+                            on = [transition(event = "FLIP_AUX", target = S.aux_b)],
+                        ),
+                        S.aux_b: state(
+                            entry = [assign(lambda ctx, _ev: update(ctx, log = ctx.log + ["+aux_b"]))],
+                            exit = [assign(lambda ctx, _ev: update(ctx, log = ctx.log + ["-aux_b"]))],
+                        ),
+                    },
+                ),
+            },
+        ),
+        S.outside: state(
+            entry = [assign(lambda ctx, _ev: update(ctx, log = ctx.log + ["+outside"]))],
+            exit = [assign(lambda ctx, _ev: update(ctx, log = ctx.log + ["-outside"]))],
+            on = [transition(event = "RESTORE", target = S.box_hist)],
+        ),
+    },
+)
+"#;
+    let compiled = starness_starlark::compile_starlark_str("deep_lca.star", src, Some("chart"))
+        .expect("compile deep_lca");
+    let mut runner = StarnessSyncRunner::start(&compiled, HostCallbacks::default()).expect("start");
+    assert!(runner.is_in("x1") && runner.is_in("y1") && runner.is_in("aux_a"));
+
+    // Multi-target transition into orthogonal regions inside inner parallel.
+    runner.send("JUMP_XY").expect("JUMP_XY");
+    assert!(runner.is_in("x2") && runner.is_in("y2") && runner.is_in("aux_a"));
+
+    // Sibling region transition does not disturb inner parallel.
+    runner.send("FLIP_AUX").expect("FLIP_AUX");
+    assert!(runner.is_in("x2") && runner.is_in("y2") && runner.is_in("aux_b"));
+
+    // Exit entire outer parallel -> LCA exits children before parents.
+    let pre_leave_len = runner.context()["log"].as_array().unwrap().len();
+    runner.send("LEAVE").expect("LEAVE");
+    assert!(runner.is_in("outside"));
+    let leave_slice: Vec<String> = runner.context()["log"].as_array().unwrap()[pre_leave_len..]
+        .iter()
+        .map(|v| v.as_str().unwrap().to_owned())
+        .collect();
+    let idx_x2 = leave_slice.iter().position(|s| s == "-x2").expect("-x2");
+    let idx_y2 = leave_slice.iter().position(|s| s == "-y2").expect("-y2");
+    let idx_inner = leave_slice.iter().position(|s| s == "-inner").expect("-inner");
+    let idx_box = leave_slice.iter().position(|s| s == "-box").expect("-box");
+    let idx_out = leave_slice.iter().position(|s| s == "+outside").expect("+outside");
+    assert!(idx_x2 < idx_inner && idx_y2 < idx_inner, "leaf exits before inner: {leave_slice:?}");
+    assert!(idx_inner < idx_box, "inner exits before box: {leave_slice:?}");
+    assert!(idx_box < idx_out, "box exits before entering outside: {leave_slice:?}");
+
+    // Deep history restore across nested outer parallel -> box -> inner parallel -> (x2, y2).
+    runner.send("RESTORE").expect("RESTORE");
+    assert!(
+        runner.is_in("x2") && runner.is_in("y2"),
+        "deep history must restore both orthogonal regions x2 & y2; active={:?}",
+        runner.active_states()
+    );
 }

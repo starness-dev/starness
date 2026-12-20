@@ -538,6 +538,7 @@ pub struct InvokeSpec {
     pub service_name: String,
     pub effect: EffectSpec,
     pub auto_forward: bool,
+    pub branch_name: Option<String>,
     pub context_snapshot: Value,
 }
 

@@ -1395,6 +1395,23 @@ impl Engine {
                     Ok(self.matches_state_id(state_id))
                 }
             }
+            GuardRef::ChildFinalState(state_id) => {
+                match event {
+                    EngineEvent::DoneActor { output, .. } => {
+                        Ok(output.get("final_state").and_then(Value::as_str)
+                            == Some(state_id.as_str()))
+                    }
+                    other => {
+                        let payload = other.payload();
+                        let actual = payload
+                            .get("output")
+                            .and_then(|o| o.get("final_state"))
+                            .or_else(|| payload.get("final_state"))
+                            .and_then(Value::as_str);
+                        Ok(actual == Some(state_id.as_str()))
+                    }
+                }
+            }
             GuardRef::AllOf(items) => {
                 for item in items {
                     if !self.eval_guard(scope, item, event, host)? {
@@ -2086,6 +2103,7 @@ impl Engine {
                 service_name: inv.service_ref().as_service_name().to_owned(),
                 effect: inv.effect.clone(),
                 auto_forward: inv.auto_forward,
+                branch_name: inv.branch_name.clone(),
                 context_snapshot: ctx_snap.clone(),
             });
         }
