@@ -1497,6 +1497,116 @@ outer = statechart(
     }
 
     #[test]
+    fn invoke_statechart_on_final_validates_child_final_states() {
+        let child_src = r#"
+S = state_space("work", "approved", "rejected")
+chart = statechart(
+    id = "review",
+    initial = S.work,
+    states = {
+        S.work: state(on = [transition(event = "OK", target = S.approved), transition(event = "NO", target = S.rejected)]),
+        S.approved: final_state(),
+        S.rejected: final_state(),
+    },
+)
+"#;
+        let resolver = InMemoryResolver::new(HashMap::from([(
+            "review.star".to_owned(),
+            child_src.to_owned(),
+        )]));
+
+        let ok_parent = r#"
+load("review.star", ChildS = "S", review_chart = "chart")
+S = state_space("run", "ship", "rework", "other")
+chart = statechart(
+    id = "parent_ok",
+    initial = S.run,
+    states = {
+        S.run: state(
+            invoke = invoke_statechart(
+                chart = review_chart,
+                on_final = {
+                    ChildS.approved: outcome(target = S.ship),
+                    "rejected": S.rework,
+                },
+                on_done = S.other,
+            ),
+        ),
+        S.ship: final_state(),
+        S.rework: final_state(),
+        S.other: final_state(),
+    },
+)
+"#;
+        let compiled = compile_with_resolver("parent.star", ok_parent, "chart", &resolver)
+            .expect("valid on_final should compile");
+        let run_node = compiled
+            .ir
+            .states
+            .get(&starness_ir::StateId::from("run"))
+            .expect("run state");
+        let on_done = &run_node.invoke()[0].on_done;
+        assert_eq!(on_done.len(), 3);
+        assert_eq!(
+            on_done[0].guard,
+            Some(GuardRef::ChildFinalState(starness_ir::StateId::from(
+                "approved"
+            )))
+        );
+        assert_eq!(
+            on_done[1].guard,
+            Some(GuardRef::ChildFinalState(starness_ir::StateId::from(
+                "rejected"
+            )))
+        );
+        assert!(on_done[2].guard.is_none());
+
+        let non_final_parent = r#"
+load("review.star", ChildS = "S", review_chart = "chart")
+S = state_space("run", "ship")
+chart = statechart(
+    id = "parent_bad",
+    initial = S.run,
+    states = {
+        S.run: state(
+            invoke = invoke_statechart(
+                chart = review_chart,
+                on_final = { ChildS.work: S.ship },
+            ),
+        ),
+        S.ship: final_state(),
+    },
+)
+"#;
+        let err = compile_with_resolver("bad.star", non_final_parent, "chart", &resolver)
+            .expect_err("non-final state key should be rejected")
+            .to_string();
+        assert!(err.contains("is not a `final_state`"), "unexpected: {err}");
+
+        let unknown_parent = r#"
+load("review.star", review_chart = "chart")
+S = state_space("run", "ship")
+chart = statechart(
+    id = "parent_ghost",
+    initial = S.run,
+    states = {
+        S.run: state(
+            invoke = invoke_statechart(
+                chart = review_chart,
+                on_final = { "aproved": S.ship },
+            ),
+        ),
+        S.ship: final_state(),
+    },
+)
+"#;
+        let err = compile_with_resolver("ghost.star", unknown_parent, "chart", &resolver)
+            .expect_err("unknown state key should be rejected")
+            .to_string();
+        assert!(err.contains("did you mean `approved`?"), "unexpected: {err}");
+    }
+
+    #[test]
     fn captures_exact_source_spans_hints_and_multiple_errors_in_one_pass() {
         let src = r#"load("@starness/secrets", "secret")
 S = state_space("idle", "complete", "compelte", "complet", "orphan")

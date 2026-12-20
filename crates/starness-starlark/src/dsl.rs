@@ -29,8 +29,8 @@ use crate::types::{
     SpanHolder,
     StarlarkAction, StarlarkAfter, StarlarkAgentTool, StarlarkBudget, StarlarkGuard,
     StarlarkInvoke, StarlarkMachine, StarlarkOutcome, StarlarkSecret, StarlarkStateId,
-    StarlarkStateNode, StarlarkStateSpace, StarlarkTransition, StateNodeDataGen, SymbolOrEnum,
-    TargetInput, TransitionDataGen, TransitionKindDataGen, TypeShapeHolder,
+    StarlarkStateNode, StarlarkStateSpace, StarlarkTransition, StateIdOrStr, StateNodeDataGen,
+    SymbolOrEnum, TargetInput, TransitionDataGen, TransitionKindDataGen, TypeShapeHolder,
     build_and_validate_machine, clone_invoke_to_value,
     clone_node_to_value, clone_transition_to_value, unpack_invoke_input_value,
     value_to_plain_json, value_to_plain_json_with_secrets,
@@ -654,6 +654,7 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
                 on_done: on_done_outcomes,
                 on_error: on_error_outcomes,
                 auto_forward,
+                branch_name: None,
                 span,
             },
         })
@@ -693,6 +694,9 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
         #[starlark(require = named, default = NoneOr::None)] on_done: NoneOr<
             InvokeOutcomesInput<'v>,
         >,
+        #[starlark(require = named, default = NoneOr::None)] on_final: NoneOr<
+            UnpackDictEntries<StateIdOrStr, InvokeOutcomesInput<'v>>,
+        >,
         #[starlark(require = named, default = NoneOr::None)] on_error: NoneOr<
             InvokeOutcomesInput<'v>,
         >,
@@ -706,6 +710,7 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
             budget.into_option(),
             max_depth.into_option(),
             on_done.into_option(),
+            on_final.into_option(),
             on_error.into_option(),
             auto_forward,
             capture_user_span(eval),
@@ -783,6 +788,7 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
                 on_done: on_done_outcomes,
                 on_error: on_error_outcomes,
                 auto_forward: false,
+                branch_name: None,
                 span,
             },
         })
@@ -939,6 +945,8 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
         invoke: OneOrManyInvoke<'v>,
         #[starlark(require = named, default = InvokeOutcomesInput::default())]
         on_done: InvokeOutcomesInput<'v>,
+        #[starlark(require = named, default = NoneOr::None)]
+        on_error: NoneOr<InvokeOutcomesInput<'v>>,
         #[starlark(require = named, default = UnpackList::default())] entry: UnpackList<
             ActionInput<'v>,
         >,
@@ -955,6 +963,7 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
         let span = capture_user_span(eval);
         let mut children: Vec<(String, StateNodeDataGen<Value<'v>>)> = Vec::new();
         let mut seen: IndexSet<String> = IndexSet::new();
+        let default_on_error = on_error.into_option().map(|o| o.0);
 
         if let Some(states_entries) = states {
             for (k, v) in states_entries.entries {
@@ -978,6 +987,7 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
                 let done_id = format!("{branch}_done");
 
                 let mut cloned_inv = clone_invoke_to_value(&inv.data);
+                cloned_inv.branch_name = Some(branch.clone());
                 let inv_span = cloned_inv.span.clone();
                 if cloned_inv.on_done.is_empty() {
                     cloned_inv.on_done.push(OutcomeDataGen {
@@ -997,15 +1007,28 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
                     }
                 }
                 if cloned_inv.on_error.is_empty() {
-                    cloned_inv.on_error.push(OutcomeDataGen {
-                        targets: vec![done_id.clone()],
-                        guard: None,
-                        actions: Vec::new(),
-                        assign: None,
-                        reenter: false,
-                        description: None,
-                        span: inv_span.clone(),
-                    });
+                    if let Some(fallback_errs) = &default_on_error {
+                        for out in fallback_errs {
+                            let mut cloned_out = crate::types::clone_outcome_to_value(out);
+                            if cloned_out.targets.is_empty() {
+                                cloned_out.targets.push(done_id.clone());
+                            }
+                            if cloned_out.span.0.is_none() {
+                                cloned_out.span = span.clone();
+                            }
+                            cloned_inv.on_error.push(cloned_out);
+                        }
+                    } else {
+                        cloned_inv.on_error.push(OutcomeDataGen {
+                            targets: vec![done_id.clone()],
+                            guard: None,
+                            actions: Vec::new(),
+                            assign: None,
+                            reenter: false,
+                            description: None,
+                            span: inv_span.clone(),
+                        });
+                    }
                 } else {
                     for out in &mut cloned_inv.on_error {
                         if out.targets.is_empty() {
@@ -1307,6 +1330,7 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
             &'v StarlarkStateId,
             &'v StarlarkStateNode<'v>,
         >,
+        #[starlark(require = named)] input: Option<Value<'v>>,
         #[starlark(require = named)] context: Option<Value<'v>>,
         #[starlark(require = named)] output: Option<Value<'v>>,
         #[starlark(require = named)] description: Option<&str>,
@@ -1317,12 +1341,14 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
             id,
             initial,
             states,
+            input,
             context,
             output,
             description,
             budget.map(|b| b.inner.clone()),
             budget.and_then(|b| b.span.clone()),
             capture_user_span(eval).0,
+            eval.heap(),
         )
     }
 
@@ -1334,6 +1360,7 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
             &'v StarlarkStateId,
             &'v StarlarkStateNode<'v>,
         >,
+        #[starlark(require = named)] input: Option<Value<'v>>,
         #[starlark(require = named)] context: Option<Value<'v>>,
         #[starlark(require = named)] output: Option<Value<'v>>,
         #[starlark(require = named)] description: Option<&str>,
@@ -1344,12 +1371,14 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
             id,
             initial,
             states,
+            input,
             context,
             output,
             description,
             budget.map(|b| b.inner.clone()),
             budget.and_then(|b| b.span.clone()),
             capture_user_span(eval).0,
+            eval.heap(),
         )
     }
 
@@ -1427,6 +1456,9 @@ fn register_builtin_hooks(builder: &mut GlobalsBuilder) {
         #[starlark(require = named, default = NoneOr::None)] on_done: NoneOr<
             InvokeOutcomesInput<'v>,
         >,
+        #[starlark(require = named, default = NoneOr::None)] on_final: NoneOr<
+            UnpackDictEntries<StateIdOrStr, InvokeOutcomesInput<'v>>,
+        >,
         #[starlark(require = named, default = NoneOr::None)] on_error: NoneOr<
             InvokeOutcomesInput<'v>,
         >,
@@ -1440,6 +1472,7 @@ fn register_builtin_hooks(builder: &mut GlobalsBuilder) {
             budget.into_option(),
             max_depth.into_option(),
             on_done.into_option(),
+            on_final.into_option(),
             on_error.into_option(),
             auto_forward,
             capture_user_span(eval),
@@ -1608,6 +1641,16 @@ fn extract_statechart_id<'v>(chart: Value<'v>, fn_label: &str) -> anyhow::Result
     )
 }
 
+fn extract_statechart_final_ids<'v>(chart: Value<'v>) -> Vec<StateId> {
+    if let Some(m) = StarlarkMachine::from_value(chart) {
+        return m.ir.0.final_state_ids();
+    }
+    if let Some(m) = chart.downcast_ref::<FrozenStarlarkMachine>() {
+        return m.ir.0.final_state_ids();
+    }
+    Vec::new()
+}
+
 fn build_invoke_statechart<'v>(
     chart: Value<'v>,
     id: Option<&str>,
@@ -1615,6 +1658,7 @@ fn build_invoke_statechart<'v>(
     budget: Option<&StarlarkBudget>,
     max_depth: Option<i32>,
     on_done: Option<InvokeOutcomesInput<'v>>,
+    on_final: Option<UnpackDictEntries<StateIdOrStr, InvokeOutcomesInput<'v>>>,
     on_error: Option<InvokeOutcomesInput<'v>>,
     auto_forward: bool,
     span: SpanHolder,
@@ -1640,7 +1684,7 @@ fn build_invoke_statechart<'v>(
         ("chart".to_owned(), InvokeInputGen::StateChart(chart)),
         (
             INVOKE_STATECHART_REF_KEY.to_owned(),
-            InvokeInputGen::Json(JsonHolder(serde_json::Value::String(chart_id))),
+            InvokeInputGen::Json(JsonHolder(serde_json::Value::String(chart_id.clone()))),
         ),
         ("input".to_owned(), input_data),
     ];
@@ -1657,7 +1701,34 @@ fn build_invoke_statechart<'v>(
         ));
     }
 
-    let mut on_done_outcomes = on_done.map(|o| o.0).unwrap_or_default();
+    let mut on_done_outcomes = Vec::new();
+    if let Some(final_map) = on_final {
+        let valid_finals = extract_statechart_final_ids(chart);
+        for (state_key, outcomes_input) in final_map.entries {
+            let key_id = state_key.0;
+            if !valid_finals.iter().any(|s| s == &key_id) {
+                let valid_strs: Vec<&str> = valid_finals.iter().map(StateId::as_str).collect();
+                let hint = starness_ir::did_you_mean(key_id.as_str(), valid_strs.iter().copied())
+                    .map(|s| format!("; did you mean `{s}`?"))
+                    .unwrap_or_default();
+                bail!(
+                    "invoke_statechart `on_final` key `{key_id}` is not a `final_state` of child statechart `{chart_id}` (valid final states: {}){hint}",
+                    valid_strs.join(", ")
+                );
+            }
+            for mut out in outcomes_input.0 {
+                let final_guard = GuardExprGen::ChildFinalState(key_id.as_str().to_owned());
+                out.guard = Some(match out.guard {
+                    Some(existing) => GuardExprGen::AllOf(vec![final_guard, existing]),
+                    None => final_guard,
+                });
+                on_done_outcomes.push(out);
+            }
+        }
+    }
+    if let Some(done) = on_done {
+        on_done_outcomes.extend(done.0);
+    }
     let mut on_error_outcomes = on_error.map(|o| o.0).unwrap_or_default();
     stamp_outcome_spans(&mut on_done_outcomes, &span);
     stamp_outcome_spans(&mut on_error_outcomes, &span);
@@ -1670,6 +1741,7 @@ fn build_invoke_statechart<'v>(
             on_done: on_done_outcomes,
             on_error: on_error_outcomes,
             auto_forward,
+            branch_name: None,
             span,
         },
     })
@@ -1856,27 +1928,56 @@ fn build_statechart_dsl<'v>(
     id: &str,
     initial: &StarlarkStateId,
     states: UnpackDictEntries<&'v StarlarkStateId, &'v StarlarkStateNode<'v>>,
+    input: Option<Value<'v>>,
     context: Option<Value<'v>>,
     output: Option<Value<'v>>,
     description: Option<&str>,
     budget: Option<starness_ir::BudgetDef>,
     budget_span: Option<SourceSpan>,
     machine_span: Option<SourceSpan>,
+    heap: starlark::values::Heap<'v>,
 ) -> anyhow::Result<StarlarkMachine<'v>> {
-    let (context_json, secret_errors, initial_record_context) = match context {
+    let input_record_type = match input {
         Some(val) if !val.is_none() => {
-            let is_record = Record::from_value(val).is_some();
-            let (json, secrets) = value_to_plain_json_with_secrets(val, "context")?;
-            if !json.is_object() {
-                bail!(
-                    "statechart `context` must be a dict or record, got `{}`",
-                    val.get_type()
-                );
-            }
-            (json, secrets, is_record.then_some(val))
+            parse_record_schema_value(val, heap).map_err(|e| {
+                anyhow::anyhow!("statechart `input` must be a `record(...)` type constructor: {e:#}")
+            })?;
+            Some(val)
         }
-        _ => (serde_json::json!({}), Vec::new(), None),
+        _ => None,
     };
+
+    let (context_json, secret_errors, initial_record_context, context_init_callable) =
+        match (input_record_type, context) {
+            (Some(_), Some(val)) if !val.is_none() => {
+                let is_callable = StarlarkCallable::<StarlarkCallableParamAny, FrozenValue>::unpack_value_impl(val)
+                    .ok()
+                    .flatten()
+                    .is_some();
+                if is_callable {
+                    (serde_json::json!({}), Vec::new(), None, Some(val))
+                } else {
+                    bail!(
+                        "statechart `context` must be a callable `lambda inp: Ctx(...)` when `input` is declared, got `{}`",
+                        val.get_type()
+                    );
+                }
+            }
+            (Some(_), None) => (serde_json::json!({}), Vec::new(), None, None),
+            (Some(_), Some(_)) => (serde_json::json!({}), Vec::new(), None, None),
+            (None, Some(val)) if !val.is_none() => {
+                let is_record = Record::from_value(val).is_some();
+                let (json, secrets) = value_to_plain_json_with_secrets(val, "context")?;
+                if !json.is_object() {
+                    bail!(
+                        "statechart `context` must be a dict or record, got `{}`",
+                        val.get_type()
+                    );
+                }
+                (json, secrets, is_record.then_some(val), None)
+            }
+            (None, _) => (serde_json::json!({}), Vec::new(), None, None),
+        };
 
     let entries = states
         .entries
@@ -1889,6 +1990,8 @@ fn build_statechart_dsl<'v>(
         initial.0.clone(),
         context_json,
         initial_record_context,
+        input_record_type,
+        context_init_callable,
         unpack_optional_json(output)?.map(|j| j.0),
         description.map(str::to_owned),
         budget,
