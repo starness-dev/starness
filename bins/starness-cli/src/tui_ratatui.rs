@@ -113,7 +113,6 @@ struct ActionBarItem {
 
 #[derive(Debug, Clone)]
 struct TuiToolCall {
-    id: Option<String>,
     name: String,
     status: String,
     arguments: Option<String>,
@@ -4597,259 +4596,30 @@ fn parse_tui_tasks(raw: &Value) -> Vec<TuiTaskItem> {
     out
 }
 
-fn attach_tui_tool_result(
-    msgs: &mut [TuiChatMessage],
-    call_id: Option<&str>,
-    tool_name: &str,
-    content: &Value,
-) -> bool {
-    let is_err = content.as_object().is_some_and(|o| o.contains_key("error"));
-    let formatted = format_json_compact(content);
-    for msg in msgs.iter_mut().rev() {
-        if msg.role != "assistant" {
-            continue;
-        }
-        for tc in &mut msg.tool_calls {
-            let id_match = call_id.is_some() && tc.id.as_deref() == call_id;
-            let name_match = call_id.is_none() && tc.name == tool_name && tc.output.is_none();
-            if id_match || name_match {
-                tc.output = Some(formatted);
-                tc.status = if is_err { "error" } else { "ok" }.to_owned();
-                return true;
-            }
-        }
-    }
-    false
-}
-
 fn parse_tui_messages(raw: &Value) -> Vec<TuiChatMessage> {
     let Some(arr) = raw.as_array() else {
         return Vec::new();
     };
-    let mut out = Vec::new();
-    for item in arr {
-        let Some(obj) = item.as_object() else {
-            continue;
-        };
-        // Unwrap @starness/llm lossless `$starness_llm_msg` envelope or typed `LlmMessage.raw`
-        if let Some(inner) = obj
-            .get("$starness_llm_msg")
-            .or_else(|| obj.get("raw"))
-            .and_then(Value::as_object)
-        {
-            let role = inner
-                .get("role")
-                .and_then(Value::as_str)
-                .unwrap_or("assistant")
-                .to_ascii_lowercase();
-            let mut text_parts = Vec::new();
-            let mut reasoning_parts = Vec::new();
-            let mut tool_calls = Vec::new();
-            let mut attachments = Vec::new();
-            if let Some(content) = inner.get("content") {
-                if let Some(s) = content.as_str() {
-                    if !s.is_empty() {
-                        text_parts.push(s.to_owned());
-                    }
-                } else if let Some(parts) = content.as_array() {
-                    for part in parts {
-                        if let Some(s) = part.as_str() {
-                            text_parts.push(s.to_owned());
-                            continue;
-                        }
-                        let Some(po) = part.as_object() else {
-                            continue;
-                        };
-                        if let Some(t) = po.get("Text").and_then(Value::as_str) {
-                            text_parts.push(t.to_owned());
-                        } else if let Some(r) = po
-                            .get("Thought")
-                            .or_else(|| po.get("Reasoning"))
-                            .or_else(|| po.get("ReasoningContent"))
-                            .and_then(Value::as_str)
-                        {
-                            reasoning_parts.push(r.to_owned());
-                        } else if let Some(tc) = po.get("ToolCall").and_then(Value::as_object) {
-                            tool_calls.push(TuiToolCall {
-                                id: tc
-                                    .get("call_id")
-                                    .or_else(|| tc.get("id"))
-                                    .and_then(Value::as_str)
-                                    .map(str::to_owned),
-                                name: tc
-                                    .get("fn_name")
-                                    .or_else(|| tc.get("name"))
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("tool")
-                                    .to_owned(),
-                                status: "ok".to_owned(),
-                                arguments: tc
-                                    .get("fn_arguments")
-                                    .or_else(|| tc.get("arguments"))
-                                    .or_else(|| tc.get("args"))
-                                    .map(format_json_compact),
-                                output: None,
-                            });
-                        } else if let Some(bin) = po.get("Binary").and_then(Value::as_object) {
-                            let name = bin
-                                .get("name")
-                                .and_then(Value::as_str)
-                                .or_else(|| bin.get("content_type").and_then(Value::as_str))
-                                .unwrap_or("attachment");
-                            attachments.push(name.to_owned());
-                        }
-                    }
-                }
-            }
-            out.push(TuiChatMessage {
-                role,
-                text: text_parts.join("\n"),
-                reasoning: if reasoning_parts.is_empty() {
-                    None
-                } else {
-                    Some(reasoning_parts.join("\n"))
-                },
-                tool_calls,
-                attachments,
-                tool_name: None,
-            });
-            continue;
-        }
-
-        let role = obj
-            .get("role")
-            .and_then(Value::as_str)
-            .unwrap_or("assistant")
-            .to_ascii_lowercase();
-
-        if role == "tool"
-            && let Some(results) = obj.get("results").and_then(Value::as_array)
-        {
-            for res in results {
-                let Some(ro) = res.as_object() else {
-                    continue;
-                };
-                let cid = ro.get("call_id").and_then(Value::as_str);
-                let tname = ro
-                    .get("fn_name")
-                    .or_else(|| ro.get("name"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("tool");
-                let content = ro.get("content").unwrap_or(&Value::Null);
-                if !attach_tui_tool_result(&mut out, cid, tname, content) {
-                    out.push(TuiChatMessage {
-                        role: "tool".to_owned(),
-                        text: format_json_compact(content),
-                        reasoning: None,
-                        tool_calls: Vec::new(),
-                        attachments: Vec::new(),
-                        tool_name: Some(tname.to_owned()),
-                    });
-                }
-            }
-            continue;
-        }
-
-        if role == "tool" {
-            let cid = obj.get("call_id").and_then(Value::as_str);
-            let tname = obj
-                .get("fn_name")
-                .or_else(|| obj.get("name"))
-                .and_then(Value::as_str)
-                .unwrap_or("tool");
-            let content = obj
-                .get("content")
-                .or_else(|| obj.get("text"))
-                .unwrap_or(&Value::Null);
-            if !attach_tui_tool_result(&mut out, cid, tname, content) {
-                out.push(TuiChatMessage {
-                    role: "tool".to_owned(),
-                    text: format_json_compact(content),
-                    reasoning: None,
-                    tool_calls: Vec::new(),
-                    attachments: Vec::new(),
-                    tool_name: Some(tname.to_owned()),
-                });
-            }
-            continue;
-        }
-
-        let text = obj
-            .get("text")
-            .or_else(|| obj.get("content"))
-            .map(format_json_compact)
-            .unwrap_or_default();
-        let reasoning = obj
-            .get("reasoning")
-            .or_else(|| obj.get("thought"))
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        let mut tool_calls = Vec::new();
-        if let Some(raw_tcs) = obj.get("tool_calls").and_then(Value::as_array) {
-            for raw_tc in raw_tcs {
-                let Some(tc) = raw_tc.as_object() else {
-                    continue;
-                };
-                tool_calls.push(TuiToolCall {
-                    id: tc
-                        .get("id")
-                        .or_else(|| tc.get("call_id"))
-                        .and_then(Value::as_str)
-                        .map(str::to_owned),
-                    name: tc
-                        .get("name")
-                        .or_else(|| tc.get("fn_name"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("tool")
-                        .to_owned(),
-                    status: tc
-                        .get("status")
-                        .and_then(Value::as_str)
-                        .unwrap_or("ok")
-                        .to_owned(),
-                    arguments: tc
-                        .get("arguments")
-                        .or_else(|| tc.get("args"))
-                        .or_else(|| tc.get("fn_arguments"))
-                        .map(format_json_compact),
-                    output: tc
-                        .get("output")
-                        .or_else(|| tc.get("result"))
-                        .map(format_json_compact),
-                });
-            }
-        }
-        let mut attachments = Vec::new();
-        if let Some(raw_atts) = obj.get("attachments").and_then(Value::as_array) {
-            for att in raw_atts {
-                let Some(ao) = att.as_object() else {
-                    continue;
-                };
-                let label = ao
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-                    .or_else(|| {
-                        ao.get("path")
-                            .and_then(Value::as_str)
-                            .and_then(|p| p.rsplit(['/', '\\']).next())
-                            .map(str::to_owned)
-                    })
-                    .or_else(|| ao.get("url").and_then(Value::as_str).map(str::to_owned))
-                    .unwrap_or_else(|| "attachment".to_owned());
-                attachments.push(label);
-            }
-        }
-        out.push(TuiChatMessage {
-            role,
-            text,
-            reasoning,
-            tool_calls,
-            attachments,
-            tool_name: None,
-        });
-    }
-    out
+    starness_ir::conversation::normalize_conversation(arr)
+        .into_iter()
+        .map(|msg| TuiChatMessage {
+            role: msg.role.as_str().to_owned(),
+            text: msg.text,
+            reasoning: msg.reasoning,
+            tool_calls: msg
+                .tool_calls
+                .into_iter()
+                .map(|tc| TuiToolCall {
+                    name: tc.name,
+                    status: tc.status.as_str().to_owned(),
+                    arguments: tc.arguments.as_ref().map(format_json_compact),
+                    output: tc.output.as_ref().map(format_json_compact),
+                })
+                .collect(),
+            attachments: msg.attachments,
+            tool_name: msg.tool_name,
+        })
+        .collect()
 }
 
 fn split_shell_paste_tokens(raw: &str) -> Vec<String> {

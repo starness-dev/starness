@@ -113,48 +113,66 @@ describe("MarkdownReviewView", () => {
 });
 
 describe("ConversationView & normalizeMessages", () => {
-  it("merges role:tool results into matching call_id and unwraps $starness_llm_msg ReasoningContent", () => {
+  it("merges role:tool results strictly by exact call_id and preserves explicit is_error", () => {
     const rawMsgs = [
       { role: "user", text: "Check status" },
       {
-        $starness_llm_msg: {
-          role: "Assistant",
-          content: [
-            { ReasoningContent: "Need git status first" },
-            { Text: "Running git status." },
-            {
-              ToolCall: {
-                call_id: "call_1",
-                fn_name: "bash",
-                fn_arguments: { command: "git status" },
-              },
+        role: "assistant",
+        parts: [
+          { thought: { text: "Need git status first" } },
+          { text: { text: "Running git status." } },
+          {
+            tool_call: {
+              call_id: "call_1",
+              name: "bash",
+              arguments: { command: "git status" },
             },
-          ],
-        },
+          },
+          {
+            tool_call: {
+              call_id: "call_2",
+              name: "bash",
+              arguments: { command: "git diff" },
+            },
+          },
+        ],
+      },
+      {
+        role: "tool",
+        call_id: "call_2",
+        fn_name: "bash",
+        content: { error: "not an error payload", stdout: "clean" },
+        is_error: false,
       },
       {
         role: "tool",
         call_id: "call_1",
         fn_name: "bash",
-        content: { code: 0, stdout: "clean" },
+        content: "permission denied",
+        is_error: true,
       },
     ];
     const msgs = normalizeMessages(rawMsgs);
 
-    // Tool result merged into assistant turn -> only 2 normalized turns, not 3
     expect(msgs).toHaveLength(2);
     expect(msgs[1].reasoning).toBe("Need git status first");
-    expect(msgs[1].toolCalls).toHaveLength(1);
+    expect(msgs[1].toolCalls).toHaveLength(2);
     expect(msgs[1].toolCalls[0].name).toBe("bash");
-    expect(msgs[1].toolCalls[0].output).toEqual({ code: 0, stdout: "clean" });
+    expect(msgs[1].toolCalls[0].status).toBe("error");
+    expect(msgs[1].toolCalls[0].error).toBe("permission denied");
+    expect(msgs[1].toolCalls[1].name).toBe("bash");
+    expect(msgs[1].toolCalls[1].status).toBe("ok");
+    expect(msgs[1].toolCalls[1].output).toEqual({
+      error: "not an error payload",
+      stdout: "clean",
+    });
 
     render(
       <TooltipProvider>
         <ConversationView title="Chat" messages={rawMsgs} />
       </TooltipProvider>,
     );
-    // Only ONE `bash` tool header rendered
-    expect(screen.getAllByText("bash")).toHaveLength(1);
+    expect(screen.getAllByText("bash")).toHaveLength(2);
     expect(screen.getByText("Running git status.")).toBeInTheDocument();
   });
 
