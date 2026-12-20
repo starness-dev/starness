@@ -1835,4 +1835,125 @@ suite = eval_suite(
         );
         assert_eq!(cases[2].context, json!({"prompt": "hello"}));
     }
+
+    #[test]
+    fn grader_exec_usage_rolls_up_into_trial_and_parent_suite_tracker_tripping_cap() {
+        let suite_usage = Arc::new(UsageTracker::new(Some(BudgetDef {
+            max_cost_usd: Some(0.05),
+            ..Default::default()
+        })));
+        let trial_hub = crate::trace::TraceHub::with_options(
+            "trial_rollup",
+            None,
+            0,
+            std::collections::HashMap::new(),
+            100,
+            None,
+            Some(Arc::clone(&suite_usage)),
+            None,
+        );
+
+        // Trial step spends $0.03 (under cap).
+        let trial_exec = ExecCtx::new(
+            Some(Arc::clone(&trial_hub)),
+            Some(InvokeMeta {
+                invoke_id: "inv_trial".to_owned(),
+                state: "work".to_owned(),
+                src: "llm".to_owned(),
+                ordinal: 0,
+                branch_name: None,
+            }),
+        );
+        trial_exec
+            .report_usage(crate::UsageSample {
+                provider: "openai".into(),
+                model: "gpt-5".into(),
+                billing: starness_ir::ResolvedBilling::Api,
+                tokens: starness_ir::TokenUsage {
+                    input_tokens: 100,
+                    output_tokens: 50,
+                    total_tokens: 150,
+                    ..Default::default()
+                },
+                metered_cost_usd: Some(0.03),
+                equivalent_cost_usd: None,
+                cost_source: starness_ir::CostSource::ProviderReported,
+            })
+            .expect("trial usage under cap");
+        assert!(suite_usage.check_before_invoke().is_ok());
+
+        // Grader ExecCtx shares trial_hub and spends $0.03 -> trips shared $0.05 suite cap.
+        let grader_exec = ExecCtx::new(
+            Some(Arc::clone(&trial_hub)),
+            Some(InvokeMeta {
+                invoke_id: "grader_llm_0_judge".to_owned(),
+                state: "grader:judge".to_owned(),
+                src: BuiltinService::Llm.service_name().to_owned(),
+                ordinal: 0,
+                branch_name: None,
+            }),
+        );
+        let _ = grader_exec.report_usage(crate::UsageSample {
+            provider: "openai".into(),
+            model: "gpt-5".into(),
+            billing: starness_ir::ResolvedBilling::Api,
+            tokens: starness_ir::TokenUsage {
+                input_tokens: 100,
+                output_tokens: 50,
+                total_tokens: 150,
+                ..Default::default()
+            },
+            metered_cost_usd: Some(0.03),
+            equivalent_cost_usd: None,
+            cost_source: starness_ir::CostSource::ProviderReported,
+        });
+
+        let trial_report = trial_hub.usage_tracker().report();
+        let suite_report = suite_usage.report();
+        assert_eq!(trial_report.totals.calls, 2);
+        assert!((trial_report.totals.metered_cost_usd - 0.06).abs() < 1e-9);
+        assert_eq!(suite_report.totals.calls, 2);
+        assert!((suite_report.totals.metered_cost_usd - 0.06).abs() < 1e-9);
+        assert!(
+            suite_usage.check_before_invoke().is_err(),
+            "grader spend must roll up and trip parent suite budget cap"
+        );
+    }
+
+    #[tokio::test]
+    async fn service_error_counts_remain_exact_when_failures_exceed_tiny_history_cap() {
+        let hub = crate::trace::TraceHub::with_history_capacity(
+            "tiny_cap_eval",
+            std::collections::HashMap::new(),
+            2,
+        );
+        for i in 0..8 {
+            let exec = ExecCtx::new(
+                Some(Arc::clone(&hub)),
+                Some(InvokeMeta {
+                    invoke_id: format!("inv_{i}"),
+                    state: "call".to_owned(),
+                    src: "flaky_svc".to_owned(),
+                    ordinal: i,
+                    branch_name: None,
+                }),
+            );
+            exec.started(&json!({"attempt": i}));
+            exec.finished(
+                Err(format!("transient failure #{i}")),
+                Instant::now(),
+            );
+        }
+        assert_eq!(
+            hub.history().len(),
+            2,
+            "history ring buffer must evict down to tiny history_cap"
+        );
+        assert_eq!(hub.service_error_counts().get("flaky_svc"), Some(&8));
+        assert!(
+            hub.service_error_samples()
+                .get("flaky_svc")
+                .is_some_and(|s| s.contains("transient failure"))
+        );
+    }
 }

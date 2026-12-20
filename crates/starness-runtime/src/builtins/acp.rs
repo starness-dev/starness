@@ -2006,4 +2006,140 @@ chart = statechart(
             .expect("acp server join")
             .expect("acp server clean exit");
     }
+
+    #[tokio::test]
+    async fn acp_server_respawns_after_final_state_and_survives_malformed_json_and_unknown_method() {
+        let src = r#"
+In = record(prompt = field(str, ""))
+Ctx = record(prompt = field(str, ""), seen = field(str, ""))
+S = state_space("ready", "done")
+chart = statechart(
+    id = "oneshot_typed",
+    input = In,
+    context = lambda inp: Ctx(prompt = inp.prompt, seen = "init:" + inp.prompt),
+    initial = S.ready,
+    states = {
+        S.ready: state(
+            always = [outcome(target = S.done)],
+        ),
+        S.done: final_state(output = lambda ctx: {"text": ctx.seen}),
+    },
+)
+"#;
+        let chart = starness_starlark::compile_starlark_str("oneshot.star", src, Some("chart"))
+            .expect("oneshot typed chart compiles");
+
+        let (mut writer, srv_rx) = tokio::io::duplex(64 * 1024);
+        let (srv_tx, client_rx) = tokio::io::duplex(64 * 1024);
+        let server_task = tokio::spawn(serve_chart_as_acp_agent(chart, srv_rx, srv_tx));
+        let mut reader = BufReader::new(client_rx).lines();
+
+        async fn send_raw(w: &mut tokio::io::DuplexStream, line: &str) {
+            w.write_all(line.as_bytes()).await.expect("write raw");
+            w.write_all(b"\n").await.expect("write nl");
+            w.flush().await.expect("flush raw");
+        }
+        async fn send_json(w: &mut tokio::io::DuplexStream, v: &Value) {
+            send_raw(w, &serde_json::to_string(v).unwrap()).await;
+        }
+        async fn recv_until_id_opt(
+            lines: &mut tokio::io::Lines<BufReader<tokio::io::DuplexStream>>,
+            want_id: Option<i64>,
+        ) -> (Vec<String>, Value) {
+            let mut chunks = Vec::new();
+            loop {
+                let line = tokio::time::timeout(std::time::Duration::from_secs(5), lines.next_line())
+                    .await
+                    .expect("timed out waiting for ACP response")
+                    .expect("read error")
+                    .expect("unexpected EOF");
+                let msg: Value = serde_json::from_str(&line).expect("valid JSON-RPC");
+                let msg_id = msg.get("id").and_then(Value::as_i64);
+                if want_id.is_some() && msg_id == want_id {
+                    return (chunks, msg);
+                }
+                if want_id.is_none() && msg.get("error").is_some() {
+                    return (chunks, msg);
+                }
+                if msg.get("method").and_then(Value::as_str) == Some("session/update")
+                    && let Some(text) = msg
+                        .pointer("/params/update/content/text")
+                        .and_then(Value::as_str)
+                {
+                    chunks.push(text.to_owned());
+                }
+            }
+        }
+
+        // 1. initialize + malformed JSON + unknown method must not kill the session.
+        send_json(
+            &mut writer,
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}}),
+        )
+        .await;
+        let (_, init_resp) = recv_until_id_opt(&mut reader, Some(1)).await;
+        assert_eq!(init_resp["result"]["agentInfo"]["name"], "oneshot_typed");
+
+        send_raw(&mut writer, "{ this is not valid json").await;
+        let (_, parse_err) = recv_until_id_opt(&mut reader, None).await;
+        assert!(parse_err.get("error").is_some(), "expected parse error: {parse_err}");
+
+        send_json(
+            &mut writer,
+            &json!({"jsonrpc": "2.0", "id": 2, "method": "nonexistent/method", "params": {}}),
+        )
+        .await;
+        let (_, method_err) = recv_until_id_opt(&mut reader, Some(2)).await;
+        assert!(method_err.get("error").is_some(), "expected method error: {method_err}");
+
+        // 2. session/new
+        send_json(
+            &mut writer,
+            &json!({"jsonrpc": "2.0", "id": 3, "method": "session/new", "params": {"cwd": "."}}),
+        )
+        .await;
+        let (_, new_resp) = recv_until_id_opt(&mut reader, Some(3)).await;
+        let session_id = new_resp["result"]["sessionId"]
+            .as_str()
+            .expect("sessionId")
+            .to_owned();
+
+        // 3. Turn 1 hits Final state (`done`) using typed `input` initializer.
+        send_json(
+            &mut writer,
+            &json!({
+                "jsonrpc": "2.0", "id": 4, "method": "session/prompt",
+                "params": {"sessionId": session_id, "prompt": [{"type": "text", "text": "first"}]}
+            }),
+        )
+        .await;
+        let (chunks1, resp1) = recv_until_id_opt(&mut reader, Some(4)).await;
+        assert_eq!(resp1["result"]["stopReason"], "end_turn");
+        assert!(
+            chunks1.iter().any(|c| c.contains("init:first")),
+            "expected turn 1 typed-input output in {chunks1:?}"
+        );
+
+        // 4. Turn 2 on SAME sessionId respawns cleanly after Turn 1 hit Final!
+        send_json(
+            &mut writer,
+            &json!({
+                "jsonrpc": "2.0", "id": 5, "method": "session/prompt",
+                "params": {"sessionId": session_id, "prompt": [{"type": "text", "text": "second"}]}
+            }),
+        )
+        .await;
+        let (chunks2, resp2) = recv_until_id_opt(&mut reader, Some(5)).await;
+        assert_eq!(resp2["result"]["stopReason"], "end_turn");
+        assert!(
+            chunks2.iter().any(|c| c.contains("init:second")),
+            "expected turn 2 respawned output in {chunks2:?}"
+        );
+
+        drop(writer);
+        server_task
+            .await
+            .expect("acp server join")
+            .expect("acp server clean exit");
+    }
 }

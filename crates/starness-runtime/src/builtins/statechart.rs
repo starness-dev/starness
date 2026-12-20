@@ -882,4 +882,346 @@ chart = statechart(
             .await
             .expect("child BLOCK service must be torn down");
     }
+
+    #[tokio::test]
+    async fn launch_input_rejects_wrong_type_missing_required_and_secret_returning_factory() {
+        let src = r#"
+In = record(
+    item = str,
+    count = int,
+)
+Ctx = record(
+    label = str,
+    count = int,
+)
+S = state_space("done")
+chart = statechart(
+    id = "strict_input",
+    input = In,
+    context = lambda inp: Ctx(label = inp.item, count = inp.count),
+    initial = S.done,
+    states = {
+        S.done: final_state(output = lambda ctx: {"label": ctx.label, "count": ctx.count}),
+    },
+)
+"#;
+        let compiled = starness_starlark::compile_starlark_str("strict.star", src, Some("chart"))
+            .expect("compile strict_input");
+
+        // Wrong field type (`count` is string instead of int).
+        let wrong_msg = match StarnessActor::spawn_with_input(
+            &compiled,
+            HostCallbacks::with_builtins(),
+            Some(&json!({"item": "ok", "count": "not-an-int"})),
+        ) {
+            Ok(_) => panic!("wrong field type in launch input must fail"),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            wrong_msg.contains("invalid launch input") || wrong_msg.contains("count"),
+            "unexpected wrong-type error: {wrong_msg}"
+        );
+
+        // Missing required field (`item`).
+        let missing_msg = match StarnessActor::spawn_with_input(
+            &compiled,
+            HostCallbacks::with_builtins(),
+            Some(&json!({"count": 3})),
+        ) {
+            Ok(_) => panic!("missing required field in launch input must fail"),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            missing_msg.contains("item") || missing_msg.contains("invalid launch input"),
+            "unexpected missing-field error: {missing_msg}"
+        );
+
+        // Missing input altogether (`None`) when required fields exist.
+        let none_err = StarnessActor::spawn_with_input(
+            &compiled,
+            HostCallbacks::with_builtins(),
+            None,
+        );
+        assert!(none_err.is_err(), "omitted required launch input must fail");
+
+        // `context = lambda inp: ...` factory returning a `secret(...)` must be rejected at launch.
+        let secret_factory_src = r#"
+load("@starness/secrets", "secret")
+In = record(env_var = str)
+S = state_space("done")
+chart = statechart(
+    id = "secret_factory",
+    input = In,
+    context = lambda inp: {"tok": secret(inp.env_var)},
+    initial = S.done,
+    states = {
+        S.done: final_state(),
+    },
+)
+"#;
+        let secret_factory_compiled =
+            starness_starlark::compile_starlark_str("secret_factory.star", secret_factory_src, Some("chart"))
+                .expect("secret factory compiles (rejected dynamically at launch)");
+        let err_str = match StarnessActor::spawn_with_input(
+            &secret_factory_compiled,
+            HostCallbacks::with_builtins(),
+            Some(&json!({"env_var": "MY_SECRET_TOKEN"})),
+        ) {
+            Ok(_) => panic!("secret-returning factory must fail"),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(
+            err_str.contains("secret") || err_str.contains("MY_SECRET_TOKEN"),
+            "unexpected secret-factory error: {err_str}"
+        );
+    }
+
+    #[tokio::test]
+    async fn recursive_three_level_cancel_stops_child_and_grandchild_and_enforces_max_depth() {
+        use std::sync::Arc;
+        use std::sync::Mutex;
+        use tokio::sync::Notify;
+        use tokio_util::sync::CancellationToken;
+
+        use crate::engine::ChildMailboxMap;
+        use crate::exec_ctx::{ExecCtx, StateChartRuntimeScope};
+
+        let grandchild_src = r#"
+S = state_space("leaf_wait", "done")
+chart = statechart(
+    id = "grandchild",
+    initial = S.leaf_wait,
+    states = {
+        S.leaf_wait: state(invoke = invoke(src = "LEAF_BLOCK", input = {}, on_done = S.done)),
+        S.done: final_state(),
+    },
+)
+"#;
+        let child_src = r#"
+load("grandchild.star", grandchild_chart = "chart")
+S = state_space("run_gc", "done")
+chart = statechart(
+    id = "middle_child",
+    initial = S.run_gc,
+    states = {
+        S.run_gc: state(
+            invoke = invoke_statechart(
+                id = "gc_inv",
+                chart = grandchild_chart,
+                on_done = S.done,
+            ),
+        ),
+        S.done: final_state(),
+    },
+)
+"#;
+        let parent_src = r#"
+load("child.star", child_chart = "chart")
+S = state_space("run_child", "done")
+chart = statechart(
+    id = "top_parent",
+    initial = S.run_child,
+    states = {
+        S.run_child: state(
+            invoke = invoke_statechart(
+                id = "mid_inv",
+                chart = child_chart,
+                on_done = S.done,
+            ),
+        ),
+        S.done: final_state(),
+    },
+)
+"#;
+        let resolver = InMemoryResolver::new(HashMap::from([
+            ("grandchild.star".to_owned(), grandchild_src.to_owned()),
+            ("child.star".to_owned(), child_src.to_owned()),
+        ]));
+        let middle_compiled = Arc::new(
+            compile_with_resolver("child.star", child_src, "chart", &resolver)
+                .expect("middle child compiles"),
+        );
+        let parent_compiled =
+            compile_with_resolver("parent.star", parent_src, "chart", &resolver)
+                .expect("top parent compiles");
+
+        let leaf_started = Arc::new(Notify::new());
+        let leaf_stopped = Arc::new(Notify::new());
+        let leaf_stopped_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let started_cb = Arc::clone(&leaf_started);
+        let stopped_cb = Arc::clone(&leaf_stopped);
+        let stopped_flag_cb = Arc::clone(&leaf_stopped_flag);
+        let callbacks = Arc::new(HostCallbacks::with_builtins().on_async_service(
+            "LEAF_BLOCK",
+            move |_exec, _ctx, _inp| {
+                let started_cb = Arc::clone(&started_cb);
+                let stopped_cb = Arc::clone(&stopped_cb);
+                let stopped_flag_cb = Arc::clone(&stopped_flag_cb);
+                async move {
+                    started_cb.notify_one();
+                    struct Guard(Arc<Notify>, Arc<std::sync::atomic::AtomicBool>);
+                    impl Drop for Guard {
+                        fn drop(&mut self) {
+                            self.1.store(true, std::sync::atomic::Ordering::SeqCst);
+                            self.0.notify_one();
+                        }
+                    }
+                    let _g = Guard(stopped_cb, stopped_flag_cb);
+                    std::future::pending::<anyhow::Result<serde_json::Value>>().await
+                }
+            },
+        ));
+
+        // 1. Direct execute_statechart cancel stops middle child AND grandchild synchronously.
+        let cancel = CancellationToken::new();
+        let child_mailboxes: ChildMailboxMap = Arc::new(Mutex::new(HashMap::new()));
+        let exec = ExecCtx::empty()
+            .with_cancel_token(cancel.clone())
+            .with_statecharts(Some(StateChartRuntimeScope {
+                child_charts: Arc::new(vec![Some(Arc::clone(&middle_compiled))]),
+                child_charts_by_id: Arc::new(HashMap::from([(
+                    "middle_child".to_owned(),
+                    Arc::clone(&middle_compiled),
+                )])),
+                callbacks: Arc::clone(&callbacks),
+                nesting_depth: 0,
+                parent_mailbox: None,
+                parent_children: Arc::clone(&child_mailboxes),
+                invoke_id: "inv_mid".to_owned(),
+                auto_forward: false,
+            }));
+
+        let task = tokio::spawn(async move {
+            super::execute_statechart(&exec, json!({}), json!({"chart": 0})).await
+        });
+        tokio::time::timeout(Duration::from_secs(5), leaf_started.notified())
+            .await
+            .expect("grandchild LEAF_BLOCK should start");
+
+        cancel.cancel();
+        let res = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("execute_statechart must return promptly after cancel")
+            .expect("task join");
+        assert!(res.is_err(), "cancelled 3-level tree must return Err");
+        assert!(
+            child_mailboxes.lock().unwrap().is_empty(),
+            "parent child mailbox must be cleared before execute_statechart returns"
+        );
+        assert!(
+            leaf_stopped_flag.load(std::sync::atomic::Ordering::SeqCst),
+            "grandchild LEAF_BLOCK drop guard must run before parent cancel returns"
+        );
+
+        // 2. Full StarnessActor 3-level tree stop also cascades synchronously.
+        leaf_stopped_flag.store(false, std::sync::atomic::Ordering::SeqCst);
+        let parent_actor = StarnessActor::spawn(&parent_compiled, (*callbacks).clone())
+            .expect("top parent spawns");
+        tokio::time::timeout(Duration::from_secs(5), leaf_started.notified())
+            .await
+            .expect("grandchild LEAF_BLOCK starts under parent actor");
+        parent_actor.stop().await;
+        assert!(
+            leaf_stopped_flag.load(std::sync::atomic::Ordering::SeqCst),
+            "stopping top parent actor must stop grandchild before returning"
+        );
+        assert_eq!(parent_actor.subscribe().borrow().in_flight_invokes, 0);
+
+        // 3. Exceeding `max_depth` returns a clean depth error.
+        let depth_exec = ExecCtx::empty().with_statecharts(Some(StateChartRuntimeScope {
+            child_charts: Arc::new(vec![Some(Arc::clone(&middle_compiled))]),
+            child_charts_by_id: Arc::new(HashMap::from([(
+                "middle_child".to_owned(),
+                Arc::clone(&middle_compiled),
+            )])),
+            callbacks,
+            nesting_depth: 1,
+            parent_mailbox: None,
+            parent_children: Arc::new(Mutex::new(HashMap::new())),
+            invoke_id: "inv_depth".to_owned(),
+            auto_forward: false,
+        }));
+        let depth_err = super::execute_statechart(
+            &depth_exec,
+            json!({}),
+            json!({"chart": 0, "max_depth": 1}),
+        )
+        .await
+        .expect_err("exceeding max_depth must fail");
+        assert!(
+            depth_err.to_string().contains("max nesting depth"),
+            "unexpected depth error: {depth_err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn on_final_unlisted_child_final_state_falls_back_to_on_done() {
+        let child_src = r#"
+Ctx = record(mode = field(str, "other"))
+S = state_space("check", "approved", "other_done")
+chart = statechart(
+    id = "fallback_child",
+    context = Ctx(),
+    initial = S.check,
+    states = {
+        S.check: state(
+            always = [
+                outcome(target = S.approved, guard = lambda ctx, _ev: ctx.mode == "approved"),
+                outcome(target = S.other_done),
+            ],
+        ),
+        S.approved: final_state(output = lambda _ctx: {"via": "approved"}),
+        S.other_done: final_state(output = lambda _ctx: {"via": "other_done"}),
+    },
+)
+"#;
+        let parent_src = r#"
+load("child.star", ChildS = "S", child_chart = "chart")
+ParentCtx = record(route = field(str, ""), via = field(str, ""))
+S = state_space("run", "went_approved", "went_fallback", "failed")
+chart = statechart(
+    id = "fallback_parent",
+    initial = S.run,
+    context = ParentCtx(),
+    states = {
+        S.run: state(
+            invoke = invoke_statechart(
+                id = "fb",
+                chart = child_chart,
+                on_final = {
+                    ChildS.approved: outcome(
+                        target = S.went_approved,
+                        assign = lambda ctx, ev: update(ctx, route = "on_final", via = ev["output"]["output"]["via"]),
+                    ),
+                },
+                on_done = outcome(
+                    target = S.went_fallback,
+                    assign = lambda ctx, ev: update(ctx, route = "on_done", via = ev["output"]["output"]["via"]),
+                ),
+                on_error = S.failed,
+            ),
+        ),
+        S.went_approved: final_state(),
+        S.went_fallback: final_state(),
+        S.failed: final_state(),
+    },
+)
+"#;
+        let resolver = InMemoryResolver::new(HashMap::from([(
+            "child.star".to_owned(),
+            child_src.to_owned(),
+        )]));
+        let parent_compiled = compile_with_resolver("parent.star", parent_src, "chart", &resolver)
+            .expect("parent compiles");
+        let parent = StarnessActor::spawn_with_builtins(&parent_compiled).expect("parent spawns");
+        parent.wait_done().await.expect("parent finishes");
+        assert!(
+            parent.is_in("went_fallback"),
+            "expected fallback via on_done, got {:?}",
+            parent.active_states()
+        );
+        let ctx = parent.context().await.unwrap();
+        assert_eq!(ctx["route"], json!("on_done"));
+        assert_eq!(ctx["via"], json!("other_done"));
+    }
 }

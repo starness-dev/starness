@@ -3166,4 +3166,99 @@ tests = suite(
         assert_eq!(report.passed, 2);
         assert_eq!(report.failed, 0);
     }
+
+    #[test]
+    fn run_test_suite_supports_typed_input_scenarios_and_reports_invalid_input() {
+        let machine_src = r#"
+In = record(
+    item = str,
+    urgent = field(bool, False),
+)
+Ctx = record(
+    label = str,
+    urgent = bool,
+)
+S = state_space("route", "fast", "normal")
+chart = statechart(
+    id = "typed_top",
+    input = In,
+    context = lambda inp: Ctx(label = "job:" + inp.item, urgent = inp.urgent),
+    initial = S.route,
+    states = {
+        S.route: state(
+            always = [
+                outcome(target = S.fast, guard = lambda ctx, _ev: ctx.urgent),
+                outcome(target = S.normal),
+            ],
+        ),
+        S.fast: final_state(output = lambda ctx: {"label": ctx.label}),
+        S.normal: final_state(output = lambda ctx: {"label": ctx.label}),
+    },
+)
+"#;
+        let test_src = r#"
+load("machine.star", "chart", "S")
+load(
+    "@starness/test",
+    "assert_context",
+    "assert_terminal",
+    "scenario",
+    "suite",
+)
+
+tests = suite(
+    machine = chart,
+    scenarios = [
+        scenario(
+            name = "urgent_routes_fast",
+            context = {"item": "deploy", "urgent": True},
+            expect = [
+                assert_terminal(S.fast),
+                assert_context(label = "job:deploy", urgent = True),
+            ],
+        ),
+        scenario(
+            name = "default_urgent_routes_normal",
+            context = {"item": "report"},
+            expect = [
+                assert_terminal(S.normal),
+                assert_context(label = "job:report", urgent = False),
+            ],
+        ),
+        scenario(
+            name = "invalid_input_fails_cleanly",
+            context = {"item": 123},
+            expect = [assert_terminal(S.normal)],
+        ),
+    ],
+)
+"#;
+        let resolver = starness_starlark::InMemoryResolver::new(HashMap::from([(
+            "machine.star".to_owned(),
+            machine_src.to_owned(),
+        )]));
+        let compiled = starness_starlark::compile_test_suite_with_resolver(
+            "typed_top_test.star",
+            test_src,
+            None,
+            &resolver,
+        )
+        .expect("typed top-level suite compiles");
+        let report = run_test_suite(&compiled, None);
+        assert_eq!(report.passed, 2, "report: {report:#?}");
+        assert_eq!(report.failed, 1, "report: {report:#?}");
+        let bad = report
+            .scenarios
+            .iter()
+            .find(|s| s.name == "invalid_input_fails_cleanly")
+            .expect("invalid scenario present");
+        assert!(!bad.passed);
+        assert!(
+            bad.failures
+                .iter()
+                .any(|f| f.contains("failed to initialize statechart context")),
+            "expected context init failure, got {:?}",
+            bad.failures
+        );
+    }
 }

@@ -4497,4 +4497,82 @@ chart = statechart(
 
         actor.stop().await;
     }
+
+    #[tokio::test]
+    async fn parallel_state_on_error_cancels_in_flight_slow_sibling() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+        use tokio::sync::Notify;
+
+        let src = r#"
+S = state_space("work", "fast_fail", "slow_branch", "failed", "done")
+chart = statechart(
+    id = "par_cancel_sibling",
+    initial = S.work,
+    states = {
+        S.work: parallel_state(
+            branches = {
+                "fast": invoke(src = "FAIL_AFTER_START", input = {}),
+                "slow": invoke(src = "SLOW_HANG", input = {}),
+            },
+            on_done = S.done,
+            on_error = S.failed,
+        ),
+        S.failed: final_state(),
+        S.done: final_state(),
+    },
+)
+"#;
+        let compiled =
+            starness_starlark::compile_starlark_str("par_cancel.star", src, Some("chart"))
+                .expect("compile parallel cancel chart");
+
+        let slow_started = Arc::new(Notify::new());
+        let slow_cancelled = Arc::new(AtomicBool::new(false));
+        let slow_started_cb = Arc::clone(&slow_started);
+        let slow_cancelled_cb = Arc::clone(&slow_cancelled);
+        let fail_wait_started = Arc::clone(&slow_started);
+
+        let cbs = HostCallbacks::default()
+            .on_async_service("SLOW_HANG", move |_exec, _ctx, _inp| {
+                let slow_started_cb = Arc::clone(&slow_started_cb);
+                let slow_cancelled_cb = Arc::clone(&slow_cancelled_cb);
+                async move {
+                    struct CancelGuard(Arc<AtomicBool>);
+                    impl Drop for CancelGuard {
+                        fn drop(&mut self) {
+                            self.0.store(true, Ordering::SeqCst);
+                        }
+                    }
+                    let _guard = CancelGuard(slow_cancelled_cb);
+                    slow_started_cb.notify_one();
+                    std::future::pending::<anyhow::Result<Value>>().await
+                }
+            })
+            .on_async_service("FAIL_AFTER_START", move |_exec, _ctx, _inp| {
+                let fail_wait_started = Arc::clone(&fail_wait_started);
+                async move {
+                    fail_wait_started.notified().await;
+                    anyhow::bail!("boom from fast branch")
+                }
+            });
+
+        let actor = StarnessActor::spawn(&compiled, cbs).expect("spawn par_cancel_sibling");
+        tokio::time::timeout(Duration::from_secs(5), actor.wait_done())
+            .await
+            .expect("actor should finish promptly when fast branch fails")
+            .expect("wait_done");
+
+        assert!(actor.is_in("failed"), "got {:?}", actor.active_states());
+        assert_eq!(
+            actor.subscribe().borrow().in_flight_invokes,
+            0,
+            "all parallel invokes must be drained before terminal state"
+        );
+        assert!(
+            slow_cancelled.load(Ordering::SeqCst),
+            "slow sibling invoke must be cancelled when fast branch triggers on_error"
+        );
+        actor.stop().await;
+    }
 }

@@ -563,3 +563,126 @@ chart = statechart(
 
     let _ = std::fs::remove_dir_all(db_path.parent().unwrap());
 }
+
+#[tokio::test]
+async fn combined_sqlite_restart_preserves_usage_snapshot_pending_after_timer_and_active_state() {
+    use starness_ir::{CostSource, ResolvedBilling, TokenUsage};
+    use starness_runtime::UsageSample;
+
+    let src = r#"
+Ctx = record(entered_wait = field(int, 0), timed_out = field(bool, False))
+S = state_space("charge", "waiting", "expired", "done")
+chart = statechart(
+    id = "combined_durable",
+    context = Ctx(),
+    initial = S.charge,
+    budget = budget(max_cost_usd = 0.10, warn_at_ratio = 0.5, on_exceeded = "event"),
+    states = {
+        S.charge: state(
+            invoke = invoke(src = "bill", input = {}, on_done = S.waiting),
+        ),
+        S.waiting: state(
+            entry = [assign(lambda ctx, _ev: update(ctx, entered_wait = ctx.entered_wait + 1))],
+            after = [after(
+                delay = 60000,
+                target = S.expired,
+                assign = lambda ctx, _ev: update(ctx, timed_out = True),
+            )],
+            on = [transition(event = "FINISH", target = S.done)],
+        ),
+        S.expired: final_state(output = lambda ctx: {"timed_out": ctx.timed_out, "entered_wait": ctx.entered_wait}),
+        S.done: final_state(),
+    },
+)
+"#;
+    let chart = compile_starlark_str("combined_durable.star", src, Some("chart")).unwrap();
+    let db_path = temp_db_path("combined_durable");
+    let cbs = HostCallbacks::default().on_async_service("bill", |exec, _ctx, _inp| async move {
+        exec.report_usage(UsageSample {
+            provider: "openai".into(),
+            model: "gpt-5".into(),
+            billing: ResolvedBilling::Api,
+            tokens: TokenUsage {
+                input_tokens: 20,
+                output_tokens: 10,
+                total_tokens: 30,
+                ..Default::default()
+            },
+            metered_cost_usd: Some(0.06),
+            equivalent_cost_usd: None,
+            cost_source: CostSource::ProviderReported,
+        })?;
+        Ok(json!({"ok": true}))
+    });
+
+    // Run 1: execute `bill` ($0.06 -> warning emitted), enter `waiting`, arm 60s `after` timer, snapshot.
+    let actor1 = StarnessActor::spawn(&chart, cbs.clone()).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if actor1.is_in("waiting") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("actor1 should reach waiting");
+
+    let mut es = actor1.snapshot().await.unwrap();
+    let usage_snap = actor1.usage_snapshot();
+    actor1.stop().await;
+
+    assert_eq!(es.pending_timers.len(), 1);
+    assert_eq!(usage_snap.report.totals.calls, 1);
+    assert!((usage_snap.report.totals.metered_cost_usd - 0.06).abs() < 1e-9);
+    // Simulate nearly-elapsed timer deadline persisted before crash.
+    es.pending_timers[0].deadline = TimerDeadline::RelativeMs { remaining_ms: 45.0 };
+
+    let store = SqliteStore::open(db_path.to_str().unwrap()).unwrap();
+    let inst_snap = engine_to_instance_snapshot("combined_durable", "c-1", &es);
+    store.upsert_instance(&inst_snap).unwrap();
+    store
+        .upsert_instance_usage("combined_durable", "c-1", &usage_snap, inst_snap.updated_at_ms)
+        .unwrap();
+    drop(store);
+
+    // Run 2: reload instance snapshot + UsageSnapshot from SQLite on fresh handle.
+    let store = SqliteStore::open(db_path.to_str().unwrap()).unwrap();
+    let loaded_inst = store
+        .get_instance("combined_durable", "c-1")
+        .unwrap()
+        .unwrap();
+    let loaded_usage = store
+        .load_instance_usage_snapshot("combined_durable", "c-1")
+        .unwrap()
+        .expect("persisted UsageSnapshot must reload");
+    assert_eq!(loaded_inst.pending_timers.len(), 1);
+    assert_eq!(loaded_usage.report.totals.calls, 1);
+    assert!((loaded_usage.report.totals.metered_cost_usd - 0.06).abs() < 1e-9);
+
+    let actor2 = StarnessActor::spawn_instance_from_snapshot(
+        &chart,
+        cbs,
+        "c-1",
+        0,
+        instance_to_engine_snapshot(&loaded_inst),
+        Some(loaded_usage),
+    )
+    .unwrap();
+    // Must fire remaining ~45ms deadline WITHOUT re-running `waiting` entry action.
+    tokio::time::timeout(Duration::from_secs(2), actor2.wait_done())
+        .await
+        .expect("rehydrated after timer should fire")
+        .unwrap();
+    assert!(actor2.is_in("expired"));
+    assert_eq!(
+        actor2.output(),
+        json!({"timed_out": true, "entered_wait": 1})
+    );
+    // Cumulative spend preserved across restart.
+    let final_usage = actor2.usage_report();
+    assert_eq!(final_usage.totals.calls, 1);
+    assert!((final_usage.totals.metered_cost_usd - 0.06).abs() < 1e-9);
+
+    let _ = std::fs::remove_dir_all(db_path.parent().unwrap());
+}

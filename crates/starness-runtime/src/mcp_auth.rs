@@ -571,4 +571,71 @@ mod tests {
         }
         let _ = std::fs::remove_file(&mock_path);
     }
+
+    #[test]
+    fn maybe_build_oauth_manager_handles_broken_mock_keychain_file_gracefully() {
+        let _guard = crate::builtins::secrets::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let broken_path = std::env::temp_dir().join(format!(
+            "starness_broken_oauth_kc_{}_{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::write(&broken_path, "{ not valid json !!!").expect("write broken keychain file");
+        let prev = std::env::var_os(crate::builtins::secrets::KEYCHAIN_MOCK_FILE_ENV);
+        // SAFETY: serialized by TEST_ENV_LOCK.
+        unsafe {
+            std::env::set_var(crate::builtins::secrets::KEYCHAIN_MOCK_FILE_ENV, &broken_path);
+        }
+
+        let hub = Arc::new(crate::trace::TraceHub::new(
+            "oauth_broken_kc",
+            std::collections::HashMap::new(),
+        ));
+        let exec = ExecCtx::new(
+            Some(Arc::clone(&hub)),
+            Some(crate::exec_ctx::InvokeMeta {
+                invoke_id: "inv_mcp".to_owned(),
+                state: "call".to_owned(),
+                src: "__starness_builtin_mcp__".to_owned(),
+                ordinal: 0,
+                branch_name: None,
+            }),
+        );
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let res = rt.block_on(maybe_build_oauth_manager("https://mcp.example.com/mcp", &exec));
+
+        unsafe {
+            match prev {
+                Some(v) => std::env::set_var(crate::builtins::secrets::KEYCHAIN_MOCK_FILE_ENV, v),
+                None => std::env::remove_var(crate::builtins::secrets::KEYCHAIN_MOCK_FILE_ENV),
+            }
+        }
+        let _ = std::fs::remove_file(&broken_path);
+
+        let mgr = res.expect("broken keychain must not fail unauthenticated MCP");
+        assert!(mgr.is_none(), "expected Ok(None) when keychain is unavailable");
+        let progress_logs: Vec<String> = hub
+            .history()
+            .into_iter()
+            .filter_map(|r| match r.event {
+                crate::trace::TraceEvent::ServiceProgress { chunk, .. } => Some(chunk),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            progress_logs
+                .iter()
+                .any(|c| c.contains("keychain unavailable")),
+            "expected keychain unavailable progress log, got: {progress_logs:?}"
+        );
+    }
 }
