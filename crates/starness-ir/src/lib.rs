@@ -1,3 +1,4 @@
+pub mod conversation;
 pub mod diagnostics;
 pub mod effect;
 pub mod model;
@@ -5,6 +6,11 @@ pub mod schema;
 pub mod secret;
 pub mod state_path;
 pub mod usage;
+pub use conversation::{
+    CanonicalMessage, ContentPart, MessageRole, NormalizedMessage, NormalizedToolCall,
+    PairedToolCall, ToolCallRecord, ToolCallStatus, ToolResultRecord, normalize_conversation,
+    pair_tool_results, synthesize_cancelled_results, unpaired_tool_calls,
+};
 pub use diagnostics::{
     DiagnosticRenderOptions, DiagnosticSeverity, IrDiagnostic, SourceSpan, SpannedDiagnostic,
     did_you_mean, format_ir_diagnostics, format_spanned_diagnostic, format_spanned_diagnostics,
