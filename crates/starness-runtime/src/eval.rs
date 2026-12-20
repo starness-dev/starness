@@ -24,7 +24,22 @@ use tokio::sync::Semaphore;
 
 use crate::atif::{AtifExportMeta, AtifTrajectory, trace_records_to_atif};
 use crate::exec_ctx::{ExecCtx, InvokeMeta};
+use crate::headless::HEADLESS_SCHEMA_VERSION;
+use crate::trace::TraceEvent;
 use crate::{HostCallbacks, StarnessActor, UsageTracker, active_states_have_autonomous_work};
+
+fn default_schema_version() -> u32 {
+    HEADLESS_SCHEMA_VERSION
+}
+
+/// Structured record of a failed tool or service invocation within an eval trial.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StructuredToolError {
+    pub tool: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<String>,
+}
 
 /// Runtime options for executing a [`CompiledEvalSuite`].
 #[derive(Clone, Default)]
@@ -86,6 +101,10 @@ pub struct EvalTrialReport {
     pub service_error_counts: BTreeMap<String, usize>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub service_error_samples: BTreeMap<String, String>,
+    #[serde(default)]
+    pub tool_errors: Vec<StructuredToolError>,
+    #[serde(default)]
+    pub atif_path: Option<String>,
 }
 
 /// Per-case aggregate across all `trials` attempts.
@@ -104,6 +123,8 @@ pub struct EvalCaseSummary {
 /// Top-level machine-readable summary report (`summary.json`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EvalSuiteReport {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
     pub suite_name: String,
     pub machine_id: String,
     pub total_cases: usize,
@@ -522,6 +543,8 @@ pub async fn run_eval_suite(
                         skipped_budget: true,
                         service_error_counts: BTreeMap::new(),
                         service_error_samples: BTreeMap::new(),
+                        tool_errors: Vec::new(),
+                        atif_path: None,
                     };
                 }
 
@@ -611,6 +634,8 @@ async fn run_single_trial(
                 skipped_budget: false,
                 service_error_counts: BTreeMap::new(),
                 service_error_samples: BTreeMap::new(),
+                tool_errors: Vec::new(),
+                atif_path: None,
             };
         }
     }
@@ -652,6 +677,8 @@ async fn run_single_trial(
                 skipped_budget: false,
                 service_error_counts: BTreeMap::new(),
                 service_error_samples: BTreeMap::new(),
+                tool_errors: Vec::new(),
+                atif_path: None,
             };
         }
     };
@@ -771,8 +798,18 @@ async fn run_single_trial(
         if total_w > 0.0 { weighted / total_w } else { 0.0 }
     };
     let passed = run_error.is_none() && composite_score >= 0.5;
+    let tool_errors = collect_structured_tool_errors(&trace_records);
+    let expected_atif_path = options.output_dir.as_ref().map(|out_dir| {
+        out_dir
+            .join(sanitize_path_segment(&case.name))
+            .join(format!("attempt_{attempt}"))
+            .join("agent")
+            .join("trajectory.json")
+            .to_string_lossy()
+            .into_owned()
+    });
 
-    let report = EvalTrialReport {
+    let mut report = EvalTrialReport {
         case_name: case.name.clone(),
         attempt,
         final_state,
@@ -791,17 +828,22 @@ async fn run_single_trial(
         skipped_budget: false,
         service_error_counts,
         service_error_samples,
+        tool_errors,
+        atif_path: expected_atif_path,
     };
 
-    if let Some(out_dir) = &options.output_dir {
-        let _ = write_trial_artifacts(
+    if let Some(out_dir) = &options.output_dir
+        && write_trial_artifacts(
             out_dir,
             &report,
             &atif,
             &trace_records,
             &rewards,
             &feedback_map,
-        );
+        )
+        .is_err()
+    {
+        report.atif_path = None;
     }
 
     report
@@ -1314,6 +1356,7 @@ fn aggregate_suite_report(
     }
 
     EvalSuiteReport {
+        schema_version: HEADLESS_SCHEMA_VERSION,
         suite_name,
         machine_id,
         total_cases: cases.len(),
@@ -1335,6 +1378,53 @@ fn aggregate_suite_report(
         service_error_samples,
         output_dir: output_dir.map(|p| p.to_string_lossy().into_owned()),
     }
+}
+
+fn collect_structured_tool_errors(records: &[crate::TraceRecord]) -> Vec<StructuredToolError> {
+    let mut errors = Vec::new();
+    for rec in records {
+        if let TraceEvent::ServiceFinished {
+            invoke_id,
+            src,
+            ok,
+            output,
+            error,
+            ..
+        } = &rec.event
+        {
+            let call_id = (!invoke_id.is_empty()).then(|| invoke_id.clone());
+            if !ok {
+                let message = error
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("service invocation failed")
+                    .to_owned();
+                errors.push(StructuredToolError {
+                    tool: src.clone(),
+                    message,
+                    call_id,
+                });
+            } else if let Some(out) = output
+                && out.get("is_error").and_then(Value::as_bool) == Some(true)
+            {
+                let message = out
+                    .get("text")
+                    .or_else(|| out.get("error"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("tool returned is_error=true")
+                    .to_owned();
+                errors.push(StructuredToolError {
+                    tool: src.clone(),
+                    message,
+                    call_id,
+                });
+            }
+        }
+    }
+    errors
 }
 
 fn sanitize_path_segment(raw: &str) -> String {
@@ -1955,5 +2045,109 @@ suite = eval_suite(
                 .get("flaky_svc")
                 .is_some_and(|s| s.contains("transient failure"))
         );
+    }
+
+    #[tokio::test]
+    async fn multi_trial_eval_report_populates_structured_fields_for_all_attempts() {
+        let src = r#"
+load("@starness/eval", "eval_case", "eval_suite", "grade_final_state")
+
+S = state_space("calling", "fallback")
+
+chart = statechart(
+    id = "multi_trial_contract",
+    initial = S.calling,
+    states = {
+        S.calling: state(
+            invoke = invoke(
+                src = "flaky_tool",
+                on_done = S.fallback,
+                on_error = S.fallback,
+            ),
+        ),
+        S.fallback: final_state(),
+    },
+)
+
+suite = eval_suite(
+    name = "multi_trial_eval",
+    machine = chart,
+    trials = 2,
+    concurrency = 2,
+    dataset = [
+        eval_case(name = "case_a", expected = {"state": "fallback"}),
+    ],
+    graders = [grade_final_state()],
+)
+"#;
+        let compiled = compile_eval_suite_str("multi_trial.star", src, None)
+            .expect("multi-trial eval suite should compile");
+
+        let tmp = std::env::temp_dir().join(format!(
+            "starness_eval_multi_trial_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        let report = run_eval_suite(
+            &compiled,
+            &EvalRunOptions {
+                output_dir: Some(tmp.clone()),
+                callbacks_factory: Some(Arc::new(|| {
+                    HostCallbacks::new().on_async_service(
+                        "flaky_tool",
+                        |_exec, _ctx, _input| async {
+                            Err(anyhow::anyhow!("rate limited 429"))
+                        },
+                    )
+                })),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("eval suite should finish");
+
+        assert_eq!(report.schema_version, HEADLESS_SCHEMA_VERSION);
+        assert_eq!(report.trials.len(), 2);
+
+        for attempt in [1u32, 2u32] {
+            let trial = report
+                .trials
+                .iter()
+                .find(|t| t.attempt == attempt)
+                .unwrap_or_else(|| panic!("missing attempt {attempt}"));
+            assert_eq!(trial.final_states, vec!["fallback"]);
+            assert!(trial.cost_usd >= 0.0);
+            assert_eq!(trial.tool_errors.len(), 1);
+            assert_eq!(trial.tool_errors[0].tool, "flaky_tool");
+            assert!(trial.tool_errors[0].message.contains("rate limited 429"));
+            assert!(trial.tool_errors[0].call_id.is_some());
+            let atif_path = trial
+                .atif_path
+                .as_deref()
+                .unwrap_or_else(|| panic!("attempt {attempt} missing atif_path"));
+            assert!(
+                atif_path.contains(&format!("attempt_{attempt}/agent/trajectory.json")),
+                "unexpected atif_path: {atif_path}"
+            );
+            assert!(Path::new(atif_path).is_file(), "missing file at {atif_path}");
+        }
+
+        // Verify legacy summary JSON without new fields still deserializes cleanly.
+        let mut val = serde_json::to_value(&report).unwrap();
+        let obj = val.as_object_mut().unwrap();
+        obj.remove("schema_version");
+        for t in obj.get_mut("trials").unwrap().as_array_mut().unwrap() {
+            let t_obj = t.as_object_mut().unwrap();
+            t_obj.remove("tool_errors");
+            t_obj.remove("atif_path");
+        }
+        let decoded: EvalSuiteReport =
+            serde_json::from_value(val).expect("legacy EvalSuiteReport must deserialize");
+        assert_eq!(decoded.schema_version, HEADLESS_SCHEMA_VERSION);
+        assert!(decoded.trials.iter().all(|t| t.tool_errors.is_empty()));
+        assert!(decoded.trials.iter().all(|t| t.atif_path.is_none()));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

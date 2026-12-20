@@ -8,6 +8,7 @@ pub mod driver;
 pub mod engine;
 pub mod eval;
 pub mod exec_ctx;
+pub mod headless;
 pub mod mcp_auth;
 pub mod mcp_server;
 pub mod pricing;
@@ -26,7 +27,12 @@ pub use atif::{
 };
 pub use eval::{
     EvalCaseSummary, EvalComparison, EvalRunOptions, EvalSuiteReport, EvalTrialReport,
-    GraderOutcome, compare_eval_reports, resolve_eval_cases, run_eval_suite,
+    GraderOutcome, StructuredToolError, compare_eval_reports, resolve_eval_cases, run_eval_suite,
+};
+pub use headless::{
+    CheckFileReport, CheckSuiteReport, HEADLESS_SCHEMA_VERSION, HeadlessRunOptions,
+    LlmCompletionRequest, LlmCompletionResult, RunEventInput, RunResult, StructuredDiagnostic,
+    check_file, check_source, complete_llm_headless, count_transitions, run_chart_headless,
 };
 
 pub use testing::{
