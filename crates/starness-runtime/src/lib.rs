@@ -31,8 +31,9 @@ pub use eval::{
 };
 pub use headless::{
     CheckFileReport, CheckSuiteReport, HEADLESS_SCHEMA_VERSION, HeadlessRunOptions,
-    LlmCompletionRequest, LlmCompletionResult, RunEventInput, RunResult, StructuredDiagnostic,
-    check_file, check_source, complete_llm_headless, count_transitions, run_chart_headless,
+    LlmCompletionRequest, LlmCompletionResult, LlmToolCall, RunEventInput, RunResult,
+    StructuredDiagnostic, check_file, check_source, complete_llm_headless, count_transitions,
+    duration_ms_u64, run_chart_headless, validate_chart_models,
 };
 
 pub use testing::{
@@ -299,6 +300,30 @@ impl HostCallbacks {
             Arc::new(move |exec, ctx, inp| Box::pin(handler(exec, ctx, inp))),
         );
         self
+    }
+
+    /// Returns `true` when an async service handler is registered under `name`.
+    pub fn has_async_service(&self, name: &str) -> bool {
+        self.async_services.contains_key(name)
+    }
+
+    /// Dispatches a `@starness/llm` invocation honoring custom `on_async_service` overrides and
+    /// attached [`EffectDriver`]s before falling back to [`builtins::llm::execute_llm`].
+    pub(crate) async fn dispatch_llm(
+        &self,
+        exec: &ExecCtx,
+        input: Value,
+    ) -> anyhow::Result<Value> {
+        let llm_src = starness_ir::BuiltinService::Llm.service_name();
+        if let Some(handler) = self.async_services.get(llm_src) {
+            return handler(exec.clone(), Value::Null, input).await;
+        }
+        if let Some(driver) = &self.effect_driver {
+            return driver
+                .execute_async(starness_ir::BuiltinService::Llm, exec.clone(), Value::Null, input)
+                .await;
+        }
+        builtins::llm::execute_llm(exec, Value::Null, input).await
     }
 
     /// Returns a copy without `budget_override` (used when forwarding callbacks to child statecharts).
@@ -1730,6 +1755,11 @@ impl StarnessSyncRunner {
     /// Returns the machine's current lifecycle [`MachineStatus`].
     pub fn status(&self) -> MachineStatus {
         self.engine.status()
+    }
+
+    /// Returns the terminal error message recorded when the machine entered [`MachineStatus::Error`].
+    pub fn error(&self) -> Option<&str> {
+        self.engine.error()
     }
 
     /// Returns the non-normal [`StopReason`], if the machine was cancelled or aborted.

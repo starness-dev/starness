@@ -33,6 +33,9 @@ fn default_schema_version() -> u32 {
 }
 
 /// Structured record of a failed tool or service invocation within an eval trial.
+///
+/// Populated from `TraceEvent::ServiceFinished` records where either `ok == false` or the
+/// service output contains `"is_error": true` (for example MCP tool error responses).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StructuredToolError {
     pub tool: String,
@@ -685,27 +688,40 @@ async fn run_single_trial(
 
     let mut run_error: Option<String> = None;
 
-    // Drive scripted events if the case defines them (for interactive workflows).
-    for ev in &case.events {
-        if actor.is_done() {
-            break;
-        }
-        let send_res = if ev.payload.is_null() {
-            actor.send(&ev.event).await
-        } else {
-            actor.send_with_payload(&ev.event, ev.payload.clone()).await
-        };
-        if let Err(e) = send_res {
-            run_error = Some(format!("failed to send event `{}`: {e}", ev.event));
-            break;
-        }
-        // Let any autonomous invoked work settle before the next scripted event.
-        if wait_until_quiescent_or_done(&actor, &trial_chart, timeout)
+    // Wait for any initial-state autonomous invoke to settle before sending scripted events.
+    if !case.events.is_empty()
+        && !actor.is_done()
+        && active_states_have_autonomous_work(&trial_chart.ir, &actor.active_states())
+        && wait_until_quiescent_or_done(&actor, &trial_chart, timeout)
             .await
             .is_err()
-        {
-            run_error = Some(format!("trial timed out after {}s", timeout.as_secs()));
-            break;
+    {
+        run_error = Some(format!("trial timed out after {}s", timeout.as_secs()));
+    }
+
+    // Drive scripted events if the case defines them (for interactive workflows).
+    if run_error.is_none() {
+        for ev in &case.events {
+            if actor.is_done() {
+                break;
+            }
+            let send_res = if ev.payload.is_null() {
+                actor.send(&ev.event).await
+            } else {
+                actor.send_with_payload(&ev.event, ev.payload.clone()).await
+            };
+            if let Err(e) = send_res {
+                run_error = Some(format!("failed to send event `{}`: {e}", ev.event));
+                break;
+            }
+            // Let any autonomous invoked work settle before the next scripted event.
+            if wait_until_quiescent_or_done(&actor, &trial_chart, timeout)
+                .await
+                .is_err()
+            {
+                run_error = Some(format!("trial timed out after {}s", timeout.as_secs()));
+                break;
+            }
         }
     }
 
@@ -1427,8 +1443,15 @@ fn collect_structured_tool_errors(records: &[crate::TraceRecord]) -> Vec<Structu
     errors
 }
 
+/// Normalizes an arbitrary case name into a single safe directory component contained within
+/// `output_dir`.
+///
+/// Guarantees the returned segment is non-empty, contains only ASCII alphanumeric characters,
+/// `-`, `_`, or interior `.`, never starts or ends with `.`, and always parses as a single
+/// `std::path::Component::Normal`.
 fn sanitize_path_segment(raw: &str) -> String {
-    raw.chars()
+    let mapped: String = raw
+        .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
                 c
@@ -1436,9 +1459,18 @@ fn sanitize_path_segment(raw: &str) -> String {
                 '_'
             }
         })
-        .collect()
+        .collect();
+    let trimmed = mapped.trim_matches('.');
+    if trimmed.is_empty() || trimmed.chars().all(|c| c == '_') {
+        "_case".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
 }
 
+/// Writes per-trial artifacts with `agent/trajectory.json` and verifier files written *before*
+/// `result.json`, so a partial write failure never leaves `result.json` pointing at a missing
+/// `atif_path`.
 fn write_trial_artifacts(
     out_dir: &Path,
     report: &EvalTrialReport,
@@ -1456,10 +1488,6 @@ fn write_trial_artifacts(
     std::fs::create_dir_all(&verifier_dir)?;
 
     std::fs::write(
-        trial_dir.join("result.json"),
-        serde_json::to_string_pretty(report)?,
-    )?;
-    std::fs::write(
         agent_dir.join("trajectory.json"),
         serde_json::to_string_pretty(atif)?,
     )?;
@@ -1475,6 +1503,10 @@ fn write_trial_artifacts(
     std::fs::write(
         verifier_dir.join("feedback.json"),
         serde_json::to_string_pretty(feedback)?,
+    )?;
+    std::fs::write(
+        trial_dir.join("result.json"),
+        serde_json::to_string_pretty(report)?,
     )?;
     Ok(())
 }
@@ -2149,5 +2181,166 @@ suite = eval_suite(
         assert!(decoded.trials.iter().all(|t| t.atif_path.is_none()));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn eval_case_traversal_stays_contained_and_mcp_is_error_records_tool_error() {
+        let src = r#"
+load("@starness/eval", "eval_case", "eval_suite", "grade_final_state")
+S = state_space("calling", "done")
+chart = statechart(
+    id = "eval_containment",
+    initial = S.calling,
+    states = {
+        S.calling: state(
+            invoke = invoke(src = "mcp_tool", on_done = S.done, on_error = S.done),
+        ),
+        S.done: final_state(),
+    },
+)
+suite = eval_suite(
+    name = "containment",
+    machine = chart,
+    trials = 1,
+    dataset = [eval_case(name = "..", expected = {"state": "done"})],
+    graders = [grade_final_state()],
+)
+"#;
+        let compiled = compile_eval_suite_str("containment.star", src, None).unwrap();
+        let parent = std::env::temp_dir().join(format!(
+            "starness_eval_contain_{}",
+            std::process::id()
+        ));
+        let out_dir = parent.join("out");
+        let _ = std::fs::remove_dir_all(&parent);
+        std::fs::create_dir_all(&out_dir).unwrap();
+
+        let report = run_eval_suite(
+            &compiled,
+            &EvalRunOptions {
+                output_dir: Some(out_dir.clone()),
+                callbacks_factory: Some(Arc::new(|| {
+                    HostCallbacks::new().on_async_service(
+                        "mcp_tool",
+                        |_exec, _ctx, _input| async {
+                            Ok(json!({ "is_error": true, "text": "boom from mcp" }))
+                        },
+                    )
+                })),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(!parent.join("attempt_1").exists(), "case name escaped out_dir");
+        let trial = &report.trials[0];
+        assert_eq!(trial.tool_errors.len(), 1);
+        assert_eq!(trial.tool_errors[0].tool, "mcp_tool");
+        assert!(trial.tool_errors[0].message.contains("boom from mcp"));
+        let atif_path = Path::new(trial.atif_path.as_deref().unwrap());
+        assert!(atif_path.starts_with(&out_dir));
+        assert!(atif_path.is_file());
+
+        // Partial write failure: block `agent` dir by placing a regular file there.
+        let blocked_dir = parent.join("blocked");
+        let trial_dir = blocked_dir.join("_case").join("attempt_1");
+        std::fs::create_dir_all(&trial_dir).unwrap();
+        std::fs::write(trial_dir.join("agent"), "not-a-dir").unwrap();
+        let partial_report = run_eval_suite(
+            &compiled,
+            &EvalRunOptions {
+                output_dir: Some(blocked_dir.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(partial_report.trials[0].atif_path.is_none());
+        assert!(
+            !trial_dir.join("result.json").exists(),
+            "result.json must not be written when trajectory.json fails"
+        );
+
+        let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    mod prop {
+        use std::path::Component;
+        use proptest::prelude::*;
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn sanitize_path_segment_is_always_single_normal_component(raw in ".*") {
+                let seg = sanitize_path_segment(&raw);
+                prop_assert!(!seg.is_empty());
+                prop_assert!(!seg.starts_with('.'));
+                prop_assert!(!seg.ends_with('.'));
+                prop_assert!(!seg.contains('/') && !seg.contains('\\'));
+                let comps: Vec<Component<'_>> = Path::new(&seg).components().collect();
+                prop_assert_eq!(comps.len(), 1);
+                prop_assert!(matches!(comps[0], Component::Normal(_)));
+            }
+
+            #[test]
+            fn eval_contracts_round_trip_under_arbitrary_precision(
+                dur in any::<u64>(),
+                prompt_tok in 0u64..1_000_000_000,
+                cost in 0.0f64..1000.0f64,
+                msg in "[ -~]{0,30}",
+            ) {
+                let tool_err = StructuredToolError {
+                    tool: "mcp_tool".to_owned(),
+                    message: msg.clone(),
+                    call_id: Some("call_1".to_owned()),
+                };
+                let trial = EvalTrialReport {
+                    case_name: "c1".to_owned(),
+                    attempt: 1,
+                    final_state: "done".to_owned(),
+                    final_states: vec!["done".to_owned()],
+                    status: "done".to_owned(),
+                    score: 0.75,
+                    passed: true,
+                    duration_ms: dur,
+                    cost_usd: cost,
+                    prompt_tokens: prompt_tok,
+                    completion_tokens: 5,
+                    cached_tokens: 0,
+                    rewards: BTreeMap::from([("r".to_owned(), 0.75)]),
+                    graders: vec![GraderOutcome {
+                        name: "r".to_owned(),
+                        score: 0.75,
+                        weight: 1.0,
+                        feedback: msg,
+                        error: None,
+                    }],
+                    error: None,
+                    skipped_budget: false,
+                    service_error_counts: BTreeMap::new(),
+                    service_error_samples: BTreeMap::new(),
+                    tool_errors: vec![tool_err.clone()],
+                    atif_path: Some("out/c1/attempt_1/agent/trajectory.json".to_owned()),
+                };
+                let decoded_err: StructuredToolError =
+                    serde_json::from_str(&serde_json::to_string(&tool_err).unwrap()).unwrap();
+                prop_assert_eq!(decoded_err, tool_err);
+                let decoded_trial: EvalTrialReport =
+                    serde_json::from_str(&serde_json::to_string(&trial).unwrap()).unwrap();
+                prop_assert_eq!(decoded_trial, trial);
+            }
+        }
+
+        #[test]
+        fn sanitize_path_segment_handles_known_traversal_inputs() {
+            for bad in ["", ".", "..", "...", "../escape", ".hidden", "a/b\\c", "___"] {
+                let seg = sanitize_path_segment(bad);
+                let comps: Vec<Component<'_>> = Path::new(&seg).components().collect();
+                assert_eq!(comps.len(), 1, "input {bad:?} -> {seg:?}");
+                assert!(matches!(comps[0], Component::Normal(_)), "input {bad:?} -> {seg:?}");
+                assert!(!seg.starts_with('.'), "input {bad:?} -> {seg:?}");
+            }
+        }
     }
 }

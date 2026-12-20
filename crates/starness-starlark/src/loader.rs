@@ -1,4 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fmt;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -159,6 +161,133 @@ impl CompiledChart {
     }
 }
 
+/// Structured compiler diagnostic captured directly from `starlark::Error` AST/evaluator
+/// spans or [`IrDiagnostic`] values without scraping rendered error text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StarlarkDiagnostic {
+    /// Stable diagnostic code (for example `"parse-error"`, `"typecheck-error"`, `"unknown-target"`).
+    pub code: &'static str,
+    /// Concise error message without ASCII source snippets.
+    pub message: String,
+    /// Source file path when known from the AST/IR span or fallback.
+    pub file: Option<String>,
+    /// 1-based line number when a span is attached.
+    pub line: Option<usize>,
+    /// 1-based column number when a span is attached.
+    pub column: Option<usize>,
+    /// Optional remediation hint.
+    pub help: Option<String>,
+}
+
+impl StarlarkDiagnostic {
+    fn from_starlark_error(code: &'static str, err: &starlark::Error, help: Option<&str>) -> Self {
+        let (file, line, column) = match err.span() {
+            Some(span) => {
+                let resolved = span.resolve_span();
+                (
+                    Some(span.filename().to_owned()),
+                    Some(resolved.begin.line + 1),
+                    Some(resolved.begin.column + 1),
+                )
+            }
+            None => (None, None, None),
+        };
+        let raw_msg = err.without_diagnostic().to_string();
+        let message = raw_msg
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or(raw_msg.as_str())
+            .to_owned();
+        Self {
+            code,
+            message,
+            file,
+            line,
+            column,
+            help: help.map(ToOwned::to_owned),
+        }
+    }
+
+    fn without_span(
+        code: &'static str,
+        message: impl Into<String>,
+        file: Option<String>,
+        help: Option<&str>,
+    ) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            file,
+            line: None,
+            column: None,
+            help: help.map(ToOwned::to_owned),
+        }
+    }
+}
+
+/// Rendered Starlark error message paired with structured [`StarlarkDiagnostic`] entries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StarlarkErrorDetail {
+    pub rendered: String,
+    pub diagnostics: Vec<StarlarkDiagnostic>,
+}
+
+impl StarlarkErrorDetail {
+    fn from_single_error(code: &'static str, err: starlark::Error) -> Self {
+        let diag = StarlarkDiagnostic::from_starlark_error(code, &err, None);
+        Self {
+            rendered: format!("{err:#}"),
+            diagnostics: vec![diag],
+        }
+    }
+
+    fn from_errors(code: &'static str, errors: Vec<starlark::Error>) -> Self {
+        let diagnostics = errors
+            .iter()
+            .map(|e| StarlarkDiagnostic::from_starlark_error(code, e, None))
+            .collect();
+        let rendered = errors
+            .into_iter()
+            .map(|e| format!("{e:#}"))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        Self {
+            rendered,
+            diagnostics,
+        }
+    }
+
+    fn from_message(code: &'static str, message: impl Into<String>) -> Self {
+        let msg = message.into();
+        let diag = StarlarkDiagnostic::without_span(code, msg.clone(), None, None);
+        Self {
+            rendered: msg,
+            diagnostics: vec![diag],
+        }
+    }
+}
+
+impl fmt::Display for StarlarkErrorDetail {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.rendered)
+    }
+}
+
+impl Deref for StarlarkErrorDetail {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        &self.rendered
+    }
+}
+
+impl AsRef<str> for StarlarkErrorDetail {
+    fn as_ref(&self) -> &str {
+        &self.rendered
+    }
+}
+
 /// Errors produced when parsing, typechecking, or evaluating a `.star` statechart.
 #[derive(Debug, Error)]
 pub enum ChartCompileError {
@@ -173,13 +302,13 @@ pub enum ChartCompileError {
     LoadCycle(String),
 
     #[error("syntax error:\n{0}")]
-    Parse(String),
+    Parse(StarlarkErrorDetail),
 
     #[error("static typecheck failed:\n{0}")]
-    Typecheck(String),
+    Typecheck(StarlarkErrorDetail),
 
     #[error("evaluation error:\n{0}")]
-    Eval(String),
+    Eval(StarlarkErrorDetail),
 
     #[error("{}", format_ir_diagnostics(.diagnostics, .sources, DiagnosticRenderOptions { color: false }))]
     IrValidation {
@@ -188,7 +317,7 @@ pub enum ChartCompileError {
     },
 
     #[error("freeze error:\n{0}")]
-    Freeze(String),
+    Freeze(StarlarkErrorDetail),
 
     #[error("module `{module}` does not export `{symbol}`")]
     MissingExport { module: String, symbol: String },
@@ -553,7 +682,7 @@ pub fn compile_starlark_artifact_file_with_source(
         let val = root
             .frozen
             .get_option(symbol)
-            .map_err(|e| ChartCompileError::Eval(format!("{e:#}")))?
+            .map_err(|e| ChartCompileError::Eval(StarlarkErrorDetail::from_message("eval-error", format!("{e:#}"))))?
             .ok_or_else(|| ChartCompileError::MissingExport {
                 module: module_id.clone(),
                 symbol: symbol.to_owned(),
@@ -707,7 +836,7 @@ fn compile_module_recursive(
     let dialect = chart_dialect();
 
     let ast = AstModule::parse(module_id, source.to_owned(), &dialect)
-        .map_err(|e| ChartCompileError::Parse(format!("{e:#}")))?;
+        .map_err(|e| ChartCompileError::Parse(StarlarkErrorDetail::from_single_error("parse-error", e)))?;
 
     let mut ast_scan = if is_builtin_mod {
         AstScan::default()
@@ -757,13 +886,11 @@ fn compile_module_recursive(
     }
 
     if !type_errors.is_empty() {
-        let rendered = type_errors
-            .into_iter()
-            .map(|e| format!("{e:#}"))
-            .collect::<Vec<_>>()
-            .join("\n\n");
         visiting.remove(module_id);
-        return Err(ChartCompileError::Typecheck(rendered));
+        return Err(ChartCompileError::Typecheck(StarlarkErrorDetail::from_errors(
+            "typecheck-error",
+            type_errors,
+        )));
     }
 
     // Pass 2: Evaluate in a temporary heap and freeze into an immutable FrozenModule.
@@ -784,7 +911,7 @@ fn compile_module_recursive(
         })?;
         module
             .freeze()
-            .map_err(|e| ChartCompileError::Freeze(format!("{e:?}")))
+            .map_err(|e| ChartCompileError::Freeze(StarlarkErrorDetail::from_message("freeze-error", format!("{e:?}"))))
     })?;
 
     let mut precise_bindings: HashMap<String, Ty> = HashMap::new();
@@ -832,7 +959,7 @@ impl ChartCompileError {
             }
             _ => {}
         }
-        Self::Eval(format!("{err:#}"))
+        Self::Eval(StarlarkErrorDetail::from_single_error("eval-error", err))
     }
 
     /// Returns structured IR diagnostics when this failure is an IR/statechart validation error.
@@ -843,6 +970,124 @@ impl ChartCompileError {
                 sources,
             } => Some((diagnostics.as_slice(), sources)),
             _ => None,
+        }
+    }
+
+    /// Returns structured compiler diagnostics with exact AST/evaluator/IR spans when present.
+    pub fn structured_diagnostics(&self, fallback_file: &str) -> Vec<StarlarkDiagnostic> {
+        let attach_fallback = |mut d: StarlarkDiagnostic| {
+            if d.file.is_none() {
+                d.file = Some(fallback_file.to_owned());
+            }
+            d
+        };
+        match self {
+            Self::IrValidation { diagnostics, .. } => diagnostics
+                .iter()
+                .map(|diag| {
+                    let (file, line, column) = match &diag.span {
+                        Some(span) => (
+                            Some(span.file.clone()),
+                            Some(span.line as usize),
+                            Some(span.col as usize),
+                        ),
+                        None => (Some(fallback_file.to_owned()), None, None),
+                    };
+                    StarlarkDiagnostic {
+                        code: diag.code(),
+                        message: diag.error.to_string(),
+                        file,
+                        line,
+                        column,
+                        help: diag.help.clone(),
+                    }
+                })
+                .collect(),
+            Self::Parse(detail) | Self::Typecheck(detail) | Self::Eval(detail) | Self::Freeze(detail) => {
+                detail
+                    .diagnostics
+                    .iter()
+                    .cloned()
+                    .map(attach_fallback)
+                    .collect()
+            }
+            Self::Io { path, source } => vec![StarlarkDiagnostic::without_span(
+                "io-error",
+                format!("failed to read `{path}`: {source}"),
+                Some(fallback_file.to_owned()),
+                None,
+            )],
+            Self::LoadCycle(module) => vec![StarlarkDiagnostic::without_span(
+                "load-cycle",
+                format!("cyclic `load()` dependency detected involving `{module}`"),
+                Some(fallback_file.to_owned()),
+                Some("break the circular `load(...)` dependency between modules"),
+            )],
+            Self::MissingExport { module, symbol } => vec![StarlarkDiagnostic::without_span(
+                "missing-export",
+                format!("module `{module}` does not export `{symbol}`"),
+                Some(fallback_file.to_owned()),
+                Some("check the `--export` symbol name or define the variable at top level"),
+            )],
+            Self::NoStateChartExport { module } => vec![StarlarkDiagnostic::without_span(
+                "no-statechart-export",
+                format!("module `{module}` does not export any `StateChart`"),
+                Some(fallback_file.to_owned()),
+                Some("export a `statechart(...)` or `machine(...)` value at module scope"),
+            )],
+            Self::AmbiguousExport { module, candidates } => vec![StarlarkDiagnostic::without_span(
+                "ambiguous-export",
+                format!(
+                    "module `{module}` exports multiple `StateChart` values ({})",
+                    candidates.join(", ")
+                ),
+                Some(fallback_file.to_owned()),
+                Some("pass `--export <name>` to select one export"),
+            )],
+            Self::InvalidExportType {
+                module,
+                symbol,
+                actual,
+            } => vec![StarlarkDiagnostic::without_span(
+                "invalid-export-type",
+                format!("export `{symbol}` in `{module}` has type `{actual}`, expected `StateChart`"),
+                Some(fallback_file.to_owned()),
+                None,
+            )],
+            Self::NoTestSuiteExport { module } => vec![StarlarkDiagnostic::without_span(
+                "no-test-suite-export",
+                format!("module `{module}` does not export any `TestSuite`"),
+                Some(fallback_file.to_owned()),
+                None,
+            )],
+            Self::AmbiguousTestSuiteExport { module, candidates } => {
+                vec![StarlarkDiagnostic::without_span(
+                    "ambiguous-test-suite-export",
+                    format!(
+                        "module `{module}` exports multiple `TestSuite` values ({})",
+                        candidates.join(", ")
+                    ),
+                    Some(fallback_file.to_owned()),
+                    Some("pass `--export <name>` to select one test suite"),
+                )]
+            }
+            Self::NoEvalSuiteExport { module } => vec![StarlarkDiagnostic::without_span(
+                "no-eval-suite-export",
+                format!("module `{module}` does not export any `EvalSuite`"),
+                Some(fallback_file.to_owned()),
+                None,
+            )],
+            Self::AmbiguousEvalSuiteExport { module, candidates } => {
+                vec![StarlarkDiagnostic::without_span(
+                    "ambiguous-eval-suite-export",
+                    format!(
+                        "module `{module}` exports multiple `EvalSuite` values ({})",
+                        candidates.join(", ")
+                    ),
+                    Some(fallback_file.to_owned()),
+                    Some("pass `--export <name>` to select one eval suite"),
+                )]
+            }
         }
     }
 }
@@ -859,7 +1104,7 @@ fn extract_compiled_chart(
         Some(symbol) => {
             let val = frozen_module
                 .get_option(symbol)
-                .map_err(|e| ChartCompileError::Eval(format!("{e:#}")))?
+                .map_err(|e| ChartCompileError::Eval(StarlarkErrorDetail::from_message("eval-error", format!("{e:#}"))))?
                 .ok_or_else(|| ChartCompileError::MissingExport {
                     module: module_id.to_owned(),
                     symbol: symbol.to_owned(),
@@ -934,7 +1179,7 @@ fn extract_compiled_test_suite(
         Some(symbol) => {
             let val = frozen_module
                 .get_option(symbol)
-                .map_err(|e| ChartCompileError::Eval(format!("{e:#}")))?
+                .map_err(|e| ChartCompileError::Eval(StarlarkErrorDetail::from_message("eval-error", format!("{e:#}"))))?
                 .ok_or_else(|| ChartCompileError::MissingExport {
                     module: module_id.to_owned(),
                     symbol: symbol.to_owned(),
@@ -993,7 +1238,12 @@ fn extract_compiled_test_suite(
         .machine
         .to_value()
         .downcast_ref::<FrozenStarlarkMachine>()
-        .ok_or_else(|| ChartCompileError::Eval("TestSuite machine is not a FrozenStarlarkMachine".to_owned()))?;
+        .ok_or_else(|| {
+            ChartCompileError::Eval(StarlarkErrorDetail::from_message(
+                "eval-error",
+                "TestSuite machine is not a FrozenStarlarkMachine",
+            ))
+        })?;
 
     let heap = frozen_module.frozen_heap();
     let chart = compile_frozen_machine(machine, heap, loaded_modules, ast_scan, loaded_sources)?;
@@ -1026,7 +1276,7 @@ fn extract_compiled_eval_suite(
         Some(symbol) => {
             let val = frozen_module
                 .get_option(symbol)
-                .map_err(|e| ChartCompileError::Eval(format!("{e:#}")))?
+                .map_err(|e| ChartCompileError::Eval(StarlarkErrorDetail::from_message("eval-error", format!("{e:#}"))))?
                 .ok_or_else(|| ChartCompileError::MissingExport {
                     module: module_id.to_owned(),
                     symbol: symbol.to_owned(),
@@ -1086,7 +1336,10 @@ fn extract_compiled_eval_suite(
         .to_value()
         .downcast_ref::<FrozenStarlarkMachine>()
         .ok_or_else(|| {
-            ChartCompileError::Eval("EvalSuite machine is not a FrozenStarlarkMachine".to_owned())
+            ChartCompileError::Eval(StarlarkErrorDetail::from_message(
+                "eval-error",
+                "EvalSuite machine is not a FrozenStarlarkMachine",
+            ))
         })?;
 
     let heap = frozen_module.frozen_heap();
@@ -1249,8 +1502,11 @@ fn compile_frozen_machine_inner(
             .to_value()
             .downcast_ref::<FrozenStarlarkMachine>()
             .ok_or_else(|| {
-                ChartCompileError::Eval(format!(
-                    "child statechart slot `{chart_slot_id}` is not a FrozenStarlarkMachine"
+                ChartCompileError::Eval(StarlarkErrorDetail::from_message(
+                    "eval-error",
+                    format!(
+                        "child statechart slot `{chart_slot_id}` is not a FrozenStarlarkMachine"
+                    ),
                 ))
             })?;
         let child_id = child_machine.ir.0.id.clone();

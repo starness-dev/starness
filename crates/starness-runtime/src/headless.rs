@@ -4,22 +4,24 @@
 //! All wire types in this module avoid `#[serde(flatten)]` and internally tagged enums
 //! so deserialization remains safe with `serde_json/arbitrary_precision` enabled.
 
+use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
+use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use starness_ir::{BudgetOverride, BuiltinService, CanonicalMessage, IrDiagnostic};
 use starness_starlark::{
     ChartCompileError, CompiledArtifact, CompiledChart, compile_starlark_artifact_file,
-    compile_starlark_artifact_file_with_source,
+    compile_starlark_artifact_file_with_source, infer_decision_provider,
 };
 
-use crate::builtins::llm::execute_llm;
 use crate::engine::MachineStatus;
 use crate::exec_ctx::{ExecCtx, InvokeMeta};
+use crate::pricing::{DecisionModelCheck, LlmModelCheck, PricingService};
 use crate::trace::{TraceEvent, TraceHub, TraceRecord};
 use crate::usage::UsageReport;
 use crate::{
@@ -107,196 +109,231 @@ impl StructuredDiagnostic {
         }
     }
 
-    /// Converts a [`ChartCompileError`] into one or more spanned [`StructuredDiagnostic`]s.
+    /// Converts a [`ChartCompileError`] into one or more spanned [`StructuredDiagnostic`]s
+    /// using the structured AST, evaluator, and IR spans captured by `starness-starlark`.
     pub fn from_compile_error(fallback_file: &str, err: &ChartCompileError) -> Vec<Self> {
-        if let Some((diagnostics, _sources)) = err.ir_diagnostics() {
-            return diagnostics
-                .iter()
-                .map(|d| Self::from_ir_diagnostic(d, Some(fallback_file)))
-                .collect();
-        }
-
-        let (code, raw_message, default_help) = match err {
-            ChartCompileError::Io { path, source } => (
-                "io-error",
-                format!("failed to read `{path}`: {source}"),
-                None,
-            ),
-            ChartCompileError::LoadCycle(module) => (
-                "load-cycle",
-                format!("cyclic `load()` dependency detected involving `{module}`"),
-                Some("break the circular `load(...)` dependency between modules"),
-            ),
-            ChartCompileError::Parse(msg) => ("parse-error", msg.clone(), None),
-            ChartCompileError::Typecheck(msg) => ("typecheck-error", msg.clone(), None),
-            ChartCompileError::Eval(msg) => ("eval-error", msg.clone(), None),
-            ChartCompileError::Freeze(msg) => ("freeze-error", msg.clone(), None),
-            ChartCompileError::MissingExport { module, symbol } => (
-                "missing-export",
-                format!("module `{module}` does not export `{symbol}`"),
-                Some("check the `--export` symbol name or define the variable at top level"),
-            ),
-            ChartCompileError::NoStateChartExport { module } => (
-                "no-statechart-export",
-                format!("module `{module}` does not export any `StateChart`"),
-                Some("export a `statechart(...)` or `machine(...)` value at module scope"),
-            ),
-            ChartCompileError::AmbiguousExport { module, candidates } => (
-                "ambiguous-export",
-                format!(
-                    "module `{module}` exports multiple `StateChart` values ({})",
-                    candidates.join(", ")
-                ),
-                Some("pass `--export <name>` to select one export"),
-            ),
-            ChartCompileError::InvalidExportType {
-                module,
-                symbol,
-                actual,
-            } => (
-                "invalid-export-type",
-                format!("export `{symbol}` in `{module}` has type `{actual}`, expected `StateChart`"),
-                None,
-            ),
-            ChartCompileError::NoTestSuiteExport { module } => (
-                "no-test-suite-export",
-                format!("module `{module}` does not export any `TestSuite`"),
-                None,
-            ),
-            ChartCompileError::AmbiguousTestSuiteExport { module, candidates } => (
-                "ambiguous-test-suite-export",
-                format!(
-                    "module `{module}` exports multiple `TestSuite` values ({})",
-                    candidates.join(", ")
-                ),
-                Some("pass `--export <name>` to select one test suite"),
-            ),
-            ChartCompileError::NoEvalSuiteExport { module } => (
-                "no-eval-suite-export",
-                format!("module `{module}` does not export any `EvalSuite`"),
-                None,
-            ),
-            ChartCompileError::AmbiguousEvalSuiteExport { module, candidates } => (
-                "ambiguous-eval-suite-export",
-                format!(
-                    "module `{module}` exports multiple `EvalSuite` values ({})",
-                    candidates.join(", ")
-                ),
-                Some("pass `--export <name>` to select one eval suite"),
-            ),
-            ChartCompileError::IrValidation { .. } => unreachable!("handled above"),
-        };
-
-        let blocks: Vec<&str> = raw_message
-            .split("\n\n")
-            .map(str::trim)
-            .filter(|b| !b.is_empty())
-            .collect();
-
-        if matches!(
-            err,
-            ChartCompileError::Parse(_) | ChartCompileError::Typecheck(_) | ChartCompileError::Eval(_)
-        ) && blocks.len() > 1
-        {
-            return blocks
-                .into_iter()
-                .map(|block| parse_starlark_diagnostic_block(code, block, fallback_file, default_help))
-                .collect();
-        }
-
-        vec![parse_starlark_diagnostic_block(
-            code,
-            &raw_message,
-            fallback_file,
-            default_help,
-        )]
+        err.structured_diagnostics(fallback_file)
+            .into_iter()
+            .map(|d| Self {
+                severity: "error".to_owned(),
+                code: Some(d.code.to_owned()),
+                message: d.message,
+                file: d.file,
+                line: d.line,
+                column: d.column,
+                help: d.help,
+            })
+            .collect()
     }
 }
 
-fn parse_starlark_diagnostic_block(
-    code: &str,
-    raw: &str,
-    fallback_file: &str,
-    default_help: Option<&str>,
-) -> StructuredDiagnostic {
-    let location = extract_span_from_text(raw);
-    let (file, line, column) = match location {
-        Some((f, l, c)) => (Some(f), Some(l), Some(c)),
-        None => (Some(fallback_file.to_owned()), None, None),
-    };
-    let message = raw
-        .lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty())
-        .unwrap_or(raw)
-        .to_owned();
-    let help = raw
-        .lines()
-        .map(str::trim)
-        .find_map(|l| {
-            l.strip_prefix("= help:")
-                .or_else(|| l.strip_prefix("help:"))
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
-        })
-        .or_else(|| default_help.map(ToOwned::to_owned));
+/// Validates literal `@starness/decide` and `@starness/llm` model IDs (plus `Ctx` model defaults)
+/// against the embedded offline `models.dev` catalog (`PricingService::global()`).
+///
+/// Emits `StructuredDiagnostic` entries with code `"model-error"` (incompatible known model) or
+/// `"model-warning"` (deprecated or unknown model). Shared by `check_source`, `check_file`, and
+/// `starness check` so programmatic callers and the CLI agree on `ok`.
+pub fn validate_chart_models(file: &str, compiled: &CompiledChart) -> Vec<StructuredDiagnostic> {
+    let svc = PricingService::global();
+    let mut diagnostics = Vec::new();
 
-    StructuredDiagnostic {
-        severity: "error".to_owned(),
-        code: Some(code.to_owned()),
-        message,
-        file,
-        line,
-        column,
-        help,
-    }
-}
-
-fn extract_span_from_text(raw: &str) -> Option<(String, usize, usize)> {
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("-->").map(str::trim)
-            && let Some(parsed) = parse_file_line_col(rest)
-        {
-            return Some(parsed);
+    for site in &compiled.ast_scan.decision_model_sites {
+        if site.has_custom_endpoint {
+            continue;
         }
-        if let Some(parsed) = parse_file_line_col(trimmed) {
-            return Some(parsed);
-        }
-        if let Some(idx) = trimmed.find('(')
-            && let Some(end) = trimmed[idx + 1..].find(')')
-        {
-            let inside = &trimmed[idx + 1..idx + 1 + end];
-            if let Some(parsed) = parse_file_line_col(inside) {
-                return Some(parsed);
+        match svc.check_decision_model(&site.provider, &site.model) {
+            DecisionModelCheck::Supported => {}
+            DecisionModelCheck::KnownNonDecision {
+                detected_type,
+                supported_examples,
+            } => {
+                let supported = if supported_examples.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "; supported: [{}]",
+                        supported_examples
+                            .iter()
+                            .map(|m| format!("'{m}'"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                };
+                diagnostics.push(StructuredDiagnostic::error(
+                    Some("model-error"),
+                    format!(
+                        "{file}: `@starness/decide` provider `{}` does not support `{}` ({detected_type}){supported} (pass a custom `endpoint` to override, or run `starness models list --type decision`)",
+                        site.provider, site.model
+                    ),
+                    Some(file),
+                    None,
+                    None,
+                    None::<String>,
+                ));
+            }
+            DecisionModelCheck::Unknown { supported_examples } => {
+                let supported = if supported_examples.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "; supported: [{}]",
+                        supported_examples
+                            .iter()
+                            .map(|m| format!("'{m}'"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                };
+                diagnostics.push(StructuredDiagnostic::warning(
+                    Some("model-warning"),
+                    format!(
+                        "{file}: `@starness/decide` model `{}` is not in the local models.dev catalog for `{}`{supported}; run `starness models list --type decision --refresh`",
+                        site.model, site.provider
+                    ),
+                    Some(file),
+                ));
             }
         }
     }
-    None
-}
 
-fn parse_file_line_col(s: &str) -> Option<(String, usize, usize)> {
-    let candidate = s.split_whitespace().next()?;
-    let trimmed = candidate.trim_end_matches(':');
-    let mut parts = trimmed.rsplitn(3, ':');
-    let col_str = parts.next()?;
-    let line_str = parts.next()?;
-    let file_part = parts.next()?;
-    if file_part.is_empty() {
-        return None;
+    if compiled.ast_scan.uses_ctx_decision_model
+        && let Some(default_dm) = compiled
+            .ir
+            .context
+            .get("decision_model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        let inferred_prov = infer_decision_provider(default_dm);
+        match svc.check_decision_model(inferred_prov, default_dm) {
+            DecisionModelCheck::Supported => {}
+            DecisionModelCheck::KnownNonDecision {
+                detected_type,
+                supported_examples,
+            } => {
+                let supported = if supported_examples.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "; supported: [{}]",
+                        supported_examples
+                            .iter()
+                            .map(|m| format!("'{m}'"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                };
+                diagnostics.push(StructuredDiagnostic::error(
+                    Some("model-error"),
+                    format!(
+                        "{file}: Ctx default `decision_model = \"{default_dm}\"` ({detected_type}) is not supported by `{inferred_prov}` Decisions API{supported} (run `starness models list --type decision`)"
+                    ),
+                    Some(file),
+                    None,
+                    None,
+                    None::<String>,
+                ));
+            }
+            DecisionModelCheck::Unknown { .. } => {
+                diagnostics.push(StructuredDiagnostic::warning(
+                    Some("model-warning"),
+                    format!(
+                        "{file}: Ctx default `decision_model = \"{default_dm}\"` is not in the local models.dev catalog; run `starness models list --type decision --refresh`"
+                    ),
+                    Some(file),
+                ));
+            }
+        }
     }
-    // Avoid matching URLs like `https://host:8080/path` or timestamps.
-    if file_part.contains("://") {
-        return None;
+
+    for site in &compiled.ast_scan.llm_model_sites {
+        if site.has_custom_endpoint {
+            continue;
+        }
+        match svc.check_llm_model(&site.model) {
+            LlmModelCheck::Supported { deprecated: false } => {}
+            LlmModelCheck::Supported { deprecated: true } => {
+                diagnostics.push(StructuredDiagnostic::warning(
+                    Some("model-warning"),
+                    format!(
+                        "{file}: `@starness/llm` model `{}` is marked deprecated in models.dev (run `starness models list` for current models)",
+                        site.model
+                    ),
+                    Some(file),
+                ));
+            }
+            LlmModelCheck::KnownNonChat { detected_type } => {
+                diagnostics.push(StructuredDiagnostic::error(
+                    Some("model-error"),
+                    format!(
+                        "{file}: `@starness/llm` model `{}` is a `{detected_type}` model and cannot be used with `invoke_llm` (pass a custom `endpoint` to override, or run `starness models list`)",
+                        site.model
+                    ),
+                    Some(file),
+                    None,
+                    None,
+                    None::<String>,
+                ));
+            }
+            LlmModelCheck::Unknown => {
+                diagnostics.push(StructuredDiagnostic::warning(
+                    Some("model-warning"),
+                    format!(
+                        "{file}: `@starness/llm` model `{}` is not in the local models.dev catalog (run `starness models list --refresh` or ignore if local/fine-tuned)",
+                        site.model
+                    ),
+                    Some(file),
+                ));
+            }
+        }
     }
-    let line: usize = line_str.parse().ok()?;
-    let col_clean: String = col_str.chars().take_while(char::is_ascii_digit).collect();
-    let col: usize = col_clean.parse().ok()?;
-    if line == 0 || col == 0 {
-        return None;
+
+    if compiled.ast_scan.uses_ctx_llm_model
+        && let Some(default_m) = compiled
+            .ir
+            .context
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        match svc.check_llm_model(default_m) {
+            LlmModelCheck::Supported { deprecated: false } => {}
+            LlmModelCheck::Supported { deprecated: true } => {
+                diagnostics.push(StructuredDiagnostic::warning(
+                    Some("model-warning"),
+                    format!(
+                        "{file}: Ctx default `model = \"{default_m}\"` is marked deprecated in models.dev (run `starness models list`)"
+                    ),
+                    Some(file),
+                ));
+            }
+            LlmModelCheck::KnownNonChat { detected_type } => {
+                diagnostics.push(StructuredDiagnostic::error(
+                    Some("model-error"),
+                    format!(
+                        "{file}: Ctx default `model = \"{default_m}\"` is a `{detected_type}` model and cannot be used with `invoke_llm` (run `starness models list`)"
+                    ),
+                    Some(file),
+                    None,
+                    None,
+                    None::<String>,
+                ));
+            }
+            LlmModelCheck::Unknown => {
+                diagnostics.push(StructuredDiagnostic::warning(
+                    Some("model-warning"),
+                    format!(
+                        "{file}: Ctx default `model = \"{default_m}\"` is not in the local models.dev catalog (run `starness models list --refresh`)"
+                    ),
+                    Some(file),
+                ));
+            }
+        }
     }
-    Some((file_part.to_owned(), line, col))
+
+    diagnostics
 }
 
 /// Structured result of checking one `.star` artifact (or external `.ui.json` sheet).
@@ -376,17 +413,24 @@ fn artifact_to_check_report(
     artifact: CompiledArtifact,
     elapsed: Duration,
 ) -> CheckFileReport {
-    let (kind, machine_id) = match artifact {
-        CompiledArtifact::Chart(c) => ("statechart", Some(c.ir.id)),
-        CompiledArtifact::TestSuite(s) => ("test_suite", Some(s.chart.ir.id)),
-        CompiledArtifact::EvalSuite(s) => ("eval_suite", Some(s.chart.ir.id)),
+    let (kind, machine_id, diagnostics) = match artifact {
+        CompiledArtifact::Chart(c) => {
+            let diags = validate_chart_models(file, &c);
+            ("statechart", Some(c.ir.id), diags)
+        }
+        CompiledArtifact::TestSuite(s) => ("test_suite", Some(s.chart.ir.id), Vec::new()),
+        CompiledArtifact::EvalSuite(s) => {
+            let diags = validate_chart_models(file, &s.chart);
+            ("eval_suite", Some(s.chart.ir.id), diags)
+        }
     };
+    let ok = !diagnostics.iter().any(|d| d.severity == "error");
     CheckFileReport {
-        ok: true,
+        ok,
         file: file.to_owned(),
         kind: kind.to_owned(),
         machine_id,
-        diagnostics: Vec::new(),
+        diagnostics,
         duration_ms: duration_ms_u64(elapsed),
     }
 }
@@ -480,8 +524,12 @@ pub fn count_transitions(records: &[TraceRecord]) -> usize {
         .count()
 }
 
-/// Executes a compiled statechart headlessly (sync via [`StarnessSyncRunner`] or async via
-/// [`StarnessActor`]) and returns a structured [`RunResult`].
+/// Executes a compiled statechart headlessly and returns a structured [`RunResult`].
+///
+/// Automatically routes execution to [`StarnessActor`] (async) when `options.force_async` is
+/// `true` or the chart declares any built-in service invoke, any `after(...)` timer transition,
+/// or any invoke registered as an async service on `options.callbacks`. Pure synchronous charts
+/// execute on [`StarnessSyncRunner`].
 pub async fn run_chart_headless(chart: &CompiledChart, options: HeadlessRunOptions) -> RunResult {
     let started = Instant::now();
     let machine_id = chart.ir.id.clone();
@@ -500,9 +548,21 @@ pub async fn run_chart_headless(chart: &CompiledChart, options: HeadlessRunOptio
         }
     } else if let Some(raw_input) = options.input.as_ref() {
         if let Some(patch_map) = raw_input.as_object() {
-            if let Value::Object(ctx_map) = &mut prepared.ir.context {
-                for (k, v) in patch_map {
-                    ctx_map.insert(k.clone(), v.clone());
+            match &mut prepared.ir.context {
+                Value::Object(ctx_map) => {
+                    for (k, v) in patch_map {
+                        ctx_map.insert(k.clone(), v.clone());
+                    }
+                }
+                Value::Null => {
+                    prepared.ir.context = Value::Object(patch_map.clone());
+                }
+                _ => {
+                    return RunResult::from_error(
+                        machine_id,
+                        "cannot merge object launch input into non-object initial context",
+                        duration_ms_u64(started.elapsed()),
+                    );
                 }
             }
         } else if !raw_input.is_null() {
@@ -514,8 +574,7 @@ pub async fn run_chart_headless(chart: &CompiledChart, options: HeadlessRunOptio
         }
     }
 
-    let uses_builtin_async = chart_uses_builtin_services(&prepared);
-    let run_async = options.force_async || uses_builtin_async;
+    let run_async = options.force_async || chart_requires_async(&prepared, options.callbacks.as_ref());
 
     if run_async {
         run_chart_headless_async(&prepared, options, started).await
@@ -530,9 +589,7 @@ fn run_chart_headless_sync(
     started: Instant,
 ) -> RunResult {
     let machine_id = chart.ir.id.clone();
-    let mut callbacks = options
-        .callbacks
-        .unwrap_or_default();
+    let mut callbacks = options.callbacks.unwrap_or_default();
     if let Some(budget) = options.budget_override {
         callbacks = callbacks.with_budget_override(budget);
     }
@@ -561,6 +618,23 @@ fn run_chart_headless_sync(
         }
     }
 
+    let output = match runner.resolved_output() {
+        Ok(val) => val,
+        Err(err) => {
+            if run_error.is_none() {
+                run_error = Some(err.to_string());
+            }
+            runner.output().clone()
+        }
+    };
+    if run_error.is_none() && runner.status() == MachineStatus::Error {
+        run_error = Some(
+            runner
+                .error()
+                .unwrap_or("machine entered error state")
+                .to_owned(),
+        );
+    }
     let status_enum = if run_error.is_some() {
         MachineStatus::Error
     } else {
@@ -568,9 +642,6 @@ fn run_chart_headless_sync(
     };
     let done = runner.is_done();
     let final_states = runner.active_states();
-    let output = runner
-        .resolved_output()
-        .unwrap_or_else(|_| runner.output().clone());
     let context = runner.context().clone();
     let usage = runner.usage_report();
     let hub = runner.trace_hub();
@@ -621,27 +692,39 @@ async fn run_chart_headless_async(
     let timeout = options.timeout.unwrap_or(Duration::from_secs(300));
     let mut run_error: Option<String> = None;
 
-    for ev in &options.events {
-        if actor.is_done() {
-            break;
-        }
-        let res = if ev.payload.is_null() {
-            actor.send(&ev.event_type).await
-        } else {
-            actor
-                .send_with_payload(&ev.event_type, ev.payload.clone())
-                .await
-        };
-        if let Err(err) = res {
-            run_error = Some(err.to_string());
-            break;
-        }
-        if wait_until_quiescent_or_done(&actor, chart, timeout)
+    if !options.events.is_empty()
+        && !actor.is_done()
+        && active_states_have_autonomous_work(&chart.ir, &actor.active_states())
+        && wait_until_quiescent_or_done(&actor, chart, timeout)
             .await
             .is_err()
-        {
-            run_error = Some(format!("execution timed out after {}s", timeout.as_secs()));
-            break;
+    {
+        run_error = Some(format!("execution timed out after {}s", timeout.as_secs()));
+    }
+
+    if run_error.is_none() {
+        for ev in &options.events {
+            if actor.is_done() {
+                break;
+            }
+            let res = if ev.payload.is_null() {
+                actor.send(&ev.event_type).await
+            } else {
+                actor
+                    .send_with_payload(&ev.event_type, ev.payload.clone())
+                    .await
+            };
+            if let Err(err) = res {
+                run_error = Some(err.to_string());
+                break;
+            }
+            if wait_until_quiescent_or_done(&actor, chart, timeout)
+                .await
+                .is_err()
+            {
+                run_error = Some(format!("execution timed out after {}s", timeout.as_secs()));
+                break;
+            }
         }
     }
 
@@ -665,6 +748,15 @@ async fn run_chart_headless_async(
         run_error = Some(err.to_owned());
     }
 
+    let output = match actor.resolved_output().await {
+        Ok(val) => val,
+        Err(err) => {
+            if run_error.is_none() {
+                run_error = Some(err.to_string());
+            }
+            actor.output()
+        }
+    };
     let status_enum = if run_error.is_some() {
         MachineStatus::Error
     } else {
@@ -672,10 +764,6 @@ async fn run_chart_headless_async(
     };
     let done = actor.is_done();
     let final_states = actor.active_states();
-    let output = actor
-        .resolved_output()
-        .await
-        .unwrap_or_else(|_| actor.output());
     let context = actor.context().await.unwrap_or(Value::Null);
     let usage = actor.usage_report();
     actor.stop().await;
@@ -724,28 +812,45 @@ async fn wait_until_quiescent_or_done(
     }
 }
 
-fn chart_uses_builtin_services(chart: &CompiledChart) -> bool {
-    fn walk(states: &indexmap::IndexMap<starness_ir::StateId, starness_ir::StateNodeDef>) -> bool {
+fn chart_requires_async(chart: &CompiledChart, callbacks: Option<&HostCallbacks>) -> bool {
+    fn walk(
+        states: &indexmap::IndexMap<starness_ir::StateId, starness_ir::StateNodeDef>,
+        callbacks: Option<&HostCallbacks>,
+    ) -> bool {
         for node in states.values() {
+            if !node.after().is_empty() {
+                return true;
+            }
             for inv in node.invoke() {
-                if starness_starlark::is_builtin_service(inv.service_ref().display_label()) {
+                let service_ref = inv.service_ref();
+                let label = service_ref.display_label();
+                if starness_starlark::is_builtin_service(label)
+                    || callbacks.is_some_and(|cb| cb.has_async_service(label))
+                {
                     return true;
                 }
             }
             if let Some(children) = node.children()
-                && walk(children)
+                && walk(children, callbacks)
             {
                 return true;
             }
         }
         false
     }
-    walk(&chart.ir.states)
+    walk(&chart.ir.states, callbacks)
 }
 
 /// Request payload for [`complete_llm_headless`], executing `@starness/llm` directly
 /// without temporary `.star` files or subprocesses.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// Security invariants:
+/// - `api_key` is redacted in `Debug` output, omitted during `Serialize` (`skip_serializing`),
+///   and registered with [`ExecCtx`] secret scrubbing before calling the driver so upstream
+///   errors echoing credentials cannot leak raw key material.
+/// - `temperature` and `top_p` must be finite (`NaN` and `±Infinity` are rejected).
+/// - `tool_choice` accepts `"auto"`, `"none"`, `"required"`, or a concrete tool name.
+#[derive(Clone, Serialize, Deserialize)]
 pub struct LlmCompletionRequest {
     pub model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -758,7 +863,7 @@ pub struct LlmCompletionRequest {
     pub schema: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub endpoint: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing)]
     pub api_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f64>,
@@ -781,7 +886,32 @@ pub struct LlmCompletionRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tool_choice: Option<Value>,
+    pub tool_choice: Option<String>,
+}
+
+impl fmt::Debug for LlmCompletionRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LlmCompletionRequest")
+            .field("model", &self.model)
+            .field("system", &self.system)
+            .field("prompt", &self.prompt)
+            .field("messages", &self.messages)
+            .field("schema", &self.schema)
+            .field("endpoint", &self.endpoint)
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .field("temperature", &self.temperature)
+            .field("max_tokens", &self.max_tokens)
+            .field("top_p", &self.top_p)
+            .field("reasoning_effort", &self.reasoning_effort)
+            .field("timeout_ms", &self.timeout_ms)
+            .field("stream", &self.stream)
+            .field("billing", &self.billing)
+            .field("pricing", &self.pricing)
+            .field("context", &self.context)
+            .field("tools", &self.tools)
+            .field("tool_choice", &self.tool_choice)
+            .finish()
+    }
 }
 
 impl LlmCompletionRequest {
@@ -799,12 +929,18 @@ impl LlmCompletionRequest {
             model_map.insert("api_key".to_owned(), Value::String(key.clone()));
         }
         if let Some(temp) = self.temperature {
+            if !temp.is_finite() {
+                bail!("`LlmCompletionRequest.temperature` must be a finite number");
+            }
             model_map.insert("temperature".to_owned(), serde_json::json!(temp));
         }
         if let Some(max_tok) = self.max_tokens {
             model_map.insert("max_tokens".to_owned(), serde_json::json!(max_tok));
         }
         if let Some(top_p) = self.top_p {
+            if !top_p.is_finite() {
+                bail!("`LlmCompletionRequest.top_p` must be a finite number");
+            }
             model_map.insert("top_p".to_owned(), serde_json::json!(top_p));
         }
         if let Some(effort) = &self.reasoning_effort {
@@ -844,10 +980,18 @@ impl LlmCompletionRequest {
             input.insert("tools".to_owned(), tools.clone());
         }
         if let Some(tc) = &self.tool_choice {
-            input.insert("tool_choice".to_owned(), tc.clone());
+            input.insert("tool_choice".to_owned(), Value::String(tc.clone()));
         }
         Ok(Value::Object(input))
     }
+}
+
+/// Structured tool call returned by [`complete_llm_headless`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LlmToolCall {
+    pub id: String,
+    pub name: String,
+    pub args: Value,
 }
 
 /// Versioned structured result returned by [`complete_llm_headless`].
@@ -855,17 +999,34 @@ impl LlmCompletionRequest {
 pub struct LlmCompletionResult {
     pub schema_version: u32,
     pub ok: bool,
+    #[serde(default)]
+    pub provider: String,
     pub model: String,
     pub message: CanonicalMessage,
     pub text: String,
+    /// Parsed structured JSON output when `schema` was requested and the turn did not invoke tools.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub structured: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<LlmToolCall>,
     pub usage: UsageReport,
     pub duration_ms: u64,
 }
 
-/// Invokes the built-in `@starness/llm` driver directly via [`ExecCtx`] without creating
-/// temporary `.star` files or spawning subprocesses.
+/// Invokes `@starness/llm` headlessly through `callbacks` without creating temporary `.star`
+/// files or spawning subprocesses.
+///
+/// Dispatch precedence:
+/// 1. Custom async service registered on `callbacks` for `BuiltinService::Llm`.
+/// 2. Attached `EffectDriver` on `callbacks`.
+/// 3. Built-in `crate::builtins::llm::execute_llm`.
+///
+/// Note on OS keychain scoping: the invocation attaches a [`TraceHub`] with machine id
+/// `"headless_llm"`, so keychain credential fallbacks look up `headless_llm/<ENV_NAME>`.
 pub async fn complete_llm_headless(
     req: LlmCompletionRequest,
     callbacks: Arc<HostCallbacks>,
@@ -887,8 +1048,21 @@ pub async fn complete_llm_headless(
             branch_name: None,
         }),
     );
+    if let Some(raw_key) = req.api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        exec.register_secret_redaction(SecretString::from(raw_key.to_owned()), "<secret:api_key>");
+    }
 
-    let out = execute_llm(&exec, Value::Null, driver_input).await?;
+    let raw_out = callbacks.dispatch_llm(&exec, driver_input).await;
+    let scrubbed_res = exec.scrub_outcome(raw_out);
+    let usage = hub.usage_report();
+    hub.close();
+    let out = scrubbed_res?;
+
+    let provider = out
+        .get("provider")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
     let model = out
         .get("model")
         .and_then(Value::as_str)
@@ -899,29 +1073,55 @@ pub async fn complete_llm_headless(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_owned();
+    let reasoning = out
+        .get("reasoning")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let stop_reason = out
+        .get("stop_reason")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let tool_calls: Vec<LlmToolCall> = out
+        .get("tool_calls")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| serde_json::from_value::<LlmToolCall>(v.clone()).ok())
+                .collect()
+        })
+        .unwrap_or_default();
     let message: CanonicalMessage = serde_json::from_value(
         out.get("message")
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("`@starness/llm` response missing `message`"))?,
     )
     .context("failed deserializing canonical assistant message from `@starness/llm`")?;
-    let structured = out.get("structured").filter(|v| !v.is_null()).cloned();
-    let usage = hub.usage_report();
-    hub.close();
+    let structured = if tool_calls.is_empty() {
+        out.get("structured").filter(|v| !v.is_null()).cloned()
+    } else {
+        None
+    };
 
     Ok(LlmCompletionResult {
         schema_version: HEADLESS_SCHEMA_VERSION,
         ok: true,
+        provider,
         model,
         message,
         text,
         structured,
+        reasoning,
+        stop_reason,
+        tool_calls,
         usage,
         duration_ms: duration_ms_u64(started.elapsed()),
     })
 }
 
-fn duration_ms_u64(elapsed: Duration) -> u64 {
+/// Converts a [`Duration`] to milliseconds, saturating at `u64::MAX`.
+pub fn duration_ms_u64(elapsed: Duration) -> u64 {
     u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
 }
 
@@ -1171,6 +1371,7 @@ chart = statechart(
 
         assert_eq!(result.schema_version, HEADLESS_SCHEMA_VERSION);
         assert!(result.ok);
+        assert_eq!(result.provider, "openai_resp");
         assert_eq!(result.model, "gpt-6-luna");
         assert_eq!(result.text, "{\"verdict\":\"approve\",\"confidence\":0.95}");
         assert_eq!(result.message.text(), result.text);
@@ -1181,5 +1382,655 @@ chart = statechart(
         assert_eq!(result.usage.totals.tokens.input_tokens, 24);
         assert_eq!(result.usage.totals.tokens.output_tokens, 12);
         assert_eq!(result.usage.totals.tokens.total_tokens, 36);
+    }
+
+    fn base_llm_req(endpoint: String) -> LlmCompletionRequest {
+        LlmCompletionRequest {
+            model: "gpt-6-luna".to_owned(),
+            system: Some("Be concise.".to_owned()),
+            prompt: Some("Say hi".to_owned()),
+            messages: Vec::new(),
+            schema: None,
+            endpoint: Some(endpoint),
+            api_key: None,
+            temperature: Some(0.0),
+            max_tokens: Some(64),
+            top_p: None,
+            reasoning_effort: None,
+            timeout_ms: Some(5000),
+            stream: false,
+            billing: Some("local".to_owned()),
+            pricing: None,
+            context: None,
+            tools: None,
+            tool_choice: None,
+        }
+    }
+
+    #[test]
+    fn check_source_handles_spaces_in_paths_multiline_errors_eval_blanks_and_models() {
+        // Space in path + syntax error
+        let space_syntax = check_source(
+            "/tmp/my workflows/bad syntax.star",
+            "def broken(\n    x,\n",
+            None,
+        );
+        assert!(!space_syntax.ok);
+        assert_eq!(space_syntax.diagnostics.len(), 1);
+        let d = &space_syntax.diagnostics[0];
+        assert_eq!(d.code.as_deref(), Some("parse-error"));
+        assert_eq!(d.file.as_deref(), Some("/tmp/my workflows/bad syntax.star"));
+        assert!(d.line.is_some() && d.column.is_some());
+
+        // Multiple static type errors preserve separate diagnostics and exact spans
+        let multi_ty = check_source(
+            "/tmp/my workflows/multi ty.star",
+            r#"
+def f(x: int) -> str:
+    return x
+
+def g(y: str) -> int:
+    return y
+"#,
+            None,
+        );
+        assert!(!multi_ty.ok);
+        assert_eq!(
+            multi_ty.diagnostics.len(),
+            2,
+            "expected 2 distinct typecheck diagnostics, got: {:?}",
+            multi_ty.diagnostics
+        );
+        for diag in &multi_ty.diagnostics {
+            assert_eq!(diag.code.as_deref(), Some("typecheck-error"));
+            assert_eq!(diag.file.as_deref(), Some("/tmp/my workflows/multi ty.star"));
+            assert!(diag.line.is_some() && diag.column.is_some());
+        }
+
+        // Single eval traceback containing blank lines stays one diagnostic
+        let eval_blank = check_source(
+            "/tmp/my workflows/eval blank.star",
+            r#"
+fail("line one\n\nline two")
+"#,
+            None,
+        );
+        assert!(!eval_blank.ok);
+        assert_eq!(eval_blank.diagnostics.len(), 1);
+        assert_eq!(eval_blank.diagnostics[0].code.as_deref(), Some("eval-error"));
+        assert_eq!(
+            eval_blank.diagnostics[0].file.as_deref(),
+            Some("/tmp/my workflows/eval blank.star")
+        );
+
+        // Model catalog parity: decision-only model in invoke_llm fails with model-error
+        let bad_model = check_source(
+            "bad_model.star",
+            r#"
+load("@starness/llm", "invoke_llm")
+S = state_space("ask", "done")
+chart = statechart(
+    id = "bad_llm_model",
+    initial = S.ask,
+    states = {
+        S.ask: state(
+            invoke = invoke_llm(model = "typesafe/jev-1.14", prompt = "hi", on_done = S.done),
+        ),
+        S.done: final_state(),
+    },
+)
+"#,
+            None,
+        );
+        assert!(!bad_model.ok);
+        assert!(
+            bad_model
+                .diagnostics
+                .iter()
+                .any(|d| d.severity == "error" && d.code.as_deref() == Some("model-error")),
+            "expected model-error, got: {:?}",
+            bad_model.diagnostics
+        );
+
+        // Unknown model ID emits warning while keeping ok = true
+        let warn_model = check_source(
+            "warn_model.star",
+            r#"
+load("@starness/llm", "invoke_llm")
+S = state_space("ask", "done")
+chart = statechart(
+    id = "warn_llm_model",
+    initial = S.ask,
+    states = {
+        S.ask: state(
+            invoke = invoke_llm(model = "local-finetune-xyz-999", prompt = "hi", on_done = S.done),
+        ),
+        S.done: final_state(),
+    },
+)
+"#,
+            None,
+        );
+        assert!(warn_model.ok, "unexpected error: {:?}", warn_model.diagnostics);
+        assert!(
+            warn_model
+                .diagnostics
+                .iter()
+                .any(|d| d.severity == "warning" && d.code.as_deref() == Some("model-warning")),
+            "expected model-warning, got: {:?}",
+            warn_model.diagnostics
+        );
+    }
+
+    #[tokio::test]
+    async fn run_chart_headless_covers_init_invoke_null_ctx_timers_and_final_errors() {
+        // 1. Initial-state autonomous invoke settles before options.events[0]
+        let init_invoke_chart = compile_starlark_str(
+            "init_invoke.star",
+            r#"
+S = state_space("boot", "ready", "done")
+chart = statechart(
+    id = "init_invoke_headless",
+    initial = S.boot,
+    context = {"booted": False},
+    states = {
+        S.boot: state(
+            invoke = invoke(
+                src = "boot_svc",
+                on_done = outcome(
+                    target = S.ready,
+                    assign = lambda ctx, ev: update(ctx, booted = True),
+                ),
+            ),
+        ),
+        S.ready: state(
+            on = [transition(event = "FINISH", target = S.done)],
+        ),
+        S.done: final_state(output = lambda ctx: {"booted": ctx["booted"]}),
+    },
+)
+"#,
+            None,
+        )
+        .unwrap();
+        let res = run_chart_headless(
+            &init_invoke_chart,
+            HeadlessRunOptions {
+                events: vec![RunEventInput::simple("FINISH")],
+                callbacks: Some(HostCallbacks::new().on_async_service(
+                    "boot_svc",
+                    |_exec, _ctx, _inp| async {
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                        Ok(json!({"ok": true}))
+                    },
+                )),
+                timeout: Some(Duration::from_secs(5)),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(res.ok, "expected ok, got error: {:?}", res.error);
+        assert_eq!(res.final_states, vec!["done"]);
+        assert_eq!(res.output, json!({"booted": true}));
+
+        // 2. Null default context merges object launch input cleanly (sync & async parity)
+        let null_ctx_chart = compile_starlark_str(
+            "null_ctx.star",
+            r#"
+S = state_space("idle", "done")
+chart = statechart(
+    id = "null_ctx_chart",
+    initial = S.idle,
+    states = {
+        S.idle: state(on = [transition(event = "GO", target = S.done)]),
+        S.done: final_state(output = lambda ctx: ctx),
+    },
+)
+"#,
+            None,
+        )
+        .unwrap();
+        let sync_null = run_chart_headless(
+            &null_ctx_chart,
+            HeadlessRunOptions {
+                input: Some(json!({"k": "v"})),
+                events: vec![RunEventInput::simple("GO")],
+                force_async: false,
+                ..Default::default()
+            },
+        )
+        .await;
+        let async_null = run_chart_headless(
+            &null_ctx_chart,
+            HeadlessRunOptions {
+                input: Some(json!({"k": "v"})),
+                events: vec![RunEventInput::simple("GO")],
+                force_async: true,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(sync_null.ok && async_null.ok);
+        assert_eq!(sync_null.context, json!({"k": "v"}));
+        assert_eq!(async_null.context, json!({"k": "v"}));
+        assert_eq!(sync_null.output, async_null.output);
+        assert_eq!(sync_null.transitions, async_null.transitions);
+
+        // 3. after(...) timer chart routes to async automatically even with force_async = false
+        let timer_chart = compile_starlark_str(
+            "timer_auto_async.star",
+            r#"
+S = state_space("waiting", "done")
+chart = statechart(
+    id = "timer_auto_async",
+    initial = S.waiting,
+    states = {
+        S.waiting: state(after = [after(delay = 20, target = S.done)]),
+        S.done: final_state(output = {"fired": True}),
+    },
+)
+"#,
+            None,
+        )
+        .unwrap();
+        let timer_res = run_chart_headless(
+            &timer_chart,
+            HeadlessRunOptions {
+                force_async: false,
+                timeout: Some(Duration::from_secs(5)),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(timer_res.ok, "timer error: {:?}", timer_res.error);
+        assert!(timer_res.done);
+        assert_eq!(timer_res.final_states, vec!["done"]);
+        assert_eq!(timer_res.output, json!({"fired": true}));
+
+        // 4. Failing final output callable surfaces ok = false and error text in sync & async
+        let bad_output_chart = compile_starlark_str(
+            "bad_output.star",
+            r#"
+S = state_space("idle", "done")
+def boom(ctx):
+    fail("output exploded")
+chart = statechart(
+    id = "bad_output",
+    initial = S.idle,
+    states = {
+        S.idle: state(on = [transition(event = "GO", target = S.done)]),
+        S.done: final_state(output = boom),
+    },
+)
+"#,
+            None,
+        )
+        .unwrap();
+        for force_async in [false, true] {
+            let bad = run_chart_headless(
+                &bad_output_chart,
+                HeadlessRunOptions {
+                    events: vec![RunEventInput::simple("GO")],
+                    force_async,
+                    ..Default::default()
+                },
+            )
+            .await;
+            assert!(!bad.ok, "expected failure when force_async={force_async}");
+            assert_eq!(bad.status, "error");
+            assert!(
+                bad.error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("output exploded")),
+                "unexpected error for force_async={force_async}: {:?}",
+                bad.error
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn complete_llm_headless_scrubs_secrets_redacts_debug_and_rejects_non_finite() {
+        let secret_key = "sk-secret-do-not-leak-9999";
+        let mut req = base_llm_req("http://127.0.0.1:9/v1".to_owned());
+        req.api_key = Some(secret_key.to_owned());
+
+        let debug_str = format!("{req:?}");
+        assert!(!debug_str.contains(secret_key), "Debug leaked api_key: {debug_str}");
+        assert!(debug_str.contains("<redacted>"));
+
+        let serialized = serde_json::to_string(&req).unwrap();
+        assert!(
+            !serialized.contains(secret_key) && !serialized.contains("api_key"),
+            "Serialize leaked api_key: {serialized}"
+        );
+
+        let mut bad_temp = base_llm_req("http://127.0.0.1:9/v1".to_owned());
+        bad_temp.temperature = Some(f64::NAN);
+        let err = complete_llm_headless(bad_temp, Arc::new(HostCallbacks::with_builtins()))
+            .await
+            .expect_err("NaN temperature must fail");
+        assert!(err.to_string().contains("finite"));
+
+        let mut bad_top_p = base_llm_req("http://127.0.0.1:9/v1".to_owned());
+        bad_top_p.top_p = Some(f64::INFINITY);
+        let err = complete_llm_headless(bad_top_p, Arc::new(HostCallbacks::with_builtins()))
+            .await
+            .expect_err("Infinite top_p must fail");
+        assert!(err.to_string().contains("finite"));
+
+        // Mock server returns HTTP 401 echoing the Authorization header token
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req_text = String::from_utf8_lossy(&buf[..n]).to_string();
+            let echoed = req_text
+                .lines()
+                .find(|l| l.to_ascii_lowercase().starts_with("authorization:"))
+                .unwrap_or("missing");
+            let body = json!({ "error": { "message": format!("bad auth: {echoed}") } }).to_string();
+            let resp = format!(
+                "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let mut auth_req = base_llm_req(format!("http://{addr}/v1"));
+        auth_req.api_key = Some(secret_key.to_owned());
+        let err = complete_llm_headless(auth_req, Arc::new(HostCallbacks::with_builtins()))
+            .await
+            .expect_err("401 must return error");
+        server.await.unwrap();
+        let rendered = format!("{err:#}");
+        assert!(
+            !rendered.contains(secret_key),
+            "secret leaked in error message: {rendered}"
+        );
+        assert!(
+            rendered.contains("<secret:api_key>"),
+            "expected placeholder in error: {rendered}"
+        );
+    }
+
+    #[tokio::test]
+    async fn complete_llm_headless_stream_parity_tool_calls_callbacks_and_budget() {
+        // 1. Streaming vs non-streaming parity over real mock HTTP Responses API
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for idx in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 8192];
+                let _ = sock.read(&mut buf).await.unwrap();
+                if idx == 0 {
+                    let body = json!({
+                        "id": "resp_sync",
+                        "object": "response",
+                        "model": "gpt-6-luna",
+                        "status": "completed",
+                        "output": [{
+                            "type": "message",
+                            "id": "msg_1",
+                            "role": "assistant",
+                            "status": "completed",
+                            "content": [{ "type": "output_text", "text": "hello parity", "annotations": [] }]
+                        }],
+                        "usage": { "input_tokens": 11, "output_tokens": 5, "total_tokens": 16 }
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                } else {
+                    let sse = concat!(
+                        "event: response.output_text.delta\n",
+                        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello \"}\n\n",
+                        "event: response.output_text.delta\n",
+                        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"parity\"}\n\n",
+                        "event: response.completed\n",
+                        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_stream\",\"object\":\"response\",\"model\":\"gpt-6-luna\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"id\":\"msg_2\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"hello parity\",\"annotations\":[]}]}],\"usage\":{\"input_tokens\":11,\"output_tokens\":5,\"total_tokens\":16}}}\n\n",
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        sse.len(),
+                        sse
+                    );
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                }
+            }
+        });
+
+        let mut req_ns = base_llm_req(format!("http://{addr}/v1"));
+        req_ns.stream = false;
+        let res_ns = complete_llm_headless(req_ns, Arc::new(HostCallbacks::with_builtins()))
+            .await
+            .expect("non-streaming call");
+        let mut req_s = base_llm_req(format!("http://{addr}/v1"));
+        req_s.stream = true;
+        let res_s = complete_llm_headless(req_s, Arc::new(HostCallbacks::with_builtins()))
+            .await
+            .expect("streaming call");
+        server.await.unwrap();
+
+        assert_eq!(res_ns.provider, res_s.provider);
+        assert_eq!(res_ns.model, res_s.model);
+        assert_eq!(res_ns.text, "hello parity");
+        assert_eq!(res_s.text, "hello parity");
+        assert_eq!(res_ns.message.text(), res_s.message.text());
+        assert_eq!(res_ns.usage.totals.tokens, res_s.usage.totals.tokens);
+
+        // 2. Tool-calling wire E2E verifying request body carries tools/tool_choice and result keeps tool_calls
+        let tool_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tool_addr = tool_listener.local_addr().unwrap();
+        let tool_server = tokio::spawn(async move {
+            let (mut sock, _) = tool_listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let n = sock.read(&mut buf).await.unwrap();
+            let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+            let body_part = raw.split("\r\n\r\n").nth(1).unwrap_or("");
+            let req_json: Value = serde_json::from_str(body_part).expect("valid request JSON");
+            assert!(req_json.get("tools").is_some(), "missing tools: {req_json}");
+            assert_eq!(req_json.get("tool_choice"), Some(&json!("required")));
+
+            let resp_body = json!({
+                "id": "resp_tool_1",
+                "object": "response",
+                "model": "gpt-6-luna",
+                "status": "completed",
+                "output": [{
+                    "type": "function_call",
+                    "id": "fc_1",
+                    "call_id": "call_1",
+                    "name": "lookup",
+                    "arguments": "{\"id\":42}"
+                }],
+                "usage": { "input_tokens": 20, "output_tokens": 8, "total_tokens": 28 }
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let mut tool_req = base_llm_req(format!("http://{tool_addr}/v1"));
+        tool_req.tools = Some(json!([{
+            "name": "lookup",
+            "description": "Lookup item",
+            "schema": { "type": "object", "properties": { "id": { "type": "integer" } } }
+        }]));
+        tool_req.tool_choice = Some("required".to_owned());
+        let tool_res = complete_llm_headless(tool_req, Arc::new(HostCallbacks::with_builtins()))
+            .await
+            .expect("tool call response");
+        tool_server.await.unwrap();
+
+        assert_eq!(tool_res.provider, "openai_resp");
+        assert_eq!(tool_res.tool_calls.len(), 1);
+        assert_eq!(tool_res.tool_calls[0].id, "call_1");
+        assert_eq!(tool_res.tool_calls[0].name, "lookup");
+        assert_eq!(tool_res.tool_calls[0].args, json!({"id": 42}));
+
+        // 3. HostCallbacks override + hard budget override
+        let custom_cb = HostCallbacks::new().on_async_service(
+            BuiltinService::Llm.service_name(),
+            |exec, _ctx, _input| async move {
+                exec.report_usage(crate::usage::UsageSample {
+                    provider: "mock".to_owned(),
+                    model: "gpt-6-luna".to_owned(),
+                    billing: starness_ir::ResolvedBilling::Local,
+                    tokens: starness_ir::TokenUsage {
+                        input_tokens: 15,
+                        output_tokens: 5,
+                        total_tokens: 20,
+                        ..Default::default()
+                    },
+                    metered_cost_usd: None,
+                    equivalent_cost_usd: None,
+                    cost_source: starness_ir::CostSource::Unpriced,
+                })?;
+                Ok(json!({
+                    "provider": "mock",
+                    "model": "gpt-6-luna",
+                    "text": "from callback",
+                    "reasoning": "thought",
+                    "stop_reason": "stop",
+                    "tool_calls": [],
+                    "message": serde_json::to_value(CanonicalMessage::assistant_text("from callback")).unwrap()
+                }))
+            },
+        );
+        let cb_res = complete_llm_headless(
+            base_llm_req("http://127.0.0.1:9/v1".to_owned()),
+            Arc::new(custom_cb.clone()),
+        )
+        .await
+        .expect("custom callback should intercept complete_llm_headless");
+        assert_eq!(cb_res.provider, "mock");
+        assert_eq!(cb_res.text, "from callback");
+        assert_eq!(cb_res.reasoning.as_deref(), Some("thought"));
+        assert_eq!(cb_res.stop_reason.as_deref(), Some("stop"));
+
+        let capped_cb = custom_cb.with_budget_override(BudgetOverride {
+            max_tokens: Some(10),
+            ..Default::default()
+        });
+        let budget_err = complete_llm_headless(
+            base_llm_req("http://127.0.0.1:9/v1".to_owned()),
+            Arc::new(capped_cb),
+        )
+        .await
+        .expect_err("budget cap of 10 tokens must fail on 20-token call");
+        assert!(
+            budget_err.to_string().to_ascii_lowercase().contains("budget"),
+            "unexpected budget error: {budget_err:#}"
+        );
+    }
+
+    mod prop {
+        use proptest::prelude::*;
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn headless_contracts_round_trip_under_arbitrary_precision(
+                dur in any::<u64>(),
+                transitions in 0usize..10_000,
+                in_tok in 0u64..1_000_000_000,
+                out_tok in 0u64..1_000_000_000,
+                temp in -1000.0f64..1000.0f64,
+                secret in "[a-zA-Z0-9_-]{4,24}",
+                text in "[ -~]{0,40}",
+            ) {
+                let suite = CheckSuiteReport::from_files(
+                    vec![CheckFileReport {
+                        ok: false,
+                        file: "dir with spaces/a.star".to_owned(),
+                        kind: "statechart".to_owned(),
+                        machine_id: Some("m".to_owned()),
+                        diagnostics: vec![StructuredDiagnostic::error(
+                            Some("unknown-target"),
+                            text.clone(),
+                            Some("dir with spaces/a.star"),
+                            Some(3),
+                            Some(7),
+                            Some("fix it"),
+                        )],
+                        duration_ms: dur,
+                    }],
+                    dur,
+                );
+                let decoded_suite: CheckSuiteReport =
+                    serde_json::from_str(&serde_json::to_string(&suite).unwrap()).unwrap();
+                prop_assert_eq!(decoded_suite, suite);
+
+                let ev = RunEventInput::with_payload("EV", json!({"big": dur, "text": text.clone()}));
+                let decoded_ev: RunEventInput =
+                    serde_json::from_str(&serde_json::to_string(&ev).unwrap()).unwrap();
+                prop_assert_eq!(decoded_ev, ev);
+
+                let mut usage = UsageReport::default();
+                usage.totals.tokens.input_tokens = in_tok;
+                usage.totals.tokens.output_tokens = out_tok;
+                usage.totals.tokens.total_tokens = in_tok + out_tok;
+                let run = RunResult {
+                    schema_version: HEADLESS_SCHEMA_VERSION,
+                    ok: true,
+                    machine_id: "m".to_owned(),
+                    status: "done".to_owned(),
+                    done: true,
+                    final_states: vec!["done".to_owned()],
+                    output: json!({"n": dur}),
+                    context: json!({"t": text.clone()}),
+                    error: None,
+                    usage: usage.clone(),
+                    duration_ms: dur,
+                    transitions,
+                };
+                let decoded_run: RunResult =
+                    serde_json::from_str(&serde_json::to_string(&run).unwrap()).unwrap();
+                prop_assert_eq!(decoded_run, run);
+
+                let mut llm_req = base_llm_req("http://127.0.0.1:8080/v1".to_owned());
+                llm_req.api_key = Some(secret.clone());
+                llm_req.temperature = Some(temp);
+                let req_json = serde_json::to_string(&llm_req).unwrap();
+                prop_assert!(!req_json.contains(&secret));
+                prop_assert!(!req_json.contains("api_key"));
+                let decoded_req: LlmCompletionRequest = serde_json::from_str(&req_json).unwrap();
+                prop_assert!(decoded_req.api_key.is_none());
+
+                let llm_res = LlmCompletionResult {
+                    schema_version: HEADLESS_SCHEMA_VERSION,
+                    ok: true,
+                    provider: "openai".to_owned(),
+                    model: "gpt-6-luna".to_owned(),
+                    message: CanonicalMessage::assistant_text(text.clone()),
+                    text: text.clone(),
+                    structured: Some(json!({"big": dur})),
+                    reasoning: Some("r".to_owned()),
+                    stop_reason: Some("tool_calls".to_owned()),
+                    tool_calls: vec![LlmToolCall {
+                        id: "c1".to_owned(),
+                        name: "fn".to_owned(),
+                        args: json!({"v": dur}),
+                    }],
+                    usage,
+                    duration_ms: dur,
+                };
+                let decoded_llm_res: LlmCompletionResult =
+                    serde_json::from_str(&serde_json::to_string(&llm_res).unwrap()).unwrap();
+                prop_assert_eq!(decoded_llm_res, llm_res);
+            }
+        }
     }
 }

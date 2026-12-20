@@ -21,7 +21,8 @@ pub use inspect::{
 };
 pub use loader::{
     CallableArity, ChartCompileError, CompiledAgentTool, CompiledArtifact, CompiledCallable,
-    CompiledChart, FsResolver, InMemoryResolver, SourceResolver, compile_eval_suite_file,
+    CompiledChart, FsResolver, InMemoryResolver, SourceResolver, StarlarkDiagnostic,
+    StarlarkErrorDetail, compile_eval_suite_file,
     compile_eval_suite_str, compile_eval_suite_with_resolver, compile_starlark_artifact_file,
     compile_starlark_artifact_file_with_source, compile_starlark_file, compile_starlark_str,
     compile_test_suite_file, compile_test_suite_str, compile_test_suite_with_resolver,
