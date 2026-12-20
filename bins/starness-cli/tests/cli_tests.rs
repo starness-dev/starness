@@ -3429,12 +3429,17 @@ fn serve_instance_file_upload_sanitizes_name_infers_mime_and_cleans_up_on_purge(
     assert_eq!(up_json["name"], "my photo.png");
     assert_eq!(up_json["mime"], "image/png");
     assert_eq!(up_json["size"], png_bytes.len() as u64);
-
-    let saved_path = std::path::PathBuf::from(up_json["path"].as_str().expect("saved path"));
-    assert!(saved_path.is_file(), "uploaded file missing at {}", saved_path.display());
+    assert!(
+        up_json.get("path").is_none(),
+        "Option A omits BlobRef.path over HTTP: {up_json}"
+    );
+    let blob_id = up_json["blob_id"].as_str().expect("blob_id").to_owned();
+    let blob_root = starness_runtime::default_blob_root_for_db(db_path.to_str().unwrap());
+    let saved_path = blob_root.join("chat_harness").join(&inst_id).join(&blob_id);
+    assert!(saved_path.is_file(), "uploaded object missing at {}", saved_path.display());
     assert_eq!(std::fs::read(&saved_path).unwrap(), png_bytes);
 
-    // 3. Purge instance and verify uploaded temp directory is cleaned up
+    // 3. Purge instance and verify uploaded object is removed from LocalFileSystem ObjectStore
     let del_req = format!(
         "DELETE /machines/chat_harness/instances/{inst_id}?purge=true HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
     );
@@ -3442,13 +3447,16 @@ fn serve_instance_file_upload_sanitizes_name_infers_mime_and_cleans_up_on_purge(
     assert_eq!(del_status, 200, "purge failed: {del_body}");
     assert!(
         !saved_path.exists(),
-        "expected uploaded file {} to be removed on purge",
+        "expected uploaded object {} to be removed on purge",
         saved_path.display()
     );
 
     let _ = child.kill();
     let _ = child.wait();
     let _ = std::fs::remove_file(&db_path);
+    let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
+    let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
+    let _ = std::fs::remove_dir_all(&blob_root);
 }
 
 #[test]
