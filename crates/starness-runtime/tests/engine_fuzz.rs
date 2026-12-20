@@ -21,8 +21,8 @@ use starness_ir::{
     TransitionDef, TransitionKind, ValueExpr,
 };
 use starness_runtime::engine::{
-    Engine, EngineClock, EngineEvent, EngineHost, EngineSnapshot, IrGraph, MachineStatus,
-    SimulatedClock,
+    Engine, EngineClock, EngineEvent, EngineHost, EngineLifecycle, EngineSnapshot, IrGraph,
+    MachineStatus, SimulatedClock, StopReason,
 };
 use starness_runtime::{ChartRuntimeError, HostCallbacks, StarnessActor, StarnessSyncRunner};
 use starness_starlark::{AstScan, CompiledChart, TypeRegistry, compile_starlark_str};
@@ -391,12 +391,16 @@ fn arb_context() -> impl Strategy<Value = Value> {
     ]
 }
 
-fn arb_status() -> impl Strategy<Value = MachineStatus> {
+fn arb_lifecycle() -> impl Strategy<Value = EngineLifecycle> {
     prop_oneof![
-        Just(MachineStatus::Running),
-        Just(MachineStatus::Done),
-        Just(MachineStatus::Stopped),
-        Just(MachineStatus::Error),
+        Just(EngineLifecycle::Running),
+        Just(EngineLifecycle::Done { output: Value::Null }),
+        Just(EngineLifecycle::Stopped {
+            reason: StopReason::Cancelled,
+        }),
+        Just(EngineLifecycle::Failed {
+            error: "boom".to_owned(),
+        }),
     ]
 }
 
@@ -425,7 +429,7 @@ proptest! {
         history in arb_history(),
         deep_history in arb_deep_history(),
         context in arb_context(),
-        status in arb_status(),
+        lifecycle in arb_lifecycle(),
         follow_up in prop::collection::vec(prop::sample::select(FUZZ_EVENTS), 0..8),
     ) {
         let ir = build_fuzz_ir();
@@ -439,9 +443,7 @@ proptest! {
             history,
             deep_history,
             context,
-            status,
-            output: Value::Null,
-            error: None,
+            lifecycle,
             pending_timers: Vec::new(),
             pending_raises: Vec::new(),
         };
@@ -704,7 +706,7 @@ chart = statechart(
                         runner.send(name).unwrap();
                         actor.send(name).await.unwrap();
                         let mut rx = actor.subscribe();
-                        while rx.borrow().in_flight_invokes > 0 && rx.borrow().status == MachineStatus::Running {
+                        while rx.borrow().in_flight_invokes > 0 && rx.borrow().status() == MachineStatus::Running {
                             if rx.changed().await.is_err() {
                                 break;
                             }
@@ -714,12 +716,12 @@ chart = statechart(
                 }
                 let sync_snap = runner.snapshot();
                 let async_snap = actor.snapshot().await.unwrap();
-                prop_assert_eq!(sync_snap.active_states, async_snap.active_states);
-                prop_assert_eq!(sync_snap.status, async_snap.status);
-                prop_assert_eq!(sync_snap.history, async_snap.history);
-                prop_assert_eq!(sync_snap.deep_history, async_snap.deep_history);
-                prop_assert_eq!(sync_snap.context, async_snap.context);
-                prop_assert_eq!(sync_snap.output, async_snap.output);
+                prop_assert_eq!(&sync_snap.active_states, &async_snap.active_states);
+                prop_assert_eq!(sync_snap.status(), async_snap.status());
+                prop_assert_eq!(&sync_snap.history, &async_snap.history);
+                prop_assert_eq!(&sync_snap.deep_history, &async_snap.deep_history);
+                prop_assert_eq!(&sync_snap.context, &async_snap.context);
+                prop_assert_eq!(sync_snap.output(), async_snap.output());
             }
             actor.stop().await;
             Ok(())
@@ -1299,7 +1301,7 @@ proptest! {
             };
             {
                 let mut rx = actor.subscribe();
-                while rx.borrow().in_flight_invokes > 0 && rx.borrow().status == MachineStatus::Running {
+                while rx.borrow().in_flight_invokes > 0 && rx.borrow().status() == MachineStatus::Running {
                     if rx.changed().await.is_err() {
                         break;
                     }
@@ -1315,7 +1317,7 @@ proptest! {
                     break;
                 }
                 let mut rx = actor.subscribe();
-                while rx.borrow().in_flight_invokes > 0 && rx.borrow().status == MachineStatus::Running {
+                while rx.borrow().in_flight_invokes > 0 && rx.borrow().status() == MachineStatus::Running {
                     if rx.changed().await.is_err() {
                         break;
                     }
@@ -1324,11 +1326,11 @@ proptest! {
                 let Ok(async_snap) = actor.snapshot().await else {
                     break;
                 };
-                prop_assert_eq!(sync_snap.active_states, async_snap.active_states);
-                prop_assert_eq!(sync_snap.status, async_snap.status);
-                prop_assert_eq!(sync_snap.history, async_snap.history);
-                prop_assert_eq!(sync_snap.deep_history, async_snap.deep_history);
-                prop_assert_eq!(sync_snap.output, async_snap.output);
+                prop_assert_eq!(&sync_snap.active_states, &async_snap.active_states);
+                prop_assert_eq!(sync_snap.status(), async_snap.status());
+                prop_assert_eq!(&sync_snap.history, &async_snap.history);
+                prop_assert_eq!(&sync_snap.deep_history, &async_snap.deep_history);
+                prop_assert_eq!(sync_snap.output(), async_snap.output());
             }
             actor.stop().await;
             Ok(())

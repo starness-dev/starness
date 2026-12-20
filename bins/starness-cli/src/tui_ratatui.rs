@@ -1665,9 +1665,9 @@ where
                     model.sync_machine_state(
                         actor.active_states(),
                         ctx,
-                        view.status,
+                        view.status(),
                         actor.output(),
-                        view.error,
+                        view.error().map(str::to_owned),
                     );
                 }
             }
@@ -1704,9 +1704,9 @@ where
                                     model.sync_machine_state(
                                         actor.active_states(),
                                         ctx,
-                                        view.status,
+                                        view.status(),
                                         actor.output(),
-                                        view.error,
+                                        view.error().map(str::to_owned),
                                     );
                                 }
                             }

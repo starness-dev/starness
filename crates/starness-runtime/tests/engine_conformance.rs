@@ -21,8 +21,8 @@ use starness_ir::{
     SendTarget, StateId, StateKind, StateNodeDef, TransitionDef, TransitionKind, ValueExpr,
 };
 use starness_runtime::engine::{
-    Engine, EngineClock, EngineEvent, EngineHost, EngineSnapshot, IrGraph, MachineStatus,
-    SimulatedClock, StopReason,
+    Engine, EngineClock, EngineEvent, EngineHost, EngineLifecycle, EngineSnapshot, IrGraph,
+    MachineStatus, SimulatedClock,
 };
 use starness_runtime::{ChartRuntimeError, HostCallbacks, StarnessActor, StarnessSyncRunner};
 use starness_starlark::compile_starlark_str;
@@ -426,9 +426,7 @@ fn snap(active_states: &[&str], history: &[(&str, &str)], context: Value) -> Eng
             .collect(),
         deep_history: HashMap::new(),
         context,
-        status: MachineStatus::Running,
-        output: Value::Null,
-        error: None,
+        lifecycle: EngineLifecycle::Running,
         pending_timers: Vec::new(),
         pending_raises: Vec::new(),
     }
@@ -710,7 +708,8 @@ fn rehydrate_always_exhaustion_fails_and_cancels_invokes_cleanly() {
         .expect_err("always cycle must error");
     assert!(err.to_string().contains("max microsteps"));
     assert_eq!(e.status(), MachineStatus::Error);
-    assert!(matches!(e.stop_reason(), Some(StopReason::Error(_))));
+    assert!(matches!(e.lifecycle(), EngineLifecycle::Failed { .. }));
+    assert!(e.stop_reason().is_none());
     assert_eq!(e.active_invoke_count(), 0);
     assert!(e.next_timer_due_ms().is_none());
 }
@@ -727,9 +726,9 @@ fn rehydrate_into_final_preserves_output_and_rejects_events() {
             history: Default::default(),
             deep_history: Default::default(),
             context: json!({"n": 42}),
-            status: MachineStatus::Done,
-            output: json!({"custom": "saved"}),
-            error: None,
+            lifecycle: EngineLifecycle::Done {
+                output: json!({"custom": "saved"}),
+            },
             pending_timers: Vec::new(),
             pending_raises: Vec::new(),
         },
@@ -1458,7 +1457,7 @@ chart = statechart(
     actor.stop().await;
     let view = actor.subscribe().borrow().clone();
     assert_eq!(view.in_flight_invokes, 0);
-    assert_ne!(view.status, MachineStatus::Running);
+    assert_ne!(view.status(), MachineStatus::Running);
     let _ = obs.await;
 }
 

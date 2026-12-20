@@ -11,7 +11,7 @@ use super::clock::{EngineClock, RealClock};
 use super::host::{ChartEngineHost, origin_to_value};
 use super::step::{Engine, extract_fatal_abort};
 use super::types::{
-    ActorView, ChildId, EngineEvent, EngineSnapshot, EventOrigin, InvokeSpec, InvokeToken, IrGraph,
+    ActorView, ChildId, EngineEvent, EngineSnapshot, InvokeSpec, InvokeToken, IrGraph,
     MachineStatus, NodeId, SpawnSpec, StepEffects, StepReport,
 };
 use crate::ChartRuntimeError;
@@ -214,7 +214,7 @@ impl ActorHandle {
         loop {
             {
                 let view = rx.borrow();
-                if view.status != MachineStatus::Running {
+                if view.status() != MachineStatus::Running {
                     return view.clone();
                 }
             }
@@ -413,7 +413,7 @@ impl ActorTask {
     fn process_event(&mut self, event: &EngineEvent) -> Result<(), ChartRuntimeError> {
         if self.engine.status() != MachineStatus::Running {
             self.trace.emit(TraceEvent::EventDropped {
-                event_type: event.event_type.clone(),
+                event_type: event.event_type().to_owned(),
                 reason: "machine_not_running".to_owned(),
             });
             return Ok(());
@@ -421,7 +421,10 @@ impl ActorTask {
         match self.engine.step(event, &self.host) {
             Ok((report, effects)) => {
                 self.apply_effects(effects);
-                if event.origin == EventOrigin::External
+                if let EngineEvent::External {
+                    event_type,
+                    payload,
+                } = event
                     && self.engine.status() == MachineStatus::Running
                 {
                     let targets: Vec<ActorMailbox> = self
@@ -436,10 +439,7 @@ impl ActorTask {
                         })
                         .unwrap_or_default();
                     for child in targets {
-                        child.send(EngineEvent::external(
-                            event.event_type.clone(),
-                            event.payload.clone(),
-                        ));
+                        child.send(EngineEvent::external(event_type.clone(), payload.clone()));
                     }
                 }
                 self.emit_transition(event, &report);
@@ -464,9 +464,9 @@ impl ActorTask {
         let from = std::mem::replace(&mut self.last_leaves, to.clone());
         self.trace.emit(TraceEvent::Transition {
             event: TraceEventInfo {
-                event_type: event.event_type.clone(),
-                payload: event.payload.clone(),
-                origin: origin_to_value(event.origin),
+                event_type: event.event_type().to_owned(),
+                payload: event.payload().into_owned(),
+                origin: origin_to_value(event.origin()),
             },
             from,
             to,

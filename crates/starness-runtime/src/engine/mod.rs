@@ -12,7 +12,7 @@ pub use types::{
     ActorView, ChildId, DEFAULT_MAX_MICROSTEPS, EmittedEvent, EngineConfig, EngineEvent,
     EngineLifecycle, EngineSnapshot, EventOrigin, FatalAbort, InvokeSpec, InvokeToken, IrGraph,
     IrNode, LogEntry, MachineStatus, NodeId, PersistedRaise, PersistedTimer, SpawnSpec,
-    StepEffects, StepReport, StopReason, TimerId,
+    StepEffects, StepReport, StopReason, TimerDeadline, TimerId,
 };
 
 #[cfg(test)]
@@ -91,7 +91,9 @@ chart = statechart(
         assert_eq!(runner.status(), MachineStatus::Stopped);
         assert_eq!(
             runner.stop_reason(),
-            Some(StopReason::Aborted("boom".to_owned()))
+            Some(&StopReason::Aborted {
+                reason: "boom".to_owned(),
+            })
         );
         assert!(runner.is_in("running"));
         assert!(!runner.is_in("fallback"));
@@ -103,15 +105,17 @@ chart = statechart(
         let mut rx = actor.subscribe();
         let final_view = loop {
             let v = rx.borrow().clone();
-            if v.status != MachineStatus::Running {
+            if v.status() != MachineStatus::Running {
                 break v;
             }
             rx.changed().await.expect("actor channel open");
         };
-        assert_eq!(final_view.status, MachineStatus::Stopped);
+        assert_eq!(final_view.status(), MachineStatus::Stopped);
         assert_eq!(
-            final_view.stop_reason,
-            Some(StopReason::Aborted("async_boom".to_owned()))
+            final_view.stop_reason(),
+            Some(&StopReason::Aborted {
+                reason: "async_boom".to_owned(),
+            })
         );
         assert!(actor.is_in("running"));
         assert!(!actor.is_in("fallback"));
@@ -226,7 +230,7 @@ chart = statechart(
         actor.send("CANCEL").await.expect("CANCEL");
         let view = actor.subscribe().borrow().clone();
         assert_eq!(view.in_flight_invokes, 0);
-        assert_eq!(view.status, MachineStatus::Done);
+        assert_eq!(view.status(), MachineStatus::Done);
         assert!(actor.is_in("cancelled"));
         actor.stop().await;
     }
@@ -317,5 +321,69 @@ chart = statechart(
         runner.send("RESUME").expect("RESUME");
         assert!(runner.is_in("phase_b"));
         assert!(!runner.is_in("phase_a"));
+    }
+
+    #[test]
+    fn snapshot_lifecycle_and_timer_deadline_serde_roundtrip() {
+        let snap = EngineSnapshot {
+            active_states: vec!["waiting".to_owned()],
+            history: Default::default(),
+            deep_history: Default::default(),
+            context: json!({"count": 42, "ratio": 3.25}),
+            lifecycle: EngineLifecycle::Done {
+                output: json!({"total": 99, "ok": true}),
+            },
+            pending_timers: vec![
+                PersistedTimer {
+                    owner_state: "waiting".to_owned(),
+                    after_index: 0,
+                    deadline: TimerDeadline::RelativeMs {
+                        remaining_ms: 123.5,
+                    },
+                },
+                PersistedTimer {
+                    owner_state: "waiting".to_owned(),
+                    after_index: 1,
+                    deadline: TimerDeadline::WallEpochMs {
+                        due_at_epoch_ms: 1_700_000_000_000,
+                    },
+                },
+            ],
+            pending_raises: vec![PersistedRaise {
+                send_id: Some("r1".to_owned()),
+                event: "PING".to_owned(),
+                payload: json!({"n": 7}),
+                deadline: TimerDeadline::WallEpochMs {
+                    due_at_epoch_ms: 1_700_000_005_000,
+                },
+            }],
+        };
+
+        let raw = serde_json::to_string(&snap).expect("serialize EngineSnapshot");
+        let parsed: EngineSnapshot = serde_json::from_str(&raw).expect("deserialize EngineSnapshot");
+        assert_eq!(parsed, snap);
+
+        for lc in [
+            EngineLifecycle::Unstarted,
+            EngineLifecycle::Running,
+            EngineLifecycle::Done {
+                output: json!({"n": 1}),
+            },
+            EngineLifecycle::Stopped {
+                reason: StopReason::Cancelled,
+            },
+            EngineLifecycle::Stopped {
+                reason: StopReason::Aborted {
+                    reason: "halt".to_owned(),
+                },
+            },
+            EngineLifecycle::Failed {
+                error: "boom".to_owned(),
+            },
+        ] {
+            let s = serde_json::to_string(&lc).expect("serialize lifecycle");
+            let back: EngineLifecycle = serde_json::from_str(&s).expect("deserialize lifecycle");
+            assert_eq!(back, lc);
+        }
     }
 }

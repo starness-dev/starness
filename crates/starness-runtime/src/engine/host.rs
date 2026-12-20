@@ -287,13 +287,13 @@ impl ChartEngineHost {
 
 fn event_to_chart_event(event: &EngineEvent) -> ChartEvent {
     ChartEvent {
-        event_type: event.event_type.clone(),
-        payload: event.payload.clone(),
+        event_type: event.event_type().to_owned(),
+        payload: event.payload().into_owned(),
     }
 }
 
 fn event_to_json(event: &EngineEvent) -> Value {
-    let mut obj = match &event.payload {
+    let mut obj = match event.payload().as_ref() {
         Value::Object(map) => map.clone(),
         Value::Null => Map::new(),
         other => {
@@ -303,7 +303,7 @@ fn event_to_json(event: &EngineEvent) -> Value {
         }
     };
     obj.entry("type".to_owned())
-        .or_insert_with(|| Value::String(event.event_type.clone()));
+        .or_insert_with(|| Value::String(event.event_type().to_owned()));
     Value::Object(obj)
 }
 
@@ -341,7 +341,7 @@ impl EngineHost for ChartEngineHost {
             self.chart.context_record_type.as_ref(),
             &self.type_registry,
             ctx,
-            &event.event_type,
+            event.event_type(),
             &ev_json,
         )
     }
@@ -364,7 +364,7 @@ impl EngineHost for ChartEngineHost {
             self.chart.context_record_type.as_ref(),
             &self.type_registry,
             ctx,
-            &event.event_type,
+            event.event_type(),
             &ev_json,
         )
     }
@@ -405,7 +405,7 @@ impl EngineHost for ChartEngineHost {
             self.chart.context_record_type.as_ref(),
             &self.type_registry,
             ctx,
-            &event.event_type,
+            event.event_type(),
             &ev_json,
         )
     }
@@ -447,7 +447,7 @@ impl EngineHost for ChartEngineHost {
             self.chart.context_record_type.as_ref(),
             &self.type_registry,
             ctx,
-            &event.event_type,
+            event.event_type(),
             &ev_json,
         )
     }

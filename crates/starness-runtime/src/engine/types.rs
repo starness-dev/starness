@@ -1,4 +1,4 @@
-use std::borrow::Borrow;
+use std::borrow::{Borrow, Cow};
 use std::collections::HashMap;
 use std::fmt;
 
@@ -29,13 +29,21 @@ impl Default for EngineConfig {
 
 /// Algebraic lifecycle state of an [`Engine`](super::Engine), making illegal combinations
 /// (such as `Running` with an error, or `Unstarted` with a terminal output) unrepresentable.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum EngineLifecycle {
     Unstarted,
     Running,
-    Done { output: Value },
-    Stopped { reason: StopReason },
-    Failed { error: String },
+    Done {
+        #[serde(default)]
+        output: Value,
+    },
+    Stopped {
+        reason: StopReason,
+    },
+    Failed {
+        error: String,
+    },
 }
 
 impl EngineLifecycle {
@@ -68,18 +76,16 @@ impl EngineLifecycle {
         match self {
             Self::Failed { error } => Some(error.as_str()),
             Self::Stopped {
-                reason: StopReason::Aborted(msg) | StopReason::Error(msg),
-            } => Some(msg.as_str()),
+                reason: StopReason::Aborted { reason },
+            } => Some(reason.as_str()),
             _ => None,
         }
     }
 
-    pub fn stop_reason(&self) -> Option<StopReason> {
+    pub fn stop_reason(&self) -> Option<&StopReason> {
         match self {
-            Self::Unstarted | Self::Running => None,
-            Self::Done { .. } => Some(StopReason::Completed),
-            Self::Stopped { reason } => Some(reason.clone()),
-            Self::Failed { error } => Some(StopReason::Error(error.clone())),
+            Self::Stopped { reason } => Some(reason),
+            _ => None,
         }
     }
 }
@@ -170,13 +176,12 @@ impl MachineStatus {
     }
 }
 
-/// Terminal reason explaining why an engine stopped executing.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Non-normal stop cause explaining why an engine halted before reaching a final state or runtime error.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum StopReason {
-    Completed,
     Cancelled,
-    Aborted(String),
-    Error(String),
+    Aborted { reason: String },
 }
 
 /// Typed error wrapper indicating a fatal harness abort that must halt the engine
@@ -207,147 +212,190 @@ pub enum EventOrigin {
 }
 
 /// Internal or external event processed by the statechart engine.
+/// Each variant carries only its valid provenance fields, making illegal combinations
+/// (e.g. an `External` event with a `TimerId` or a `DoneActor` without an owner) unrepresentable.
 #[derive(Debug, Clone, PartialEq)]
-pub struct EngineEvent {
-    pub event_type: String,
-    pub payload: Value,
-    pub origin: EventOrigin,
-    /// When produced by an `invoke` completion/error, identifies the exact `(owner_node, ordinal)`.
-    pub invoke_source: Option<(NodeId, usize)>,
-    /// Optional invocation instance token checked by `Engine::step` to drop stale deliveries.
-    pub invoke_token: Option<InvokeToken>,
-    /// When produced by an `after` timer, identifies the exact `(owner_node, after_index)`.
-    pub after_source: Option<(NodeId, usize)>,
-    /// Optional timer instance identifier checked by `Engine::step` to drop stale timers.
-    pub timer_id: Option<TimerId>,
-    /// When produced by a child `Final` or completed `Parallel`, identifies the exact owner node.
-    pub done_source: Option<NodeId>,
+pub enum EngineEvent {
+    Init,
+    External {
+        event_type: String,
+        payload: Value,
+    },
+    Internal {
+        event_type: String,
+        payload: Value,
+    },
+    DelayedRaise {
+        event_type: String,
+        payload: Value,
+        timer_id: TimerId,
+    },
+    Always,
+    After {
+        owner: NodeId,
+        after_index: usize,
+        timer_id: TimerId,
+        event_type: String,
+    },
+    DoneState {
+        owner: NodeId,
+        event_type: String,
+        output: Value,
+    },
+    DoneActor {
+        owner: NodeId,
+        ordinal: usize,
+        token: Option<InvokeToken>,
+        event_type: String,
+        output: Value,
+    },
+    ErrorActor {
+        owner: NodeId,
+        ordinal: usize,
+        token: Option<InvokeToken>,
+        event_type: String,
+        error: String,
+    },
 }
 
 impl EngineEvent {
+    pub fn init() -> Self {
+        Self::Init
+    }
+
     pub fn external(event_type: impl Into<String>, payload: Value) -> Self {
-        Self {
+        Self::External {
             event_type: event_type.into(),
             payload,
-            origin: EventOrigin::External,
-            invoke_source: None,
-            invoke_token: None,
-            after_source: None,
-            timer_id: None,
-            done_source: None,
         }
     }
 
     pub fn internal(event_type: impl Into<String>, payload: Value) -> Self {
-        Self {
+        Self::Internal {
             event_type: event_type.into(),
             payload,
-            origin: EventOrigin::Internal,
-            invoke_source: None,
-            invoke_token: None,
-            after_source: None,
-            timer_id: None,
-            done_source: None,
+        }
+    }
+
+    pub fn delayed_raise(
+        timer_id: TimerId,
+        event_type: impl Into<String>,
+        payload: Value,
+    ) -> Self {
+        Self::DelayedRaise {
+            event_type: event_type.into(),
+            payload,
+            timer_id,
         }
     }
 
     pub fn always() -> Self {
-        Self {
-            event_type: String::new(),
-            payload: Value::Null,
-            origin: EventOrigin::Always,
-            invoke_source: None,
-            invoke_token: None,
-            after_source: None,
-            timer_id: None,
-            done_source: None,
-        }
+        Self::Always
     }
 
-    pub fn after(owner: NodeId, after_index: usize, state_id: &str, delay_ms: f64) -> Self {
+    pub fn after(
+        owner: NodeId,
+        after_index: usize,
+        timer_id: TimerId,
+        state_id: &str,
+        delay_ms: f64,
+    ) -> Self {
         let ms_label = if delay_ms.fract() == 0.0 {
             format!("{}", delay_ms as u64)
         } else {
             format!("{delay_ms}")
         };
-        Self {
+        Self::After {
+            owner,
+            after_index,
+            timer_id,
             event_type: format!("starness.after.{ms_label}.{state_id}"),
-            payload: Value::Null,
-            origin: EventOrigin::After,
-            invoke_source: None,
-            invoke_token: None,
-            after_source: Some((owner, after_index)),
-            timer_id: None,
-            done_source: None,
-        }
-    }
-
-    pub fn done_state(state_id: &str) -> Self {
-        Self {
-            event_type: format!("starness.done.state.{state_id}"),
-            payload: Value::Null,
-            origin: EventOrigin::DoneState,
-            invoke_source: None,
-            invoke_token: None,
-            after_source: None,
-            timer_id: None,
-            done_source: None,
         }
     }
 
     pub fn done_state_with_output(owner: NodeId, state_id: &str, output: Value) -> Self {
-        let mut map = serde_json::Map::new();
-        map.insert("output".to_owned(), output);
-        Self {
+        Self::DoneState {
+            owner,
             event_type: format!("starness.done.state.{state_id}"),
-            payload: Value::Object(map),
-            origin: EventOrigin::DoneState,
-            invoke_source: None,
-            invoke_token: None,
-            after_source: None,
-            timer_id: None,
-            done_source: Some(owner),
+            output,
         }
     }
 
     pub fn done_actor(owner: NodeId, ordinal: usize, invoke_id: &str, output: Value) -> Self {
-        let mut map = serde_json::Map::new();
-        map.insert("output".to_owned(), output);
-        Self {
+        Self::DoneActor {
+            owner,
+            ordinal,
+            token: None,
             event_type: format!("starness.done.actor.{invoke_id}"),
-            payload: Value::Object(map),
-            origin: EventOrigin::DoneActor,
-            invoke_source: Some((owner, ordinal)),
-            invoke_token: None,
-            after_source: None,
-            timer_id: None,
-            done_source: None,
+            output,
         }
     }
 
     pub fn error_actor(owner: NodeId, ordinal: usize, invoke_id: &str, error: String) -> Self {
-        let mut map = serde_json::Map::new();
-        map.insert("error".to_owned(), Value::String(error));
-        Self {
+        Self::ErrorActor {
+            owner,
+            ordinal,
+            token: None,
             event_type: format!("starness.error.actor.{invoke_id}"),
-            payload: Value::Object(map),
-            origin: EventOrigin::ErrorActor,
-            invoke_source: Some((owner, ordinal)),
-            invoke_token: None,
-            after_source: None,
-            timer_id: None,
-            done_source: None,
+            error,
         }
     }
 
-    pub fn with_invoke_token(mut self, token: InvokeToken) -> Self {
-        self.invoke_token = Some(token);
+    pub fn with_invoke_token(mut self, invoke_token: InvokeToken) -> Self {
+        match &mut self {
+            Self::DoneActor { token, .. } | Self::ErrorActor { token, .. } => {
+                *token = Some(invoke_token);
+            }
+            _ => {}
+        }
         self
     }
 
-    pub fn with_timer_id(mut self, timer_id: TimerId) -> Self {
-        self.timer_id = Some(timer_id);
-        self
+    pub fn event_type(&self) -> &str {
+        match self {
+            Self::Init => "starness.init",
+            Self::Always => "",
+            Self::External { event_type, .. }
+            | Self::Internal { event_type, .. }
+            | Self::DelayedRaise { event_type, .. }
+            | Self::After { event_type, .. }
+            | Self::DoneState { event_type, .. }
+            | Self::DoneActor { event_type, .. }
+            | Self::ErrorActor { event_type, .. } => event_type.as_str(),
+        }
+    }
+
+    pub fn payload(&self) -> Cow<'_, Value> {
+        static NULL_VALUE: Value = Value::Null;
+        match self {
+            Self::Init | Self::Always | Self::After { .. } => Cow::Borrowed(&NULL_VALUE),
+            Self::External { payload, .. }
+            | Self::Internal { payload, .. }
+            | Self::DelayedRaise { payload, .. } => Cow::Borrowed(payload),
+            Self::DoneState { output, .. } | Self::DoneActor { output, .. } => {
+                let mut map = serde_json::Map::new();
+                map.insert("output".to_owned(), output.clone());
+                Cow::Owned(Value::Object(map))
+            }
+            Self::ErrorActor { error, .. } => {
+                let mut map = serde_json::Map::new();
+                map.insert("error".to_owned(), Value::String(error.clone()));
+                Cow::Owned(Value::Object(map))
+            }
+        }
+    }
+
+    pub fn origin(&self) -> EventOrigin {
+        match self {
+            Self::Init => EventOrigin::Init,
+            Self::External { .. } => EventOrigin::External,
+            Self::Internal { .. } | Self::DelayedRaise { .. } => EventOrigin::Internal,
+            Self::Always => EventOrigin::Always,
+            Self::After { .. } => EventOrigin::After,
+            Self::DoneState { .. } => EventOrigin::DoneState,
+            Self::DoneActor { .. } => EventOrigin::DoneActor,
+            Self::ErrorActor { .. } => EventOrigin::ErrorActor,
+        }
     }
 }
 
@@ -355,11 +403,59 @@ impl EngineEvent {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ActorView {
     pub state_ids: Vec<String>,
-    pub status: MachineStatus,
-    pub output: Value,
-    pub error: Option<String>,
-    pub stop_reason: Option<StopReason>,
+    pub lifecycle: EngineLifecycle,
     pub in_flight_invokes: usize,
+}
+
+impl ActorView {
+    pub fn status(&self) -> MachineStatus {
+        self.lifecycle.status()
+    }
+
+    pub fn output(&self) -> &Value {
+        self.lifecycle.output()
+    }
+
+    pub fn error(&self) -> Option<&str> {
+        self.lifecycle.error()
+    }
+
+    pub fn stop_reason(&self) -> Option<&StopReason> {
+        self.lifecycle.stop_reason()
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.lifecycle.is_done()
+    }
+}
+
+/// Algebraic deadline for a persisted timer or delayed raise.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TimerDeadline {
+    /// Virtual/simulated clock: relative milliseconds remaining.
+    RelativeMs { remaining_ms: f64 },
+    /// Real wall-clock: absolute Unix epoch milliseconds when the timer fires.
+    WallEpochMs { due_at_epoch_ms: i64 },
+}
+
+impl TimerDeadline {
+    /// Resolves this deadline to non-negative relative milliseconds remaining.
+    pub fn remaining_ms(self, wall_now_ms: Option<i64>) -> f64 {
+        match self {
+            Self::RelativeMs { remaining_ms } => {
+                if remaining_ms.is_finite() {
+                    remaining_ms.max(0.0)
+                } else {
+                    0.0
+                }
+            }
+            Self::WallEpochMs { due_at_epoch_ms } => match wall_now_ms {
+                Some(now) => (due_at_epoch_ms.saturating_sub(now) as f64).max(0.0),
+                None => 0.0,
+            },
+        }
+    }
 }
 
 /// Persisted `after` timer deadline captured in [`EngineSnapshot`].
@@ -367,9 +463,7 @@ pub struct ActorView {
 pub struct PersistedTimer {
     pub owner_state: String,
     pub after_index: usize,
-    pub remaining_ms: f64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub due_at_epoch_ms: Option<i64>,
+    pub deadline: TimerDeadline,
 }
 
 /// Persisted delayed `raise` / `sendTo(self)` event captured in [`EngineSnapshot`].
@@ -380,9 +474,7 @@ pub struct PersistedRaise {
     pub event: String,
     #[serde(default)]
     pub payload: Value,
-    pub remaining_ms: f64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub due_at_epoch_ms: Option<i64>,
+    pub deadline: TimerDeadline,
 }
 
 /// Full resumable snapshot produced and consumed by the owned engine.
@@ -394,15 +486,33 @@ pub struct EngineSnapshot {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub deep_history: HashMap<String, Vec<String>>,
     pub context: Value,
-    pub status: MachineStatus,
-    #[serde(default)]
-    pub output: Value,
-    #[serde(default)]
-    pub error: Option<String>,
+    pub lifecycle: EngineLifecycle,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_timers: Vec<PersistedTimer>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_raises: Vec<PersistedRaise>,
+}
+
+impl EngineSnapshot {
+    pub fn status(&self) -> MachineStatus {
+        self.lifecycle.status()
+    }
+
+    pub fn output(&self) -> &Value {
+        self.lifecycle.output()
+    }
+
+    pub fn error(&self) -> Option<&str> {
+        self.lifecycle.error()
+    }
+
+    pub fn stop_reason(&self) -> Option<&StopReason> {
+        self.lifecycle.stop_reason()
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.lifecycle.is_done()
+    }
 }
 
 /// Summary of one processed event / macrostep.

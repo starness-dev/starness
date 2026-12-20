@@ -661,9 +661,9 @@ fn scxml_raise_with_payload_delivered_to_guard_and_action() {
     states.insert(StateId::new("pass"), final_state(None));
 
     let host = ScxmlHost::new();
-    host.set_guard("is_seven", |_ctx, ev| Ok(ev.payload["n"] == json!(7)));
+    host.set_guard("is_seven", |_ctx, ev| Ok(ev.payload()["n"] == json!(7)));
     host.set_action("capture", |ctx, ev| {
-        ctx["captured"] = ev.payload["n"].clone();
+        ctx["captured"] = ev.payload()["n"].clone();
         Ok(())
     });
 
@@ -1863,7 +1863,7 @@ fn scxml_test416_child_final_static_output_arrives_in_on_done_payload() {
     let host = ScxmlHost::new();
     host.set_assign(1, |ctx, ev| {
         let mut next = ctx.clone();
-        next["received"] = ev.payload["output"].clone();
+        next["received"] = ev.payload()["output"].clone();
         Ok(next)
     });
 
@@ -1900,11 +1900,11 @@ fn scxml_test417_child_final_dynamic_slot_output_arrives_in_on_done_payload() {
     let host = ScxmlHost::new();
     host.set_final_slot(5, |ctx| json!({"sum": ctx["x"].as_i64().unwrap() + 10}));
     host.set_guard("check_output", |_ctx, ev| {
-        Ok(ev.payload["output"]["sum"] == json!(15))
+        Ok(ev.payload()["output"]["sum"] == json!(15))
     });
     host.set_assign(6, |ctx, ev| {
         let mut next = ctx.clone();
-        next["got"] = ev.payload["output"]["sum"].clone();
+        next["got"] = ev.payload()["output"]["sum"].clone();
         Ok(next)
     });
 

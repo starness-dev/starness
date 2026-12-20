@@ -46,8 +46,8 @@ pub use pricing::{
 };
 pub use scxml::to_scxml;
 pub use engine::{
-    ActorView, EngineClock, EngineSnapshot, FatalAbort, MachineStatus, RealClock, SimulatedClock,
-    StopReason,
+    ActorView, EngineClock, EngineLifecycle, EngineSnapshot, FatalAbort, MachineStatus, RealClock,
+    SimulatedClock, StopReason, TimerDeadline,
 };
 pub use serve::{
     PersistedChartState, ServeDefinition, ServeOptions, bind_serve_listener,
@@ -1446,9 +1446,9 @@ impl StarnessSyncRunner {
         let from = std::mem::replace(&mut self.last_leaves, to.clone());
         self.trace.emit(TraceEvent::Transition {
             event: TraceEventInfo {
-                event_type: event.event_type.clone(),
-                payload: event.payload.clone(),
-                origin: engine::origin_to_value(event.origin),
+                event_type: event.event_type().to_owned(),
+                payload: event.payload().into_owned(),
+                origin: engine::origin_to_value(event.origin()),
             },
             from,
             to,
@@ -1559,8 +1559,8 @@ impl StarnessSyncRunner {
         self.engine.status()
     }
 
-    /// Returns the terminal [`StopReason`], if the machine stopped or aborted.
-    pub fn stop_reason(&self) -> Option<StopReason> {
+    /// Returns the non-normal [`StopReason`], if the machine was cancelled or aborted.
+    pub fn stop_reason(&self) -> Option<&StopReason> {
         self.engine.stop_reason()
     }
 
@@ -1879,12 +1879,12 @@ impl StarnessActor {
 
     /// Returns `true` once the actor has reached a top-level `final_state`.
     pub fn is_done(&self) -> bool {
-        self.inner.view().status == MachineStatus::Done
+        self.inner.view().is_done()
     }
 
     /// Returns the actor's final `output` once completed.
     pub fn output(&self) -> Value {
-        self.inner.view().output
+        self.inner.view().output().clone()
     }
 
     /// Evaluates the actor's terminal output (including dynamic `final_state(output = lambda ctx: ...)`).
@@ -1919,8 +1919,8 @@ impl StarnessActor {
     /// Waits reactively until the actor finishes (`MachineStatus::Done`) or stops/errors.
     pub async fn wait_done(&self) -> Result<(), ChartRuntimeError> {
         let view = self.inner.wait_done().await;
-        if let Some(err) = view.error {
-            return Err(ChartRuntimeError::Execution(err));
+        if let Some(err) = view.error() {
+            return Err(ChartRuntimeError::Execution(err.to_owned()));
         }
         Ok(())
     }
@@ -1934,10 +1934,10 @@ impl StarnessActor {
                 if state_matches_query(&self.machine_id, &view.state_ids, state) {
                     return Ok(());
                 }
-                if let Some(err) = &view.error {
-                    return Err(ChartRuntimeError::Execution(err.clone()));
+                if let Some(err) = view.error() {
+                    return Err(ChartRuntimeError::Execution(err.to_owned()));
                 }
-                if view.status != MachineStatus::Running {
+                if view.status() != MachineStatus::Running {
                     return Err(ChartRuntimeError::Execution(format!(
                         "actor stopped in {:?} before reaching `{state}`",
                         view.state_ids

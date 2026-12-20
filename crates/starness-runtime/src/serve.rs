@@ -37,7 +37,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tokio_util::sync::CancellationToken;
-use crate::engine::{EngineSnapshot, MachineStatus as Status};
+use crate::engine::{EngineLifecycle, EngineSnapshot, MachineStatus as Status};
 
 use crate::mcp_server::{
     DEFAULT_MCP_SETTLE_TIMEOUT, McpInstanceView, McpMachineBackend, McpMachineEntry,
@@ -198,11 +198,11 @@ impl LiveInstance {
         };
         let computed_status = if let Some(forced) = forced_status {
             forced
-        } else if view.error.is_some() {
+        } else if view.error().is_some() {
             InstanceStatus::Failed
-        } else if self.actor.is_done() || view.status == Status::Done {
+        } else if self.actor.is_done() || view.status() == Status::Done {
             InstanceStatus::Completed
-        } else if view.status == Status::Stopped {
+        } else if view.status() == Status::Stopped {
             InstanceStatus::Cancelled
         } else if active_states_have_autonomous_work(&self.ir, &active_states) {
             InstanceStatus::Active
@@ -222,7 +222,7 @@ impl LiveInstance {
             pending_raises,
             context,
             output: self.actor.output(),
-            error: view.error,
+            error: view.error().map(str::to_owned),
             created_at_ms: self.created_at_ms,
             updated_at_ms: now_epoch_ms(),
         }
@@ -468,9 +468,7 @@ async fn spawn_or_rehydrate_instance(
                 history: saved.history.clone(),
                 deep_history: saved.deep_history.clone(),
                 context: saved.context.clone(),
-                status: Status::Running,
-                output: saved.output.clone(),
-                error: saved.error.clone(),
+                lifecycle: EngineLifecycle::Running,
                 pending_timers: saved.pending_timers.clone(),
                 pending_raises: saved.pending_raises.clone(),
             };

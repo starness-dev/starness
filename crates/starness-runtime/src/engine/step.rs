@@ -10,8 +10,8 @@ use starness_ir::{
 use super::clock::EngineClock;
 use super::types::{
     ActorView, ChildId, EmittedEvent, EngineConfig, EngineEvent, EngineLifecycle, EngineSnapshot,
-    EventOrigin, FatalAbort, InvokeSpec, InvokeToken, IrGraph, LogEntry, MachineStatus, NodeId,
-    PersistedRaise, PersistedTimer, SpawnSpec, StepEffects, StepReport, StopReason, TimerId,
+    FatalAbort, InvokeSpec, InvokeToken, IrGraph, LogEntry, MachineStatus, NodeId, PersistedRaise,
+    PersistedTimer, SpawnSpec, StepEffects, StepReport, StopReason, TimerDeadline, TimerId,
 };
 use crate::ChartRuntimeError;
 
@@ -158,32 +158,6 @@ pub struct Engine {
     next_invoke_token: u64,
 }
 
-fn current_epoch_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
-
-fn effective_remaining_ms(remaining_ms: f64, due_at_epoch_ms: Option<i64>, wall_now_ms: i64) -> f64 {
-    let clamped = if remaining_ms.is_finite() {
-        remaining_ms.max(0.0)
-    } else {
-        0.0
-    };
-    match due_at_epoch_ms {
-        Some(due_epoch) => {
-            let wall_rem = (due_epoch - wall_now_ms) as f64;
-            if wall_rem <= 0.0 {
-                0.0
-            } else {
-                wall_rem.min(clamped)
-            }
-        }
-        None => clamped,
-    }
-}
-
 impl Engine {
     pub fn new(graph: Arc<IrGraph>, clock: Arc<dyn EngineClock>) -> Self {
         Self::with_config(graph, clock, EngineConfig::default())
@@ -248,7 +222,7 @@ impl Engine {
         self.lifecycle.error()
     }
 
-    pub fn stop_reason(&self) -> Option<StopReason> {
+    pub fn stop_reason(&self) -> Option<&StopReason> {
         self.lifecycle.stop_reason()
     }
 
@@ -325,10 +299,7 @@ impl Engine {
     pub fn view(&self, in_flight_invokes: usize) -> ActorView {
         ActorView {
             state_ids: self.active_leaf_full_ids(),
-            status: self.status(),
-            output: self.output().clone(),
-            error: self.error().map(str::to_owned),
-            stop_reason: self.stop_reason(),
+            lifecycle: self.lifecycle.clone(),
             in_flight_invokes,
         }
     }
@@ -358,12 +329,17 @@ impl Engine {
             }
         }
         let now_ms = self.clock.now_ms();
-        let wall_now_ms = current_epoch_ms();
+        let wall_now_ms = self.clock.wall_epoch_ms();
         let mut pending_timers = Vec::new();
         let mut pending_raises = Vec::new();
         for timer in &self.pending_timers {
             let remaining_ms = (timer.due_ms - now_ms).max(0.0);
-            let due_at_epoch_ms = Some(wall_now_ms.saturating_add(remaining_ms.round() as i64));
+            let deadline = match wall_now_ms {
+                Some(wall_ms) => TimerDeadline::WallEpochMs {
+                    due_at_epoch_ms: wall_ms.saturating_add(remaining_ms.round() as i64),
+                },
+                None => TimerDeadline::RelativeMs { remaining_ms },
+            };
             match &timer.kind {
                 TimerKind::After {
                     owner, after_index, ..
@@ -371,8 +347,7 @@ impl Engine {
                     pending_timers.push(PersistedTimer {
                         owner_state: self.graph.node(*owner).dotted_rel.clone(),
                         after_index: *after_index,
-                        remaining_ms,
-                        due_at_epoch_ms,
+                        deadline,
                     });
                 }
                 TimerKind::Raise { event, payload } => {
@@ -380,8 +355,7 @@ impl Engine {
                         send_id: timer.send_id.clone(),
                         event: event.clone(),
                         payload: payload.clone(),
-                        remaining_ms,
-                        due_at_epoch_ms,
+                        deadline,
                     });
                 }
             }
@@ -391,9 +365,7 @@ impl Engine {
             history,
             deep_history,
             context: self.context.clone(),
-            status: self.status(),
-            output: self.output().clone(),
-            error: self.error().map(str::to_owned),
+            lifecycle: self.lifecycle.clone(),
             pending_timers,
             pending_raises,
         }
@@ -412,7 +384,7 @@ impl Engine {
 
     pub fn abort(&mut self, reason: String) -> StepEffects {
         self.lifecycle = EngineLifecycle::Stopped {
-            reason: StopReason::Aborted(reason),
+            reason: StopReason::Aborted { reason },
         };
         self.drain_cancellation_effects()
     }
@@ -470,16 +442,7 @@ impl Engine {
                 self.graph.machine_id, self.graph.root_initial
             )));
         };
-        let init_event = EngineEvent {
-            event_type: "starness.init".to_owned(),
-            payload: Value::Null,
-            origin: EventOrigin::Init,
-            invoke_source: None,
-            invoke_token: None,
-            after_source: None,
-            timer_id: None,
-            done_source: None,
-        };
+        let init_event = EngineEvent::init();
         let mut actions = Vec::new();
         let mut effects = StepEffects::default();
         let mut enter_set = HashSet::new();
@@ -714,16 +677,7 @@ impl Engine {
         let mut ordered: Vec<NodeId> = restored_nodes.into_iter().collect();
         ordered.sort_by_key(|id| (self.graph.node(*id).depth, *id));
 
-        let init_event = EngineEvent {
-            event_type: "starness.init".to_owned(),
-            payload: Value::Null,
-            origin: EventOrigin::Init,
-            invoke_source: None,
-            invoke_token: None,
-            after_source: None,
-            timer_id: None,
-            done_source: None,
-        };
+        let init_event = EngineEvent::init();
         let mut actions = Vec::new();
         let mut effects = StepEffects::default();
         for &node_id in &ordered {
@@ -733,8 +687,8 @@ impl Engine {
                 let out = self.eval_node_final_output(node_id, host)?;
                 let output = if !out.is_null() {
                     out
-                } else if !snapshot.output.is_null() {
-                    snapshot.output.clone()
+                } else if !snapshot.output().is_null() {
+                    snapshot.output().clone()
                 } else {
                     self.graph.root_output.clone().unwrap_or(Value::Null)
                 };
@@ -744,13 +698,13 @@ impl Engine {
 
         if self.lifecycle.is_running() {
             let prev_leaves = self.active_leaf_nodes();
-            let wall_now_ms = current_epoch_ms();
+            let wall_now_ms = self.clock.wall_epoch_ms();
             let now_ms = self.clock.now_ms();
 
             // Restore persisted delayed raises BEFORE settling microsteps so `Cancel { send_id }`
             // during `always` / `on_done` chains can cancel them!
             for pr in &snapshot.pending_raises {
-                let rem = effective_remaining_ms(pr.remaining_ms, pr.due_at_epoch_ms, wall_now_ms);
+                let rem = pr.deadline.remaining_ms(wall_now_ms);
                 let timer_id = self.alloc_timer_id(None);
                 self.pending_timers.push(PendingTimer {
                     id: timer_id,
@@ -775,8 +729,7 @@ impl Engine {
                     .resolve_rel_path(&rel)
                     .or_else(|| self.graph.resolve_state_id(&StateId::new(&rel)))
                 {
-                    let rem =
-                        effective_remaining_ms(pt.remaining_ms, pt.due_at_epoch_ms, wall_now_ms);
+                    let rem = pt.deadline.remaining_ms(wall_now_ms);
                     persisted_after.insert((nid, pt.after_index), rem);
                 }
             }
@@ -918,10 +871,9 @@ impl Engine {
                 after_index,
                 state_id,
                 delay_ms,
-            } => EngineEvent::after(owner, after_index, &state_id, delay_ms)
-                .with_timer_id(timer.id),
+            } => EngineEvent::after(owner, after_index, timer.id, &state_id, delay_ms),
             TimerKind::Raise { event, payload } => {
-                EngineEvent::internal(event, payload).with_timer_id(timer.id)
+                EngineEvent::delayed_raise(timer.id, event, payload)
             }
         };
         Some(ev)
@@ -999,30 +951,32 @@ impl Engine {
         actions: &mut Vec<String>,
         effects: &mut StepEffects,
     ) -> Result<bool, ChartRuntimeError> {
-        let selected = match event.origin {
-            EventOrigin::DoneActor => {
-                let Some((owner, ordinal)) = event.invoke_source else {
-                    return Ok(false);
-                };
-                if let Some(tok) = event.invoke_token
-                    && !self.complete_invoke_token(owner, tok)
+        let selected = match event {
+            EngineEvent::DoneActor {
+                owner,
+                ordinal,
+                token,
+                ..
+            } => {
+                if let Some(tok) = *token
+                    && !self.complete_invoke_token(*owner, tok)
                 {
                     return Ok(false);
                 }
-                if !self.active.contains(&owner) {
+                if !self.active.contains(owner) {
                     return Ok(false);
                 }
                 let outcomes = self
                     .graph
-                    .node(owner)
+                    .node(*owner)
                     .invoke
-                    .get(ordinal)
+                    .get(*ordinal)
                     .map(|i| i.on_done.clone())
                     .unwrap_or_default();
-                match self.pick_outcome(owner, &outcomes, event, host)? {
+                match self.pick_outcome(*owner, &outcomes, event, host)? {
                     Some(outcome) => vec![SelectedTransition {
-                        source: owner,
-                        targets: self.resolve_targets(owner, outcome.all_targets()),
+                        source: *owner,
+                        targets: self.resolve_targets(*owner, outcome.all_targets()),
                         reenter: outcome.reenter,
                         assign: outcome.assign.clone(),
                         actions: outcome.actions.clone(),
@@ -1030,40 +984,42 @@ impl Engine {
                     None => return Ok(true),
                 }
             }
-            EventOrigin::ErrorActor => {
-                let Some((owner, ordinal)) = event.invoke_source else {
-                    return Ok(false);
-                };
-                if let Some(tok) = event.invoke_token
-                    && !self.complete_invoke_token(owner, tok)
+            EngineEvent::ErrorActor {
+                owner,
+                ordinal,
+                token,
+                error,
+                ..
+            } => {
+                if let Some(tok) = *token
+                    && !self.complete_invoke_token(*owner, tok)
                 {
                     return Ok(false);
                 }
-                if !self.active.contains(&owner) {
+                if !self.active.contains(owner) {
                     return Ok(false);
                 }
                 let outcomes = self
                     .graph
-                    .node(owner)
+                    .node(*owner)
                     .invoke
-                    .get(ordinal)
+                    .get(*ordinal)
                     .map(|i| i.on_error.clone())
                     .unwrap_or_default();
-                match self.pick_outcome(owner, &outcomes, event, host)? {
+                match self.pick_outcome(*owner, &outcomes, event, host)? {
                     Some(outcome) => vec![SelectedTransition {
-                        source: owner,
-                        targets: self.resolve_targets(owner, outcome.all_targets()),
+                        source: *owner,
+                        targets: self.resolve_targets(*owner, outcome.all_targets()),
                         reenter: outcome.reenter,
                         assign: outcome.assign.clone(),
                         actions: outcome.actions.clone(),
                     }],
                     None => {
-                        let msg = event
-                            .payload
-                            .get("error")
-                            .and_then(Value::as_str)
-                            .unwrap_or("invoke failed")
-                            .to_owned();
+                        let msg = if error.is_empty() {
+                            "invoke failed".to_owned()
+                        } else {
+                            error.clone()
+                        };
                         let cancel = self.fail(msg);
                         effects.cancel_invokes.extend(cancel.cancel_invokes);
                         effects.stop_children.extend(cancel.stop_children);
@@ -1071,29 +1027,29 @@ impl Engine {
                     }
                 }
             }
-            EventOrigin::After => {
-                let Some((owner, after_index)) = event.after_source else {
-                    return Ok(false);
-                };
-                if let Some(tid) = event.timer_id
-                    && self.active_timers.remove(&tid).is_none()
-                {
+            EngineEvent::After {
+                owner,
+                after_index,
+                timer_id,
+                ..
+            } => {
+                if self.active_timers.remove(timer_id).is_none() {
                     return Ok(false);
                 }
-                if !self.active.contains(&owner) {
+                if !self.active.contains(owner) {
                     return Ok(false);
                 }
                 let outcomes = self
                     .graph
-                    .node(owner)
+                    .node(*owner)
                     .after
-                    .get(after_index)
+                    .get(*after_index)
                     .map(|a| a.outcomes.clone())
                     .unwrap_or_default();
-                match self.pick_outcome(owner, &outcomes, event, host)? {
+                match self.pick_outcome(*owner, &outcomes, event, host)? {
                     Some(outcome) => vec![SelectedTransition {
-                        source: owner,
-                        targets: self.resolve_targets(owner, outcome.all_targets()),
+                        source: *owner,
+                        targets: self.resolve_targets(*owner, outcome.all_targets()),
                         reenter: outcome.reenter,
                         assign: outcome.assign.clone(),
                         actions: outcome.actions.clone(),
@@ -1101,37 +1057,40 @@ impl Engine {
                     None => return Ok(false),
                 }
             }
-            EventOrigin::DoneState => {
+            EngineEvent::DoneState { owner, .. } => {
                 let mut found = Vec::new();
                 for node_id in self.active_configuration() {
-                    let node = self.graph.node(node_id);
-                    let matches_source = match event.done_source {
-                        Some(src) => src == node_id,
-                        None => format!("starness.done.state.{}", node.key) == event.event_type,
-                    };
-                    if matches_source
-                        && !node.on_done.is_empty()
-                        && self.is_node_done(node_id)
-                        && let Some(outcome) = self.pick_outcome(node_id, &node.on_done, event, host)?
-                    {
-                        found.push(SelectedTransition {
-                            source: node_id,
-                            targets: self.resolve_targets(node_id, outcome.all_targets()),
-                            reenter: outcome.reenter,
-                            assign: outcome.assign.clone(),
-                            actions: outcome.actions.clone(),
-                        });
+                    if node_id == *owner {
+                        let node = self.graph.node(node_id);
+                        if !node.on_done.is_empty()
+                            && self.is_node_done(node_id)
+                            && let Some(outcome) =
+                                self.pick_outcome(node_id, &node.on_done, event, host)?
+                        {
+                            found.push(SelectedTransition {
+                                source: node_id,
+                                targets: self.resolve_targets(node_id, outcome.all_targets()),
+                                reenter: outcome.reenter,
+                                assign: outcome.assign.clone(),
+                                actions: outcome.actions.clone(),
+                            });
+                        }
                     }
                 }
                 found
             }
-            EventOrigin::Always => self.select_always_transitions(event, host)?,
-            EventOrigin::External | EventOrigin::Internal | EventOrigin::Init => {
-                if let Some(tid) = event.timer_id
-                    && self.active_timers.remove(&tid).is_none()
-                {
+            EngineEvent::Always => self.select_always_transitions(event, host)?,
+            EngineEvent::DelayedRaise { timer_id, .. } => {
+                if self.active_timers.remove(timer_id).is_none() {
                     return Ok(false);
                 }
+                let (selected, forbidden) = self.select_event_transitions(event, host)?;
+                if selected.is_empty() {
+                    return Ok(forbidden);
+                }
+                selected
+            }
+            EngineEvent::External { .. } | EngineEvent::Internal { .. } | EngineEvent::Init => {
                 let (selected, forbidden) = self.select_event_transitions(event, host)?;
                 if selected.is_empty() {
                     return Ok(forbidden);
@@ -1176,7 +1135,7 @@ impl Engine {
                     .iter()
                     .enumerate()
                     .filter_map(|(idx, tr)| {
-                        event_match_specificity(&tr.event, &event.event_type).map(|spec| (spec, idx))
+                        event_match_specificity(&tr.event, event.event_type()).map(|spec| (spec, idx))
                     })
                     .collect();
                 // Exact > longest prefix > "*", preserving declaration order on ties.

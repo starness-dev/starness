@@ -1,11 +1,15 @@
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// Monotonic millisecond clock used by the statechart engine for `after` timers and delayed sends.
 pub trait EngineClock: Send + Sync {
     fn now_ms(&self) -> f64;
     fn is_simulated(&self) -> bool {
         false
+    }
+    /// Current wall-clock Unix epoch time in milliseconds, or `None` for virtual/simulated clocks.
+    fn wall_epoch_ms(&self) -> Option<i64> {
+        None
     }
 }
 
@@ -32,6 +36,13 @@ impl Default for RealClock {
 impl EngineClock for RealClock {
     fn now_ms(&self) -> f64 {
         self.epoch.elapsed().as_secs_f64() * 1000.0
+    }
+
+    fn wall_epoch_ms(&self) -> Option<i64> {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .map(|d| d.as_millis() as i64)
     }
 }
 

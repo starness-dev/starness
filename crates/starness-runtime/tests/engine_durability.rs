@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use starness_runtime::engine::{EngineSnapshot, MachineStatus};
+use starness_runtime::engine::{EngineLifecycle, EngineSnapshot, MachineStatus, TimerDeadline};
 use starness_runtime::{
     HostCallbacks, InstanceSnapshot, InstanceStatus, SqliteStore, StarnessActor,
 };
@@ -37,20 +37,20 @@ fn engine_to_instance_snapshot(
     InstanceSnapshot {
         machine: machine.to_owned(),
         id: id.to_owned(),
-        status: if es.status == MachineStatus::Done {
+        status: if es.status() == MachineStatus::Done {
             InstanceStatus::Completed
         } else {
             InstanceStatus::Waiting
         },
-        done: es.status == MachineStatus::Done,
+        done: es.status() == MachineStatus::Done,
         active_states: es.active_states.clone(),
         history: es.history.clone(),
         deep_history: es.deep_history.clone(),
         pending_timers: es.pending_timers.clone(),
         pending_raises: es.pending_raises.clone(),
         context: es.context.clone(),
-        output: es.output.clone(),
-        error: es.error.clone(),
+        output: es.output().clone(),
+        error: es.error().map(str::to_owned),
         created_at_ms: 1000,
         updated_at_ms: 2000,
     }
@@ -62,9 +62,7 @@ fn instance_to_engine_snapshot(snap: &InstanceSnapshot) -> EngineSnapshot {
         history: snap.history.clone(),
         deep_history: snap.deep_history.clone(),
         context: snap.context.clone(),
-        status: MachineStatus::Running,
-        output: snap.output.clone(),
-        error: snap.error.clone(),
+        lifecycle: EngineLifecycle::Running,
         pending_timers: snap.pending_timers.clone(),
         pending_raises: snap.pending_raises.clone(),
     }
@@ -429,8 +427,11 @@ chart = statechart(
     actor1.stop().await;
     assert_eq!(es.pending_timers.len(), 1);
     assert_eq!(es.pending_timers[0].owner_state, "waiting");
-    es.pending_timers[0].remaining_ms = 35.0;
-    es.pending_timers[0].due_at_epoch_ms = None;
+    assert!(matches!(
+        es.pending_timers[0].deadline,
+        TimerDeadline::WallEpochMs { .. }
+    ));
+    es.pending_timers[0].deadline = TimerDeadline::RelativeMs { remaining_ms: 35.0 };
 
     let store = SqliteStore::open(db_path.to_str().unwrap()).unwrap();
     store
@@ -456,10 +457,9 @@ chart = statechart(
         .unwrap();
     assert_eq!(actor2.output(), json!({"expired": true}));
 
-    // Also verify overdue `due_at_epoch_ms` in the past fires immediately!
+    // Also verify overdue `WallEpochMs` in the past fires immediately!
     let mut overdue_es = es;
-    overdue_es.pending_timers[0].remaining_ms = 60_000.0;
-    overdue_es.pending_timers[0].due_at_epoch_ms = Some(1); // epoch 1ms (long past)
+    overdue_es.pending_timers[0].deadline = TimerDeadline::WallEpochMs { due_at_epoch_ms: 1 }; // epoch 1ms (long past)
     let actor3 = StarnessActor::spawn_instance_from_snapshot(
         &chart,
         HostCallbacks::new(),
@@ -510,8 +510,7 @@ chart = statechart(
     assert_eq!(es.pending_raises.len(), 1);
     assert_eq!(es.pending_raises[0].event, "BOMB");
     assert_eq!(es.pending_raises[0].send_id.as_deref(), Some("bomb_1"));
-    es.pending_raises[0].remaining_ms = 40.0;
-    es.pending_raises[0].due_at_epoch_ms = None;
+    es.pending_raises[0].deadline = TimerDeadline::RelativeMs { remaining_ms: 40.0 };
 
     let store = SqliteStore::open(db_path.to_str().unwrap()).unwrap();
     store
@@ -539,7 +538,9 @@ chart = statechart(
 
     // Reload another copy with longer remaining time -> DEFUSE cancels the restored raise!
     let mut cancel_es = instance_to_engine_snapshot(&loaded);
-    cancel_es.pending_raises[0].remaining_ms = 5000.0;
+    cancel_es.pending_raises[0].deadline = TimerDeadline::RelativeMs {
+        remaining_ms: 5000.0,
+    };
     let actor3 = StarnessActor::spawn_instance_from_snapshot(
         &chart,
         HostCallbacks::new(),
