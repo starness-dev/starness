@@ -31,13 +31,13 @@ use rmcp::transport::streamable_http_server::StreamableHttpService;
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use starness_ir::{MachineDef, StateId, StateKind, StateNodeDef, StatePath, UiViewSheet};
+use starness_ir::{MachineDef, StateId, UiViewSheet};
 use starness_starlark::CompiledChart;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tokio_util::sync::CancellationToken;
-use xstate_statemachine::core::Status;
+use crate::engine::{EngineLifecycle, EngineSnapshot, MachineStatus as Status};
 
 use crate::mcp_server::{
     DEFAULT_MCP_SETTLE_TIMEOUT, McpInstanceView, McpMachineBackend, McpMachineEntry,
@@ -64,99 +64,6 @@ pub struct PersistedChartState {
     pub output: Value,
     #[serde(default)]
     pub error: Option<String>,
-}
-
-/// Applies a [`PersistedChartState`] onto a cloned [`MachineDef`] so spawning a new actor
-/// resumes in the saved active states, context, and shallow-history targets.
-pub fn apply_persisted_state_to_ir(ir: &mut MachineDef, saved: &PersistedChartState) {
-    apply_snapshot_fields_to_ir(ir, &saved.context, &saved.history, &saved.active_states);
-}
-
-/// Applies an [`InstanceSnapshot`] onto a cloned [`MachineDef`] for SQLite rehydration.
-pub fn apply_instance_snapshot_to_ir(ir: &mut MachineDef, snap: &InstanceSnapshot) {
-    apply_snapshot_fields_to_ir(ir, &snap.context, &snap.history, &snap.active_states);
-}
-
-fn apply_snapshot_fields_to_ir(
-    ir: &mut MachineDef,
-    context: &Value,
-    history: &HashMap<String, String>,
-    active_states: &[String],
-) {
-    if context.is_object() {
-        ir.context = context.clone();
-    }
-
-    // Restore shallow/deep history `default_target` fallbacks from `history`.
-    for (compound_id, last_child) in history {
-        set_history_default_recursive(&mut ir.states, compound_id, last_child);
-    }
-
-    // Restore `initial` pointers along the saved active state path(s).
-    for path in active_states {
-        let parsed = StatePath::parse(path).strip_machine_prefix(&ir.id);
-        if let Some((root_seg, rest)) = parsed.segments().split_first()
-            && ir.states.contains_key(root_seg)
-        {
-            ir.initial = root_seg.clone();
-            if let Some(root_node) = ir.states.get_mut(root_seg) {
-                set_compound_initials_along_path(root_node, rest);
-            }
-        }
-    }
-}
-
-fn set_compound_initials_along_path(node: &mut StateNodeDef, remaining: &[StateId]) {
-    let Some((next_seg, rest)) = remaining.split_first() else {
-        return;
-    };
-    match &mut node.kind {
-        StateKind::Compound {
-            initial, states, ..
-        } => {
-            if states.contains_key(next_seg) {
-                *initial = next_seg.clone();
-                if let Some(child) = states.get_mut(next_seg) {
-                    set_compound_initials_along_path(child, rest);
-                }
-            }
-        }
-        StateKind::Parallel { states, .. } => {
-            if let Some(region) = states.get_mut(next_seg) {
-                set_compound_initials_along_path(region, rest);
-            }
-        }
-        StateKind::Atomic(_) | StateKind::Final { .. } | StateKind::History { .. } => {}
-    }
-}
-
-fn set_history_default_recursive(
-    states: &mut indexmap::IndexMap<StateId, StateNodeDef>,
-    target_compound: &str,
-    last_child: &str,
-) {
-    for (sid, node) in states.iter_mut() {
-        match &mut node.kind {
-            StateKind::Compound {
-                states: children, ..
-            } => {
-                if sid.as_str() == target_compound {
-                    for child_node in children.values_mut() {
-                        if let StateKind::History { default_target, .. } = &mut child_node.kind {
-                            *default_target = Some(StateId::new(last_child));
-                        }
-                    }
-                }
-                set_history_default_recursive(children, target_compound, last_child);
-            }
-            StateKind::Parallel {
-                states: children, ..
-            } => {
-                set_history_default_recursive(children, target_compound, last_child);
-            }
-            StateKind::Atomic(_) | StateKind::Final { .. } | StateKind::History { .. } => {}
-        }
-    }
 }
 
 /// Records direct `<compound> -> <child>` pairs observed in `active_states` for history persistence.
@@ -224,6 +131,7 @@ struct LiveInstance {
     actor: StarnessActor,
     created_at_ms: u64,
     history: Mutex<HashMap<String, String>>,
+    deep_history: Mutex<HashMap<String, Vec<String>>>,
     persist_lock: AsyncMutex<()>,
     event_lock: AsyncMutex<()>,
     trace_closed: AtomicBool,
@@ -254,22 +162,47 @@ impl LiveInstance {
     async fn capture_snapshot(&self, forced_status: Option<InstanceStatus>) -> InstanceSnapshot {
         let view = self.actor.subscribe().borrow().clone();
         let active_states = self.actor.active_states();
+        let eng_snap = self.actor.snapshot().await.ok();
         let history = {
             let mut h = self
                 .history
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(ref es) = eng_snap {
+                for (k, v) in &es.history {
+                    h.insert(k.clone(), v.clone());
+                }
+            }
             record_compound_history(&active_states, &mut h);
             h.clone()
         };
-        let context = self.actor.context().await.unwrap_or(Value::Null);
+        let deep_history = {
+            let mut dh = self
+                .deep_history
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(ref es) = eng_snap {
+                for (k, v) in &es.deep_history {
+                    dh.insert(k.clone(), v.clone());
+                }
+            }
+            dh.clone()
+        };
+        let (context, pending_timers, pending_raises) = match eng_snap {
+            Some(es) => (es.context, es.pending_timers, es.pending_raises),
+            None => (
+                self.actor.context().await.unwrap_or(Value::Null),
+                Vec::new(),
+                Vec::new(),
+            ),
+        };
         let computed_status = if let Some(forced) = forced_status {
             forced
-        } else if view.error.is_some() {
+        } else if view.error().is_some() {
             InstanceStatus::Failed
-        } else if self.actor.is_done() || view.status == Status::Done {
+        } else if self.actor.is_done() || view.status() == Status::Done {
             InstanceStatus::Completed
-        } else if view.status == Status::Stopped {
+        } else if view.status() == Status::Stopped {
             InstanceStatus::Cancelled
         } else if active_states_have_autonomous_work(&self.ir, &active_states) {
             InstanceStatus::Active
@@ -284,9 +217,12 @@ impl LiveInstance {
             done: computed_status == InstanceStatus::Completed,
             active_states,
             history,
+            deep_history,
+            pending_timers,
+            pending_raises,
             context,
             output: self.actor.output(),
-            error: view.error,
+            error: view.error().map(str::to_owned),
             created_at_ms: self.created_at_ms,
             updated_at_ms: now_epoch_ms(),
         }
@@ -522,11 +458,21 @@ async fn spawn_or_rehydrate_instance(
 ) -> anyhow::Result<InstanceSnapshot> {
     let mut chart = reg.chart.clone();
     let mut initial_history = HashMap::new();
-    let created_at_ms = match rehydrated {
+    let mut initial_deep_history = HashMap::new();
+    let (created_at_ms, engine_snapshot) = match rehydrated {
         Some(saved) => {
             initial_history = saved.history.clone();
-            apply_instance_snapshot_to_ir(&mut chart.ir, saved);
-            saved.created_at_ms
+            initial_deep_history = saved.deep_history.clone();
+            let snap = EngineSnapshot {
+                active_states: saved.active_states.clone(),
+                history: saved.history.clone(),
+                deep_history: saved.deep_history.clone(),
+                context: saved.context.clone(),
+                lifecycle: EngineLifecycle::Running,
+                pending_timers: saved.pending_timers.clone(),
+                pending_raises: saved.pending_raises.clone(),
+            };
+            (saved.created_at_ms, Some(snap))
         }
         None => {
             if let Some(patch) = context_patch
@@ -536,19 +482,28 @@ async fn spawn_or_rehydrate_instance(
                     ctx_map.insert(k.clone(), v.clone());
                 }
             }
-            now_epoch_ms()
+            (now_epoch_ms(), None)
         }
     };
 
     let machine_id = chart.ir.id.clone();
     let base_seq = server.store.max_trace_seq(&machine_id, &instance_id)?;
     let instance_ir = chart.ir.clone();
-    let actor = StarnessActor::spawn_instance(
-        &chart,
-        reg.callbacks.clone(),
-        instance_id.clone(),
-        base_seq,
-    )?;
+    let actor = match engine_snapshot {
+        Some(snap) => StarnessActor::spawn_instance_from_snapshot(
+            &chart,
+            reg.callbacks.clone(),
+            instance_id.clone(),
+            base_seq,
+            snap,
+        )?,
+        None => StarnessActor::spawn_instance(
+            &chart,
+            reg.callbacks.clone(),
+            instance_id.clone(),
+            base_seq,
+        )?,
+    };
     let mut trace_rx = actor.subscribe_traces();
 
     let live = Arc::new(LiveInstance {
@@ -558,6 +513,7 @@ async fn spawn_or_rehydrate_instance(
         actor,
         created_at_ms,
         history: Mutex::new(initial_history),
+        deep_history: Mutex::new(initial_deep_history),
         persist_lock: AsyncMutex::new(()),
         event_lock: AsyncMutex::new(()),
         trace_closed: AtomicBool::new(false),

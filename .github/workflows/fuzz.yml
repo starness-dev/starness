@@ -1,0 +1,41 @@
+name: Fuzz
+
+on:
+  schedule:
+    - cron: "0 3 * * 1"
+  workflow_dispatch:
+    inputs:
+      duration_seconds:
+        description: "Fuzz duration per target (seconds)"
+        required: false
+        default: "60"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    name: cargo-fuzz
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust nightly
+        uses: dtolnay/rust-toolchain@nightly
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "fuzz -> target"
+          shared-key: "fuzz"
+
+      - name: Install cargo-fuzz
+        uses: taiki-e/install-action@cargo-fuzz
+
+      - name: Run fuzz targets
+        run: |
+          DURATION="${{ github.event.inputs.duration_seconds || '60' }}"
+          cargo +nightly fuzz build
+          for target in fuzz_rehydrate fuzz_event_sequence; do
+            cargo +nightly fuzz run "$target" -- -max_total_time="$DURATION"
+          done

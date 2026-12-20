@@ -20,6 +20,7 @@ http.workspace = true
 http-body-util.workspace = true
 indexmap.workspace = true
 keyring.workspace = true
+quick-xml.workspace = true
 reqwest.workspace = true
 rmcp.workspace = true
 rusqlite.workspace = true
@@ -33,4 +34,6 @@ starness-starlark.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
-xstate-statemachine.workspace = true
+
+[dev-dependencies]
+proptest = "1"

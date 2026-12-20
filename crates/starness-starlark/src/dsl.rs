@@ -32,7 +32,8 @@ use crate::types::{
     StarlarkAction, StarlarkAfter, StarlarkAgentTool, StarlarkBudget, StarlarkGuard,
     StarlarkInvoke, StarlarkMachine, StarlarkOutcome, StarlarkSecret, StarlarkStateId,
     StarlarkStateNode, StarlarkStateSpace, StarlarkTransition, StateNodeDataGen, SymbolOrEnum,
-    TransitionDataGen, TransitionKindDataGen, TypeShapeHolder, build_and_validate_machine, clone_invoke_to_value,
+    TargetInput, TransitionDataGen, TransitionKindDataGen, TypeShapeHolder,
+    build_and_validate_machine, clone_invoke_to_value,
     clone_node_to_value, clone_transition_to_value, unpack_invoke_input_value,
 };
 
@@ -412,10 +413,82 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
         })
     }
 
+    /// Built-in action that runs a pure `(ctx, event) -> ctx` context reducer in `entry`, `exit`, or `actions`.
+    fn assign<'v>(reducer: AssignCallable<'v>) -> anyhow::Result<StarlarkAction<'v>> {
+        Ok(StarlarkAction {
+            data: ActionDataGen::Assign(reducer.0),
+        })
+    }
+
+    /// Built-in action that dynamically spawns a child actor (by `src` service or `chart` statechart)
+    /// that outlives the current state until `stop_child(id = ...)` or parent termination.
+    fn spawn_child<'v>(
+        #[starlark(require = named)] id: &str,
+        #[starlark(require = named, default = NoneOr::None)] src: NoneOr<SymbolOrEnum>,
+        #[starlark(require = named)] chart: Option<Value<'v>>,
+        #[starlark(require = named)] input: Option<Value<'v>>,
+        #[starlark(require = named, default = false)] auto_forward: bool,
+    ) -> anyhow::Result<StarlarkAction<'v>> {
+        if id.trim().is_empty() {
+            bail!("spawn_child `id` must not be empty");
+        }
+        let input_data = match input {
+            Some(val) if !val.is_none() => unpack_invoke_input_value(val)?,
+            _ => InvokeInputGen::Json(JsonHolder(serde_json::Value::Null)),
+        };
+        let (service_src, service_input) = match (src.into_option(), chart) {
+            (Some(_), Some(_)) => {
+                bail!("spawn_child(...) accepts either `src` or `chart`, not both");
+            }
+            (None, None) => {
+                bail!("spawn_child(...) requires either `src = ...` or `chart = ...`");
+            }
+            (Some(s), None) => {
+                if s.0.trim().is_empty() {
+                    bail!("spawn_child `src` must not be empty");
+                }
+                (s.0, input_data)
+            }
+            (None, Some(chart_val)) => {
+                let chart_id = extract_statechart_id(chart_val, "spawn_child")?;
+                let entries = vec![
+                    ("chart".to_owned(), InvokeInputGen::StateChart(chart_val)),
+                    (
+                        INVOKE_STATECHART_REF_KEY.to_owned(),
+                        InvokeInputGen::Json(JsonHolder(serde_json::Value::String(chart_id))),
+                    ),
+                    ("input".to_owned(), input_data),
+                ];
+                (
+                    crate::stdlib::BUILTIN_STATECHART_SERVICE.to_owned(),
+                    InvokeInputGen::Object(entries),
+                )
+            }
+        };
+        Ok(StarlarkAction {
+            data: ActionDataGen::SpawnChild {
+                id: id.to_owned(),
+                src: service_src,
+                input: service_input,
+                auto_forward,
+            },
+        })
+    }
+
+    /// Built-in action that stops a dynamically spawned child actor by `id`.
+    fn stop_child<'v>(#[starlark(require = named)] id: &str) -> anyhow::Result<StarlarkAction<'v>> {
+        if id.trim().is_empty() {
+            bail!("stop_child `id` must not be empty");
+        }
+        Ok(StarlarkAction {
+            data: ActionDataGen::StopChild { id: id.to_owned() },
+        })
+    }
+
     /// Declares a typed state transition.
     fn transition<'v>(
         #[starlark(require = named)] event: SymbolOrEnum,
-        #[starlark(require = named)] target: Option<&StarlarkStateId>,
+        #[starlark(require = named)] target: Option<TargetInput>,
         #[starlark(require = named)] guard: Option<GuardInput<'v>>,
         #[starlark(require = named, default = UnpackList::default())] actions: UnpackList<
             ActionInput<'v>,
@@ -425,11 +498,15 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
         #[starlark(require = named)] description: Option<&str>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> anyhow::Result<StarlarkTransition<'v>> {
+        let targets = match target {
+            Some(t) => t.into_targets()?,
+            None => Vec::new(),
+        };
         Ok(StarlarkTransition {
             data: TransitionDataGen {
                 event: event.0,
                 kind: TransitionKindDataGen::Transition {
-                    target: target.map(|t| t.0.0.clone()),
+                    targets,
                     guard: guard.map(|g| g.0),
                     actions: actions.items.into_iter().map(|a| a.0).collect(),
                     assign: assign.map(|c| c.0),
@@ -456,7 +533,7 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
             data: TransitionDataGen {
                 event: event.0,
                 kind: TransitionKindDataGen::Transition {
-                    target: None,
+                    targets: Vec::new(),
                     guard: guard.map(|g| g.0),
                     actions: actions.items.into_iter().map(|a| a.0).collect(),
                     assign: assign.map(|c| c.0),
@@ -486,7 +563,7 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
 
     /// Declares a transition outcome branch used by `always`, `after`, `on_done`, and `invoke`.
     fn outcome<'v>(
-        #[starlark(require = named)] target: Option<&StarlarkStateId>,
+        #[starlark(require = named)] target: Option<TargetInput>,
         #[starlark(require = named)] guard: Option<GuardInput<'v>>,
         #[starlark(require = named, default = UnpackList::default())] actions: UnpackList<
             ActionInput<'v>,
@@ -496,9 +573,13 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
         #[starlark(require = named)] description: Option<&str>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> anyhow::Result<StarlarkOutcome<'v>> {
+        let targets = match target {
+            Some(t) => t.into_targets()?,
+            None => Vec::new(),
+        };
         Ok(StarlarkOutcome {
             data: OutcomeDataGen {
-                target: target.map(|t| t.0.0.clone()),
+                targets,
                 guard: guard.map(|g| g.0),
                 actions: actions.items.into_iter().map(|a| a.0).collect(),
                 assign: assign.map(|c| c.0),
@@ -512,7 +593,7 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
     /// Declares a delayed (`after`) timer transition fired after `delay`.
     fn after<'v>(
         #[starlark(require = named)] delay: DelayInput<'v>,
-        #[starlark(require = named)] target: Option<&StarlarkStateId>,
+        #[starlark(require = named)] target: Option<TargetInput>,
         #[starlark(require = named)] guard: Option<GuardInput<'v>>,
         #[starlark(require = named, default = UnpackList::default())] actions: UnpackList<
             ActionInput<'v>,
@@ -542,15 +623,21 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
                 }
                 branches.0
             }
-            (None, _) => vec![OutcomeDataGen {
-                target: target.map(|t| t.0.0.clone()),
-                guard: guard.map(|g| g.0),
-                actions: actions.items.into_iter().map(|a| a.0).collect(),
-                assign: assign.map(|c| c.0),
-                reenter,
-                description: description.map(str::to_owned),
-                span: span.clone(),
-            }],
+            (None, _) => {
+                let targets = match target {
+                    Some(t) => t.into_targets()?,
+                    None => Vec::new(),
+                };
+                vec![OutcomeDataGen {
+                    targets,
+                    guard: guard.map(|g| g.0),
+                    actions: actions.items.into_iter().map(|a| a.0).collect(),
+                    assign: assign.map(|c| c.0),
+                    reenter,
+                    description: description.map(str::to_owned),
+                    span: span.clone(),
+                }]
+            }
         };
         stamp_outcome_spans(&mut resolved_outcomes, &span);
 
@@ -574,6 +661,7 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
         #[starlark(require = named, default = NoneOr::None)] on_error: NoneOr<
             InvokeOutcomesInput<'v>,
         >,
+        #[starlark(require = named, default = false)] auto_forward: bool,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> anyhow::Result<StarlarkInvoke<'v>> {
         if src.0.trim().is_empty() {
@@ -603,6 +691,7 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
                 input: input_data,
                 on_done: on_done_outcomes,
                 on_error: on_error_outcomes,
+                auto_forward,
                 span,
             },
         })
@@ -645,6 +734,7 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
         #[starlark(require = named, default = NoneOr::None)] on_error: NoneOr<
             InvokeOutcomesInput<'v>,
         >,
+        #[starlark(require = named, default = false)] auto_forward: bool,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> anyhow::Result<StarlarkInvoke<'v>> {
         build_invoke_statechart(
@@ -655,6 +745,7 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
             max_depth.into_option(),
             on_done.into_option(),
             on_error.into_option(),
+            auto_forward,
             capture_user_span(eval),
         )
     }
@@ -729,6 +820,7 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
                 input: input_data,
                 on_done: on_done_outcomes,
                 on_error: on_error_outcomes,
+                auto_forward: false,
                 span,
             },
         })
@@ -927,7 +1019,7 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
                 let inv_span = cloned_inv.span.clone();
                 if cloned_inv.on_done.is_empty() {
                     cloned_inv.on_done.push(OutcomeDataGen {
-                        target: Some(done_id.clone()),
+                        targets: vec![done_id.clone()],
                         guard: None,
                         actions: Vec::new(),
                         assign: None,
@@ -937,14 +1029,14 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
                     });
                 } else {
                     for out in &mut cloned_inv.on_done {
-                        if out.target.is_none() {
-                            out.target = Some(done_id.clone());
+                        if out.targets.is_empty() {
+                            out.targets.push(done_id.clone());
                         }
                     }
                 }
                 if cloned_inv.on_error.is_empty() {
                     cloned_inv.on_error.push(OutcomeDataGen {
-                        target: Some(done_id.clone()),
+                        targets: vec![done_id.clone()],
                         guard: None,
                         actions: Vec::new(),
                         assign: None,
@@ -954,8 +1046,8 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
                     });
                 } else {
                     for out in &mut cloned_inv.on_error {
-                        if out.target.is_none() {
-                            out.target = Some(done_id.clone());
+                        if out.targets.is_empty() {
+                            out.targets.push(done_id.clone());
                         }
                     }
                 }
@@ -1376,6 +1468,7 @@ fn register_builtin_hooks(builder: &mut GlobalsBuilder) {
         #[starlark(require = named, default = NoneOr::None)] on_error: NoneOr<
             InvokeOutcomesInput<'v>,
         >,
+        #[starlark(require = named, default = false)] auto_forward: bool,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> anyhow::Result<StarlarkInvoke<'v>> {
         build_invoke_statechart(
@@ -1386,6 +1479,7 @@ fn register_builtin_hooks(builder: &mut GlobalsBuilder) {
             max_depth.into_option(),
             on_done.into_option(),
             on_error.into_option(),
+            auto_forward,
             capture_user_span(eval),
         )
     }
@@ -1570,6 +1664,7 @@ fn build_invoke_statechart<'v>(
     max_depth: Option<i32>,
     on_done: Option<InvokeOutcomesInput<'v>>,
     on_error: Option<InvokeOutcomesInput<'v>>,
+    auto_forward: bool,
     span: SpanHolder,
 ) -> anyhow::Result<StarlarkInvoke<'v>> {
     let chart_id = extract_statechart_id(chart, "invoke_statechart")?;
@@ -1622,6 +1717,7 @@ fn build_invoke_statechart<'v>(
             input: InvokeInputGen::Object(entries),
             on_done: on_done_outcomes,
             on_error: on_error_outcomes,
+            auto_forward,
             span,
         },
     })

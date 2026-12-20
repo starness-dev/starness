@@ -776,6 +776,16 @@ pub enum ActionDataGen<V: ValueLifetimeless> {
         #[trace(unsafe_ignore)]
         expr: JsonHolder,
     },
+    Assign(V),
+    SpawnChild {
+        id: String,
+        src: String,
+        input: InvokeInputGen<V>,
+        auto_forward: bool,
+    },
+    StopChild {
+        id: String,
+    },
 }
 
 unsafe impl<'v> Coerce<ActionDataGen<Value<'v>>> for ActionDataGen<FrozenValue> {}
@@ -822,6 +832,19 @@ pub fn clone_action_to_value<'v, V: ValueLike<'v>>(
             id: id.clone(),
         },
         ActionDataGen::Log { expr } => ActionDataGen::Log { expr: expr.clone() },
+        ActionDataGen::Assign(v) => ActionDataGen::Assign(v.to_value()),
+        ActionDataGen::SpawnChild {
+            id,
+            src,
+            input,
+            auto_forward,
+        } => ActionDataGen::SpawnChild {
+            id: id.clone(),
+            src: src.clone(),
+            input: clone_invoke_input_to_value(input),
+            auto_forward: *auto_forward,
+        },
+        ActionDataGen::StopChild { id } => ActionDataGen::StopChild { id: id.clone() },
     }
 }
 
@@ -874,10 +897,49 @@ impl<'v> UnpackValue<'v> for ActionInput<'v> {
     }
 }
 
+/// Polymorphic transition target input: accepts a single `StateId` or `list[StateId]`.
+pub struct TargetInput(pub Vec<String>);
+
+impl TargetInput {
+    pub fn into_targets(self) -> anyhow::Result<Vec<String>> {
+        if self.0.is_empty() {
+            anyhow::bail!("transition `target` list must not be empty");
+        }
+        Ok(self.0)
+    }
+}
+
+impl StarlarkTypeRepr for TargetInput {
+    type Canonical = Self;
+
+    fn starlark_type_repr() -> Ty {
+        Ty::union2(
+            StarlarkStateId::starlark_type_repr(),
+            UnpackList::<&StarlarkStateId>::starlark_type_repr(),
+        )
+    }
+}
+
+impl<'v> UnpackValue<'v> for TargetInput {
+    type Error = starlark::Error;
+
+    fn unpack_value_impl(value: Value<'v>) -> Result<Option<Self>, Self::Error> {
+        if let Some(sid) = StarlarkStateId::from_value(value) {
+            return Ok(Some(Self(vec![sid.0.0.clone()])));
+        }
+        if let Ok(Some(list)) = UnpackList::<&StarlarkStateId>::unpack_value_impl(value) {
+            return Ok(Some(Self(
+                list.items.into_iter().map(|s| s.0.0.clone()).collect(),
+            )));
+        }
+        Ok(None)
+    }
+}
+
 #[derive(Debug, Clone, Trace, Freeze, Allocative)]
 pub enum TransitionKindDataGen<V: ValueLifetimeless> {
     Transition {
-        target: Option<String>,
+        targets: Vec<String>,
         guard: Option<GuardExprGen<V>>,
         actions: Vec<ActionDataGen<V>>,
         assign: Option<V>,
@@ -912,15 +974,17 @@ impl<V: ValueLifetimeless> Display for StarlarkTransitionGen<V> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.data.kind {
             TransitionKindDataGen::Forbid => write!(f, "forbid(event={:?})", self.data.event),
-            TransitionKindDataGen::Transition {
-                target: Some(target),
-                ..
-            } => write!(
+            TransitionKindDataGen::Transition { targets, .. } if targets.len() == 1 => write!(
                 f,
                 "transition(event={:?}, target={:?})",
-                self.data.event, target
+                self.data.event, targets[0]
             ),
-            TransitionKindDataGen::Transition { target: None, .. } => {
+            TransitionKindDataGen::Transition { targets, .. } if !targets.is_empty() => write!(
+                f,
+                "transition(event={:?}, target={:?})",
+                self.data.event, targets
+            ),
+            TransitionKindDataGen::Transition { .. } => {
                 write!(f, "internal_transition(event={:?})", self.data.event)
             }
         }
@@ -938,13 +1002,13 @@ pub fn clone_transition_to_value<'v, V: ValueLike<'v>>(
 ) -> TransitionDataGen<Value<'v>> {
     let kind = match &tr.kind {
         TransitionKindDataGen::Transition {
-            target,
+            targets,
             guard,
             actions,
             assign,
             reenter,
         } => TransitionKindDataGen::Transition {
-            target: target.clone(),
+            targets: targets.clone(),
             guard: guard.as_ref().map(clone_guard_expr_to_value),
             actions: actions.iter().map(clone_action_to_value).collect(),
             assign: assign.map(|v| v.to_value()),
@@ -962,7 +1026,7 @@ pub fn clone_transition_to_value<'v, V: ValueLike<'v>>(
 
 #[derive(Debug, Clone, Trace, Freeze, Allocative)]
 pub struct OutcomeDataGen<V: ValueLifetimeless> {
-    pub target: Option<String>,
+    pub targets: Vec<String>,
     pub guard: Option<GuardExprGen<V>>,
     pub actions: Vec<ActionDataGen<V>>,
     pub assign: Option<V>,
@@ -978,7 +1042,7 @@ pub fn clone_outcome_to_value<'v, V: ValueLike<'v>>(
     out: &OutcomeDataGen<V>,
 ) -> OutcomeDataGen<Value<'v>> {
     OutcomeDataGen {
-        target: out.target.clone(),
+        targets: out.targets.clone(),
         guard: out.guard.as_ref().map(clone_guard_expr_to_value),
         actions: out.actions.iter().map(clone_action_to_value).collect(),
         assign: out.assign.map(|v| v.to_value()),
@@ -999,9 +1063,10 @@ starlark_complex_value!(pub StarlarkOutcome);
 
 impl<V: ValueLifetimeless> Display for StarlarkOutcomeGen<V> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match &self.data.target {
-            Some(target) => write!(f, "outcome(target={target:?})"),
-            None => f.write_str("outcome()"),
+        match self.data.targets.as_slice() {
+            [target] => write!(f, "outcome(target={target:?})"),
+            [] => f.write_str("outcome()"),
+            many => write!(f, "outcome(target={many:?})"),
         }
     }
 }
@@ -1032,7 +1097,7 @@ impl<'v> UnpackValue<'v> for OutcomeBranchInput<'v> {
     fn unpack_value_impl(value: Value<'v>) -> Result<Option<Self>, Self::Error> {
         if let Some(sid) = StarlarkStateId::from_value(value) {
             return Ok(Some(Self(OutcomeDataGen {
-                target: Some(sid.0.0.clone()),
+                targets: vec![sid.0.0.clone()],
                 guard: None,
                 actions: Vec::new(),
                 assign: None,
@@ -1410,6 +1475,7 @@ pub struct InvokeDataGen<V: ValueLifetimeless> {
     pub input: InvokeInputGen<V>,
     pub on_done: Vec<OutcomeDataGen<V>>,
     pub on_error: Vec<OutcomeDataGen<V>>,
+    pub auto_forward: bool,
     #[trace(unsafe_ignore)]
     pub span: SpanHolder,
 }
@@ -1425,6 +1491,7 @@ pub fn clone_invoke_to_value<'v, V: ValueLike<'v>>(
         input: clone_invoke_input_to_value(&inv.input),
         on_done: inv.on_done.iter().map(clone_outcome_to_value).collect(),
         on_error: inv.on_error.iter().map(clone_outcome_to_value).collect(),
+        auto_forward: inv.auto_forward,
         span: inv.span.clone(),
     }
 }
@@ -1804,6 +1871,8 @@ fn lower_delay<'v>(
 fn lower_action<'v>(
     act: ActionDataGen<Value<'v>>,
     callable_slots: &mut Vec<Value<'v>>,
+    tool_slots: &mut Vec<AgentToolDataGen<Value<'v>>>,
+    child_chart_slots: &mut Vec<Value<'v>>,
 ) -> ActionDef {
     match act {
         ActionDataGen::Named(name) => ActionDef::Named(name),
@@ -1844,6 +1913,25 @@ fn lower_action<'v>(
             id,
         },
         ActionDataGen::Log { expr } => ActionDef::Log { expr: expr.0 },
+        ActionDataGen::Assign(val) => {
+            ActionDef::Assign(AssignRef::StarlarkSlot(push_callable(callable_slots, val)))
+        }
+        ActionDataGen::SpawnChild {
+            id,
+            src,
+            input,
+            auto_forward,
+        } => {
+            let input_expr =
+                lower_invoke_input(input, callable_slots, tool_slots, child_chart_slots);
+            ActionDef::SpawnChild {
+                id,
+                src: ServiceRef::from(src),
+                input: input_expr,
+                auto_forward,
+            }
+        }
+        ActionDataGen::StopChild { id } => ActionDef::StopChild { id },
     }
 }
 
@@ -1851,11 +1939,13 @@ fn lower_transition<'v>(
     from_state: &StateId,
     tr: TransitionDataGen<Value<'v>>,
     callable_slots: &mut Vec<Value<'v>>,
+    tool_slots: &mut Vec<AgentToolDataGen<Value<'v>>>,
+    child_chart_slots: &mut Vec<Value<'v>>,
     spans: &mut starness_ir::MachineSpans,
 ) -> TransitionDef {
     let kind = match tr.kind {
         TransitionKindDataGen::Transition {
-            target,
+            targets,
             guard,
             actions,
             assign,
@@ -1864,11 +1954,11 @@ fn lower_transition<'v>(
             let guard = guard.map(|g| lower_guard(from_state, g, callable_slots, spans));
             let assign = assign.map(|val| AssignRef::StarlarkSlot(push_callable(callable_slots, val)));
             TransitionKind::Transition {
-                target: target.map(StateId),
+                targets: targets.into_iter().map(StateId).collect(),
                 guard,
                 actions: actions
                     .into_iter()
-                    .map(|a| lower_action(a, callable_slots))
+                    .map(|a| lower_action(a, callable_slots, tool_slots, child_chart_slots))
                     .collect(),
                 assign,
                 reenter,
@@ -1888,6 +1978,8 @@ fn lower_outcome<'v>(
     from_state: &StateId,
     out: OutcomeDataGen<Value<'v>>,
     callable_slots: &mut Vec<Value<'v>>,
+    tool_slots: &mut Vec<AgentToolDataGen<Value<'v>>>,
+    child_chart_slots: &mut Vec<Value<'v>>,
     spans: &mut starness_ir::MachineSpans,
 ) -> OutcomeDef {
     let guard = out
@@ -1897,12 +1989,12 @@ fn lower_outcome<'v>(
         .assign
         .map(|val| AssignRef::StarlarkSlot(push_callable(callable_slots, val)));
     OutcomeDef {
-        target: out.target.map(StateId),
+        targets: out.targets.into_iter().map(StateId).collect(),
         guard,
         actions: out
             .actions
             .into_iter()
-            .map(|a| lower_action(a, callable_slots))
+            .map(|a| lower_action(a, callable_slots, tool_slots, child_chart_slots))
             .collect(),
         assign,
         reenter: out.reenter,
@@ -1965,13 +2057,14 @@ fn lower_invoke<'v>(
         on_done: inv
             .on_done
             .into_iter()
-            .map(|o| lower_outcome(from_state, o, callable_slots, spans))
+            .map(|o| lower_outcome(from_state, o, callable_slots, tool_slots, child_chart_slots, spans))
             .collect(),
         on_error: inv
             .on_error
             .into_iter()
-            .map(|o| lower_outcome(from_state, o, callable_slots, spans))
+            .map(|o| lower_outcome(from_state, o, callable_slots, tool_slots, child_chart_slots, spans))
             .collect(),
+        auto_forward: inv.auto_forward,
         span: inv.span.0,
     }
 }
@@ -1980,13 +2073,15 @@ fn lower_after<'v>(
     from_state: &StateId,
     after: AfterDataGen<Value<'v>>,
     callable_slots: &mut Vec<Value<'v>>,
+    tool_slots: &mut Vec<AgentToolDataGen<Value<'v>>>,
+    child_chart_slots: &mut Vec<Value<'v>>,
     spans: &mut starness_ir::MachineSpans,
 ) -> AfterDef {
     let delay = lower_delay(after.delay, callable_slots);
     let outcomes = after
         .outcomes
         .into_iter()
-        .map(|o| lower_outcome(from_state, o, callable_slots, spans))
+        .map(|o| lower_outcome(from_state, o, callable_slots, tool_slots, child_chart_slots, spans))
         .collect();
     AfterDef {
         delay,
@@ -2007,12 +2102,12 @@ fn lower_node<'v>(
     let entry: Vec<ActionDef> = node
         .entry
         .into_iter()
-        .map(|a| lower_action(a, callable_slots))
+        .map(|a| lower_action(a, callable_slots, tool_slots, child_chart_slots))
         .collect();
     let exit: Vec<ActionDef> = node
         .exit
         .into_iter()
-        .map(|a| lower_action(a, callable_slots))
+        .map(|a| lower_action(a, callable_slots, tool_slots, child_chart_slots))
         .collect();
 
     let mut lower_body = |entry, exit, on: Vec<TransitionDataGen<Value<'v>>>, always: Vec<OutcomeDataGen<Value<'v>>>, after: Vec<AfterDataGen<Value<'v>>>, invoke: Vec<InvokeDataGen<Value<'v>>>| ActiveStateBody {
@@ -2020,15 +2115,15 @@ fn lower_node<'v>(
         exit,
         on: on
             .into_iter()
-            .map(|tr| lower_transition(state_id, tr, callable_slots, spans))
+            .map(|tr| lower_transition(state_id, tr, callable_slots, tool_slots, child_chart_slots, spans))
             .collect(),
         always: always
             .into_iter()
-            .map(|o| lower_outcome(state_id, o, callable_slots, spans))
+            .map(|o| lower_outcome(state_id, o, callable_slots, tool_slots, child_chart_slots, spans))
             .collect(),
         after: after
             .into_iter()
-            .map(|a| lower_after(state_id, a, callable_slots, spans))
+            .map(|a| lower_after(state_id, a, callable_slots, tool_slots, child_chart_slots, spans))
             .collect(),
         invoke: invoke
             .into_iter()
@@ -2050,7 +2145,7 @@ fn lower_node<'v>(
             let on_done = node
                 .on_done
                 .into_iter()
-                .map(|o| lower_outcome(state_id, o, callable_slots, spans))
+                .map(|o| lower_outcome(state_id, o, callable_slots, tool_slots, child_chart_slots, spans))
                 .collect();
             let mut map = IndexMap::new();
             for (child_id, child_node) in children {
@@ -2078,7 +2173,7 @@ fn lower_node<'v>(
             let on_done = node
                 .on_done
                 .into_iter()
-                .map(|o| lower_outcome(state_id, o, callable_slots, spans))
+                .map(|o| lower_outcome(state_id, o, callable_slots, tool_slots, child_chart_slots, spans))
                 .collect();
             let mut map = IndexMap::new();
             for (child_id, child_node) in children {

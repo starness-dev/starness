@@ -208,6 +208,19 @@ pub enum ActionDef {
     },
     /// Appends a static JSON value to the interpreter's log buffer (`take_logs()`).
     Log { expr: serde_json::Value },
+    /// Executes a pure `(ctx, event) -> ctx` Starlark context reducer.
+    Assign(AssignRef),
+    /// Dynamically spawns a child actor that outlives the current state until `StopChild` or parent stop.
+    SpawnChild {
+        id: String,
+        src: ServiceRef,
+        #[serde(default)]
+        input: ValueExpr,
+        #[serde(default)]
+        auto_forward: bool,
+    },
+    /// Stops a dynamically spawned child actor by `id`.
+    StopChild { id: String },
 }
 
 impl ActionDef {
@@ -232,6 +245,9 @@ impl ActionDef {
             } => format!("sendParent {event}"),
             Self::SendTo { target, event, .. } => format!("sendTo {target} {event}"),
             Self::Log { .. } => "log".to_owned(),
+            Self::Assign(assign) => assign.runtime_name(),
+            Self::SpawnChild { id, .. } => format!("spawn {id}"),
+            Self::StopChild { id } => format!("stop {id}"),
         }
     }
 }
@@ -252,8 +268,10 @@ impl From<String> for ActionDef {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum TransitionKind {
     Transition {
-        /// `None` indicates an internal self-transition without exiting/re-entering the state.
-        target: Option<StateId>,
+        /// Target states for this transition: empty = targetless internal transition,
+        /// 1 = single target, 2+ = atomic multi-target transition across parallel regions.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        targets: Vec<StateId>,
         guard: Option<GuardRef>,
         actions: Vec<ActionDef>,
         assign: Option<AssignRef>,
@@ -284,8 +302,15 @@ impl TransitionDef {
 
     pub fn target(&self) -> Option<&StateId> {
         match &self.kind {
-            TransitionKind::Transition { target, .. } => target.as_ref(),
+            TransitionKind::Transition { targets, .. } => targets.first(),
             TransitionKind::Forbid => None,
+        }
+    }
+
+    pub fn all_targets(&self) -> &[StateId] {
+        match &self.kind {
+            TransitionKind::Transition { targets, .. } => targets.as_slice(),
+            TransitionKind::Forbid => &[],
         }
     }
 
@@ -347,8 +372,9 @@ impl fmt::Display for TransitionOrigin {
 /// Transition branch used by `always`, `after`, `on_done`, and `invoke` (`on_done` / `on_error`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OutcomeDef {
-    /// `None` executes actions/reducers without exiting the state.
-    pub target: Option<StateId>,
+    /// Target states: empty = targetless internal transition, 1 = single target, 2+ = multi-target.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub targets: Vec<StateId>,
     pub guard: Option<GuardRef>,
     pub actions: Vec<ActionDef>,
     pub assign: Option<AssignRef>,
@@ -359,6 +385,16 @@ pub struct OutcomeDef {
     /// Source call-site span captured when compiling from Starlark.
     #[serde(skip)]
     pub span: Option<SourceSpan>,
+}
+
+impl OutcomeDef {
+    pub fn target(&self) -> Option<&StateId> {
+        self.targets.first()
+    }
+
+    pub fn all_targets(&self) -> &[StateId] {
+        self.targets.as_slice()
+    }
 }
 
 /// Delayed (`after`) timer transition attached to a state node.
@@ -382,6 +418,9 @@ pub struct InvokeDef {
     pub on_done: Vec<OutcomeDef>,
     /// Candidate transitions evaluated when the service fails (`event["error"]`).
     pub on_error: Vec<OutcomeDef>,
+    /// When `true`, forwards external events received by the parent actor into this invoked child actor.
+    #[serde(default)]
+    pub auto_forward: bool,
     /// Source call-site span captured when compiling from Starlark.
     #[serde(skip)]
     pub span: Option<SourceSpan>,
@@ -676,8 +715,30 @@ pub enum IrValidationError {
         target: StateId,
     },
 
+    #[error("transition on `{origin}` from state `{from}` has ambiguous target `{target}` (matches: {})", .candidates.join(", "))]
+    AmbiguousTarget {
+        from: StateId,
+        origin: TransitionOrigin,
+        target: StateId,
+        candidates: Vec<String>,
+    },
+
+    #[error("transition on `{origin}` from state `{from}` has conflicting targets ({}) that are not in distinct parallel regions", .targets.join(", "))]
+    ConflictingTargets {
+        from: StateId,
+        origin: TransitionOrigin,
+        targets: Vec<String>,
+    },
+
     #[error("`state_in({target})` guard in state `{from}` references undeclared state `{target}`")]
     UnknownStateInGuard { from: StateId, target: StateId },
+
+    #[error("`state_in({target})` guard in state `{from}` is ambiguous (matches: {})", .candidates.join(", "))]
+    AmbiguousStateInGuard {
+        from: StateId,
+        target: StateId,
+        candidates: Vec<String>,
+    },
 
     #[error("state `{state}` is unreachable from initial state `{initial}`")]
     UnreachableState { state: StateId, initial: StateId },
@@ -755,9 +816,213 @@ fn format_missing_initial(parent: Option<&StateId>, initial: &StateId) -> String
 
 type RawValidationIssue = (IrValidationError, Option<SourceSpan>, Option<Vec<String>>);
 
-struct NodeRecord<'a> {
+struct ValNode<'a> {
+    idx: usize,
+    key: StateId,
+    dotted_rel: String,
+    parent: Option<usize>,
+    children: Vec<usize>,
     node: &'a StateNodeDef,
-    parent: Option<StateId>,
+}
+
+enum TargetResolveErr {
+    Unknown,
+    Ambiguous(Vec<String>),
+}
+
+struct ValGraph<'a> {
+    machine_id: &'a str,
+    nodes: Vec<ValNode<'a>>,
+    root_children: Vec<usize>,
+    by_rel_path: HashMap<String, usize>,
+    by_key: HashMap<StateId, Vec<usize>>,
+}
+
+impl<'a> ValGraph<'a> {
+    fn from_machine(machine: &'a MachineDef) -> Self {
+        let mut graph = Self {
+            machine_id: &machine.id,
+            nodes: Vec::new(),
+            root_children: Vec::new(),
+            by_rel_path: HashMap::new(),
+            by_key: HashMap::new(),
+        };
+        let mut root_children = Vec::new();
+        graph.collect(&machine.states, None, "", &mut root_children);
+        graph.root_children = root_children;
+        graph
+    }
+
+    fn collect(
+        &mut self,
+        states: &'a IndexMap<StateId, StateNodeDef>,
+        parent: Option<usize>,
+        parent_rel: &str,
+        out_children: &mut Vec<usize>,
+    ) {
+        for (state_id, node) in states {
+            let idx = self.nodes.len();
+            let dotted_rel = if parent_rel.is_empty() {
+                state_id.as_str().to_owned()
+            } else {
+                format!("{parent_rel}.{}", state_id.as_str())
+            };
+            self.by_rel_path.insert(dotted_rel.clone(), idx);
+            self.by_key.entry(state_id.clone()).or_default().push(idx);
+            self.nodes.push(ValNode {
+                idx,
+                key: state_id.clone(),
+                dotted_rel: dotted_rel.clone(),
+                parent,
+                children: Vec::new(),
+                node,
+            });
+            out_children.push(idx);
+
+            if let Some(children) = node.children() {
+                let mut child_indices = Vec::new();
+                self.collect(children, Some(idx), &dotted_rel, &mut child_indices);
+                self.nodes[idx].children = child_indices;
+            }
+        }
+    }
+
+    fn display_id(&self, idx: usize) -> StateId {
+        let node = &self.nodes[idx];
+        if self
+            .by_key
+            .get(&node.key)
+            .is_some_and(|list| list.len() > 1)
+        {
+            StateId::new(&node.dotted_rel)
+        } else {
+            node.key.clone()
+        }
+    }
+
+    fn resolve_target(&self, scope: usize, raw: &StateId) -> Result<usize, TargetResolveErr> {
+        let trimmed = raw.as_str().strip_prefix('#').unwrap_or(raw.as_str());
+        if trimmed.contains('.') {
+            let rel = StatePath::parse(trimmed)
+                .strip_machine_prefix(self.machine_id)
+                .as_dotted();
+            if let Some(&idx) = self.by_rel_path.get(&rel) {
+                return Ok(idx);
+            }
+            return Err(TargetResolveErr::Unknown);
+        }
+
+        let key = StateId::new(trimmed);
+        // 1. Own children -> siblings -> ancestor children
+        let mut cursor = Some(scope);
+        while let Some(node_idx) = cursor {
+            if let Some(&cid) = self.nodes[node_idx]
+                .children
+                .iter()
+                .find(|&&cid| self.nodes[cid].key == key)
+            {
+                return Ok(cid);
+            }
+            cursor = self.nodes[node_idx].parent;
+        }
+        // 2. Root children
+        if let Some(&cid) = self
+            .root_children
+            .iter()
+            .find(|&&cid| self.nodes[cid].key == key)
+        {
+            return Ok(cid);
+        }
+        // 3. Unique global fallback
+        match self.by_key.get(&key) {
+            Some(list) if list.len() == 1 => Ok(list[0]),
+            Some(list) if list.len() > 1 => Err(TargetResolveErr::Ambiguous(
+                list.iter()
+                    .map(|&i| self.nodes[i].dotted_rel.clone())
+                    .collect(),
+            )),
+            _ => Err(TargetResolveErr::Unknown),
+        }
+    }
+
+    fn resolve_ui_state(&self, raw: &StateId) -> Option<usize> {
+        let rel = StatePath::parse(raw.as_str())
+            .strip_machine_prefix(self.machine_id)
+            .as_dotted();
+        self.by_rel_path
+            .get(&rel)
+            .copied()
+            .or_else(|| self.by_key.get(raw).and_then(|v| v.first().copied()))
+    }
+
+    fn is_descendant(&self, node: usize, ancestor: usize) -> bool {
+        let mut cur = self.nodes[node].parent;
+        while let Some(p) = cur {
+            if p == ancestor {
+                return true;
+            }
+            cur = self.nodes[p].parent;
+        }
+        false
+    }
+
+    fn proper_lca(&self, a: usize, b: usize) -> Option<usize> {
+        let mut ancestors_a = Vec::new();
+        let mut cur = self.nodes[a].parent;
+        while let Some(p) = cur {
+            ancestors_a.push(p);
+            cur = self.nodes[p].parent;
+        }
+        let mut cur_b = self.nodes[b].parent;
+        while let Some(p) = cur_b {
+            if ancestors_a.contains(&p) {
+                return Some(p);
+            }
+            cur_b = self.nodes[p].parent;
+        }
+        None
+    }
+
+    fn targets_conflict(&self, resolved: &[usize]) -> bool {
+        if resolved.len() < 2 {
+            return false;
+        }
+        let anchor = |idx: usize| -> usize {
+            if matches!(self.nodes[idx].node.kind, StateKind::History { .. }) {
+                self.nodes[idx].parent.unwrap_or(idx)
+            } else {
+                idx
+            }
+        };
+        for i in 0..resolved.len() {
+            let a = anchor(resolved[i]);
+            for &other in &resolved[(i + 1)..] {
+                let b = anchor(other);
+                if a == b || self.is_descendant(a, b) || self.is_descendant(b, a) {
+                    continue;
+                }
+                let in_parallel = self
+                    .proper_lca(a, b)
+                    .is_some_and(|lca| matches!(self.nodes[lca].node.kind, StateKind::Parallel { .. }));
+                if !in_parallel {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn all_candidate_names(&self) -> Vec<String> {
+        let mut names = Vec::with_capacity(self.nodes.len());
+        let mut seen = HashSet::new();
+        for node in &self.nodes {
+            let name = self.display_id(node.idx).0;
+            if seen.insert(name.clone()) {
+                names.push(name);
+            }
+        }
+        names
+    }
 }
 
 impl MachineDef {
@@ -876,8 +1141,7 @@ impl MachineDef {
     /// stable error codes, fuzzy `"did you mean"` hints, and machine notes.
     pub fn validate_spanned(&self) -> Result<(), Vec<IrDiagnostic>> {
         let mut raw_errors: Vec<RawValidationIssue> = Vec::new();
-        let mut registry: IndexMap<StateId, NodeRecord<'_>> = IndexMap::new();
-        let mut has_duplicates = false;
+        let graph = ValGraph::from_machine(self);
 
         for path in find_all_secret_marker_paths(&self.context) {
             let span = self
@@ -898,18 +1162,12 @@ impl MachineDef {
             ));
         }
 
-        Self::collect_states(
-            &self.id,
-            None,
-            &self.states,
-            &self.span,
-            &mut registry,
-            &mut raw_errors,
-            &mut has_duplicates,
-        );
-
-        let root_initial_valid = self.states.contains_key(&self.initial);
-        if !root_initial_valid {
+        let root_initial_idx = graph
+            .root_children
+            .iter()
+            .copied()
+            .find(|&idx| graph.nodes[idx].key == self.initial);
+        if root_initial_idx.is_none() {
             raw_errors.push((
                 IrValidationError::MissingInitialState {
                     parent: None,
@@ -921,9 +1179,10 @@ impl MachineDef {
         }
 
         // Validate node-local constraints, targets, and `state_in` guards in declaration order.
-        for (state_id, record) in &registry {
-            let node_span = || record.node.span.clone().or_else(|| self.span.clone());
-            match &record.node.kind {
+        for vnode in &graph.nodes {
+            let from_id = graph.display_id(vnode.idx);
+            let node_span = || vnode.node.span.clone().or_else(|| self.span.clone());
+            match &vnode.node.kind {
                 StateKind::Compound {
                     initial, states, ..
                 } => {
@@ -933,7 +1192,7 @@ impl MachineDef {
                     if !has_non_history {
                         raw_errors.push((
                             IrValidationError::EmptyCompoundState {
-                                state: state_id.clone(),
+                                state: from_id.clone(),
                             },
                             node_span(),
                             None,
@@ -942,7 +1201,7 @@ impl MachineDef {
                     if !states.contains_key(initial) {
                         raw_errors.push((
                             IrValidationError::MissingInitialState {
-                                parent: Some(state_id.clone()),
+                                parent: Some(from_id.clone()),
                                 initial: initial.clone(),
                             },
                             node_span(),
@@ -954,7 +1213,7 @@ impl MachineDef {
                     if states.is_empty() {
                         raw_errors.push((
                             IrValidationError::EmptyParallelState {
-                                state: state_id.clone(),
+                                state: from_id.clone(),
                             },
                             node_span(),
                             None,
@@ -962,59 +1221,55 @@ impl MachineDef {
                     }
                 }
                 StateKind::History { default_target, .. } => {
-                    let valid_parent = record
+                    let valid_parent = vnode
                         .parent
-                        .as_ref()
-                        .and_then(|p| registry.get(p))
-                        .is_some_and(|prec| matches!(prec.node.kind, StateKind::Compound { .. }));
+                        .is_some_and(|p| matches!(graph.nodes[p].node.kind, StateKind::Compound { .. }));
                     if !valid_parent {
                         raw_errors.push((
                             IrValidationError::InvalidHistoryPlacement {
-                                state: state_id.clone(),
+                                state: from_id.clone(),
                             },
                             node_span(),
                             None,
                         ));
                     }
-                    if let Some(target) = default_target
-                        && !registry.contains_key(target)
-                    {
-                        raw_errors.push((
-                            IrValidationError::UnknownTargetState {
-                                from: state_id.clone(),
-                                origin: TransitionOrigin::HistoryDefault,
-                                target: target.clone(),
-                            },
+                    if let Some(target) = default_target {
+                        Self::validate_target_list(
+                            &graph,
+                            vnode.idx,
+                            &from_id,
+                            &TransitionOrigin::HistoryDefault,
+                            std::slice::from_ref(target),
                             node_span(),
-                            None,
-                        ));
+                            &mut raw_errors,
+                        );
                     }
                 }
                 StateKind::Atomic(_) | StateKind::Final { .. } => {}
             }
 
-            for transition in record.node.on() {
+            for transition in vnode.node.on() {
                 let tr_span = transition.span.clone().or_else(node_span);
-                if let TransitionKind::Transition { target, guard, .. } = &transition.kind {
-                    if let Some(target) = target
-                        && !registry.contains_key(target)
-                    {
-                        raw_errors.push((
-                            IrValidationError::UnknownTargetState {
-                                from: state_id.clone(),
-                                origin: TransitionOrigin::Event(transition.event.clone()),
-                                target: target.clone(),
-                            },
+                if let TransitionKind::Transition { guard, .. } = &transition.kind {
+                    let targets = transition.all_targets();
+                    if !targets.is_empty() {
+                        Self::validate_target_list(
+                            &graph,
+                            vnode.idx,
+                            &from_id,
+                            &TransitionOrigin::Event(transition.event.clone()),
+                            targets,
                             tr_span.clone(),
-                            None,
-                        ));
+                            &mut raw_errors,
+                        );
                     }
                     if let Some(g) = guard {
                         self.validate_guard_refs(
-                            state_id,
+                            vnode.idx,
+                            &from_id,
                             g,
                             tr_span.as_ref(),
-                            &registry,
+                            &graph,
                             &mut raw_errors,
                         );
                     }
@@ -1022,69 +1277,69 @@ impl MachineDef {
             }
 
             for (origin, outcomes) in [
-                (TransitionOrigin::Always, record.node.always()),
-                (TransitionOrigin::OnDone, record.node.on_done()),
+                (TransitionOrigin::Always, vnode.node.always()),
+                (TransitionOrigin::OnDone, vnode.node.on_done()),
             ] {
                 for outcome in outcomes {
                     let out_span = outcome.span.clone().or_else(node_span);
-                    if let Some(target) = &outcome.target
-                        && !registry.contains_key(target)
-                    {
-                        raw_errors.push((
-                            IrValidationError::UnknownTargetState {
-                                from: state_id.clone(),
-                                origin: origin.clone(),
-                                target: target.clone(),
-                            },
+                    let targets = outcome.all_targets();
+                    if !targets.is_empty() {
+                        Self::validate_target_list(
+                            &graph,
+                            vnode.idx,
+                            &from_id,
+                            &origin,
+                            targets,
                             out_span.clone(),
-                            None,
-                        ));
+                            &mut raw_errors,
+                        );
                     }
                     if let Some(g) = &outcome.guard {
                         self.validate_guard_refs(
-                            state_id,
+                            vnode.idx,
+                            &from_id,
                             g,
                             out_span.as_ref(),
-                            &registry,
+                            &graph,
                             &mut raw_errors,
                         );
                     }
                 }
             }
 
-            for after_def in record.node.after() {
+            for after_def in vnode.node.after() {
                 for outcome in &after_def.outcomes {
                     let out_span = outcome
                         .span
                         .clone()
                         .or_else(|| after_def.span.clone())
                         .or_else(node_span);
-                    if let Some(target) = &outcome.target
-                        && !registry.contains_key(target)
-                    {
-                        raw_errors.push((
-                            IrValidationError::UnknownTargetState {
-                                from: state_id.clone(),
-                                origin: TransitionOrigin::After,
-                                target: target.clone(),
-                            },
+                    let targets = outcome.all_targets();
+                    if !targets.is_empty() {
+                        Self::validate_target_list(
+                            &graph,
+                            vnode.idx,
+                            &from_id,
+                            &TransitionOrigin::After,
+                            targets,
                             out_span.clone(),
-                            None,
-                        ));
+                            &mut raw_errors,
+                        );
                     }
                     if let Some(g) = &outcome.guard {
                         self.validate_guard_refs(
-                            state_id,
+                            vnode.idx,
+                            &from_id,
                             g,
                             out_span.as_ref(),
-                            &registry,
+                            &graph,
                             &mut raw_errors,
                         );
                     }
                 }
             }
 
-            for inv in record.node.invoke() {
+            for inv in vnode.node.invoke() {
                 for (origin, outcomes) in [
                     (
                         TransitionOrigin::InvokeDone {
@@ -1105,25 +1360,25 @@ impl MachineDef {
                             .clone()
                             .or_else(|| inv.span.clone())
                             .or_else(node_span);
-                        if let Some(target) = &outcome.target
-                            && !registry.contains_key(target)
-                        {
-                            raw_errors.push((
-                                IrValidationError::UnknownTargetState {
-                                    from: state_id.clone(),
-                                    origin: origin.clone(),
-                                    target: target.clone(),
-                                },
+                        let targets = outcome.all_targets();
+                        if !targets.is_empty() {
+                            Self::validate_target_list(
+                                &graph,
+                                vnode.idx,
+                                &from_id,
+                                &origin,
+                                targets,
                                 out_span.clone(),
-                                None,
-                            ));
+                                &mut raw_errors,
+                            );
                         }
                         if let Some(g) = &outcome.guard {
                             self.validate_guard_refs(
-                                state_id,
+                                vnode.idx,
+                                &from_id,
                                 g,
                                 out_span.as_ref(),
-                                &registry,
+                                &graph,
                                 &mut raw_errors,
                             );
                         }
@@ -1132,16 +1387,16 @@ impl MachineDef {
             }
         }
 
-        if root_initial_valid && !has_duplicates {
-            let reachable = self.compute_reachable_states(&registry);
-            for (state_id, record) in &registry {
-                if !reachable.contains(state_id) {
+        if let Some(initial_idx) = root_initial_idx {
+            let reachable = self.compute_reachable_states(&graph, initial_idx);
+            for vnode in &graph.nodes {
+                if !reachable.contains(&vnode.idx) {
                     raw_errors.push((
                         IrValidationError::UnreachableState {
-                            state: state_id.clone(),
+                            state: graph.display_id(vnode.idx),
                             initial: self.initial.clone(),
                         },
-                        record.node.span.clone().or_else(|| self.span.clone()),
+                        vnode.node.span.clone().or_else(|| self.span.clone()),
                         None,
                     ));
                 }
@@ -1152,7 +1407,7 @@ impl MachineDef {
             return Ok(());
         }
 
-        let all_state_names = collect_local_state_names(registry.keys());
+        let all_state_names = graph.all_candidate_names();
         let diagnostics = raw_errors
             .into_iter()
             .map(|(error, span, local_states)| {
@@ -1187,120 +1442,149 @@ impl MachineDef {
         Err(diagnostics)
     }
 
-    fn validate_guard_refs(
-        &self,
-        from: &StateId,
-        guard: &GuardRef,
-        fallback_span: Option<&SourceSpan>,
-        registry: &IndexMap<StateId, NodeRecord<'_>>,
+    fn validate_target_list(
+        graph: &ValGraph<'_>,
+        scope_idx: usize,
+        from_id: &StateId,
+        origin: &TransitionOrigin,
+        targets: &[StateId],
+        span: Option<SourceSpan>,
         errors: &mut Vec<RawValidationIssue>,
     ) {
-        match guard {
-            GuardRef::StateIn(target) => {
-                if !registry.contains_key(target) {
-                    let span = self
-                        .spans
-                        .first_state_in(from, target)
-                        .cloned()
-                        .or_else(|| fallback_span.cloned())
-                        .or_else(|| {
-                            registry
-                                .get(from)
-                                .and_then(|r| r.node.span.clone())
-                                .or_else(|| self.span.clone())
-                        });
+        let mut resolved = Vec::with_capacity(targets.len());
+        for target in targets {
+            match graph.resolve_target(scope_idx, target) {
+                Ok(idx) => resolved.push(idx),
+                Err(TargetResolveErr::Unknown) => {
                     errors.push((
-                        IrValidationError::UnknownStateInGuard {
-                            from: from.clone(),
+                        IrValidationError::UnknownTargetState {
+                            from: from_id.clone(),
+                            origin: origin.clone(),
                             target: target.clone(),
                         },
-                        span,
+                        span.clone(),
+                        None,
+                    ));
+                }
+                Err(TargetResolveErr::Ambiguous(candidates)) => {
+                    errors.push((
+                        IrValidationError::AmbiguousTarget {
+                            from: from_id.clone(),
+                            origin: origin.clone(),
+                            target: target.clone(),
+                            candidates,
+                        },
+                        span.clone(),
                         None,
                     ));
                 }
             }
+        }
+        if resolved.len() >= 2 && graph.targets_conflict(&resolved) {
+            errors.push((
+                IrValidationError::ConflictingTargets {
+                    from: from_id.clone(),
+                    origin: origin.clone(),
+                    targets: resolved
+                        .iter()
+                        .map(|&idx| graph.nodes[idx].dotted_rel.clone())
+                        .collect(),
+                },
+                span,
+                None,
+            ));
+        }
+    }
+
+    fn validate_guard_refs(
+        &self,
+        scope_idx: usize,
+        from: &StateId,
+        guard: &GuardRef,
+        fallback_span: Option<&SourceSpan>,
+        graph: &ValGraph<'_>,
+        errors: &mut Vec<RawValidationIssue>,
+    ) {
+        match guard {
+            GuardRef::StateIn(target) => {
+                let local_key = &graph.nodes[scope_idx].key;
+                let span = || {
+                    self.spans
+                        .first_state_in(local_key, target)
+                        .cloned()
+                        .or_else(|| fallback_span.cloned())
+                        .or_else(|| {
+                            graph.nodes[scope_idx]
+                                .node
+                                .span
+                                .clone()
+                                .or_else(|| self.span.clone())
+                        })
+                };
+                match graph.resolve_target(scope_idx, target) {
+                    Ok(_) => {}
+                    Err(TargetResolveErr::Unknown) => {
+                        errors.push((
+                            IrValidationError::UnknownStateInGuard {
+                                from: from.clone(),
+                                target: target.clone(),
+                            },
+                            span(),
+                            None,
+                        ));
+                    }
+                    Err(TargetResolveErr::Ambiguous(candidates)) => {
+                        errors.push((
+                            IrValidationError::AmbiguousStateInGuard {
+                                from: from.clone(),
+                                target: target.clone(),
+                                candidates,
+                            },
+                            span(),
+                            None,
+                        ));
+                    }
+                }
+            }
             GuardRef::AllOf(items) | GuardRef::AnyOf(items) => {
                 for item in items {
-                    self.validate_guard_refs(from, item, fallback_span, registry, errors);
+                    self.validate_guard_refs(scope_idx, from, item, fallback_span, graph, errors);
                 }
             }
             GuardRef::Not(inner) => {
-                self.validate_guard_refs(from, inner, fallback_span, registry, errors);
+                self.validate_guard_refs(scope_idx, from, inner, fallback_span, graph, errors);
             }
             GuardRef::Named(_) | GuardRef::StarlarkSlot(_) => {}
         }
     }
 
-    fn collect_states<'a>(
-        machine_id: &str,
-        parent: Option<&StateId>,
-        states: &'a IndexMap<StateId, StateNodeDef>,
-        machine_span: &Option<SourceSpan>,
-        registry: &mut IndexMap<StateId, NodeRecord<'a>>,
-        errors: &mut Vec<RawValidationIssue>,
-        has_duplicates: &mut bool,
-    ) {
-        for (state_id, node) in states {
-            if registry.contains_key(state_id) {
-                *has_duplicates = true;
-                errors.push((
-                    IrValidationError::DuplicateStateId {
-                        machine: machine_id.to_owned(),
-                        state: state_id.clone(),
-                    },
-                    node.span.clone().or_else(|| machine_span.clone()),
-                    None,
-                ));
-            } else {
-                registry.insert(
-                    state_id.clone(),
-                    NodeRecord {
-                        node,
-                        parent: parent.cloned(),
-                    },
-                );
-            }
-
-            if let Some(children) = node.children() {
-                Self::collect_states(
-                    machine_id,
-                    Some(state_id),
-                    children,
-                    machine_span,
-                    registry,
-                    errors,
-                    has_duplicates,
-                );
-            }
-        }
-    }
-
     fn compute_reachable_states(
         &self,
-        registry: &IndexMap<StateId, NodeRecord<'_>>,
-    ) -> HashSet<StateId> {
-        let mut active: HashSet<StateId> = HashSet::new();
-        let mut default_entered: HashSet<StateId> = HashSet::new();
+        graph: &ValGraph<'_>,
+        root_initial_idx: usize,
+    ) -> HashSet<usize> {
+        let mut active: HashSet<usize> = HashSet::new();
+        let mut default_entered: HashSet<usize> = HashSet::new();
 
-        #[derive(Debug, Clone)]
+        #[derive(Debug, Clone, Copy)]
         enum WorkItem {
-            EnterDefault(StateId),
-            Activate(StateId),
+            EnterDefault(usize),
+            Activate(usize),
         }
 
         let mut queue: VecDeque<WorkItem> = VecDeque::new();
-        queue.push_back(WorkItem::EnterDefault(self.initial.clone()));
+        queue.push_back(WorkItem::EnterDefault(root_initial_idx));
 
-        let mut parallel_regions: HashMap<&StateId, Vec<&StateId>> = HashMap::new();
-        for (id, rec) in registry {
-            if let StateKind::Parallel { states, .. } = &rec.node.kind {
+        let mut parallel_regions: HashMap<usize, Vec<usize>> = HashMap::new();
+        for vnode in &graph.nodes {
+            if matches!(vnode.node.kind, StateKind::Parallel { .. }) {
                 parallel_regions.insert(
-                    id,
-                    states
+                    vnode.idx,
+                    vnode
+                        .children
                         .iter()
-                        .filter_map(|(cid, cnode)| {
-                            (!matches!(cnode.kind, StateKind::History { .. })).then_some(cid)
-                        })
+                        .copied()
+                        .filter(|&cid| !matches!(graph.nodes[cid].node.kind, StateKind::History { .. }))
                         .collect(),
                 );
             }
@@ -1308,97 +1592,96 @@ impl MachineDef {
 
         while let Some(item) = queue.pop_front() {
             match item {
-                WorkItem::EnterDefault(state_id) => {
-                    let Some(rec) = registry.get(&state_id) else {
-                        continue;
-                    };
-                    queue.push_back(WorkItem::Activate(state_id.clone()));
-                    if default_entered.insert(state_id.clone()) {
-                        match &rec.node.kind {
-                            StateKind::Compound {
-                                initial, states, ..
-                            } => {
-                                if states.contains_key(initial) {
-                                    queue.push_back(WorkItem::EnterDefault(initial.clone()));
+                WorkItem::EnterDefault(idx) => {
+                    let vnode = &graph.nodes[idx];
+                    queue.push_back(WorkItem::Activate(idx));
+                    if default_entered.insert(idx) {
+                        match &vnode.node.kind {
+                            StateKind::Compound { initial, .. } => {
+                                if let Some(&init_idx) = vnode
+                                    .children
+                                    .iter()
+                                    .find(|&&cid| &graph.nodes[cid].key == initial)
+                                {
+                                    queue.push_back(WorkItem::EnterDefault(init_idx));
                                 }
                             }
-                            StateKind::Parallel { states, .. } => {
-                                for (region_id, region_node) in states {
-                                    if !matches!(region_node.kind, StateKind::History { .. }) {
-                                        queue.push_back(WorkItem::EnterDefault(region_id.clone()));
+                            StateKind::Parallel { .. } => {
+                                for &region_idx in &vnode.children {
+                                    if !matches!(
+                                        graph.nodes[region_idx].node.kind,
+                                        StateKind::History { .. }
+                                    ) {
+                                        queue.push_back(WorkItem::EnterDefault(region_idx));
                                     }
                                 }
                             }
                             StateKind::History { default_target, .. } => {
                                 if let Some(target) = default_target
-                                    && registry.contains_key(target)
+                                    && let Ok(tidx) = graph.resolve_target(idx, target)
                                 {
-                                    queue.push_back(WorkItem::EnterDefault(target.clone()));
-                                } else if let Some(parent_id) = &rec.parent
-                                    && let Some(parent_rec) = registry.get(parent_id)
-                                    && let StateKind::Compound {
-                                        initial, states, ..
-                                    } = &parent_rec.node.kind
-                                    && states.contains_key(initial)
+                                    queue.push_back(WorkItem::EnterDefault(tidx));
+                                } else if let Some(parent_idx) = vnode.parent
+                                    && let StateKind::Compound { initial, .. } =
+                                        &graph.nodes[parent_idx].node.kind
+                                    && let Some(&init_idx) = graph.nodes[parent_idx]
+                                        .children
+                                        .iter()
+                                        .find(|&&cid| &graph.nodes[cid].key == initial)
                                 {
-                                    queue.push_back(WorkItem::EnterDefault(initial.clone()));
+                                    queue.push_back(WorkItem::EnterDefault(init_idx));
                                 }
                             }
                             StateKind::Atomic(_) | StateKind::Final { .. } => {}
                         }
                     }
                 }
-                WorkItem::Activate(state_id) => {
-                    let Some(rec) = registry.get(&state_id) else {
-                        continue;
-                    };
-                    if active.insert(state_id.clone()) {
-                        if let Some(parent_id) = &rec.parent {
-                            queue.push_back(WorkItem::Activate(parent_id.clone()));
-                            if let Some(regions) = parallel_regions.get(parent_id) {
-                                for &region_id in regions {
-                                    if region_id != &state_id {
-                                        queue.push_back(WorkItem::EnterDefault(region_id.clone()));
+                WorkItem::Activate(idx) => {
+                    let vnode = &graph.nodes[idx];
+                    if active.insert(idx) {
+                        if let Some(parent_idx) = vnode.parent {
+                            queue.push_back(WorkItem::Activate(parent_idx));
+                            if let Some(regions) = parallel_regions.get(&parent_idx) {
+                                for &region_idx in regions {
+                                    if region_idx != idx {
+                                        queue.push_back(WorkItem::EnterDefault(region_idx));
                                     }
                                 }
                             }
                         }
 
-                        for tr in rec.node.on() {
-                            if let TransitionKind::Transition {
-                                target: Some(target),
-                                ..
-                            } = &tr.kind
-                                && registry.contains_key(target)
-                            {
-                                queue.push_back(WorkItem::EnterDefault(target.clone()));
-                            }
-                        }
-
-                        for outcome in rec.node.always().iter().chain(rec.node.on_done().iter()) {
-                            if let Some(target) = &outcome.target
-                                && registry.contains_key(target)
-                            {
-                                queue.push_back(WorkItem::EnterDefault(target.clone()));
-                            }
-                        }
-
-                        for after_def in rec.node.after() {
-                            for outcome in &after_def.outcomes {
-                                if let Some(target) = &outcome.target
-                                    && registry.contains_key(target)
-                                {
-                                    queue.push_back(WorkItem::EnterDefault(target.clone()));
+                        for tr in vnode.node.on() {
+                            for target in tr.all_targets() {
+                                if let Ok(tidx) = graph.resolve_target(idx, target) {
+                                    queue.push_back(WorkItem::EnterDefault(tidx));
                                 }
                             }
                         }
 
-                        for inv in rec.node.invoke() {
+                        for outcome in vnode.node.always().iter().chain(vnode.node.on_done().iter()) {
+                            for target in outcome.all_targets() {
+                                if let Ok(tidx) = graph.resolve_target(idx, target) {
+                                    queue.push_back(WorkItem::EnterDefault(tidx));
+                                }
+                            }
+                        }
+
+                        for after_def in vnode.node.after() {
+                            for outcome in &after_def.outcomes {
+                                for target in outcome.all_targets() {
+                                    if let Ok(tidx) = graph.resolve_target(idx, target) {
+                                        queue.push_back(WorkItem::EnterDefault(tidx));
+                                    }
+                                }
+                            }
+                        }
+
+                        for inv in vnode.node.invoke() {
                             for outcome in inv.on_done.iter().chain(inv.on_error.iter()) {
-                                if let Some(target) = &outcome.target
-                                    && registry.contains_key(target)
-                                {
-                                    queue.push_back(WorkItem::EnterDefault(target.clone()));
+                                for target in outcome.all_targets() {
+                                    if let Ok(tidx) = graph.resolve_target(idx, target) {
+                                        queue.push_back(WorkItem::EnterDefault(tidx));
+                                    }
                                 }
                             }
                         }
@@ -1410,41 +1693,20 @@ impl MachineDef {
         active
     }
 
-    fn build_registry(&self) -> IndexMap<StateId, NodeRecord<'_>> {
-        let mut registry = IndexMap::new();
-        let mut errors = Vec::new();
-        let mut has_dups = false;
-        Self::collect_states(
-            &self.id,
-            None,
-            &self.states,
-            &self.span,
-            &mut registry,
-            &mut errors,
-            &mut has_dups,
-        );
-        registry
-    }
-
-    fn allowed_events_from_registry(
-        state_id: &StateId,
-        registry: &IndexMap<StateId, NodeRecord<'_>>,
-    ) -> Vec<String> {
+    fn allowed_events_from_graph(node_idx: usize, graph: &ValGraph<'_>) -> Vec<String> {
         let mut forbidden: HashSet<String> = HashSet::new();
         let mut allowed: Vec<String> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
-        let mut cursor = Some(state_id.clone());
+        let mut cursor = Some(node_idx);
 
-        while let Some(id) = cursor {
-            let Some(rec) = registry.get(&id) else {
-                break;
-            };
-            for tr in rec.node.on() {
+        while let Some(idx) = cursor {
+            let vnode = &graph.nodes[idx];
+            for tr in vnode.node.on() {
                 if tr.is_forbidden() {
                     forbidden.insert(tr.event.clone());
                 }
             }
-            for tr in rec.node.on() {
+            for tr in vnode.node.on() {
                 if !tr.is_forbidden()
                     && !forbidden.contains(&tr.event)
                     && seen.insert(tr.event.clone())
@@ -1452,28 +1714,36 @@ impl MachineDef {
                     allowed.push(tr.event.clone());
                 }
             }
-            cursor = rec.parent.clone();
+            cursor = vnode.parent;
         }
         allowed
     }
 
     /// Returns deduplicated event names handled by `state_id` or its ancestors (excluding `forbid`s).
     pub fn allowed_events_for_state(&self, state_id: &StateId) -> Vec<String> {
-        let registry = self.build_registry();
-        Self::allowed_events_from_registry(state_id, &registry)
+        let graph = ValGraph::from_machine(self);
+        let Some(idx) = graph.resolve_ui_state(state_id) else {
+            return Vec::new();
+        };
+        Self::allowed_events_from_graph(idx, &graph)
     }
 
     /// Returns deduplicated outgoing event names handled by any of `active_states` (or their ancestors),
     /// respecting `forbid` transitions. Accepts dotted XState paths (`"working.thinking"`) or leaf IDs.
     pub fn allowed_events_for_active_states(&self, active_states: &[String]) -> Vec<String> {
-        let registry = self.build_registry();
+        let graph = ValGraph::from_machine(self);
         let mut out = Vec::new();
         let mut seen = HashSet::new();
         for active in active_states {
-            let Some(sid) = StatePath::parse(active).leaf().cloned() else {
+            let idx = graph.resolve_ui_state(&StateId::new(active)).or_else(|| {
+                StatePath::parse(active)
+                    .leaf()
+                    .and_then(|sid| graph.resolve_ui_state(sid))
+            });
+            let Some(idx) = idx else {
                 continue;
             };
-            for ev in Self::allowed_events_from_registry(&sid, &registry) {
+            for ev in Self::allowed_events_from_graph(idx, &graph) {
                 if seen.insert(ev.clone()) {
                     out.push(ev);
                 }
@@ -1513,39 +1783,50 @@ impl UiViewSheet {
         active_states: &[String],
         context: &serde_json::Value,
     ) -> Option<serde_json::Value> {
-        let registry = ir.build_registry();
+        let graph = ValGraph::from_machine(ir);
 
         // 1. Direct state views (leaf -> ancestor)
         for active in active_states {
-            let mut cursor = StatePath::parse(active).leaf().cloned();
-            while let Some(id) = cursor {
-                if let Some(ui_val) = self.views.get(&id)
+            let mut cursor = graph
+                .resolve_ui_state(&StateId::new(active))
+                .or_else(|| {
+                    StatePath::parse(active)
+                        .leaf()
+                        .and_then(|sid| graph.resolve_ui_state(sid))
+                });
+            while let Some(idx) = cursor {
+                let vnode = &graph.nodes[idx];
+                if let Some(ui_val) = self
+                    .views
+                    .get(&StateId::new(&vnode.dotted_rel))
+                    .or_else(|| self.views.get(&vnode.key))
                     && let Some(resolved) = resolve_ui_spec_value(ui_val, context)
                 {
                     return Some(resolved);
                 }
-                let Some(rec) = registry.get(&id) else {
-                    break;
-                };
-                cursor = rec.parent.clone();
+                cursor = vnode.parent;
             }
         }
 
         // 2. Tag views (leaf -> ancestor)
         for active in active_states {
-            let mut cursor = StatePath::parse(active).leaf().cloned();
-            while let Some(id) = cursor {
-                let Some(rec) = registry.get(&id) else {
-                    break;
-                };
-                for tag in &rec.node.tags {
+            let mut cursor = graph
+                .resolve_ui_state(&StateId::new(active))
+                .or_else(|| {
+                    StatePath::parse(active)
+                        .leaf()
+                        .and_then(|sid| graph.resolve_ui_state(sid))
+                });
+            while let Some(idx) = cursor {
+                let vnode = &graph.nodes[idx];
+                for tag in &vnode.node.tags {
                     if let Some(ui_val) = self.tag_views.get(tag)
                         && let Some(resolved) = resolve_ui_spec_value(ui_val, context)
                     {
                         return Some(resolved);
                     }
                 }
-                cursor = rec.parent.clone();
+                cursor = vnode.parent;
             }
         }
 
@@ -1564,8 +1845,8 @@ impl UiViewSheet {
 
     /// Validates UI view-sheets and returns [`IrDiagnostic`] values with fuzzy suggestions and spans.
     pub fn validate_against_spanned(&self, ir: &MachineDef) -> Result<(), Vec<IrDiagnostic>> {
-        let registry = ir.build_registry();
-        let all_states = collect_local_state_names(registry.keys());
+        let graph = ValGraph::from_machine(ir);
+        let all_states = graph.all_candidate_names();
         let candidates = HintCandidates {
             all_states: &all_states,
             local_states: None,
@@ -1581,7 +1862,7 @@ impl UiViewSheet {
         };
 
         for (state_id, ui_val) in &self.views {
-            if !registry.contains_key(state_id) {
+            let Some(idx) = graph.resolve_ui_state(state_id) else {
                 push_err(
                     IrValidationError::UnknownUiState {
                         machine: ir.id.clone(),
@@ -1590,13 +1871,14 @@ impl UiViewSheet {
                     ir.span.clone(),
                 );
                 continue;
-            }
+            };
             let ui_events = collect_ui_spec_events(ui_val);
             if !ui_events.is_empty() {
-                let allowed = MachineDef::allowed_events_from_registry(state_id, &registry);
-                let state_span = registry
-                    .get(state_id)
-                    .and_then(|r| r.node.span.clone())
+                let allowed = MachineDef::allowed_events_from_graph(idx, &graph);
+                let state_span = graph.nodes[idx]
+                    .node
+                    .span
+                    .clone()
                     .or_else(|| ir.span.clone());
                 for ev in ui_events {
                     if !allowed.iter().any(|a| a == &ev) {
@@ -1623,12 +1905,12 @@ impl UiViewSheet {
             if ui_events.is_empty() {
                 continue;
             }
-            for (state_id, rec) in &registry {
-                if !rec.node.tags.iter().any(|t| t == tag) {
+            for vnode in &graph.nodes {
+                if !vnode.node.tags.iter().any(|t| t == tag) {
                     continue;
                 }
-                let allowed = MachineDef::allowed_events_from_registry(state_id, &registry);
-                let state_span = rec.node.span.clone().or_else(|| ir.span.clone());
+                let allowed = MachineDef::allowed_events_from_graph(vnode.idx, &graph);
+                let state_span = vnode.node.span.clone().or_else(|| ir.span.clone());
                 for ev in &ui_events {
                     if !allowed.iter().any(|a| a == ev) {
                         let allowed_str = if allowed.is_empty() {
@@ -1638,7 +1920,7 @@ impl UiViewSheet {
                         };
                         push_err(
                             IrValidationError::UnknownUiEvent {
-                                state: state_id.clone(),
+                                state: graph.display_id(vnode.idx),
                                 event: ev.clone(),
                                 allowed: allowed_str,
                             },
@@ -1740,7 +2022,7 @@ mod tests {
         TransitionDef {
             event: event.to_owned(),
             kind: TransitionKind::Transition {
-                target: target.map(StateId::from),
+                targets: target.map(StateId::from).into_iter().collect(),
                 guard,
                 actions,
                 assign,
@@ -1925,18 +2207,140 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_state_id_across_hierarchy_is_rejected() {
-        let mut machine = sample_order_workflow();
-        if let Some(processing) = machine.states.get_mut(&StateId::from("processing"))
-            && let StateKind::Compound { states, .. } = &mut processing.kind
-        {
-            states.insert(StateId::from("rejected"), StateNodeDef::atomic());
-        }
+    fn duplicate_local_state_ids_resolve_in_scope_and_detect_ambiguity() {
+        let mut auth_states = IndexMap::new();
+        auth_states.insert(
+            StateId::from("idle"),
+            atomic_with(ActiveStateBody {
+                on: vec![plain_tr("GO", Some("done"), None, vec![], None)],
+                ..ActiveStateBody::default()
+            }),
+        );
+        auth_states.insert(
+            StateId::from("done"),
+            atomic_with(ActiveStateBody {
+                on: vec![plain_tr("NEXT", Some("checkout.idle"), None, vec![], None)],
+                ..ActiveStateBody::default()
+            }),
+        );
 
-        let err = machine.validate().expect_err("expected validation failure");
-        assert!(err.contains(&IrValidationError::DuplicateStateId {
-            machine: "order_workflow".into(),
-            state: StateId::from("rejected"),
+        let mut checkout_states = IndexMap::new();
+        checkout_states.insert(
+            StateId::from("idle"),
+            atomic_with(ActiveStateBody {
+                on: vec![plain_tr("FINISH", Some("done"), None, vec![], None)],
+                ..ActiveStateBody::default()
+            }),
+        );
+        checkout_states.insert(StateId::from("done"), StateNodeDef::final_state());
+
+        let mut root_states = IndexMap::new();
+        root_states.insert(
+            StateId::from("auth"),
+            StateNodeDef {
+                kind: StateKind::Compound {
+                    initial: StateId::from("idle"),
+                    states: auth_states,
+                    body: ActiveStateBody::default(),
+                    on_done: Vec::new(),
+                },
+                ..StateNodeDef::atomic()
+            },
+        );
+        root_states.insert(
+            StateId::from("checkout"),
+            StateNodeDef {
+                kind: StateKind::Compound {
+                    initial: StateId::from("idle"),
+                    states: checkout_states,
+                    body: ActiveStateBody::default(),
+                    on_done: Vec::new(),
+                },
+                ..StateNodeDef::atomic()
+            },
+        );
+        root_states.insert(
+            StateId::from("start"),
+            atomic_with(ActiveStateBody {
+                on: vec![plain_tr("BEGIN", Some("auth"), None, vec![], None)],
+                ..ActiveStateBody::default()
+            }),
+        );
+
+        let mut machine = MachineDef {
+            id: "scoped_demo".into(),
+            initial: StateId::from("start"),
+            context: json!({}),
+            states: root_states,
+            output: None,
+            description: None,
+            budget: None,
+            schema: MachineSchema::default(),
+            span: None,
+            spans: MachineSpans::default(),
+        };
+        assert_eq!(machine.validate(), Ok(()));
+
+        // Now add an unqualified target `idle` from root `start` — ambiguous between `auth.idle` and `checkout.idle`.
+        machine
+            .states
+            .get_mut(&StateId::from("start"))
+            .unwrap()
+            .body_mut()
+            .unwrap()
+            .on
+            .push(plain_tr("JUMP", Some("idle"), None, vec![], None));
+
+        let err = machine.validate().expect_err("expected ambiguity failure");
+        assert!(err.contains(&IrValidationError::AmbiguousTarget {
+            from: StateId::from("start"),
+            origin: TransitionOrigin::Event("JUMP".into()),
+            target: StateId::from("idle"),
+            candidates: vec!["auth.idle".into(), "checkout.idle".into()],
+        }));
+    }
+
+    #[test]
+    fn multi_target_conflicting_siblings_are_rejected() {
+        let mut states = IndexMap::new();
+        states.insert(
+            StateId::from("a"),
+            atomic_with(ActiveStateBody {
+                on: vec![TransitionDef {
+                    event: "BOTH".into(),
+                    kind: TransitionKind::Transition {
+                        targets: vec![StateId::from("b"), StateId::from("c")],
+                        guard: None,
+                        actions: vec![],
+                        assign: None,
+                        reenter: false,
+                    },
+                    description: None,
+                    span: None,
+                }],
+                ..ActiveStateBody::default()
+            }),
+        );
+        states.insert(StateId::from("b"), StateNodeDef::atomic());
+        states.insert(StateId::from("c"), StateNodeDef::atomic());
+
+        let machine = MachineDef {
+            id: "conflict_demo".into(),
+            initial: StateId::from("a"),
+            context: json!({}),
+            states,
+            output: None,
+            description: None,
+            budget: None,
+            schema: MachineSchema::default(),
+            span: None,
+            spans: MachineSpans::default(),
+        };
+        let err = machine.validate().expect_err("expected conflict error");
+        assert!(err.contains(&IrValidationError::ConflictingTargets {
+            from: StateId::from("a"),
+            origin: TransitionOrigin::Event("BOTH".into()),
+            targets: vec!["b".into(), "c".into()],
         }));
     }
 
@@ -2016,7 +2420,7 @@ mod tests {
                         input: ValueExpr::Literal(json!({"id": 42})),
                     },
                     on_done: vec![OutcomeDef {
-                        target: Some(StateId::from("ready")),
+                        targets: vec![StateId::from("ready")],
                         guard: None,
                         actions: vec![],
                         assign: None,
@@ -2025,7 +2429,7 @@ mod tests {
                         span: None,
                     }],
                     on_error: vec![OutcomeDef {
-                        target: Some(StateId::from("errored")),
+                        targets: vec![StateId::from("errored")],
                         guard: None,
                         actions: vec![],
                         assign: None,
@@ -2033,6 +2437,7 @@ mod tests {
                         description: None,
                         span: None,
                     }],
+                    auto_forward: false,
                     span: None,
                 }],
                 ..ActiveStateBody::default()
@@ -2063,7 +2468,7 @@ mod tests {
             .unwrap()
             .invoke[0]
             .on_done[0]
-            .target = Some(StateId::from("missing_state"));
+            .targets = vec![StateId::from("missing_state")];
 
         let err = machine.validate().expect_err("expected unknown target");
         assert!(err.contains(&IrValidationError::UnknownTargetState {
@@ -2109,7 +2514,7 @@ mod tests {
                         ..ActiveStateBody::default()
                     },
                     on_done: vec![OutcomeDef {
-                        target: Some(StateId::from("done")),
+                        targets: vec![StateId::from("done")],
                         guard: None,
                         actions: vec![],
                         assign: None,
@@ -2426,8 +2831,8 @@ mod tests {
             .body_mut()
             .unwrap()
             .on[0];
-        if let TransitionKind::Transition { target, .. } = &mut first_tr.kind {
-            *target = Some(StateId::from("processng"));
+        if let TransitionKind::Transition { targets, .. } = &mut first_tr.kind {
+            *targets = vec![StateId::from("processng")];
         }
         first_tr.span = Some(SourceSpan::new("order.star", 10, 17, 10, 58));
 

@@ -170,7 +170,10 @@ impl IrValidationError {
             Self::MissingInitialState { .. } => "missing-initial-state",
             Self::InvalidHistoryPlacement { .. } => "invalid-history-placement",
             Self::UnknownTargetState { .. } => "unknown-target",
+            Self::AmbiguousTarget { .. } => "ambiguous-target",
+            Self::ConflictingTargets { .. } => "conflicting-targets",
             Self::UnknownStateInGuard { .. } => "unknown-state-in-guard",
+            Self::AmbiguousStateInGuard { .. } => "ambiguous-state-in-guard",
             Self::UnreachableState { .. } => "unreachable-state",
             Self::SecretInContext { .. } => "secret-taint",
             Self::UnknownUiState { .. } => "unknown-ui-state",
@@ -220,6 +223,16 @@ impl IrValidationError {
                     ))
                 }
             }
+            Self::AmbiguousTarget {
+                target, candidates, ..
+            } => Some(format!(
+                "qualify target `{target}` with a dotted state path (e.g. {})",
+                candidates.join(" or ")
+            )),
+            Self::ConflictingTargets { .. } => Some(
+                "multi-target transitions may only target states in distinct regions of a common `parallel_state` ancestor"
+                    .to_owned(),
+            ),
             Self::UnknownStateInGuard { target, .. } => {
                 if let Some(suggestion) = did_you_mean(
                     target.as_str(),
@@ -232,6 +245,12 @@ impl IrValidationError {
                     ))
                 }
             }
+            Self::AmbiguousStateInGuard {
+                target, candidates, ..
+            } => Some(format!(
+                "qualify `state_in({target})` with a dotted state path (e.g. {})",
+                candidates.join(" or ")
+            )),
             Self::UnreachableState { state, .. } => Some(format!(
                 "add a transition, `always`, `after`, `on_done`, or `invoke` outcome leading to `{state}`, set `initial = {state}`, or remove the unused state"
             )),

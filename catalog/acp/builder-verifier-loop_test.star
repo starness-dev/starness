@@ -50,7 +50,7 @@ tests = suite(
             expect = [
                 assert_terminal(S.verified),
                 assert_invoked("builder", times = 1, check = lambda call: call.prompt == TASK),
-                assert_visited([S.loop, S.capturing_diff, S.running_checks, S.verifying, S.verified], exact = True),
+                assert_visited([S.loop, S.building, S.capturing_diff, S.running_checks, S.verifying, S.verified], exact = True),
                 # Agents take no cwd, so both commands must also run in the launch directory (the target repo).
                 assert_invoked(S.capturing_diff, times = 1, check = lambda call: call.cmd == DIFF_CMD and call.cwd == None),
                 assert_invoked(S.running_checks, times = 1, check = lambda call: call.cmd == ["sh", "-c", "cargo test -p deploy"] and call.cwd == None),

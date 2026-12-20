@@ -16,6 +16,7 @@ use serde_json::{Map, Value, json};
 use starness_ir::{BudgetDef, find_secret_marker_path};
 use starness_starlark::{CompiledChart, INVOKE_STATECHART_REF_KEY};
 
+use crate::engine::{ActorMailbox, ChildMailboxEntry, ChildMailboxMap};
 use crate::trace::{self, ProgressKind, TraceHub};
 use crate::{HostCallbacks, StarnessActor, eval_final_state_output, merge_context_patch};
 
@@ -30,6 +31,10 @@ pub(crate) struct StateChartRuntimeScope {
     pub child_charts_by_id: Arc<HashMap<String, Arc<CompiledChart>>>,
     pub callbacks: Arc<HostCallbacks>,
     pub nesting_depth: u32,
+    pub parent_mailbox: Option<ActorMailbox>,
+    pub parent_children: ChildMailboxMap,
+    pub invoke_id: String,
+    pub auto_forward: bool,
 }
 
 tokio::task_local! {
@@ -52,11 +57,15 @@ pub(crate) fn current_statechart_runtime_scope() -> Option<StateChartRuntimeScop
 /// `starness.budget.exceeded`).
 struct ChildActorDropGuard {
     actor: Option<StarnessActor>,
+    parent_children: Option<(ChildMailboxMap, String)>,
 }
 
 impl ChildActorDropGuard {
-    fn new(actor: StarnessActor) -> Self {
-        Self { actor: Some(actor) }
+    fn new(actor: StarnessActor, parent_children: ChildMailboxMap, invoke_id: String) -> Self {
+        Self {
+            actor: Some(actor),
+            parent_children: Some((parent_children, invoke_id)),
+        }
     }
 
     fn actor(&self) -> &StarnessActor {
@@ -64,12 +73,22 @@ impl ChildActorDropGuard {
     }
 
     fn defuse(mut self) -> StarnessActor {
+        if let Some((map, id)) = self.parent_children.take()
+            && let Ok(mut guard) = map.lock()
+        {
+            guard.remove(&id);
+        }
         self.actor.take().expect("guard still holds child actor")
     }
 }
 
 impl Drop for ChildActorDropGuard {
     fn drop(&mut self) {
+        if let Some((map, id)) = self.parent_children.take()
+            && let Ok(mut guard) = map.lock()
+        {
+            guard.remove(&id);
+        }
         if let Some(actor) = self.actor.take()
             && let Ok(handle) = tokio::runtime::Handle::try_current()
         {
@@ -168,7 +187,6 @@ pub async fn execute_statechart(_ctx: Value, input: Value) -> anyhow::Result<Val
                 run_chart.ir.id.clone(),
                 svc_scope.meta.invoke_id.clone(),
                 crate::trace_action_labels(&run_chart),
-                crate::collect_top_level_final_outputs(&run_chart.ir),
             )
         }
         None => crate::new_trace_hub(&run_chart),
@@ -177,15 +195,30 @@ pub async fn execute_statechart(_ctx: Value, input: Value) -> anyhow::Result<Val
     let started = Instant::now();
 
     // Spawn child actor inside nested depth scope, guarded by RAII drop cancellation.
-    let actor = StarnessActor::spawn_with_hub_and_depth(
+    let actor = StarnessActor::spawn_with_hub_depth_and_parent(
         &run_chart,
         child_callbacks,
         Arc::clone(&child_hub),
         next_depth,
+        scope.parent_mailbox.clone(),
     )
     .with_context(|| format!("failed to spawn child statechart `{}`", run_chart.ir.id))?;
 
-    let guard = ChildActorDropGuard::new(actor);
+    if let Ok(mut map) = scope.parent_children.lock() {
+        map.insert(
+            scope.invoke_id.clone(),
+            ChildMailboxEntry {
+                mailbox: actor.mailbox(),
+                auto_forward: scope.auto_forward,
+            },
+        );
+    }
+
+    let guard = ChildActorDropGuard::new(
+        actor,
+        Arc::clone(&scope.parent_children),
+        scope.invoke_id.clone(),
+    );
 
     // Wait for the child statechart to reach a terminal final_state (or error).
     guard

@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use starness_starlark::CompiledChart;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStdin, ChildStdout, Command};
-use xstate_statemachine::core::Status;
+use crate::engine::MachineStatus as Status;
 
 use crate::builtins::mcp::{BridgeLaunchSpec, TurnMcpServer};
 use crate::builtins::render_state_context_block;
@@ -1640,17 +1640,18 @@ where
                 .await?;
         }
 
-        if view.status != Status::Running {
-            if let Some(err_msg) = view.error {
+        if view.status() != Status::Running {
+            if let Some(err_msg) = view.error() {
                 bail!("statechart `{}` errored: {err_msg}", turn_chart.ir.id);
             }
             let final_ctx = actor.context().await.unwrap_or(Value::Null);
-            let summary = if let Some(s) = view.output.as_str() {
+            let output = view.output();
+            let summary = if let Some(s) = output.as_str() {
                 s.to_owned()
-            } else if let Some(s) = view.output.get("text").and_then(Value::as_str) {
+            } else if let Some(s) = output.get("text").and_then(Value::as_str) {
                 s.to_owned()
-            } else if !view.output.is_null() {
-                view.output.to_string()
+            } else if !output.is_null() {
+                output.to_string()
             } else if let Some(s) = final_ctx.get("result").and_then(Value::as_str) {
                 s.to_owned()
             } else {

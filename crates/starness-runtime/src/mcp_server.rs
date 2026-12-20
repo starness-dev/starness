@@ -31,7 +31,7 @@ use starness_starlark::CompiledChart;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
-use xstate_statemachine::core::Status;
+use crate::engine::MachineStatus as Status;
 
 use crate::{HostCallbacks, StarnessActor, active_states_have_autonomous_work, render_mermaid};
 
@@ -126,10 +126,10 @@ pub async fn wait_actor_until_settled(
     loop {
         {
             let view = rx.borrow();
-            if let Some(err) = &view.error {
-                return Err(err.clone());
+            if let Some(err) = view.error() {
+                return Err(err.to_owned());
             }
-            if actor.is_done() || view.status != Status::Running {
+            if actor.is_done() || view.status() != Status::Running {
                 return Ok(());
             }
             let active = actor.active_states();
@@ -158,12 +158,12 @@ pub async fn snapshot_actor_view(
 ) -> McpInstanceView {
     let view = actor.subscribe().borrow().clone();
     let active_states = actor.active_states();
-    let done = actor.is_done() || view.status == Status::Done;
-    let status = if view.error.is_some() {
+    let done = actor.is_done() || view.status() == Status::Done;
+    let status = if view.error().is_some() {
         "failed"
     } else if done {
         "completed"
-    } else if view.status == Status::Stopped {
+    } else if view.status() == Status::Stopped {
         "cancelled"
     } else if active_states_have_autonomous_work(ir, &active_states) {
         "active"
@@ -172,7 +172,7 @@ pub async fn snapshot_actor_view(
     }
     .to_owned();
 
-    let allowed_events = if done || view.error.is_some() || view.status == Status::Stopped {
+    let allowed_events = if done || view.error().is_some() || view.status() == Status::Stopped {
         Vec::new()
     } else {
         ir.allowed_events_for_active_states(&active_states)
@@ -190,7 +190,7 @@ pub async fn snapshot_actor_view(
         allowed_events,
         context,
         output,
-        error: view.error,
+        error: view.error().map(str::to_owned),
     }
 }
 

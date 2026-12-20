@@ -380,7 +380,9 @@ impl StubInvoker {
                     detail: detail.clone(),
                 });
             }
-            bail!("unstubbed `{kind}` invoke in state `{state}` ({detail})");
+            return Err(anyhow::Error::new(crate::engine::FatalAbort(format!(
+                "unstubbed `{kind}` invoke in state `{state}` ({detail})"
+            ))));
         };
 
         let outcome: StubResult = {
@@ -409,9 +411,9 @@ impl StubInvoker {
                                     state: state.to_owned(),
                                 });
                             }
-                            return Err(anyhow::anyhow!(
+                            return Err(anyhow::Error::new(crate::engine::FatalAbort(format!(
                                 "stub sequence `{key}` exhausted in state `{state}`"
-                            ));
+                            ))));
                         }
                     }
                     RuntimeStubState::Dynamic {
@@ -437,7 +439,9 @@ impl StubInvoker {
                                     message: format!("{e:#}"),
                                 });
                             }
-                            return Err(e);
+                            return Err(anyhow::Error::new(crate::engine::FatalAbort(format!(
+                                "dynamic stub `{key}` error: {e:#}"
+                            ))));
                         }
                     }
                 }
@@ -1156,12 +1160,11 @@ impl StubInvoker {
                     run_chart.ir.id.clone(),
                     svc_scope.meta.invoke_id.clone(),
                     crate::trace_action_labels(&run_chart),
-                    crate::collect_top_level_final_outputs(&run_chart.ir),
                 ),
                 None => crate::new_trace_hub(&run_chart),
             };
             let started = std::time::Instant::now();
-            let clock = xstate_statemachine::core::SimulatedClock::new();
+            let clock = crate::engine::SimulatedClock::new();
             let runner = StarnessSyncRunner::start_with_hub_and_clock(
                 &run_chart,
                 child_callbacks,

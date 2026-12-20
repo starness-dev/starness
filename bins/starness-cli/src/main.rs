@@ -2874,11 +2874,11 @@ async fn drive_async(
                 );
                 prev_states = current_states.clone();
             }
-            if let Some(err) = view.error {
+            if let Some(err) = view.error() {
                 eprintln!("ERROR executing `{}`: {err}", compiled.ir.id);
                 return ExitCode::from(1);
             }
-            if view.status != xstate_statemachine::core::Status::Running {
+            if view.status() != starness_runtime::engine::MachineStatus::Running {
                 break;
             }
             let has_autonomous = active_states_have_autonomous_work(&compiled.ir, &current_states);
