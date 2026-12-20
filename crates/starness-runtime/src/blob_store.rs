@@ -368,6 +368,7 @@ mod tests {
                 deep_history: HashMap::new(),
                 pending_timers: Vec::new(),
                 pending_raises: Vec::new(),
+                next_wake_at_epoch_ms: None,
                 context: Value::Null,
                 output: Value::Null,
                 error: None,

@@ -15,6 +15,7 @@ pub mod scxml;
 pub mod serve;
 pub mod store;
 pub mod testing;
+pub mod timer_scheduler;
 pub mod trace;
 pub mod usage;
 
@@ -51,6 +52,9 @@ pub use scxml::to_scxml;
 pub use engine::{
     ActorView, EngineClock, EngineLifecycle, EngineSnapshot, FatalAbort, MachineStatus, RealClock,
     SimulatedClock, StopReason, TimerDeadline, earliest_wall_epoch_ms,
+};
+pub use timer_scheduler::{
+    InMemoryTimerScheduler, NoopTimerScheduler, TimerScheduler, TimerSchedulerEvent,
 };
 pub use serve::{
     PersistedChartState, ServeDefinition, ServeOptions, bind_serve_listener,
