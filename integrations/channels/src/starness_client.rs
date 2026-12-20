@@ -275,8 +275,7 @@ impl StarnessClient {
     pub async fn health(&self) -> Result<Value> {
         let url = format!("{}/health", self.base_url);
         let resp = self
-            .http
-            .get(&url)
+            .apply_auth(self.http.get(&url))
             .timeout(UNARY_REQUEST_TIMEOUT)
             .send()
             .await

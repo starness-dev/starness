@@ -21,6 +21,9 @@ use zeroclaw_api::channel::{
 /// Maximum number of concurrent/recent inbound turns retained per session for `turn_id` routing.
 pub const MAX_TRACKED_TURNS: usize = 256;
 
+/// Maximum consecutive delivery retries per SSE `seq` before dead-lettering and advancing cursor.
+pub const MAX_DELIVERY_RETRIES: u32 = 5;
+
 /// Derive a deterministic, URL-safe Starness instance ID for a conversation.
 pub fn session_instance_id(
     channel_name: &str,
@@ -32,7 +35,10 @@ pub fn session_instance_id(
     hasher.update(channel_name.as_bytes());
     hasher.update(b"\0");
     hasher.update(reply_target.as_bytes());
-    if thread_sessions && let Some(thread) = thread_ts {
+    if thread_sessions
+        && let Some(thread) = thread_ts
+        && thread != reply_target
+    {
         hasher.update(b"\0");
         hasher.update(thread.as_bytes());
     }
@@ -385,7 +391,7 @@ fn write_private_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<(
         opts.mode(0o600);
     }
     let mut file = opts.open(path)?;
-    if let Err(err) = file.write_all(bytes) {
+    if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
         let _ = std::fs::remove_file(path);
         return Err(err);
     }
@@ -550,9 +556,15 @@ fn record_turn_id(rec: &TraceMessage) -> Option<&str> {
     rec.payload
         .get("turn_id")
         .and_then(Value::as_str)
-        .or_else(|| rec.context.get("turn_id").and_then(Value::as_str))
         .map(str::trim)
         .filter(|s| !s.is_empty())
+        .or_else(|| {
+            rec.context
+                .get("turn_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
 }
 
 fn is_terminal_trace(rec: &TraceMessage) -> bool {
@@ -570,7 +582,11 @@ fn is_terminal_instance(inst: &Value) -> bool {
         })
 }
 
-async fn flush_state_store(state_store: &Arc<Mutex<BridgeStateStore>>, inst_id: &str, cursor_seq: u64) {
+async fn flush_state_store(
+    state_store: &Arc<Mutex<BridgeStateStore>>,
+    inst_id: &str,
+    cursor_seq: u64,
+) -> bool {
     let plan = match state_store.lock().await.prepare_flush() {
         Ok(p) => p,
         Err(err) => {
@@ -579,7 +595,7 @@ async fn flush_state_store(state_store: &Arc<Mutex<BridgeStateStore>>, inst_id: 
                 seq = cursor_seq,
                 "failed serializing local delivery cursor: {err:#}"
             );
-            return;
+            return false;
         }
     };
     if let Err(err) = persist_snapshot(plan).await {
@@ -588,7 +604,9 @@ async fn flush_state_store(state_store: &Arc<Mutex<BridgeStateStore>>, inst_id: 
             seq = cursor_seq,
             "failed persisting local delivery cursor: {err:#}"
         );
+        return false;
     }
+    true
 }
 
 async fn cleanup_session(
@@ -829,6 +847,8 @@ impl ChannelBridge {
             let mut last_flushed_cursor = initial_cursor;
             let mut last_sent_reply: Option<(Option<String>, String)> = None;
             let mut backoff = Duration::from_millis(50);
+            let mut last_failed_seq: Option<u64> = None;
+            let mut failed_seq_attempts: u32 = 0;
 
             loop {
                 if sub_cancel.is_cancelled() {
@@ -875,6 +895,13 @@ impl ChannelBridge {
                                 }
                                 "event_emitted" => {
                                     let Some(ev_name) = rec.event.as_deref() else {
+                                        if rec.seq > cursor_seq {
+                                            cursor_seq = rec.seq;
+                                            state_store
+                                                .lock()
+                                                .await
+                                                .advance_cursor_in_memory(&inst_id, cursor_seq);
+                                        }
                                         continue;
                                     };
                                     let target = turns.lock().await.resolve(turn_id.as_deref());
@@ -932,11 +959,16 @@ impl ChannelBridge {
                                         // choices to the parent channel while Discord threads use the
                                         // thread snowflake as `reply_target`.
                                         if let Some((prompt, options)) = extract_choice_payload(&rec.payload) {
-                                            if let Err(err) = ch.send_choice(&target.reply_target, &prompt, &options).await {
-                                                error!(channel = ch.name(), instance = %inst_id, "failed sending choice prompt: {err:#}");
-                                                failed_this_record = true;
-                                            } else {
-                                                actionable_delivered = true;
+                                            match ch.send_choice(&target.reply_target, &prompt, &options).await {
+                                                Ok(()) => actionable_delivered = true,
+                                                Err(err) if is_non_retryable_delivery_error(&err) => {
+                                                    warn!(channel = ch.name(), instance = %inst_id, "non-retryable choice delivery error (not resending): {err:#}");
+                                                    actionable_delivered = true;
+                                                }
+                                                Err(err) => {
+                                                    error!(channel = ch.name(), instance = %inst_id, "failed sending choice prompt: {err:#}");
+                                                    failed_this_record = true;
+                                                }
                                             }
                                         }
                                     } else if ev_name == "CHANNEL_SEND" {
@@ -963,11 +995,16 @@ impl ChannelBridge {
                                                     if let Some(thread) = rec.payload.get("thread_id").and_then(Value::as_str) {
                                                         outbound = outbound.in_thread(Some(thread.to_string()));
                                                     }
-                                                    if let Err(err) = dest.send(&outbound).await {
-                                                        error!(channel = target_channel, recipient, "failed sending CHANNEL_SEND: {err:#}");
-                                                        failed_this_record = true;
-                                                    } else {
-                                                        actionable_delivered = true;
+                                                    match dest.send(&outbound).await {
+                                                        Ok(()) => actionable_delivered = true,
+                                                        Err(err) if is_non_retryable_delivery_error(&err) => {
+                                                            warn!(channel = target_channel, recipient, "non-retryable CHANNEL_SEND error (not resending): {err:#}");
+                                                            actionable_delivered = true;
+                                                        }
+                                                        Err(err) => {
+                                                            error!(channel = target_channel, recipient, "failed sending CHANNEL_SEND: {err:#}");
+                                                            failed_this_record = true;
+                                                        }
                                                     }
                                                 }
                                             } else {
@@ -1007,11 +1044,16 @@ impl ChannelBridge {
                                             &target,
                                             format!("Workflow error: {err_msg}"),
                                         );
-                                        if let Err(err) = ch.send(&outbound).await {
-                                            error!(channel = ch.name(), instance = %inst_id, "failed sending workflow error: {err:#}");
-                                            failed_this_record = true;
-                                        } else {
-                                            actionable_delivered = true;
+                                        match ch.send(&outbound).await {
+                                            Ok(()) => actionable_delivered = true,
+                                            Err(err) if is_non_retryable_delivery_error(&err) => {
+                                                warn!(channel = ch.name(), instance = %inst_id, "non-retryable workflow error delivery error (not resending): {err:#}");
+                                                actionable_delivered = true;
+                                            }
+                                            Err(err) => {
+                                                error!(channel = ch.name(), instance = %inst_id, "failed sending workflow error: {err:#}");
+                                                failed_this_record = true;
+                                            }
                                         }
                                     }
                                 }
@@ -1019,9 +1061,31 @@ impl ChannelBridge {
                             }
 
                             if failed_this_record {
-                                delivery_failed = true;
-                                stream_task.abort();
-                                break;
+                                if last_failed_seq == Some(rec.seq) {
+                                    failed_seq_attempts = failed_seq_attempts.saturating_add(1);
+                                } else {
+                                    last_failed_seq = Some(rec.seq);
+                                    failed_seq_attempts = 1;
+                                }
+                                if failed_seq_attempts >= MAX_DELIVERY_RETRIES {
+                                    error!(
+                                        channel = ch.name(),
+                                        instance = %inst_id,
+                                        seq = rec.seq,
+                                        attempts = failed_seq_attempts,
+                                        "dead-lettering SSE record after max delivery retries and advancing cursor"
+                                    );
+                                    last_failed_seq = None;
+                                    failed_seq_attempts = 0;
+                                    actionable_delivered = true;
+                                } else {
+                                    delivery_failed = true;
+                                    stream_task.abort();
+                                    break;
+                                }
+                            } else if last_failed_seq == Some(rec.seq) {
+                                last_failed_seq = None;
+                                failed_seq_attempts = 0;
                             }
 
                             if rec.seq > cursor_seq {
@@ -1030,8 +1094,10 @@ impl ChannelBridge {
                                     .lock()
                                     .await
                                     .advance_cursor_in_memory(&inst_id, cursor_seq);
-                                if actionable_delivered && cursor_seq > last_flushed_cursor {
-                                    flush_state_store(&state_store, &inst_id, cursor_seq).await;
+                                if actionable_delivered
+                                    && cursor_seq > last_flushed_cursor
+                                    && flush_state_store(&state_store, &inst_id, cursor_seq).await
+                                {
                                     last_flushed_cursor = cursor_seq;
                                 }
                             }
@@ -1066,7 +1132,14 @@ impl ChannelBridge {
 
                 if auth_failed {
                     if cursor_seq > last_flushed_cursor {
-                        flush_state_store(&state_store, &inst_id, cursor_seq).await;
+                        let _ = flush_state_store(&state_store, &inst_id, cursor_seq).await;
+                    }
+                    let mut guard = sessions.lock().await;
+                    if guard
+                        .get(&inst_id)
+                        .is_some_and(|slot| Arc::ptr_eq(&slot.turns, &turns))
+                    {
+                        guard.remove(&inst_id);
                     }
                     break;
                 }
@@ -1076,7 +1149,7 @@ impl ChannelBridge {
                     break;
                 }
 
-                if stream_clean_eof && !received_any && !delivery_failed {
+                if stream_clean_eof && !received_any && !delivery_failed && !sub_cancel.is_cancelled() {
                     match client.get_instance(&machine_name, &inst_id).await {
                         Ok(None) => {
                             info!(instance = %inst_id, "instance missing after empty SSE EOF; cleaning up session");
@@ -1099,8 +1172,9 @@ impl ChannelBridge {
                     }
                 }
 
-                if cursor_seq > last_flushed_cursor {
-                    flush_state_store(&state_store, &inst_id, cursor_seq).await;
+                if cursor_seq > last_flushed_cursor
+                    && flush_state_store(&state_store, &inst_id, cursor_seq).await
+                {
                     last_flushed_cursor = cursor_seq;
                 }
 

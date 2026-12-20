@@ -119,7 +119,7 @@ async fn main() -> Result<()> {
             }
 
             let resolver = SystemSecretResolver::for_machine(&cfg.server.machine);
-            if let Some(tok) = auth_token {
+            if let Some(tok) = auth_token.filter(|s| !s.trim().is_empty()) {
                 cfg.server.auth_token = Some(tok);
             } else if let Some(ref raw_tok) = cfg.server.auth_token {
                 cfg.server.auth_token = Some(resolve_secret_string(raw_tok, &resolver)?);

@@ -195,6 +195,7 @@ struct ServerState {
     clock: Arc<dyn EngineClock>,
     scheduled_timers: Mutex<HashMap<(String, String), HashMap<String, i64>>>,
     live_instances: Mutex<HashMap<(String, String), Arc<LiveInstance>>>,
+    instance_notifies: Mutex<HashMap<(String, String), Arc<Notify>>>,
     create_lock: AsyncMutex<()>,
     next_id_counter: AtomicU64,
     global_trace_notify: Notify,
@@ -289,6 +290,18 @@ impl ServerState {
         guard
             .get(&(machine_id.to_owned(), instance_id.to_owned()))
             .cloned()
+    }
+
+    fn notify_instance_waiters(&self, machine_id: &str, instance_id: &str) {
+        let notify = self
+            .instance_notifies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&(machine_id.to_owned(), instance_id.to_owned()))
+            .cloned();
+        if let Some(n) = notify {
+            n.notify_waiters();
+        }
     }
 
     fn remove_live(&self, machine_id: &str, instance_id: &str) -> Option<Arc<LiveInstance>> {
@@ -415,6 +428,7 @@ pub async fn serve_charts_http(
         clock,
         scheduled_timers: Mutex::new(HashMap::new()),
         live_instances: Mutex::new(HashMap::new()),
+        instance_notifies: Mutex::new(HashMap::new()),
         create_lock: AsyncMutex::new(()),
         next_id_counter: AtomicU64::new(0),
         global_trace_notify: Notify::new(),
@@ -688,6 +702,7 @@ async fn spawn_or_rehydrate_instance(
             .store
             .insert_trace_records(&machine_id, &instance_id, &initial_traces);
         live.trace_notify.notify_waiters();
+        server.notify_instance_waiters(&machine_id, &instance_id);
         server.global_trace_notify.notify_waiters();
     }
 
@@ -704,6 +719,7 @@ async fn spawn_or_rehydrate_instance(
         }
         live.trace_closed.store(true, Ordering::SeqCst);
         live.trace_notify.notify_waiters();
+        server.notify_instance_waiters(&machine_id, &instance_id);
         server.global_trace_notify.notify_waiters();
         return Ok(initial_snap);
     }
@@ -715,6 +731,7 @@ async fn spawn_or_rehydrate_instance(
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         map.insert((machine_id.clone(), instance_id.clone()), Arc::clone(&live));
     }
+    server.notify_instance_waiters(&machine_id, &instance_id);
     server.global_trace_notify.notify_waiters();
 
     // Background task 1: stream `TraceRecord`s into SQLite `trace_events` and persist
@@ -748,6 +765,7 @@ async fn spawn_or_rehydrate_instance(
         trace_live.trace_closed.store(true, Ordering::SeqCst);
         trace_server.remove_live(&trace_live.machine_id, &trace_live.instance_id);
         trace_live.trace_notify.notify_waiters();
+        trace_server.notify_instance_waiters(&trace_live.machine_id, &trace_live.instance_id);
         trace_server.global_trace_notify.notify_waiters();
     });
 
@@ -860,6 +878,7 @@ async fn handle_http_connection(
     let mut content_length: usize = 0;
     let mut accept_header = String::new();
     let mut last_event_id: Option<u64> = None;
+    let mut last_event_id_invalid = false;
     let mut raw_headers: Vec<(String, String)> = Vec::new();
     let mut line = String::new();
     loop {
@@ -878,7 +897,18 @@ async fn handle_http_connection(
             match key.as_str() {
                 "content-length" => content_length = val.parse::<usize>().unwrap_or(0),
                 "accept" => accept_header = val.to_ascii_lowercase(),
-                "last-event-id" => last_event_id = val.parse::<u64>().ok(),
+                "last-event-id" => {
+                    let trimmed_id = val.trim();
+                    if !trimmed_id.is_empty() {
+                        match trimmed_id.parse::<u64>() {
+                            Ok(n) => {
+                                last_event_id = Some(n);
+                                last_event_id_invalid = false;
+                            }
+                            Err(_) => last_event_id_invalid = true,
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -999,11 +1029,33 @@ async fn handle_http_connection(
         ("GET", ["trace"]) => {
             let wants_jsonl = query_params.get("format").is_some_and(|v| v == "jsonl")
                 || accept_header.contains("application/x-ndjson");
+            let after_rowid = match query_params.get("after") {
+                Some(raw) => match raw.trim().parse::<u64>() {
+                    Ok(n) => i64::try_from(n).unwrap_or(i64::MAX),
+                    Err(_) => {
+                        return write_json_response(
+                            &mut write_half,
+                            "400 Bad Request",
+                            &json!({ "error": format!("invalid `after` query parameter `{raw}`: expected non-negative integer") }),
+                        )
+                        .await;
+                    }
+                },
+                None if last_event_id_invalid => {
+                    return write_json_response(
+                        &mut write_half,
+                        "400 Bad Request",
+                        &json!({ "error": "invalid `Last-Event-ID` header: expected non-negative integer" }),
+                    )
+                    .await;
+                }
+                None => last_event_id.and_then(|n| i64::try_from(n).ok()).unwrap_or(0),
+            };
             let follow = query_params
                 .get("follow")
                 .map(|v| v != "false" && v != "0")
                 .unwrap_or(true);
-            stream_global_trace(&mut write_half, &state, wants_jsonl, follow).await?;
+            stream_global_trace(&mut write_half, &state, after_rowid, wants_jsonl, follow).await?;
         }
 
         // GET /machines — list registered machine definitions
@@ -1718,6 +1770,7 @@ async fn handle_http_connection(
                     .delete_for_instance(machine_id, instance_id)
                     .await?;
                 state.store.delete_instance(machine_id, instance_id)?;
+                state.notify_instance_waiters(machine_id, instance_id);
                 state.global_trace_notify.notify_waiters();
                 return write_json_response(
                     &mut write_half,
@@ -1738,6 +1791,7 @@ async fn handle_http_connection(
                 existing.next_wake_at_epoch_ms = None;
                 existing.updated_at_ms = now_epoch_ms();
                 state.store.upsert_instance(&existing)?;
+                state.notify_instance_waiters(machine_id, instance_id);
                 state.global_trace_notify.notify_waiters();
             }
             write_json_response(
@@ -1787,6 +1841,14 @@ async fn handle_http_connection(
                         .await;
                     }
                 },
+                None if last_event_id_invalid => {
+                    return write_json_response(
+                        &mut write_half,
+                        "400 Bad Request",
+                        &json!({ "error": "invalid `Last-Event-ID` header: expected non-negative integer" }),
+                    )
+                    .await;
+                }
                 None => last_event_id.unwrap_or(0),
             };
             let follow = query_params
@@ -2355,12 +2417,20 @@ async fn stream_instance_trace<W: AsyncWriteExt + Unpin>(
 ) -> anyhow::Result<()> {
     write_stream_headers(writer, as_jsonl).await?;
 
+    let key = (machine_id.to_owned(), instance_id.to_owned());
     loop {
         // Register and enable notification futures BEFORE reading SQLite so we never miss a wakeup
         // while `drain_instance_traces` awaits socket I/O or `get_instance` checks SQLite.
-        let global_notified = state.global_trace_notify.notified();
-        tokio::pin!(global_notified);
-        global_notified.as_mut().enable();
+        let parked_notify = {
+            let mut map = state
+                .instance_notifies
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Arc::clone(map.entry(key.clone()).or_insert_with(|| Arc::new(Notify::new())))
+        };
+        let parked_notified = parked_notify.notified();
+        tokio::pin!(parked_notified);
+        parked_notified.as_mut().enable();
 
         let live_opt = state.get_live(machine_id, instance_id);
         let notify_arc = live_opt.as_ref().map(|l| Arc::clone(&l.trace_notify));
@@ -2386,7 +2456,6 @@ async fn stream_instance_trace<W: AsyncWriteExt + Unpin>(
         match (live_opt, notified_fut) {
             (Some(live), Some(notified)) => {
                 if live.trace_closed.load(Ordering::SeqCst) {
-                    // Drain once more after `trace_closed` in case final records landed right before load.
                     drain_instance_traces(
                         writer,
                         state,
@@ -2401,10 +2470,15 @@ async fn stream_instance_trace<W: AsyncWriteExt + Unpin>(
                 tokio::select! {
                     _ = state.shutdown.notified() => break,
                     _ = notified => {}
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {
+                        if !as_jsonl {
+                            writer.write_all(b": keepalive\n\n").await?;
+                            writer.flush().await?;
+                        }
+                    }
                 }
             }
             _ => {
-                // Non-live instances may be terminal/purged OR parked in SQLite awaiting wake/rehydration.
                 let is_non_terminal = state
                     .store
                     .get_instance(machine_id, instance_id)?
@@ -2423,9 +2497,24 @@ async fn stream_instance_trace<W: AsyncWriteExt + Unpin>(
                 }
                 tokio::select! {
                     _ = state.shutdown.notified() => break,
-                    _ = global_notified => {}
+                    _ = parked_notified => {}
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {
+                        if !as_jsonl {
+                            writer.write_all(b": keepalive\n\n").await?;
+                            writer.flush().await?;
+                        }
+                    }
                 }
             }
+        }
+    }
+    {
+        let mut map = state
+            .instance_notifies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if map.get(&key).is_some_and(|n| Arc::strong_count(n) == 1) {
+            map.remove(&key);
         }
     }
 
@@ -2436,11 +2525,11 @@ async fn stream_instance_trace<W: AsyncWriteExt + Unpin>(
 async fn stream_global_trace<W: AsyncWriteExt + Unpin>(
     writer: &mut W,
     state: &Arc<ServerState>,
+    mut cursor_rowid: i64,
     as_jsonl: bool,
     follow: bool,
 ) -> anyhow::Result<()> {
     write_stream_headers(writer, as_jsonl).await?;
-    let mut cursor_rowid: i64 = 0;
 
     loop {
         let notified = state.global_trace_notify.notified();
@@ -2465,6 +2554,12 @@ async fn stream_global_trace<W: AsyncWriteExt + Unpin>(
         tokio::select! {
             _ = state.shutdown.notified() => break,
             _ = notified => {}
+            _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {
+                if !as_jsonl {
+                    writer.write_all(b": keepalive\n\n").await?;
+                    writer.flush().await?;
+                }
+            }
         }
     }
 
