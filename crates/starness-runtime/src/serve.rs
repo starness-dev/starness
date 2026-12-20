@@ -1643,6 +1643,7 @@ async fn handle_http_connection(
                         &mut write_half,
                         "400 Bad Request",
                         &json!({ "error": "`limit` must be at least 1" }),
+                        cors_origin,
                     )
                     .await;
                 }
@@ -4946,6 +4947,19 @@ chart = statechart(
             }
             fn delete_blobs_for_instance(&self, m: &str, id: &str) -> anyhow::Result<usize> {
                 self.inner.delete_blobs_for_instance(m, id)
+            }
+            fn purge_instance_and_queue_blob_deletes(
+                &self,
+                m: &str,
+                id: &str,
+            ) -> anyhow::Result<Option<Vec<String>>> {
+                self.inner.purge_instance_and_queue_blob_deletes(m, id)
+            }
+            fn list_pending_blob_deletes(&self, limit: usize) -> anyhow::Result<Vec<String>> {
+                self.inner.list_pending_blob_deletes(limit)
+            }
+            fn ack_pending_blob_delete(&self, object_key: &str) -> anyhow::Result<()> {
+                self.inner.ack_pending_blob_delete(object_key)
             }
         }
 
