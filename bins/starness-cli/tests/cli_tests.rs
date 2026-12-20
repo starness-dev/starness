@@ -4938,3 +4938,303 @@ chart = statechart(
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn check_json_contract_for_valid_invalid_and_ui_errors() {
+    use starness_runtime::{CheckSuiteReport, HEADLESS_SCHEMA_VERSION};
+
+    // 1. Valid chart
+    let ok_out = Command::new(bin_path())
+        .args(["check", "--json"])
+        .arg(workspace_file("tests/fixtures/order_workflow.star"))
+        .output()
+        .expect("run starness check --json on valid fixture");
+    assert!(ok_out.status.success(), "stderr: {}", String::from_utf8_lossy(&ok_out.stderr));
+    let ok_report: CheckSuiteReport = serde_json::from_slice(&ok_out.stdout)
+        .unwrap_or_else(|e| panic!("invalid JSON stdout: {e}\n{}", String::from_utf8_lossy(&ok_out.stdout)));
+    assert_eq!(ok_report.schema_version, HEADLESS_SCHEMA_VERSION);
+    assert!(ok_report.ok);
+    assert_eq!(ok_report.files.len(), 1);
+    assert!(ok_report.files[0].ok);
+    assert_eq!(ok_report.files[0].kind, "statechart");
+    assert_eq!(ok_report.files[0].machine_id.as_deref(), Some("order_workflow"));
+    assert!(ok_report.files[0].diagnostics.is_empty());
+
+    // 2. Invalid IR chart
+    let dir = std::env::temp_dir().join(format!("starness_check_json_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let bad_path = dir.join("bad_target.star");
+    std::fs::write(
+        &bad_path,
+        r#"
+S = state_space("idle", "missing")
+chart = statechart(
+    id = "bad_json_ir",
+    initial = S.idle,
+    states = {
+        S.idle: state(on = [transition(event = "GO", target = S.missing)]),
+    },
+)
+"#,
+    )
+    .unwrap();
+    let bad_out = Command::new(bin_path())
+        .args(["check", "--json"])
+        .arg(&bad_path)
+        .output()
+        .expect("run starness check --json on broken fixture");
+    assert!(!bad_out.status.success(), "invalid file must exit non-zero");
+    let bad_report: CheckSuiteReport = serde_json::from_slice(&bad_out.stdout)
+        .unwrap_or_else(|e| panic!("invalid JSON stdout on error: {e}\n{}", String::from_utf8_lossy(&bad_out.stdout)));
+    assert_eq!(bad_report.schema_version, HEADLESS_SCHEMA_VERSION);
+    assert!(!bad_report.ok);
+    assert_eq!(bad_report.files.len(), 1);
+    assert!(!bad_report.files[0].ok);
+    assert!(!bad_report.files[0].diagnostics.is_empty());
+    let d = &bad_report.files[0].diagnostics[0];
+    assert_eq!(d.severity, "error");
+    assert_eq!(d.code.as_deref(), Some("unknown-target"));
+    assert!(d.line.is_some());
+    assert!(d.column.is_some());
+
+    // 3. Invalid --ui view-sheet error included in diagnostics
+    let bad_ui = dir.join("bad.ui.json");
+    std::fs::write(
+        &bad_ui,
+        r#"{
+  "version": "1",
+  "machine": "order_workflow",
+  "views": {
+    "nonexistent_state": {
+      "root": "r",
+      "elements": {
+        "r": { "type": "Text", "props": { "text": "oops" } }
+      }
+    }
+  }
+}"#,
+    )
+    .unwrap();
+    let ui_out = Command::new(bin_path())
+        .args(["check", "--json", "--ui"])
+        .arg(&bad_ui)
+        .arg(workspace_file("tests/fixtures/order_workflow.star"))
+        .output()
+        .expect("run starness check --json --ui");
+    assert!(!ui_out.status.success(), "invalid ui sheet must exit non-zero");
+    let ui_report: CheckSuiteReport = serde_json::from_slice(&ui_out.stdout)
+        .unwrap_or_else(|e| panic!("invalid JSON stdout on ui error: {e}\n{}", String::from_utf8_lossy(&ui_out.stdout)));
+    assert!(!ui_report.ok);
+    assert!(
+        ui_report.files[0]
+            .diagnostics
+            .iter()
+            .any(|diag| diag.severity == "error" && diag.message.contains("nonexistent_state")),
+        "expected ui error diagnostic, got: {:?}",
+        ui_report.files[0].diagnostics
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_json_contract_passing_and_failing_suites() {
+    let dir = std::env::temp_dir().join(format!("starness_test_json_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let pass_path = dir.join("pass_test.star");
+    std::fs::write(
+        &pass_path,
+        r#"
+load("@starness/test", "assert_state", "scenario", "send_event", "suite")
+S = state_space("idle", "done")
+chart = statechart(
+    id = "t_pass",
+    initial = S.idle,
+    states = {
+        S.idle: state(on = [transition(event = "GO", target = S.done)]),
+        S.done: final_state(),
+    },
+)
+tests = suite(
+    machine = chart,
+    scenarios = [scenario("goes_done", steps = [send_event("GO"), assert_state(S.done)])],
+)
+"#,
+    )
+    .unwrap();
+
+    let ok_out = Command::new(bin_path())
+        .args(["test", "--json"])
+        .arg(&pass_path)
+        .output()
+        .expect("run starness test --json pass");
+    assert!(ok_out.status.success(), "stderr: {}", String::from_utf8_lossy(&ok_out.stderr));
+    let ok_json: serde_json::Value = serde_json::from_slice(&ok_out.stdout)
+        .unwrap_or_else(|e| panic!("invalid JSON stdout: {e}\n{}", String::from_utf8_lossy(&ok_out.stdout)));
+    assert_eq!(ok_json["passed"], 1);
+    assert_eq!(ok_json["failed"], 0);
+
+    let fail_path = dir.join("fail_test.star");
+    std::fs::write(
+        &fail_path,
+        r#"
+load("@starness/test", "assert_state", "scenario", "suite")
+S = state_space("idle", "done")
+chart = statechart(
+    id = "t_fail",
+    initial = S.idle,
+    states = {
+        S.idle: state(on = [transition(event = "GO", target = S.done)]),
+        S.done: final_state(),
+    },
+)
+tests = suite(
+    machine = chart,
+    scenarios = [scenario("expects_wrong", steps = [assert_state(S.done)])],
+)
+"#,
+    )
+    .unwrap();
+    let fail_out = Command::new(bin_path())
+        .args(["test", "--json"])
+        .arg(&fail_path)
+        .output()
+        .expect("run starness test --json fail");
+    assert!(!fail_out.status.success(), "failing suite must exit non-zero");
+    let fail_json: serde_json::Value = serde_json::from_slice(&fail_out.stdout)
+        .unwrap_or_else(|e| panic!("invalid JSON stdout: {e}\n{}", String::from_utf8_lossy(&fail_out.stdout)));
+    assert_eq!(fail_json["passed"], 0);
+    assert_eq!(fail_json["failed"], 1);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn run_json_contract_sync_async_and_error_paths() {
+    use starness_runtime::{HEADLESS_SCHEMA_VERSION, RunResult};
+
+    // Sync run
+    let sync_out = Command::new(bin_path())
+        .args(["run", "--json"])
+        .arg(workspace_file("tests/fixtures/order_workflow.star"))
+        .args(["--event", r#"{"type":"APPROVED","amount":250}"#])
+        .args(["--event", "CHARGE_OK"])
+        .output()
+        .expect("run starness run --json sync");
+    assert!(sync_out.status.success(), "stderr: {}", String::from_utf8_lossy(&sync_out.stderr));
+    let sync_res: RunResult = serde_json::from_slice(&sync_out.stdout)
+        .unwrap_or_else(|e| panic!("invalid JSON stdout: {e}\n{}", String::from_utf8_lossy(&sync_out.stdout)));
+    assert_eq!(sync_res.schema_version, HEADLESS_SCHEMA_VERSION);
+    assert!(sync_res.ok);
+    assert_eq!(sync_res.machine_id, "order_workflow");
+    assert_eq!(sync_res.status, "done");
+    assert!(sync_res.done);
+    assert!(!sync_res.final_states.is_empty());
+    assert!(sync_res.transitions >= 2);
+    assert!(sync_res.error.is_none());
+
+    // Async run
+    let async_out = Command::new(bin_path())
+        .args(["run", "--json", "--async"])
+        .arg(workspace_file("tests/fixtures/order_workflow.star"))
+        .args(["--event", r#"{"type":"APPROVED","amount":250}"#])
+        .args(["--event", "CHARGE_OK"])
+        .output()
+        .expect("run starness run --json --async");
+    assert!(async_out.status.success(), "stderr: {}", String::from_utf8_lossy(&async_out.stderr));
+    let async_res: RunResult = serde_json::from_slice(&async_out.stdout)
+        .unwrap_or_else(|e| panic!("invalid JSON stdout: {e}\n{}", String::from_utf8_lossy(&async_out.stdout)));
+    assert_eq!(async_res.schema_version, HEADLESS_SCHEMA_VERSION);
+    assert!(async_res.ok);
+    assert_eq!(async_res.machine_id, "order_workflow");
+    assert_eq!(async_res.status, "done");
+    assert!(async_res.done);
+    assert!(async_res.transitions >= 2);
+
+    // Pre-execution error path emits pure RunResult JSON with ok=false and non-zero exit
+    let err_out = Command::new(bin_path())
+        .args(["run", "--json"])
+        .arg(workspace_file("tests/fixtures/order_workflow.star"))
+        .args(["--context", "not-json"])
+        .output()
+        .expect("run starness run --json bad context");
+    assert!(!err_out.status.success(), "bad context must exit non-zero");
+    let err_res: RunResult = serde_json::from_slice(&err_out.stdout)
+        .unwrap_or_else(|e| panic!("invalid JSON stdout on error: {e}\n{}", String::from_utf8_lossy(&err_out.stdout)));
+    assert_eq!(err_res.schema_version, HEADLESS_SCHEMA_VERSION);
+    assert!(!err_res.ok);
+    assert_eq!(err_res.status, "error");
+    assert!(err_res.error.is_some());
+}
+
+#[test]
+fn eval_json_contract_emits_versioned_multi_trial_report() {
+    use starness_runtime::{EvalSuiteReport, HEADLESS_SCHEMA_VERSION};
+
+    let dir = std::env::temp_dir().join(format!("starness_eval_json_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let out_dir = dir.join("artifacts");
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let eval_path = dir.join("offline_eval.star");
+    std::fs::write(
+        &eval_path,
+        r#"
+load("@starness/eval", "eval_case", "eval_suite", "grade_final_state", "send_event")
+
+S = state_space("waiting", "done")
+chart = statechart(
+    id = "offline_eval_cli",
+    initial = S.waiting,
+    states = {
+        S.waiting: state(on = [transition(event = "GO", target = S.done)]),
+        S.done: final_state(output = {"ok": True}),
+    },
+)
+
+evals = eval_suite(
+    name = "offline_cli_suite",
+    machine = chart,
+    trials = 2,
+    concurrency = 2,
+    dataset = [
+        eval_case(name = "c1", events = [send_event("GO")], expected = {"state": "done"}),
+    ],
+    graders = [grade_final_state()],
+)
+"#,
+    )
+    .unwrap();
+
+    let out = Command::new(bin_path())
+        .args(["eval", "--json", "--out"])
+        .arg(&out_dir)
+        .arg(&eval_path)
+        .output()
+        .expect("run starness eval --json");
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+
+    let payload: serde_json::Value = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("invalid JSON stdout: {e}\n{}", String::from_utf8_lossy(&out.stdout)));
+    assert_eq!(payload["schema_version"], HEADLESS_SCHEMA_VERSION);
+    let suite_report: EvalSuiteReport = serde_json::from_value(payload["suites"][0]["report"].clone())
+        .expect("nested report must deserialize as EvalSuiteReport");
+    assert_eq!(suite_report.schema_version, HEADLESS_SCHEMA_VERSION);
+    assert_eq!(suite_report.trials.len(), 2);
+    for attempt in [1u32, 2u32] {
+        let trial = suite_report
+            .trials
+            .iter()
+            .find(|t| t.attempt == attempt)
+            .expect("attempt present");
+        assert_eq!(trial.final_states, vec!["done"]);
+        assert!(trial.tool_errors.is_empty());
+        let atif_path = trial.atif_path.as_deref().expect("atif_path populated");
+        assert!(atif_path.contains(&format!("attempt_{attempt}/agent/trajectory.json")));
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
