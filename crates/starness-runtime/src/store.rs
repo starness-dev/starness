@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use crate::TraceRecord;
 use crate::blob_store::{BlobRef, StoredBlobMeta};
-use crate::engine::{PersistedRaise, PersistedTimer};
+use crate::engine::{PersistedRaise, PersistedTimer, earliest_wall_epoch_ms};
 
 /// Lifecycle state of a hosted statechart instance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,6 +73,8 @@ pub struct InstanceSnapshot {
     pub pending_timers: Vec<PersistedTimer>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_raises: Vec<PersistedRaise>,
+    #[serde(default)]
+    pub next_wake_at_epoch_ms: Option<i64>,
     pub context: Value,
     #[serde(default)]
     pub output: Value,
@@ -119,6 +121,9 @@ pub trait InstanceStore: Send + Sync + std::fmt::Debug {
 
     /// Lists all non-terminal (`active` or `waiting`) instances across all machines for startup rehydration.
     fn list_resumable_instances(&self) -> anyhow::Result<Vec<InstanceSnapshot>>;
+
+    /// Lists `(machine_id, instance_id)` pairs for non-terminal instances with a `next_wake_at_epoch_ms <= now_epoch_ms`.
+    fn list_due_instances(&self, now_epoch_ms: i64) -> anyhow::Result<Vec<(String, String)>>;
 
     /// Deletes an instance and its persisted trace/usage records.
     fn delete_instance(&self, machine_id: &str, instance_id: &str) -> anyhow::Result<bool>;
@@ -259,13 +264,14 @@ impl SqliteStore {
                  active_states  TEXT NOT NULL,
                  history        TEXT NOT NULL,
                  deep_history   TEXT NOT NULL DEFAULT '{}',
-                 pending_timers TEXT NOT NULL DEFAULT '[]',
-                 pending_raises TEXT NOT NULL DEFAULT '[]',
-                 context        TEXT NOT NULL,
-                 output         TEXT NOT NULL,
-                 error          TEXT,
-                 created_at_ms  INTEGER NOT NULL,
-                 updated_at_ms  INTEGER NOT NULL,
+                 pending_timers         TEXT NOT NULL DEFAULT '[]',
+                 pending_raises         TEXT NOT NULL DEFAULT '[]',
+                 next_wake_at_epoch_ms  INTEGER,
+                 context                TEXT NOT NULL,
+                 output                 TEXT NOT NULL,
+                 error                  TEXT,
+                 created_at_ms          INTEGER NOT NULL,
+                 updated_at_ms          INTEGER NOT NULL,
                  PRIMARY KEY (machine_id, instance_id)
              );
 
@@ -320,6 +326,18 @@ impl SqliteStore {
         )
         .context("failed initializing SQLite schema")?;
 
+        let _ = conn.execute(
+            "ALTER TABLE instances ADD COLUMN next_wake_at_epoch_ms INTEGER",
+            [],
+        );
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_instances_next_wake
+                 ON instances (next_wake_at_epoch_ms)
+              WHERE next_wake_at_epoch_ms IS NOT NULL AND status IN ('active', 'waiting')",
+            [],
+        )
+        .context("failed creating next_wake_at_epoch_ms index")?;
+
         Ok(Self {
             target: normalized_target,
             conn: Mutex::new(conn),
@@ -344,14 +362,21 @@ impl SqliteStore {
         let deep_history = serde_json::to_string(&snap.deep_history)?;
         let pending_timers = serde_json::to_string(&snap.pending_timers)?;
         let pending_raises = serde_json::to_string(&snap.pending_raises)?;
+        let next_wake = if snap.status.is_terminal() {
+            None
+        } else {
+            snap.next_wake_at_epoch_ms
+                .or_else(|| earliest_wall_epoch_ms(&snap.pending_timers, &snap.pending_raises))
+        };
         let context = serde_json::to_string(&snap.context)?;
         let output = serde_json::to_string(&snap.output)?;
         let conn = self.lock();
         let inserted = conn.execute(
             "INSERT OR IGNORE INTO instances (
                 machine_id, instance_id, status, done, active_states, history, deep_history,
-                pending_timers, pending_raises, context, output, error, created_at_ms, updated_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                pending_timers, pending_raises, next_wake_at_epoch_ms, context, output, error,
+                created_at_ms, updated_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             params![
                 snap.machine,
                 snap.id,
@@ -362,6 +387,7 @@ impl SqliteStore {
                 deep_history,
                 pending_timers,
                 pending_raises,
+                next_wake,
                 context,
                 output,
                 snap.error,
@@ -379,14 +405,21 @@ impl SqliteStore {
         let deep_history = serde_json::to_string(&snap.deep_history)?;
         let pending_timers = serde_json::to_string(&snap.pending_timers)?;
         let pending_raises = serde_json::to_string(&snap.pending_raises)?;
+        let next_wake = if snap.status.is_terminal() {
+            None
+        } else {
+            snap.next_wake_at_epoch_ms
+                .or_else(|| earliest_wall_epoch_ms(&snap.pending_timers, &snap.pending_raises))
+        };
         let context = serde_json::to_string(&snap.context)?;
         let output = serde_json::to_string(&snap.output)?;
         let conn = self.lock();
         conn.execute(
             "INSERT INTO instances (
                 machine_id, instance_id, status, done, active_states, history, deep_history,
-                pending_timers, pending_raises, context, output, error, created_at_ms, updated_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                pending_timers, pending_raises, next_wake_at_epoch_ms, context, output, error,
+                created_at_ms, updated_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
              ON CONFLICT(machine_id, instance_id) DO UPDATE SET
                 status = excluded.status,
                 done = excluded.done,
@@ -395,6 +428,7 @@ impl SqliteStore {
                 deep_history = excluded.deep_history,
                 pending_timers = excluded.pending_timers,
                 pending_raises = excluded.pending_raises,
+                next_wake_at_epoch_ms = excluded.next_wake_at_epoch_ms,
                 context = excluded.context,
                 output = excluded.output,
                 error = excluded.error,
@@ -409,6 +443,7 @@ impl SqliteStore {
                 deep_history,
                 pending_timers,
                 pending_raises,
+                next_wake,
                 context,
                 output,
                 snap.error,
@@ -429,7 +464,8 @@ impl SqliteStore {
         let mut stmt = conn.prepare_cached(
             "SELECT machine_id, instance_id, status, done, active_states, history,
                     COALESCE(deep_history, '{}'), COALESCE(pending_timers, '[]'),
-                    COALESCE(pending_raises, '[]'), context, output, error, created_at_ms, updated_at_ms
+                    COALESCE(pending_raises, '[]'), next_wake_at_epoch_ms, context, output, error,
+                    created_at_ms, updated_at_ms
                FROM instances
               WHERE machine_id = ?1 AND instance_id = ?2",
         )?;
@@ -452,7 +488,8 @@ impl SqliteStore {
             let mut stmt = conn.prepare_cached(
                 "SELECT machine_id, instance_id, status, done, active_states, history,
                         COALESCE(deep_history, '{}'), COALESCE(pending_timers, '[]'),
-                        COALESCE(pending_raises, '[]'), context, output, error, created_at_ms, updated_at_ms
+                        COALESCE(pending_raises, '[]'), next_wake_at_epoch_ms, context, output, error,
+                        created_at_ms, updated_at_ms
                    FROM instances
                   WHERE machine_id = ?1 AND status = ?2
                   ORDER BY updated_at_ms DESC, instance_id ASC
@@ -466,7 +503,8 @@ impl SqliteStore {
             let mut stmt = conn.prepare_cached(
                 "SELECT machine_id, instance_id, status, done, active_states, history,
                         COALESCE(deep_history, '{}'), COALESCE(pending_timers, '[]'),
-                        COALESCE(pending_raises, '[]'), context, output, error, created_at_ms, updated_at_ms
+                        COALESCE(pending_raises, '[]'), next_wake_at_epoch_ms, context, output, error,
+                        created_at_ms, updated_at_ms
                    FROM instances
                   WHERE machine_id = ?1
                   ORDER BY updated_at_ms DESC, instance_id ASC
@@ -508,12 +546,37 @@ impl SqliteStore {
         let mut stmt = conn.prepare(
             "SELECT machine_id, instance_id, status, done, active_states, history,
                     COALESCE(deep_history, '{}'), COALESCE(pending_timers, '[]'),
-                    COALESCE(pending_raises, '[]'), context, output, error, created_at_ms, updated_at_ms
+                    COALESCE(pending_raises, '[]'), next_wake_at_epoch_ms, context, output, error,
+                    created_at_ms, updated_at_ms
                FROM instances
               WHERE status IN ('active', 'waiting')
               ORDER BY created_at_ms ASC, instance_id ASC",
         )?;
         let rows = stmt.query_map([], row_to_snapshot)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Lists `(machine_id, instance_id)` pairs for non-terminal instances whose persisted
+    /// `next_wake_at_epoch_ms` is due (`<= now_epoch_ms`), ordered earliest first.
+    pub fn list_due_instances(&self, now_epoch_ms: i64) -> anyhow::Result<Vec<(String, String)>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare_cached(
+            "SELECT machine_id, instance_id
+               FROM instances
+              WHERE status IN ('active', 'waiting')
+                AND next_wake_at_epoch_ms IS NOT NULL
+                AND next_wake_at_epoch_ms <= ?1
+              ORDER BY next_wake_at_epoch_ms ASC, machine_id ASC, instance_id ASC",
+        )?;
+        let rows = stmt.query_map(params![now_epoch_ms], |row| {
+            let machine: String = row.get(0)?;
+            let id: String = row.get(1)?;
+            Ok((machine, id))
+        })?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);
@@ -833,6 +896,10 @@ impl InstanceStore for SqliteStore {
         Self::list_resumable_instances(self)
     }
 
+    fn list_due_instances(&self, now_epoch_ms: i64) -> anyhow::Result<Vec<(String, String)>> {
+        Self::list_due_instances(self, now_epoch_ms)
+    }
+
     fn delete_instance(&self, machine_id: &str, instance_id: &str) -> anyhow::Result<bool> {
         Self::delete_instance(self, machine_id, instance_id)
     }
@@ -954,11 +1021,12 @@ fn row_to_snapshot(row: &rusqlite::Row<'_>) -> rusqlite::Result<InstanceSnapshot
     let deep_history_str: String = row.get(6)?;
     let pending_timers_str: String = row.get(7)?;
     let pending_raises_str: String = row.get(8)?;
-    let context_str: String = row.get(9)?;
-    let output_str: String = row.get(10)?;
-    let error: Option<String> = row.get(11)?;
-    let created_i64: i64 = row.get(12)?;
-    let updated_i64: i64 = row.get(13)?;
+    let next_wake_at_epoch_ms: Option<i64> = row.get(9)?;
+    let context_str: String = row.get(10)?;
+    let output_str: String = row.get(11)?;
+    let error: Option<String> = row.get(12)?;
+    let created_i64: i64 = row.get(13)?;
+    let updated_i64: i64 = row.get(14)?;
 
     let status = InstanceStatus::parse_str(&status_str).unwrap_or(InstanceStatus::Waiting);
     let active_states: Vec<String> = serde_json::from_str(&active_states_str).unwrap_or_default();
@@ -982,6 +1050,7 @@ fn row_to_snapshot(row: &rusqlite::Row<'_>) -> rusqlite::Result<InstanceSnapshot
         deep_history,
         pending_timers,
         pending_raises,
+        next_wake_at_epoch_ms,
         context,
         output,
         error,
@@ -1039,6 +1108,7 @@ mod tests {
             deep_history: HashMap::new(),
             pending_timers: Vec::new(),
             pending_raises: Vec::new(),
+            next_wake_at_epoch_ms: None,
             context: json!({"approvals": 1}),
             output: Value::Null,
             error: None,
@@ -1116,6 +1186,7 @@ mod tests {
             error: None,
             pending_timers: Vec::new(),
             pending_raises: Vec::new(),
+            next_wake_at_epoch_ms: None,
             created_at_ms: 100,
             updated_at_ms: 200,
         };
@@ -1209,6 +1280,7 @@ mod tests {
             deep_history: HashMap::new(),
             pending_timers: Vec::new(),
             pending_raises: Vec::new(),
+            next_wake_at_epoch_ms: None,
             context: json!({}),
             output: Value::Null,
             error: None,

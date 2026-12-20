@@ -39,7 +39,10 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tokio_util::sync::CancellationToken;
-use crate::engine::{EngineLifecycle, EngineSnapshot, MachineStatus as Status};
+use crate::engine::{
+    EngineLifecycle, EngineSnapshot, MachineStatus as Status, TimerDeadline, earliest_wall_epoch_ms,
+};
+use crate::timer_scheduler::{NoopTimerScheduler, TimerScheduler};
 
 use crate::mcp_server::{
     DEFAULT_MCP_SETTLE_TIMEOUT, McpInstanceView, McpMachineBackend, McpMachineEntry,
@@ -114,6 +117,8 @@ pub struct ServeOptions {
     /// `object_store::memory::InMemory` for `:memory:` or `object_store::local::LocalFileSystem`
     /// beside `self.db` for file-backed databases).
     pub object_store: Option<Arc<dyn object_store::ObjectStore>>,
+    /// Optional external timer scheduler for scale-to-zero `WallEpochMs` wakeups.
+    pub timer_scheduler: Option<Arc<dyn TimerScheduler>>,
 }
 
 impl Default for ServeOptions {
@@ -125,6 +130,7 @@ impl Default for ServeOptions {
             default_budget: None,
             instance_store: None,
             object_store: None,
+            timer_scheduler: None,
         }
     }
 }
@@ -164,6 +170,8 @@ struct ServerState {
     machines: IndexMap<String, Arc<RegisteredMachine>>,
     store: Arc<dyn InstanceStore>,
     blob_store: Arc<ObjectBlobStore>,
+    timer_scheduler: Arc<dyn TimerScheduler>,
+    scheduled_timers: Mutex<HashMap<(String, String), HashMap<String, i64>>>,
     live_instances: Mutex<HashMap<(String, String), Arc<LiveInstance>>>,
     create_lock: AsyncMutex<()>,
     next_id_counter: AtomicU64,
@@ -224,6 +232,12 @@ impl LiveInstance {
             InstanceStatus::Waiting
         };
 
+        let next_wake_at_epoch_ms = if computed_status.is_terminal() {
+            None
+        } else {
+            earliest_wall_epoch_ms(&pending_timers, &pending_raises)
+        };
+
         InstanceSnapshot {
             machine: self.machine_id.clone(),
             id: self.instance_id.clone(),
@@ -234,6 +248,7 @@ impl LiveInstance {
             deep_history,
             pending_timers,
             pending_raises,
+            next_wake_at_epoch_ms,
             context,
             output: self.actor.output(),
             error: view.error().map(str::to_owned),
@@ -360,6 +375,9 @@ pub async fn serve_charts_http(
             default_blob_root_for_db(store.target()),
         )?),
     };
+    let timer_scheduler: Arc<dyn TimerScheduler> = options
+        .timer_scheduler
+        .unwrap_or_else(|| Arc::new(NoopTimerScheduler));
     let shutdown = options
         .shutdown
         .unwrap_or_else(|| Arc::new(Notify::new()));
@@ -368,6 +386,8 @@ pub async fn serve_charts_http(
         machines,
         store,
         blob_store,
+        timer_scheduler,
+        scheduled_timers: Mutex::new(HashMap::new()),
         live_instances: Mutex::new(HashMap::new()),
         create_lock: AsyncMutex::new(()),
         next_id_counter: AtomicU64::new(0),
@@ -472,6 +492,7 @@ pub async fn serve_charts_http(
             if !live.finalized.swap(true, Ordering::SeqCst) {
                 let snap = live.capture_snapshot(None).await;
                 let _ = state.store.upsert_instance(&snap);
+                sync_timer_scheduler(&state, &snap);
                 let usage_snap = live.actor.usage_snapshot();
                 if usage_snap.report.totals.calls > 0 || usage_snap.exceeded.is_some() {
                     let _ = state.store.upsert_instance_usage(
@@ -611,6 +632,7 @@ async fn spawn_or_rehydrate_instance(
         let _p_guard = live.persist_lock.lock().await;
         let snap = live.capture_snapshot(None).await;
         server.store.upsert_instance(&snap)?;
+        sync_timer_scheduler(server, &snap);
         let usage_snap = live.actor.usage_snapshot();
         if usage_snap.report.totals.calls > 0 || usage_snap.exceeded.is_some() {
             let _ = server.store.upsert_instance_usage(
@@ -730,6 +752,7 @@ async fn sync_and_maybe_finalize(
         }
         let snap = live.capture_snapshot(forced_status).await;
         server.store.upsert_instance(&snap)?;
+        sync_timer_scheduler(server, &snap);
         let usage_snap = live.actor.usage_snapshot();
         if usage_snap.report.totals.calls > 0 || usage_snap.exceeded.is_some() {
             let _ = server.store.upsert_instance_usage(
@@ -1439,6 +1462,95 @@ async fn handle_http_connection(
             .await?;
         }
 
+        // POST /internal/timers/tick — wake all due sleeping instances idempotently
+        ("POST", ["internal", "timers", "tick"]) => {
+            let now_ms = if body_bytes.iter().all(u8::is_ascii_whitespace) {
+                i64::try_from(now_epoch_ms()).unwrap_or(i64::MAX)
+            } else {
+                match serde_json::from_slice::<Value>(&body_bytes) {
+                    Ok(val) => val
+                        .get("now_epoch_ms")
+                        .and_then(Value::as_i64)
+                        .unwrap_or_else(|| i64::try_from(now_epoch_ms()).unwrap_or(i64::MAX)),
+                    Err(err) => {
+                        return write_json_response(
+                            &mut write_half,
+                            "400 Bad Request",
+                            &json!({ "error": format!("invalid JSON body: {err}") }),
+                        )
+                        .await;
+                    }
+                }
+            };
+            let due = state.store.list_due_instances(now_ms)?;
+            let checked = due.len();
+            let mut woken = 0_usize;
+            for (machine_id, instance_id) in due {
+                let Some(reg) = state.machines.get(&machine_id).cloned() else {
+                    continue;
+                };
+                if let WakeOutcome::Checked { woke: true, .. } =
+                    wake_instance(&state, &reg, &machine_id, &instance_id).await?
+                {
+                    woken += 1;
+                }
+            }
+            write_json_response(
+                &mut write_half,
+                "200 OK",
+                &json!({
+                    "checked": checked,
+                    "woken": woken,
+                }),
+            )
+            .await?;
+        }
+
+        // POST /machines/:machine/instances/:id/wake — idempotent on-demand timer wakeup
+        ("POST", ["machines", machine_id, "instances", instance_id, "wake"]) => {
+            let Some(reg) = state.machines.get(*machine_id).cloned() else {
+                return write_not_found(
+                    &mut write_half,
+                    format!("machine `{machine_id}` is not registered"),
+                )
+                .await;
+            };
+            match wake_instance(&state, &reg, machine_id, instance_id).await? {
+                WakeOutcome::NotFound => {
+                    write_not_found(
+                        &mut write_half,
+                        format!("instance `{instance_id}` not found for machine `{machine_id}`"),
+                    )
+                    .await?;
+                }
+                WakeOutcome::Terminal(snap) => {
+                    write_json_response(
+                        &mut write_half,
+                        "200 OK",
+                        &json!({
+                            "woke": false,
+                            "status": snap.status.as_str(),
+                            "next_wake_at_epoch_ms": Value::Null,
+                        }),
+                    )
+                    .await?;
+                }
+                WakeOutcome::Checked { woke, instance } => {
+                    let next_wake = instance.next_wake_at_epoch_ms;
+                    write_json_response(
+                        &mut write_half,
+                        "200 OK",
+                        &json!({
+                            "woke": woke,
+                            "instance": enriched_instance_json(&reg, &instance)?,
+                            "next_wake_at_epoch_ms": next_wake,
+                        }),
+                    )
+                    .await?;
+                }
+            }
+        }
+
         // DELETE /machines/:machine/instances/:id (or POST .../cancel)
         ("DELETE", ["machines", machine_id, "instances", instance_id])
         | ("POST", ["machines", machine_id, "instances", instance_id, "cancel"]) => {
@@ -1464,7 +1576,9 @@ async fn handle_http_connection(
                         .await;
                     snap.status = InstanceStatus::Cancelled;
                     snap.done = false;
+                    snap.next_wake_at_epoch_ms = None;
                     state.store.upsert_instance(&snap)?;
+                    cancel_all_timers(&state, machine_id, instance_id, Some(&snap));
                     snap
                 };
                 live.actor.stop().await;
@@ -1505,6 +1619,7 @@ async fn handle_http_connection(
             };
 
             if purge {
+                cancel_all_timers(&state, machine_id, instance_id, Some(&existing));
                 // Delete raw objects BEFORE SQLite ON DELETE CASCADE removes metadata rows.
                 let _ = state
                     .blob_store
@@ -1524,8 +1639,10 @@ async fn handle_http_connection(
             }
 
             if !existing.status.is_terminal() {
+                cancel_all_timers(&state, machine_id, instance_id, Some(&existing));
                 existing.status = InstanceStatus::Cancelled;
                 existing.done = false;
+                existing.next_wake_at_epoch_ms = None;
                 existing.updated_at_ms = now_epoch_ms();
                 state.store.upsert_instance(&existing)?;
             }
@@ -1625,6 +1742,159 @@ async fn handle_http_connection(
     }
 
     Ok(())
+}
+
+enum WakeOutcome {
+    NotFound,
+    Terminal(Box<InstanceSnapshot>),
+    Checked {
+        woke: bool,
+        instance: Box<InstanceSnapshot>,
+    },
+}
+
+fn collect_wall_timers(snap: &InstanceSnapshot) -> HashMap<String, i64> {
+    let mut out = HashMap::new();
+    if snap.status.is_terminal() {
+        return out;
+    }
+    for pt in &snap.pending_timers {
+        if let TimerDeadline::WallEpochMs { due_at_epoch_ms } = pt.deadline {
+            out.insert(
+                format!("after:{}:{}", pt.owner_state, pt.after_index),
+                due_at_epoch_ms,
+            );
+        }
+    }
+    for (idx, pr) in snap.pending_raises.iter().enumerate() {
+        if let TimerDeadline::WallEpochMs { due_at_epoch_ms } = pr.deadline {
+            let id = match &pr.send_id {
+                Some(sid) => format!("raise:{sid}"),
+                None => format!("raise:{}:{idx}:{due_at_epoch_ms}", pr.event),
+            };
+            out.insert(id, due_at_epoch_ms);
+        }
+    }
+    out
+}
+
+fn sync_timer_scheduler(server: &ServerState, snap: &InstanceSnapshot) {
+    let desired = collect_wall_timers(snap);
+    let key = (snap.machine.clone(), snap.id.clone());
+    let (to_cancel, to_schedule) = {
+        let mut map = server
+            .scheduled_timers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let prev = map.get(&key).cloned().unwrap_or_default();
+        let mut cancels = Vec::new();
+        for timer_id in prev.keys() {
+            if !desired.contains_key(timer_id) {
+                cancels.push(timer_id.clone());
+            }
+        }
+        let mut schedules = Vec::new();
+        for (timer_id, &due_ms) in &desired {
+            if prev.get(timer_id) != Some(&due_ms) {
+                schedules.push((timer_id.clone(), due_ms));
+            }
+        }
+        if desired.is_empty() {
+            map.remove(&key);
+        } else {
+            map.insert(key, desired);
+        }
+        (cancels, schedules)
+    };
+    for timer_id in to_cancel {
+        server
+            .timer_scheduler
+            .cancel(&snap.machine, &snap.id, &timer_id);
+    }
+    for (timer_id, due_ms) in to_schedule {
+        server
+            .timer_scheduler
+            .schedule(&snap.machine, &snap.id, &timer_id, due_ms);
+    }
+}
+
+fn cancel_all_timers(
+    server: &ServerState,
+    machine_id: &str,
+    instance_id: &str,
+    fallback_snap: Option<&InstanceSnapshot>,
+) {
+    let key = (machine_id.to_owned(), instance_id.to_owned());
+    let mut ids: Vec<String> = {
+        let mut map = server
+            .scheduled_timers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.remove(&key)
+            .map(|m| m.into_keys().collect())
+            .unwrap_or_default()
+    };
+    if let Some(snap) = fallback_snap {
+        for id in collect_wall_timers(snap).into_keys() {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+    }
+    for timer_id in ids {
+        server
+            .timer_scheduler
+            .cancel(machine_id, instance_id, &timer_id);
+    }
+}
+
+async fn wake_instance(
+    state: &Arc<ServerState>,
+    reg: &Arc<RegisteredMachine>,
+    machine_id: &str,
+    instance_id: &str,
+) -> anyhow::Result<WakeOutcome> {
+    let before = state.store.get_instance(machine_id, instance_id)?;
+    if let Some(ref saved) = before
+        && saved.status.is_terminal()
+    {
+        return Ok(WakeOutcome::Terminal(Box::new(saved.clone())));
+    }
+    if before.is_none() && state.get_live(machine_id, instance_id).is_none() {
+        return Ok(WakeOutcome::NotFound);
+    }
+
+    let live = match ensure_live_instance(state, reg, machine_id, instance_id).await? {
+        EnsureLiveResult::Live(l) => l,
+        EnsureLiveResult::Terminal(after) => {
+            let woke = before.as_ref().is_some_and(|prev| {
+                prev.status != after.status || prev.active_states != after.active_states
+            });
+            if woke {
+                return Ok(WakeOutcome::Checked {
+                    woke: true,
+                    instance: after,
+                });
+            }
+            return Ok(WakeOutcome::Terminal(after));
+        }
+        EnsureLiveResult::NotFound => return Ok(WakeOutcome::NotFound),
+    };
+
+    let _ev_guard = live.event_lock.lock().await;
+    let fired = live.actor.fire_due_timers().await.unwrap_or(0);
+    let after = sync_and_maybe_finalize(state, &live, None).await?;
+    let woke = fired > 0
+        || before.as_ref().is_some_and(|prev| {
+            prev.status != after.status
+                || prev.active_states != after.active_states
+                || prev.pending_timers.len() != after.pending_timers.len()
+                || prev.pending_raises.len() != after.pending_raises.len()
+        });
+    Ok(WakeOutcome::Checked {
+        woke,
+        instance: Box::new(after),
+    })
 }
 
 enum EnsureLiveResult {
@@ -3601,5 +3871,377 @@ chart = statechart(
 
         shutdown.notify_waiters();
         task.await.unwrap().unwrap();
+    }
+
+    #[derive(Debug)]
+    struct LazyWakeStore(Arc<SqliteStore>);
+
+    impl InstanceStore for LazyWakeStore {
+        fn target(&self) -> &str {
+            self.0.target()
+        }
+        fn insert_new_instance(&self, snap: &InstanceSnapshot) -> anyhow::Result<bool> {
+            self.0.insert_new_instance(snap)
+        }
+        fn upsert_instance(&self, snap: &InstanceSnapshot) -> anyhow::Result<()> {
+            self.0.upsert_instance(snap)
+        }
+        fn get_instance(
+            &self,
+            machine_id: &str,
+            instance_id: &str,
+        ) -> anyhow::Result<Option<InstanceSnapshot>> {
+            self.0.get_instance(machine_id, instance_id)
+        }
+        fn list_instances(
+            &self,
+            machine_id: &str,
+            status_filter: Option<InstanceStatus>,
+            limit: Option<usize>,
+        ) -> anyhow::Result<Vec<InstanceSnapshot>> {
+            self.0.list_instances(machine_id, status_filter, limit)
+        }
+        fn count_instances_by_status(
+            &self,
+            machine_id: &str,
+        ) -> anyhow::Result<HashMap<String, usize>> {
+            self.0.count_instances_by_status(machine_id)
+        }
+        fn list_resumable_instances(&self) -> anyhow::Result<Vec<InstanceSnapshot>> {
+            // Simulate scale-to-zero: do not eagerly rehydrate sleeping instances on boot.
+            Ok(Vec::new())
+        }
+        fn list_due_instances(&self, now_epoch_ms: i64) -> anyhow::Result<Vec<(String, String)>> {
+            self.0.list_due_instances(now_epoch_ms)
+        }
+        fn delete_instance(&self, machine_id: &str, instance_id: &str) -> anyhow::Result<bool> {
+            self.0.delete_instance(machine_id, instance_id)
+        }
+        fn insert_trace_records(
+            &self,
+            machine_id: &str,
+            instance_id: &str,
+            records: &[crate::TraceRecord],
+        ) -> anyhow::Result<()> {
+            self.0.insert_trace_records(machine_id, instance_id, records)
+        }
+        fn max_trace_seq(&self, machine_id: &str, instance_id: &str) -> anyhow::Result<u64> {
+            self.0.max_trace_seq(machine_id, instance_id)
+        }
+        fn read_instance_traces_after(
+            &self,
+            machine_id: &str,
+            instance_id: &str,
+            after_seq: u64,
+            limit: usize,
+        ) -> anyhow::Result<Vec<(u64, String)>> {
+            self.0
+                .read_instance_traces_after(machine_id, instance_id, after_seq, limit)
+        }
+        fn read_global_traces_after(
+            &self,
+            after_rowid: i64,
+            limit: usize,
+        ) -> anyhow::Result<Vec<(i64, u64, String)>> {
+            self.0.read_global_traces_after(after_rowid, limit)
+        }
+        fn upsert_instance_usage(
+            &self,
+            machine_id: &str,
+            instance_id: &str,
+            snapshot: &crate::UsageSnapshot,
+            updated_at_ms: u64,
+        ) -> anyhow::Result<()> {
+            self.0
+                .upsert_instance_usage(machine_id, instance_id, snapshot, updated_at_ms)
+        }
+        fn load_instance_usage_snapshot(
+            &self,
+            machine_id: &str,
+            instance_id: &str,
+        ) -> anyhow::Result<Option<crate::UsageSnapshot>> {
+            self.0.load_instance_usage_snapshot(machine_id, instance_id)
+        }
+        fn load_instance_usage(
+            &self,
+            machine_id: &str,
+            instance_id: &str,
+        ) -> anyhow::Result<crate::UsageReport> {
+            self.0.load_instance_usage(machine_id, instance_id)
+        }
+        fn insert_blob(&self, record: &crate::blob_store::StoredBlobMeta) -> anyhow::Result<()> {
+            self.0.insert_blob(record)
+        }
+        fn get_blob(
+            &self,
+            machine_id: &str,
+            instance_id: &str,
+            blob_id: &str,
+        ) -> anyhow::Result<Option<crate::blob_store::StoredBlobMeta>> {
+            self.0.get_blob(machine_id, instance_id, blob_id)
+        }
+        fn list_blobs(
+            &self,
+            machine_id: &str,
+            instance_id: &str,
+        ) -> anyhow::Result<Vec<crate::blob_store::StoredBlobMeta>> {
+            self.0.list_blobs(machine_id, instance_id)
+        }
+        fn delete_blob(
+            &self,
+            machine_id: &str,
+            instance_id: &str,
+            blob_id: &str,
+        ) -> anyhow::Result<bool> {
+            self.0.delete_blob(machine_id, instance_id, blob_id)
+        }
+        fn delete_blobs_for_instance(
+            &self,
+            machine_id: &str,
+            instance_id: &str,
+        ) -> anyhow::Result<usize> {
+            self.0.delete_blobs_for_instance(machine_id, instance_id)
+        }
+    }
+
+    fn after_timer_chart(machine_id: &str, delay_ms: u64) -> CompiledChart {
+        let src = format!(
+            r#"
+S = state_space("waiting", "exited", "done")
+chart = statechart(
+    id = "{machine_id}",
+    initial = S.waiting,
+    states = {{
+        S.waiting: state(
+            on = [transition(event = "ABORT", target = S.exited)],
+            after = [after(delay = {delay_ms}, outcomes = S.done)],
+        ),
+        S.exited: final_state(output = {{"reason": "aborted"}}),
+        S.done: final_state(output = {{"reason": "timer"}}),
+    }},
+)
+"#
+        );
+        starness_starlark::compile_starlark_str("timer.star", &src, Some("chart"))
+            .expect("compile after timer chart")
+    }
+
+    #[tokio::test]
+    async fn timer_scheduler_records_schedule_and_cancel_on_exit_and_cancel() {
+        let scheduler = Arc::new(crate::timer_scheduler::InMemoryTimerScheduler::new());
+        let (listener, addr) = bind_serve_listener("127.0.0.1:0").await.unwrap();
+        let shutdown = Arc::new(Notify::new());
+        let defs = vec![ServeDefinition {
+            chart: after_timer_chart("sched_m", 60_000),
+            callbacks: HostCallbacks::default(),
+            ui_sheet: None,
+        }];
+        let opts = ServeOptions {
+            bind_addr: addr.to_string(),
+            db: ":memory:".to_owned(),
+            shutdown: Some(Arc::clone(&shutdown)),
+            timer_scheduler: Some(Arc::clone(&scheduler) as Arc<dyn TimerScheduler>),
+            ..ServeOptions::default()
+        };
+        let task = tokio::spawn(serve_charts_http(defs, listener, opts));
+
+        let (st1, body1) = send_http_raw(
+            addr,
+            "POST",
+            "/machines/sched_m/instances",
+            Some(&json!({"id": "i-exit"})),
+        )
+        .await;
+        assert_eq!(st1, 201);
+        assert!(body1["next_wake_at_epoch_ms"].as_i64().is_some());
+        assert_eq!(scheduler.pending().len(), 1);
+
+        let (st_ev, _) = send_http_raw(
+            addr,
+            "POST",
+            "/machines/sched_m/instances/i-exit/events/ABORT",
+            None,
+        )
+        .await;
+        assert_eq!(st_ev, 200);
+        assert!(scheduler.pending().is_empty(), "exit should cancel timer");
+
+        let (st2, _) = send_http_raw(
+            addr,
+            "POST",
+            "/machines/sched_m/instances",
+            Some(&json!({"id": "i-cancel"})),
+        )
+        .await;
+        assert_eq!(st2, 201);
+        assert_eq!(scheduler.pending().len(), 1);
+
+        let (st_cancel, _) = send_http_raw(
+            addr,
+            "POST",
+            "/machines/sched_m/instances/i-cancel/cancel",
+            None,
+        )
+        .await;
+        assert_eq!(st_cancel, 200);
+        assert!(scheduler.pending().is_empty(), "cancel should cancel timer");
+
+        let events = scheduler.events();
+        let sched_count = events
+            .iter()
+            .filter(|e| matches!(e, crate::TimerSchedulerEvent::Schedule { .. }))
+            .count();
+        let cancel_count = events
+            .iter()
+            .filter(|e| matches!(e, crate::TimerSchedulerEvent::Cancel { .. }))
+            .count();
+        assert_eq!(sched_count, 2);
+        assert_eq!(cancel_count, 2);
+
+        shutdown.notify_waiters();
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn scale_to_zero_wake_and_tick_fire_overdue_sleeping_timers_idempotently() {
+        let sqlite = Arc::new(SqliteStore::open(":memory:").unwrap());
+        let lazy_store = Arc::new(LazyWakeStore(Arc::clone(&sqlite)));
+        let chart = after_timer_chart("s2z_m", 60_000);
+
+        // Server 1: create two instances with 60s WallEpochMs timers, then shut down.
+        let (listener1, addr1) = bind_serve_listener("127.0.0.1:0").await.unwrap();
+        let shutdown1 = Arc::new(Notify::new());
+        let task1 = tokio::spawn(serve_charts_http(
+            vec![ServeDefinition {
+                chart: chart.clone(),
+                callbacks: HostCallbacks::default(),
+                ui_sheet: None,
+            }],
+            listener1,
+            ServeOptions {
+                bind_addr: addr1.to_string(),
+                shutdown: Some(Arc::clone(&shutdown1)),
+                instance_store: Some(Arc::clone(&lazy_store) as Arc<dyn InstanceStore>),
+                ..ServeOptions::default()
+            },
+        ));
+
+        let (st1, b1) = send_http_raw(
+            addr1,
+            "POST",
+            "/machines/s2z_m/instances",
+            Some(&json!({"id": "wake-one"})),
+        )
+        .await;
+        assert_eq!(st1, 201);
+        assert!(b1["next_wake_at_epoch_ms"].as_i64().is_some());
+
+        let (st2, b2) = send_http_raw(
+            addr1,
+            "POST",
+            "/machines/s2z_m/instances",
+            Some(&json!({"id": "tick-one"})),
+        )
+        .await;
+        assert_eq!(st2, 201);
+        assert!(b2["next_wake_at_epoch_ms"].as_i64().is_some());
+
+        shutdown1.notify_waiters();
+        task1.await.unwrap().unwrap();
+
+        // Rewrite both sleeping instances in store to have overdue WallEpochMs deadlines.
+        let past_ms = i64::try_from(now_epoch_ms()).unwrap_or(0) - 5_000;
+        for id in ["wake-one", "tick-one"] {
+            let mut saved = sqlite.get_instance("s2z_m", id).unwrap().unwrap();
+            for pt in &mut saved.pending_timers {
+                pt.deadline = TimerDeadline::WallEpochMs {
+                    due_at_epoch_ms: past_ms,
+                };
+            }
+            saved.next_wake_at_epoch_ms = Some(past_ms);
+            sqlite.upsert_instance(&saved).unwrap();
+        }
+
+        // Server 2: boots with 0 live actors (LazyWakeStore simulates scale-to-zero).
+        let (listener2, addr2) = bind_serve_listener("127.0.0.1:0").await.unwrap();
+        let shutdown2 = Arc::new(Notify::new());
+        let task2 = tokio::spawn(serve_charts_http(
+            vec![ServeDefinition {
+                chart,
+                callbacks: HostCallbacks::default(),
+                ui_sheet: None,
+            }],
+            listener2,
+            ServeOptions {
+                bind_addr: addr2.to_string(),
+                shutdown: Some(Arc::clone(&shutdown2)),
+                instance_store: Some(Arc::clone(&lazy_store) as Arc<dyn InstanceStore>),
+                ..ServeOptions::default()
+            },
+        ));
+
+        let (_, health) = send_http_raw(addr2, "GET", "/health", None).await;
+        assert_eq!(health["live_instances"], 0);
+
+        // Unknown instance returns 404.
+        let (st_404, _) = send_http_raw(
+            addr2,
+            "POST",
+            "/machines/s2z_m/instances/missing/wake",
+            None,
+        )
+        .await;
+        assert_eq!(st_404, 404);
+
+        // Wake `wake-one` -> rehydrates, fires overdue timer, completes.
+        let (st_w1, w1) = send_http_raw(
+            addr2,
+            "POST",
+            "/machines/s2z_m/instances/wake-one/wake",
+            None,
+        )
+        .await;
+        assert_eq!(st_w1, 200);
+        assert_eq!(w1["woke"], true);
+        assert_eq!(w1["instance"]["status"], "completed");
+        assert!(w1["next_wake_at_epoch_ms"].is_null());
+
+        // Second wake safely no-ops with HTTP 200 { woke: false }.
+        let (st_w2, w2) = send_http_raw(
+            addr2,
+            "POST",
+            "/machines/s2z_m/instances/wake-one/wake",
+            None,
+        )
+        .await;
+        assert_eq!(st_w2, 200);
+        assert_eq!(w2["woke"], false);
+        assert_eq!(w2["status"], "completed");
+        assert!(w2["next_wake_at_epoch_ms"].is_null());
+
+        // Tick wakes remaining overdue sleeping instance `tick-one`.
+        let (st_t1, t1) = send_http_raw(addr2, "POST", "/internal/timers/tick", None).await;
+        assert_eq!(st_t1, 200);
+        assert_eq!(t1["checked"], 1);
+        assert_eq!(t1["woken"], 1);
+
+        let (_, after_tick) = send_http_raw(
+            addr2,
+            "GET",
+            "/machines/s2z_m/instances/tick-one",
+            None,
+        )
+        .await;
+        assert_eq!(after_tick["status"], "completed");
+        assert!(after_tick["next_wake_at_epoch_ms"].is_null());
+
+        // Second tick finds nothing due.
+        let (st_t2, t2) = send_http_raw(addr2, "POST", "/internal/timers/tick", None).await;
+        assert_eq!(st_t2, 200);
+        assert_eq!(t2["checked"], 0);
+        assert_eq!(t2["woken"], 0);
+
+        shutdown2.notify_waiters();
+        task2.await.unwrap().unwrap();
     }
 }
