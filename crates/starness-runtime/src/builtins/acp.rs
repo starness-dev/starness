@@ -39,7 +39,7 @@ pub async fn execute_acp_turn(
 ) -> anyhow::Result<Value> {
     let mut scrubber = crate::builtins::secrets::SecretScrubber::with_exec(exec);
     let res = execute_acp_turn_inner(exec, ctx, input, &mut scrubber).await;
-    scrubber.scrub_result(res)
+    scrubber.scrub_outcome(res)
 }
 
 async fn execute_acp_turn_inner(

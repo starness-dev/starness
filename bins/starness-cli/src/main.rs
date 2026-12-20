@@ -19,7 +19,7 @@ use starness_ir::{
 };
 use starness_runtime::builtins::acp::serve_chart_as_acp_agent;
 use starness_runtime::builtins::secrets::{
-    SecretAvailability, check_required_secrets, check_secret_available,
+    SecretAvailability, check_required_secrets, check_secret_availability,
 };
 use starness_runtime::{
     AtifExportMeta, DecisionModelCheck, EvalComparison, EvalRunOptions, EvalSuiteReport,
@@ -2173,36 +2173,27 @@ fn run_inspect(
         println!("Secrets:");
         for sec in &inspection.secrets {
             let req_label = if sec.optional { "optional" } else { "required" };
-            let status = match sec.source.as_str() {
-                "env" => {
-                    if std::env::var(&sec.name).is_ok_and(|v| !v.is_empty()) {
-                        "OK (env)".to_owned()
-                    } else if sec.optional {
-                        "unset in env (optional)".to_owned()
+            let status = match check_secret_availability(
+                sec.source,
+                &sec.name,
+                &sec.service,
+                Some(&inspection.id),
+            ) {
+                SecretAvailability::Available { via } => format!("OK ({via})"),
+                SecretAvailability::Missing { hint } => {
+                    if sec.optional {
+                        "missing (optional)".to_owned()
                     } else {
-                        format!(
-                            "not set in env (export {0}=... or `starness secrets set {0}`)",
-                            sec.name
-                        )
+                        format!("MISSING ({hint})")
                     }
                 }
-                "file" => match check_secret_available(
-                    &sec.source,
-                    &sec.name,
-                    &sec.service,
-                    Some(&inspection.id),
-                ) {
-                    SecretAvailability::Present { via } => format!("OK ({via})"),
-                    SecretAvailability::Missing { hint } => {
-                        if sec.optional {
-                            "missing (optional)".to_owned()
-                        } else {
-                            format!("MISSING ({hint})")
-                        }
+                SecretAvailability::KeychainUnavailable(reason) => {
+                    if sec.optional {
+                        format!("keychain unavailable ({reason}; optional)")
+                    } else {
+                        format!("KEYCHAIN UNAVAILABLE ({reason})")
                     }
-                },
-                "keychain" => format!("keychain service `{}`", sec.service),
-                other => other.to_owned(),
+                }
             };
             println!(
                 "  - {} ({}, {}) — {status}",

@@ -2,6 +2,7 @@ pub mod diagnostics;
 pub mod effect;
 pub mod model;
 pub mod schema;
+pub mod secret;
 pub mod state_path;
 pub mod usage;
 pub use diagnostics::{
@@ -13,6 +14,7 @@ pub use effect::{
     ValueExpr,
 };
 pub use schema::{EventDef, MachineSchema, NamedTypeSchema, RecordFieldShape, TypeShape};
+pub use secret::{CredentialScope, DEFAULT_KEYCHAIN_SERVICE, SecretRef, SecretSource};
 pub use state_path::StatePath;
 pub use usage::{
     BUDGET_EXCEEDED_EVENT, BUDGET_WARNING_EVENT, BillingMode, BudgetDef, BudgetExceededAction,
@@ -628,7 +630,6 @@ impl StateNodeDef {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MachineSpans {
     pub budget: Option<SourceSpan>,
-    pub secrets: HashMap<String, SourceSpan>,
     pub state_in: HashMap<(StateId, StateId), Vec<SourceSpan>>,
 }
 
@@ -668,7 +669,7 @@ pub struct MachineDef {
     /// Source call-site span of `statechart(...)` / `machine(...)`.
     #[serde(skip)]
     pub span: Option<SourceSpan>,
-    /// Detached source spans for budget, context secrets, and `state_in` guards.
+    /// Detached source spans for budget and `state_in` guards.
     #[serde(skip)]
     pub spans: MachineSpans,
 }
@@ -776,8 +777,13 @@ pub fn find_secret_marker_path(val: &serde_json::Value) -> Option<String> {
 
 /// Recursively collects all JSON paths under `context` containing [`SECRET_MARKER_KEY`].
 pub fn find_all_secret_marker_paths(val: &serde_json::Value) -> Vec<String> {
+    find_all_secret_marker_paths_at(val, "context")
+}
+
+/// Recursively collects all JSON paths under `root_path` containing [`SECRET_MARKER_KEY`].
+pub fn find_all_secret_marker_paths_at(val: &serde_json::Value, root_path: &str) -> Vec<String> {
     let mut paths = Vec::new();
-    find_all_secret_markers_inner(val, "context".to_owned(), &mut paths);
+    find_all_secret_markers_inner(val, root_path.to_owned(), &mut paths);
     paths
 }
 
@@ -1144,13 +1150,11 @@ impl MachineDef {
         let graph = ValGraph::from_machine(self);
 
         for path in find_all_secret_marker_paths(&self.context) {
-            let span = self
-                .spans
-                .secrets
-                .get(&path)
-                .cloned()
-                .or_else(|| self.span.clone());
-            raw_errors.push((IrValidationError::SecretInContext { path }, span, None));
+            raw_errors.push((
+                IrValidationError::SecretInContext { path },
+                self.span.clone(),
+                None,
+            ));
         }
         if let Some(budget) = &self.budget
             && let Err(reason) = budget.validate()
@@ -2844,14 +2848,6 @@ mod tests {
             "api_key": { "$starness_secret": { "source": "env", "name": "K1" } },
             "nested": [{ "$starness_secret": { "source": "env", "name": "K2" } }]
         });
-        machine
-            .spans
-            .secrets
-            .insert("context.api_key".to_owned(), SourceSpan::new("order.star", 6, 17, 6, 29));
-        machine.spans.secrets.insert(
-            "context.nested[0]".to_owned(),
-            SourceSpan::new("order.star", 7, 16, 7, 28),
-        );
 
         let diags = machine
             .validate_spanned()

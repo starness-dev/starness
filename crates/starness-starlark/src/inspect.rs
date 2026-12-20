@@ -15,19 +15,19 @@ use starlark_syntax::syntax::ast::{
 };
 use starness_ir::model::ProviderId;
 use starness_ir::{
-    EffectSpec, SECRET_MARKER_KEY, ServiceRef, StateId, StateKind, StateNodeDef,
+    EffectSpec, SECRET_MARKER_KEY, SecretSource, ServiceRef, StateId, StateKind, StateNodeDef,
 };
 
 use crate::loader::CompiledChart;
 
 /// Default OS keychain service namespace (matches `@starness/secrets` default).
-pub const DEFAULT_SECRET_KEYCHAIN_SERVICE: &str = "starness";
+pub const DEFAULT_SECRET_KEYCHAIN_SERVICE: &str = starness_ir::DEFAULT_KEYCHAIN_SERVICE;
 
 /// A statically discovered `@starness/secrets` requirement.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SecretRequirement {
     pub name: String,
-    pub source: String,
+    pub source: SecretSource,
     pub service: String,
     pub optional: bool,
 }
@@ -790,13 +790,19 @@ fn walk_expr(expr: &AstExpr, ctx: &CallScanCtx, scan: &mut AstScan) {
                     .insert(cmd.to_owned());
             }
         } else if ctx.http_fns.contains(fn_name) {
-            if let Some(url) = find_named_arg(&call_args.args, "url").and_then(expr_as_str)
-                && !url.trim().is_empty()
-            {
-                scan.capability_details
-                    .entry("http".to_owned())
-                    .or_default()
-                    .insert(summarize_url(url));
+            if let Some(url_expr) = find_named_arg(&call_args.args, "url") {
+                let first_str = expr_as_str(url_expr).or_else(|| match &url_expr.node {
+                    ExprP::List(items) => items.first().and_then(expr_as_str),
+                    _ => None,
+                });
+                if let Some(url) = first_str
+                    && !url.trim().is_empty()
+                {
+                    scan.capability_details
+                        .entry("http".to_owned())
+                        .or_default()
+                        .insert(summarize_url(url));
+                }
             }
         } else if let Some(provider) = ctx.decide_provider_fns.get(fn_name) {
             let has_custom_endpoint = has_non_none_named_arg(&call_args.args, "endpoint");
@@ -891,7 +897,7 @@ fn extract_secret_call(args: &[starlark_syntax::syntax::ast::AstArgument], scan:
     let source = find_named_arg(args, "source")
         .and_then(expr_as_symbol_or_str)
         .map(normalize_secret_source)
-        .unwrap_or_else(|| "env".to_owned());
+        .unwrap_or(SecretSource::Env);
 
     let service = find_named_arg(args, "service")
         .and_then(expr_as_str)
@@ -1003,12 +1009,8 @@ pub fn infer_decision_provider(model: &str) -> &'static str {
         .unwrap_or("openai")
 }
 
-fn normalize_secret_source(raw: &str) -> String {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "file" => "file".to_owned(),
-        "keychain" | "keyring" => "keychain".to_owned(),
-        _ => "env".to_owned(),
-    }
+fn normalize_secret_source(raw: &str) -> SecretSource {
+    SecretSource::parse(raw).unwrap_or(SecretSource::Env)
 }
 
 fn summarize_url(url: &str) -> String {
@@ -1083,14 +1085,15 @@ pub fn inspect_compiled_chart(compiled: &CompiledChart) -> ChartInspection {
 
     // Merge and deduplicate secrets from AST + static IR inputs.
     // Keyed by `(source, service, name)`: `optional` is `true` only if ALL sites mark it optional.
-    let mut merged_secrets: HashMap<(String, String, String), SecretRequirement> = HashMap::new();
+    let mut merged_secrets: HashMap<(SecretSource, String, String), SecretRequirement> =
+        HashMap::new();
     for req in compiled
         .ast_scan
         .secrets
         .iter()
         .chain(ir_secrets.iter())
     {
-        let key = (req.source.clone(), req.service.clone(), req.name.clone());
+        let key = (req.source, req.service.clone(), req.name.clone());
         merged_secrets
             .entry(key)
             .and_modify(|existing| {
@@ -1284,7 +1287,7 @@ fn collect_ir_secrets(val: &JsonValue, out: &mut Vec<SecretRequirement>) {
                         .get("source")
                         .and_then(JsonValue::as_str)
                         .map(normalize_secret_source)
-                        .unwrap_or_else(|| "env".to_owned());
+                        .unwrap_or(SecretSource::Env);
                     let service = inner
                         .get("service")
                         .and_then(JsonValue::as_str)
@@ -1500,7 +1503,7 @@ chart = statechart(
             .iter()
             .find(|s| s.name == "GITHUB_TOKEN")
             .expect("GITHUB_TOKEN detected");
-        assert_eq!(gh.source, "env");
+        assert_eq!(gh.source, SecretSource::Env);
         assert!(!gh.optional);
 
         let openai = report
@@ -1508,7 +1511,7 @@ chart = statechart(
             .iter()
             .find(|s| s.name == "OPENAI_API_KEY")
             .expect("OPENAI_API_KEY detected");
-        assert_eq!(openai.source, "keychain");
+        assert_eq!(openai.source, SecretSource::Keychain);
         assert!(!openai.optional);
 
         let opt = report

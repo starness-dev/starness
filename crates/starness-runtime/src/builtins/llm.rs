@@ -62,7 +62,7 @@ struct ParsedModelSpec {
 pub async fn execute_llm(exec: &ExecCtx, ctx: Value, input: Value) -> anyhow::Result<Value> {
     let mut scrubber = SecretScrubber::with_exec(exec);
     let res = execute_llm_inner(exec, &ctx, &input, &mut scrubber).await;
-    scrubber.scrub_result(res)
+    scrubber.scrub_outcome(res)
 }
 
 async fn execute_llm_inner(

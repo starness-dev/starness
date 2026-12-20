@@ -3482,11 +3482,16 @@ fn test_examples_suites_pass_with_json_report_and_filter() {
 #[test]
 fn inspect_subcommand_emits_human_and_json_metadata_with_diagram() {
     let example = workspace_file("examples/02_coding_harness.star");
+    let mock_kc = std::env::temp_dir().join(format!(
+        "starness_inspect_mock_kc_{}.json",
+        std::process::id()
+    ));
 
     // 1. Human-readable summary
     let human = Command::new(bin_path())
         .args(["inspect"])
         .arg(&example)
+        .env("STARNESS_KEYCHAIN_MOCK_FILE", &mock_kc)
         .output()
         .expect("run starness inspect");
     let human_stdout = String::from_utf8_lossy(&human.stdout);
@@ -3503,6 +3508,7 @@ fn inspect_subcommand_emits_human_and_json_metadata_with_diagram() {
     let json_out = Command::new(bin_path())
         .args(["inspect", "--json"])
         .arg(&example)
+        .env("STARNESS_KEYCHAIN_MOCK_FILE", &mock_kc)
         .output()
         .expect("run starness inspect --json");
     let json_stdout = String::from_utf8_lossy(&json_out.stdout);

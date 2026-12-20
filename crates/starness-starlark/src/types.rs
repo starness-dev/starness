@@ -7,9 +7,10 @@ use indexmap::{IndexMap, IndexSet};
 use serde::ser::SerializeMap;
 use starness_ir::{
     ActionDef, ActiveStateBody, AfterDef, AssignRef, CallableId, ChildChartId, DelayRef,
-    EffectSpec, EmitPayload, FinalOutput, GuardRef, InvokeDef, IrDiagnostic, MachineDef,
-    MachineSchema, OutcomeDef, SECRET_MARKER_KEY, SendTarget, ServiceRef, SourceSpan, StateId,
-    StateKind, StateNodeDef, ToolId, TransitionDef, TransitionKind, TypeShape, ValueExpr,
+    EffectSpec, EmitPayload, FinalOutput, GuardRef, InvokeDef, IrDiagnostic, IrValidationError,
+    MachineDef, MachineSchema, OutcomeDef, SECRET_MARKER_KEY, SecretSource, SendTarget, ServiceRef,
+    SourceSpan, StateId, StateKind, StateNodeDef, ToolId, TransitionDef, TransitionKind, TypeShape,
+    ValueExpr, find_all_secret_marker_paths_at,
 };
 use starlark::any::ProvidesStaticType;
 use starlark::coerce::Coerce;
@@ -21,6 +22,7 @@ use starlark::values::dict::DictRef;
 use starlark::values::enumeration::EnumValue;
 use starlark::values::list::{ListRef, UnpackList};
 use starlark::values::record::Record;
+use starlark::values::tuple::TupleRef;
 use starlark::values::type_repr::StarlarkTypeRepr;
 use starlark::values::typing::StarlarkCallable;
 use starlark::values::{
@@ -437,7 +439,8 @@ impl<'v> StarlarkValue<'v> for StarlarkBudget {}
 /// serializes to an opaque `$starness_secret` descriptor resolved inside outbound Rust drivers.
 #[derive(Debug, Clone, Allocative, ProvidesStaticType)]
 pub struct StarlarkSecret {
-    pub source: String,
+    #[allocative(skip)]
+    pub source: SecretSource,
     pub name: String,
     pub service: String,
     pub prefix: String,
@@ -491,9 +494,9 @@ impl serde::Serialize for StarlarkSecret {
         map.serialize_entry(
             SECRET_MARKER_KEY,
             &Inner {
-                source: &self.source,
+                source: self.source.as_str(),
                 name: &self.name,
-                service: (self.source == "keychain").then_some(self.service.as_str()),
+                service: (self.source == SecretSource::Keychain).then_some(self.service.as_str()),
                 prefix: &self.prefix,
                 optional: self.optional,
             },
@@ -519,7 +522,7 @@ impl<'v> StarlarkValue<'v> for StarlarkSecret {
     fn get_attr(&self, attribute: &str, heap: Heap<'v>) -> Option<Value<'v>> {
         match attribute {
             "name" => Some(heap.alloc_str(&self.name).to_value()),
-            "source" => Some(heap.alloc_str(&self.source).to_value()),
+            "source" => Some(heap.alloc_str(self.source.as_str()).to_value()),
             "service" => Some(heap.alloc_str(&self.service).to_value()),
             "prefix" => Some(heap.alloc_str(&self.prefix).to_value()),
             "optional" => Some(Value::new_bool(self.optional)),
@@ -536,6 +539,94 @@ impl<'v> StarlarkValue<'v> for StarlarkSecret {
             "optional".to_owned(),
         ]
     }
+}
+
+/// Recorded secret encountered while lowering a Starlark value through the plain-JSON boundary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecretInPlainJson {
+    pub path: String,
+    pub span: Option<SourceSpan>,
+}
+
+/// Converts a Starlark value to plain persisted JSON, collecting any embedded `secret(...)`
+/// descriptors (with their exact field path and source span) instead of serializing them.
+pub fn value_to_plain_json_with_secrets(
+    val: Value<'_>,
+    root_path: &str,
+) -> anyhow::Result<(serde_json::Value, Vec<SecretInPlainJson>)> {
+    fn walk(
+        val: Value<'_>,
+        path: String,
+        secrets: &mut Vec<SecretInPlainJson>,
+    ) -> anyhow::Result<serde_json::Value> {
+        if let Some(sec) = val.downcast_ref::<StarlarkSecret>() {
+            secrets.push(SecretInPlainJson {
+                path,
+                span: sec.span.clone(),
+            });
+            return Ok(serde_json::Value::Null);
+        }
+        if let Some(dict) = DictRef::from_value(val) {
+            let mut map = serde_json::Map::with_capacity(dict.len());
+            for (k, v) in dict.iter() {
+                let Some(ks) = k.unpack_str() else {
+                    return val.to_json_value();
+                };
+                map.insert(ks.to_owned(), walk(v, format!("{path}.{ks}"), secrets)?);
+            }
+            return Ok(serde_json::Value::Object(map));
+        }
+        if let Some(rec) = Record::from_value(val) {
+            let mut map = serde_json::Map::new();
+            for (k, v) in rec.iter() {
+                map.insert(k.to_owned(), walk(v, format!("{path}.{k}"), secrets)?);
+            }
+            return Ok(serde_json::Value::Object(map));
+        }
+        if let Some(list) = ListRef::from_value(val) {
+            let mut items = Vec::with_capacity(list.len());
+            for (idx, item) in list.iter().enumerate() {
+                items.push(walk(item, format!("{path}[{idx}]"), secrets)?);
+            }
+            return Ok(serde_json::Value::Array(items));
+        }
+        if let Some(tuple) = TupleRef::from_value(val) {
+            let mut items = Vec::with_capacity(tuple.len());
+            for (idx, item) in tuple.iter().enumerate() {
+                items.push(walk(item, format!("{path}[{idx}]"), secrets)?);
+            }
+            return Ok(serde_json::Value::Array(items));
+        }
+        let json = val.to_json_value()?;
+        for leaked_path in find_all_secret_marker_paths_at(&json, &path) {
+            secrets.push(SecretInPlainJson {
+                path: leaked_path,
+                span: None,
+            });
+        }
+        Ok(json)
+    }
+
+    let mut secrets = Vec::new();
+    let json = walk(val, root_path.to_owned(), &mut secrets)?;
+    Ok((json, secrets))
+}
+
+/// Converts a Starlark value to plain persisted JSON, rejecting any `secret(...)` descriptor.
+pub fn value_to_plain_json(val: Value<'_>, root_path: &str) -> anyhow::Result<serde_json::Value> {
+    let (json, secrets) = value_to_plain_json_with_secrets(val, root_path)?;
+    if let Some(first) = secrets.first() {
+        anyhow::bail!(
+            "secret descriptor at `{}` cannot be stored in `{root_path}` (pass `secret(...)` only to outbound service inputs)",
+            first.path
+        );
+    }
+    Ok(json)
+}
+
+/// Converts a Starlark value to driver-input JSON, where late-bound `secret(...)` descriptors are valid.
+pub fn value_to_driver_json(val: Value<'_>) -> anyhow::Result<serde_json::Value> {
+    val.to_json_value()
 }
 
 /// Namespace of typed `StateId` handles created by `state_space("a", "b", ...)`.
@@ -1465,7 +1556,7 @@ pub fn unpack_invoke_input_value<'v>(value: Value<'v>) -> anyhow::Result<InvokeI
     {
         return Ok(InvokeInputGen::Callable(value));
     }
-    Ok(InvokeInputGen::Json(JsonHolder(value.to_json_value()?)))
+    Ok(InvokeInputGen::Json(JsonHolder(value_to_driver_json(value)?)))
 }
 
 #[derive(Debug, Clone, Trace, Freeze, Allocative)]
@@ -1756,7 +1847,7 @@ pub fn build_and_validate_machine<'v>(
     budget: Option<starness_ir::BudgetDef>,
     machine_span: Option<SourceSpan>,
     budget_span: Option<SourceSpan>,
-    secret_spans: HashMap<String, SourceSpan>,
+    secret_errors: Vec<SecretInPlainJson>,
     entries: Vec<(StateId, StateNodeDataGen<Value<'v>>)>,
 ) -> Result<StarlarkMachine<'v>, IrValidationReport> {
     let mut callable_slots: Vec<Value<'v>> = Vec::new();
@@ -1765,7 +1856,6 @@ pub fn build_and_validate_machine<'v>(
     let mut final_output_meta: Vec<FinalOutputMetaGen<Value<'v>>> = Vec::new();
     let mut spans = starness_ir::MachineSpans {
         budget: budget_span,
-        secrets: secret_spans,
         state_in: HashMap::new(),
     };
 
@@ -1796,7 +1886,21 @@ pub fn build_and_validate_machine<'v>(
         spans,
     };
 
-    if let Err(diagnostics) = machine_def.validate_spanned() {
+    let mut diagnostics: Vec<IrDiagnostic> = secret_errors
+        .into_iter()
+        .map(|sec| {
+            let help = IrValidationError::secret_in_context_help(&sec.path);
+            let span = sec.span.or_else(|| machine_span.clone());
+            IrDiagnostic::new(IrValidationError::SecretInContext { path: sec.path }, span)
+                .with_help(help)
+        })
+        .collect();
+
+    if let Err(graph_diags) = machine_def.validate_spanned() {
+        diagnostics.extend(graph_diags);
+    }
+
+    if !diagnostics.is_empty() {
         return Err(IrValidationReport {
             machine_id: id,
             machine_span,

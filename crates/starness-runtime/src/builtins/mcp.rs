@@ -813,7 +813,7 @@ pub async fn execute_mcp_client_call(
 ) -> anyhow::Result<Value> {
     let mut scrubber = crate::builtins::secrets::SecretScrubber::with_exec(exec);
     let res = execute_mcp_client_call_inner(exec, &input, &mut scrubber).await;
-    scrubber.scrub_result(res)
+    scrubber.scrub_outcome(res)
 }
 
 async fn execute_mcp_client_call_inner(
@@ -898,7 +898,6 @@ async fn execute_mcp_client_call_inner(
                     tool_name,
                     &resolved_args,
                     timeout_ms,
-                    scrubber,
                 ),
             )
             .await
@@ -1030,7 +1029,6 @@ async fn call_http_mcp_server(
     tool_name: &str,
     arguments: &Value,
     timeout_ms: u64,
-    scrubber: &mut crate::builtins::secrets::SecretScrubber,
 ) -> anyhow::Result<Value> {
     use http::header::{HeaderName, HeaderValue};
     use rmcp::ServiceExt;
@@ -1074,17 +1072,13 @@ async fn call_http_mcp_server(
         params = params.with_arguments(arg_map.clone());
     }
 
-    let active_machine = exec.machine_id();
     let oauth_opt = if has_explicit_auth {
         None
     } else {
-        crate::mcp_auth::maybe_build_oauth_manager(url, active_machine).await?
+        crate::mcp_auth::maybe_build_oauth_manager(url, exec).await?
     };
 
-    let call_res = if let Some((auth_manager, access_token)) = oauth_opt {
-        if let Some(tok) = access_token {
-            scrubber.register("MCP_OAUTH_TOKEN", &tok);
-        }
+    let call_res = if let Some(auth_manager) = oauth_opt {
         let auth_client = AuthClient::new(reqwest_client, auth_manager);
         let transport = StreamableHttpClientTransport::with_client(auth_client, config);
         let client = StarnessMcpClientHandler { exec: exec.clone() }

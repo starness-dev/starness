@@ -9,7 +9,7 @@ use secrecy::ExposeSecret;
 use serde_json::{Map, Value, json};
 
 use crate::builtins::secrets::{
-    SecretScrubber, resolve_secret_string_map, resolve_secrets_in_value,
+    SecretScrubber, resolve_secret_string_map, resolve_secret_template, resolve_secrets_in_value,
 };
 use crate::exec_ctx::ExecCtx;
 use crate::trace::ProgressKind;
@@ -32,7 +32,7 @@ pub async fn execute_http_request(
 ) -> anyhow::Result<Value> {
     let mut scrubber = SecretScrubber::with_exec(exec);
     let res = execute_http_request_inner(exec, &input, &mut scrubber).await;
-    scrubber.scrub_result(res)
+    scrubber.scrub_outcome(res)
 }
 
 async fn execute_http_request_inner(
@@ -44,10 +44,10 @@ async fn execute_http_request_inner(
         .as_object()
         .ok_or_else(|| anyhow::anyhow!("`@starness/http` input must be an HttpRequest object"))?;
 
-    let url = obj
+    let raw_url = obj
         .get("url")
-        .and_then(Value::as_str)
-        .ok_or_else(|| anyhow::anyhow!("HttpRequest missing string field `url`"))?;
+        .ok_or_else(|| anyhow::anyhow!("HttpRequest missing field `url`"))?;
+    let (resolved_url, display_url) = resolve_secret_template(raw_url, "url", scrubber)?;
 
     let method_str = obj.get("method").and_then(Value::as_str).unwrap_or("GET");
     let method = Method::from_bytes(method_str.as_bytes())
@@ -63,9 +63,20 @@ async fn execute_http_request_inner(
 
     let resolved_headers =
         resolve_secret_string_map(obj.get("headers").and_then(Value::as_object), scrubber)?;
+    let resolved_query =
+        resolve_secret_string_map(obj.get("query").and_then(Value::as_object), scrubber)?;
+
+    let mut req_url = reqwest::Url::parse(resolved_url.expose_secret())
+        .with_context(|| format!("invalid HTTP URL `{display_url}`"))?;
+    if !resolved_query.is_empty() {
+        let mut qp = req_url.query_pairs_mut();
+        for (k, v) in &resolved_query {
+            qp.append_pair(k.as_str(), v.expose_secret());
+        }
+    }
 
     let mut req = shared_http_client()
-        .request(method, url)
+        .request(method, req_url)
         .timeout(Duration::from_millis(timeout_ms));
 
     for (k, val_str) in &resolved_headers {
@@ -76,20 +87,23 @@ async fn execute_http_request_inner(
         Some(raw_json) => Some(resolve_secrets_in_value(raw_json, scrubber)?),
         None => None,
     };
-    let raw_body = obj.get("body").and_then(Value::as_str);
+    let raw_body = match obj.get("body").filter(|v| !v.is_null()) {
+        Some(b) => Some(resolve_secret_template(b, "body", scrubber)?.0),
+        None => None,
+    };
 
     if let Some(j) = &json_payload {
         req = req.json(j);
     } else if let Some(b) = raw_body {
-        req = req.body(b.to_owned());
+        req = req.body(b.expose_secret().to_owned());
     }
 
-    exec.report_progress(ProgressKind::Http, format!("{method_str} {url}"));
+    exec.report_progress(ProgressKind::Http, format!("{method_str} {display_url}"));
 
     let response = req
         .send()
         .await
-        .with_context(|| format!("HTTP request to `{url}` failed"))?;
+        .with_context(|| format!("HTTP request to `{display_url}` failed"))?;
 
     let status = response.status().as_u16();
     let ok = response.status().is_success();
@@ -108,7 +122,7 @@ async fn execute_http_request_inner(
 
     exec.report_progress(
         ProgressKind::Http,
-        format!("{method_str} {url} -> {status} ({} bytes)", bytes.len()),
+        format!("{method_str} {display_url} -> {status} ({} bytes)", bytes.len()),
     );
 
     let body_val = if bytes.is_empty() {
@@ -125,4 +139,104 @@ async fn execute_http_request_inner(
         "headers": resp_headers,
         "body": body_val,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::*;
+    use crate::exec_ctx::InvokeMeta;
+    use crate::trace::TraceHub;
+
+    #[tokio::test]
+    async fn url_embedded_secret_and_echoed_body_are_scrubbed_from_ok_err_and_trace() {
+        let secret_val = "tg_bot_secret_5544332211";
+        let secret_file = std::env::temp_dir().join(format!(
+            "starness_http_secret_{}_{}.txt",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::write(&secret_file, secret_val).unwrap();
+        let secret_desc = json!({
+            "$starness_secret": {
+                "source": "file",
+                "name": secret_file.to_string_lossy(),
+                "prefix": "",
+                "optional": false
+            }
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = stream.read(&mut buf).await.unwrap();
+            let req_text = String::from_utf8_lossy(&buf[..n]);
+            let body = serde_json::json!({ "echo": req_text }).to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let hub = Arc::new(TraceHub::new("http_scrub_test", std::collections::HashMap::new()));
+        let exec = ExecCtx::new(
+            Some(Arc::clone(&hub)),
+            Some(InvokeMeta {
+                invoke_id: "inv_http".to_owned(),
+                state: "fetch".to_owned(),
+                src: "__starness_builtin_http__".to_owned(),
+                ordinal: 0,
+            }),
+        );
+        let ok_input = json!({
+            "method": "POST",
+            "url": [format!("http://{addr}/bot"), secret_desc.clone(), "/send"],
+            "query": { "tok": secret_desc.clone() },
+            "body": ["token=", secret_desc.clone()],
+            "timeout_ms": 5000
+        });
+        exec.started(&ok_input);
+        let ok_res = execute_http_request(&exec, Value::Null, ok_input).await;
+        exec.finished(
+            ok_res.as_ref().map_err(|e| format!("{e:#}")),
+            std::time::Instant::now(),
+        );
+        let _ = server.await;
+        let ok_val = ok_res.expect("echo http ok");
+        let ok_str = serde_json::to_string(&ok_val).unwrap();
+        assert!(!ok_str.contains(secret_val), "leaked in Ok: {ok_str}");
+        assert!(ok_str.contains("<secret:"), "{ok_str}");
+
+        let trace_str = serde_json::to_string(&hub.history()).unwrap();
+        assert!(!trace_str.contains(secret_val), "leaked in TraceEvents: {trace_str}");
+        assert!(trace_str.contains("<secret:"), "{trace_str}");
+
+        // Force an error by connecting to an unbound port with the secret embedded in the URL.
+        let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed.local_addr().unwrap();
+        drop(closed);
+        let err_input = json!({
+            "method": "GET",
+            "url": [format!("http://{closed_addr}/bot"), secret_desc, "/fail"],
+            "timeout_ms": 2000
+        });
+        let err = execute_http_request(&exec, Value::Null, err_input)
+            .await
+            .expect_err("expected connect error");
+        let err_str = format!("{err:#}");
+        assert!(!err_str.contains(secret_val), "leaked in Err: {err_str}");
+        assert!(err_str.contains("<secret:"), "{err_str}");
+
+        let _ = std::fs::remove_file(&secret_file);
+    }
 }
