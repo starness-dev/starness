@@ -114,6 +114,19 @@ Store conversation history in your `record` context as `messages = field(list[Ll
 
 ---
 
+## Canonical Message Wire Shape
+
+`ev["output"]["message"]` (and persisted `ctx.messages` entries built via `assistant_msg(ev)`) use Starness's canonical `{ "role", "parts": [...] }` JSON schema rather than raw upstream provider blobs. Each entry in `parts` is an externally tagged snake_case object:
+
+- `{"text": {"text": "..."}}` — visible message text.
+- `{"thought": {"text": "...", "signature": "..."}}` — reasoning text and/or optional signature.
+- `{"tool_call": {"call_id": "...", "name": "...", "arguments": {...}, "thought_signatures": [...]}}` — tool invocation request.
+- `{"tool_result": {"call_id": "...", "name": "...", "content": ..., "is_error": false}}` — correlated tool response with explicit `is_error`.
+- `{"binary": {"content_type": "...", "name": "...", "data_url_or_ref": "..."}}` — URL or base64 data URL attachment.
+- `{"custom": {"provider": "...", "model_name": "...", "data": {...}}}` — opaque provider-specific blocks (such as Anthropic `redacted_thinking` and OpenRouter `reasoning_details`) preserved losslessly across turns without leaking into displayed chat text.
+
+---
+
 ## Pattern 1: Structured Extraction (`schema = Record`)
 
 ```python

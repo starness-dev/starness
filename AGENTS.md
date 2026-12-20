@@ -19,7 +19,7 @@ cargo run -q -p starness-cli -- test examples/
 
 ## Repo Conventions
 - **Project name is `starness`** (all crates, CLI, env vars, `@starness/*` modules).
-- **Secrets hygiene**: Never store `secret(...)` in persisted `context`; always route credentials through `SecretScrubber` + `secrecy::SecretString`.
+- **Secrets hygiene**: Never store `secret(...)` in persisted `context`; always route credentials through `SecretScrubber` + `secrecy::SecretString`. Pass subprocess bridge/relay tokens (e.g. `STARNESS_MCP_BRIDGE_TOKEN`) via environment or protocol `env`, never CLI `argv` or inline config strings.
 - **`serde_json/arbitrary_precision`**: Enabled workspace-wide by `starlark 0.14` — avoid `#[serde(flatten)]` on deserialized structs with numeric fields (`serde-rs/json#505`).
 - **Conversation IR**: `CanonicalMessage` (`{ role, parts }`) in `crates/starness-ir/src/conversation.rs` owns the persisted/wire shape; keep `genai` isolated to the lossless adapter in `crates/starness-runtime/src/builtins/llm.rs` (including `ContentPart::Custom` for provider-opaque blocks) with exhaustive `match`es (no `_ =>` wildcards).
 - **Logical commits**: Split changes cleanly by layer (`starlark`, `runtime`, `examples/tests/docs`).

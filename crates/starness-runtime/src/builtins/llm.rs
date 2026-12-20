@@ -49,6 +49,13 @@ fn adapter_kind_from_wire(raw: &str) -> Option<AdapterKind> {
     AdapterKind::from_lower_str(&raw.trim().to_ascii_lowercase())
 }
 
+/// Converts a `genai` [`ChatMessage`] into Starness's canonical [`CanonicalMessage`].
+///
+/// Preserves [`ContentPart::Custom`] blocks losslessly along with their `model_iden`
+/// (`AdapterKind::as_lower_str` or `genai_<n>` plus `model_name`) so downstream adapters can gate
+/// provider-specific blocks such as Anthropic `redacted_thinking` and OpenRouter `reasoning_details`.
+/// Because `genai::chat::ToolResponse` carries no error flag, decoded tool results default to
+/// `is_error: false`.
 pub fn genai_to_canonical(msg: &ChatMessage) -> CanonicalMessage {
     let role = match msg.role {
         ChatRole::System => MessageRole::System,
@@ -110,6 +117,11 @@ pub fn genai_to_canonical(msg: &ChatMessage) -> CanonicalMessage {
     CanonicalMessage { role, parts }
 }
 
+/// Converts a canonical [`CanonicalMessage`] back into a `genai` [`ChatMessage`].
+///
+/// Restores `CustomPart.model_iden` when both `provider` (recognized by `AdapterKind::from_lower_str`)
+/// and `model_name` are present, preserving `genai`'s cross-adapter gating. Because
+/// `genai::chat::ToolResponse` has no error bit, `ToolResult.is_error` is not encoded on the wire.
 pub fn canonical_to_genai(msg: &CanonicalMessage) -> ChatMessage {
     let role = match msg.role {
         MessageRole::System => ChatRole::System,

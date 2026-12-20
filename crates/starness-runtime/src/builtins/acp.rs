@@ -31,11 +31,16 @@ use crate::usage::UsageSample;
 use crate::{HostCallbacks, StarnessActor};
 use starness_ir::{BillingMode, ModelPricing, TokenUsage};
 
+/// Permission enforcement policy for ACP agent-to-client RPCs (`fs/read_text_file`,
+/// `fs/write_text_file`, `terminal/create`, and `session/request_permission`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AcpPermissionPolicy {
+    /// Allows `cwd`-scoped file reads/writes and auto-approves permission requests.
     #[default]
     AutoApprove,
+    /// Allows `cwd`-scoped reads and read-only permission requests; denies writes, terminal creation, and mutating permissions.
     ReadOnly,
+    /// Denies all host file reads, file writes, terminal creation, and permission requests (tools-only sandbox).
     DenyAll,
 }
 

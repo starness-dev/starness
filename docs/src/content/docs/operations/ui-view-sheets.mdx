@@ -61,6 +61,7 @@ Starness statically validates every view name, state target, and dispatched even
 ## Key Dual-Target Capabilities
 
 - **20 built-in widgets**: `Stack`, `Card`, `Markdown`, `Alert`, `KeyValue`, `Table`, `Badge`, `TextInput`, `Textarea`, `Select`, `MultiSelect`, `Button`, `MarkdownReview`, `DiffReview`, plus AI widgets (`Conversation`, `PromptInput`, `ToolCall`, `Reasoning`, `TaskList`, `Terminal`).
+- **Canonical `Conversation` rendering**: Reads `{ "role", "parts": [...] }` canonical messages, pairs `tool_call` / `tool_result` strictly by `call_id`, displays errors via explicit `is_error`, and hides opaque `custom` provider blocks.
 - **Drag-and-drop file attachments**: Set `"allow_attachments": true` on `PromptInput` — works via native drag-and-drop/file picker in the Web UI and bracketed-paste drag-and-drop in macOS/Linux terminals.
 - **Declarative shortcuts**: Set `"shortcut": "Esc"` on any `Button` to bind a keyboard shortcut in both the Web UI and Terminal TUI.
 - **Custom frontends & TUIs**: When you outgrow the built-in views, ignore `*.ui.json` and build custom web apps, custom TUIs, CLI tools, or desktop clients over `starness serve`'s HTTP + SSE API.

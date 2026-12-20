@@ -50,6 +50,7 @@ invoke_agent(
   - `auto_approve` (default; aliases `auto`, `acceptEdits`, `bypassPermissions`): allows requests.
   - `read_only` (aliases `readonly`, `plan`): denies file writes, terminal creation, and non-read permission requests.
   - `deny_all` (aliases `deny`, `none`): denies all host file reads, file writes, terminal creation, and permission requests (restricting the agent to declared turn-scoped MCP `read_tool`/`artifact_tool` calls).
+- **Bridge token hygiene**: The internal stdio MCP bridge (`starness mcp-bridge`) receives its session token via the `STARNESS_MCP_BRIDGE_TOKEN` environment variable rather than CLI `argv`.
 
 - `AgentProtocol = enum("ACP", "CLAUDE_CLI", "CODEX_CLI", "AGY_CLI")`
 - `env` accepts `dict[str, str | Secret]` — credentials resolve late and are scrubbed from traces.
