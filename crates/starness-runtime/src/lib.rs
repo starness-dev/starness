@@ -77,7 +77,7 @@ pub use blob_store::{
     sha256_hex,
 };
 pub use object_store::{self, ObjectStore};
-pub use store::{InstanceSnapshot, InstanceStatus, InstanceStore, SqliteStore};
+pub use store::{InstanceSnapshot, InstanceStatus, InstanceStore, PurgeOutcome, SqliteStore};
 pub use driver::{BuiltinEffectDriver, EffectDriver, EffectFuture};
 pub use exec_ctx::{ExecCtx, InvokeMeta, StateChartRuntimeScope, ToolRuntimeScope};
 pub use trace::{ProgressKind, TraceEvent, TraceEventInfo, TraceHub, TraceReceiver, TraceRecord};

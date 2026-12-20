@@ -84,6 +84,14 @@ pub struct InstanceSnapshot {
     pub updated_at_ms: u64,
 }
 
+/// Result of an atomic terminal-only instance purge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PurgeOutcome {
+    Purged(Vec<String>),
+    NotFound,
+    NotTerminal,
+}
+
 /// Persistence backend trait abstracting instance snapshots, trace history, and usage accounting.
 ///
 /// [`SqliteStore`] is the default local implementation; hosted deployments can plug in
@@ -227,14 +235,14 @@ pub trait InstanceStore: Send + Sync + std::fmt::Debug {
     fn delete_blobs_for_instance(&self, machine_id: &str, instance_id: &str)
     -> anyhow::Result<usize>;
 
-    /// Atomically checks that `(machine_id, instance_id)` exists, queues every associated blob
-    /// `object_key` in the durable outbox, and deletes the instance (cascading its metadata,
-    /// traces, and usage). Returns `Ok(None)` when the instance does not exist.
+    /// Atomically checks that `(machine_id, instance_id)` exists and is terminal, queues every
+    /// associated blob `object_key` in the durable outbox, and deletes the instance (cascading its
+    /// metadata, traces, and usage).
     fn purge_instance_and_queue_blob_deletes(
         &self,
         machine_id: &str,
         instance_id: &str,
-    ) -> anyhow::Result<Option<Vec<String>>>;
+    ) -> anyhow::Result<PurgeOutcome>;
 
     /// Lists up to `limit` queued blob object keys awaiting deletion from `ObjectStore`.
     fn list_pending_blob_deletes(&self, limit: usize) -> anyhow::Result<Vec<String>>;
@@ -760,6 +768,9 @@ impl SqliteStore {
     }
 
     /// Deletes an instance and all of its cascaded `trace_events` and `instance_usage` rows from SQLite.
+    ///
+    /// Note: bypasses the `pending_blob_deletes` outbox. Production purge flows must use
+    /// [`Self::purge_instance_and_queue_blob_deletes`] so object storage stays consistent.
     pub fn delete_instance(&self, machine_id: &str, instance_id: &str) -> anyhow::Result<bool> {
         let conn = self.lock();
         let deleted = conn.execute(
@@ -1036,7 +1047,7 @@ impl SqliteStore {
         &self,
         machine_id: &str,
         instance_id: &str,
-    ) -> anyhow::Result<Option<Vec<String>>> {
+    ) -> anyhow::Result<PurgeOutcome> {
         let queued_at_ms = i64::try_from(
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1047,15 +1058,18 @@ impl SqliteStore {
         let mut conn = self.lock();
         let tx = conn.transaction()?;
 
-        let exists: Option<i32> = tx
+        let status: Option<String> = tx
             .query_row(
-                "SELECT 1 FROM instances WHERE machine_id = ?1 AND instance_id = ?2",
+                "SELECT status FROM instances WHERE machine_id = ?1 AND instance_id = ?2",
                 params![machine_id, instance_id],
                 |row| row.get(0),
             )
             .optional()?;
-        if exists.is_none() {
-            return Ok(None);
+        let Some(status_str) = status else {
+            return Ok(PurgeOutcome::NotFound);
+        };
+        if !matches!(status_str.as_str(), "completed" | "failed" | "cancelled") {
+            return Ok(PurgeOutcome::NotTerminal);
         }
 
         let keys: Vec<String> = {
@@ -1087,7 +1101,7 @@ impl SqliteStore {
             params![machine_id, instance_id],
         )?;
         tx.commit()?;
-        Ok(Some(keys))
+        Ok(PurgeOutcome::Purged(keys))
     }
 
     /// Lists up to `limit` queued blob object keys ordered oldest first.
@@ -1277,7 +1291,7 @@ impl InstanceStore for SqliteStore {
         &self,
         machine_id: &str,
         instance_id: &str,
-    ) -> anyhow::Result<Option<Vec<String>>> {
+    ) -> anyhow::Result<PurgeOutcome> {
         Self::purge_instance_and_queue_blob_deletes(self, machine_id, instance_id)
     }
 
@@ -1782,12 +1796,12 @@ mod tests {
     fn sqlite_store_atomic_purge_queues_and_acks_pending_blob_deletes() {
         let store = SqliteStore::open(":memory:").expect("open :memory:");
 
-        // Missing instance returns Ok(None) and queues nothing.
+        // Missing instance returns NotFound and queues nothing.
         assert_eq!(
             store
                 .purge_instance_and_queue_blob_deletes("docs", "missing")
                 .unwrap(),
-            None
+            PurgeOutcome::NotFound
         );
         assert!(store.list_pending_blob_deletes(100).unwrap().is_empty());
 
@@ -1850,11 +1864,26 @@ mod tests {
             )
             .unwrap();
 
-        let queued = store
+        let queued = match store
             .purge_instance_and_queue_blob_deletes("docs", "i1")
             .unwrap()
-            .expect("instance existed");
+        {
+            PurgeOutcome::Purged(keys) => keys,
+            other => panic!("expected Purged, got {other:?}"),
+        };
         assert_eq!(queued, vec!["docs/i1/b1", "docs/i1/b2"]);
+
+        // Active instance must be rejected transactionally as NotTerminal.
+        let mut active_snap = snap("i_active");
+        active_snap.status = InstanceStatus::Waiting;
+        store.insert_new_instance(&active_snap).unwrap();
+        assert_eq!(
+            store
+                .purge_instance_and_queue_blob_deletes("docs", "i_active")
+                .unwrap(),
+            PurgeOutcome::NotTerminal
+        );
+        assert!(store.get_instance("docs", "i_active").unwrap().is_some());
 
         // Instance and cascaded rows are gone; sibling i2 is untouched.
         assert!(store.get_instance("docs", "i1").unwrap().is_none());

@@ -358,37 +358,52 @@ impl ObjectBlobStore {
             .delete_blobs_for_instance(machine_id, instance_id)
     }
 
-    /// Drains up to 1,000 queued object keys from the durable `pending_blob_deletes` outbox.
+    /// Drains queued object keys from the durable `pending_blob_deletes` outbox in batches.
     ///
     /// Treats `object_store::Error::NotFound` as success and acknowledges a key in
-    /// [`InstanceStore`] only after the raw object delete succeeds. Keys whose deletion
-    /// fails transiently remain in the outbox for retry.
+    /// [`InstanceStore`] only after the raw object delete succeeds. Permanently invalid object
+    /// keys are logged and acknowledged so they cannot head-of-line block valid entries. Keys
+    /// whose deletion fails transiently remain in the outbox for retry.
     pub async fn drain_pending_deletes(&self) -> anyhow::Result<usize> {
-        let keys = self.instance_store.list_pending_blob_deletes(1000)?;
-        let mut drained = 0usize;
-        for raw_key in keys {
-            let key = match ObjectPath::parse(&raw_key) {
-                Ok(k) => k,
-                Err(err) => {
-                    eprintln!(
-                        "[blob_store] invalid queued object key in pending_blob_deletes: {err}"
-                    );
-                    continue;
-                }
-            };
-            match self.object_store.delete(&key).await {
-                Ok(()) | Err(object_store::Error::NotFound { .. }) => {
-                    self.instance_store.ack_pending_blob_delete(&raw_key)?;
-                    drained += 1;
-                }
-                Err(err) => {
-                    eprintln!(
-                        "[blob_store] transient failure deleting queued blob `{raw_key}`: {err}"
-                    );
+        const BATCH_SIZE: usize = 1000;
+        let mut total_drained = 0usize;
+        loop {
+            let keys = self.instance_store.list_pending_blob_deletes(BATCH_SIZE)?;
+            if keys.is_empty() {
+                break;
+            }
+            let batch_len = keys.len();
+            let mut batch_progressed = 0usize;
+            for raw_key in keys {
+                let key = match ObjectPath::parse(&raw_key) {
+                    Ok(k) => k,
+                    Err(err) => {
+                        eprintln!(
+                            "[blob_store] quarantining invalid queued object key in pending_blob_deletes `{raw_key}`: {err}"
+                        );
+                        self.instance_store.ack_pending_blob_delete(&raw_key)?;
+                        batch_progressed += 1;
+                        continue;
+                    }
+                };
+                match self.object_store.delete(&key).await {
+                    Ok(()) | Err(object_store::Error::NotFound { .. }) => {
+                        self.instance_store.ack_pending_blob_delete(&raw_key)?;
+                        total_drained += 1;
+                        batch_progressed += 1;
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "[blob_store] transient failure deleting queued blob `{raw_key}`: {err}"
+                        );
+                    }
                 }
             }
+            if batch_len < BATCH_SIZE || batch_progressed == 0 {
+                break;
+            }
         }
-        Ok(drained)
+        Ok(total_drained)
     }
 }
 
@@ -885,10 +900,18 @@ mod tests {
         .unwrap();
         mem.delete(&b2_key).await.unwrap();
 
-        let queued = store
+        let mut snap = store.get_instance("m1", "i1").unwrap().unwrap();
+        snap.status = crate::InstanceStatus::Completed;
+        snap.done = true;
+        store.upsert_instance(&snap).unwrap();
+
+        let queued = match store
             .purge_instance_and_queue_blob_deletes("m1", "i1")
             .unwrap()
-            .unwrap();
+        {
+            crate::store::PurgeOutcome::Purged(keys) => keys,
+            other => panic!("expected Purged, got {other:?}"),
+        };
         assert_eq!(queued.len(), 2);
         assert!(b1.blob_id != b2.blob_id);
 

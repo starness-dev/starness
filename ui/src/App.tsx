@@ -64,6 +64,7 @@ export function App() {
   const [authRequired, setAuthRequired] = useState(false);
   const [tokenInput, setTokenInput] = useState("");
   const [hasToken, setHasToken] = useState(() => getAuthToken() !== null);
+  const [authEpoch, setAuthEpoch] = useState(0);
 
   const traceEndRef = useRef<HTMLDivElement | null>(null);
   const stateStoreRef = useRef(createLayeredStateStore({}));
@@ -144,9 +145,11 @@ export function App() {
   }, [selectedMachine, refreshInstances, handleApiError]);
 
   useEffect(() => {
-    if (!selectedMachine || !selectedInstanceId) {
-      setSnapshot(null);
-      setTraces([]);
+    if (!selectedMachine || !selectedInstanceId || authRequired) {
+      if (!selectedMachine || !selectedInstanceId) {
+        setSnapshot(null);
+        setTraces([]);
+      }
       return;
     }
     setTraces([]);
@@ -170,7 +173,7 @@ export function App() {
       },
     );
     return unsub;
-  }, [selectedMachine, selectedInstanceId, hasToken, refreshSnapshot, refreshInstances]);
+  }, [selectedMachine, selectedInstanceId, hasToken, authEpoch, authRequired, refreshSnapshot, refreshInstances]);
 
   useEffect(() => {
     traceEndRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -255,6 +258,7 @@ export function App() {
     setAuthToken(trimmed);
     setTokenInput("");
     setHasToken(true);
+    setAuthEpoch((n) => n + 1);
     setAuthRequired(false);
     setError(null);
     void refreshMachines();
@@ -270,7 +274,19 @@ export function App() {
   const handleClearToken = () => {
     clearAuthToken();
     setHasToken(false);
+    setAuthEpoch((n) => n + 1);
     setTokenInput("");
+    setMachines([]);
+    setInstances([]);
+    setSelectedMachine("");
+    setSelectedInstanceId("");
+    setSnapshot(null);
+    setDiagram("");
+    setTraces([]);
+    lastInstanceIdRef.current = "";
+    lastActiveStatesRef.current = "";
+    lastUiKeyRef.current = "";
+    stateStoreRef.current.reset({});
     void refreshMachines();
   };
 
@@ -524,9 +540,20 @@ export function App() {
 
                   {snapshot.ui ? (
                     <UploadFileContext.Provider
-                      value={async (file, filename, mime) =>
-                        uploadInstanceFile(selectedMachine, snapshot.id, file, filename, mime)
-                      }
+                      value={async (file, filename, mime) => {
+                        try {
+                          return await uploadInstanceFile(
+                            selectedMachine,
+                            snapshot.id,
+                            file,
+                            filename,
+                            mime,
+                          );
+                        } catch (e) {
+                          handleApiError(e);
+                          throw e;
+                        }
+                      }}
                     >
                       <LiveTracesContext.Provider
                         value={{ traces, isActive: snapshot.status === "active" }}

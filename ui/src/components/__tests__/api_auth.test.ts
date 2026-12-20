@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   UnauthorizedError,
   clearAuthToken,
+  downloadInstanceFile,
   getAuthToken,
   listMachines,
   setAuthToken,
@@ -101,5 +102,26 @@ describe("api auth token handling", () => {
     await vi.waitFor(() => {
       expect(onUnauthorized).toHaveBeenCalledTimes(1);
     });
+  });
+
+  it("downloads instance files with bearer auth and decodes RFC 5987 filename*", async () => {
+    setAuthToken("dl-secret-tok");
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response("hello world", {
+        status: 200,
+        headers: {
+          "content-type": "text/plain",
+          "content-disposition": `attachment; filename="fallback.txt"; filename*=UTF-8''report%20%231.txt`,
+        },
+      }),
+    );
+
+    const { blob, filename } = await downloadInstanceFile("docs", "i1", "b1");
+    expect(filename).toBe("report #1.txt");
+    expect(await blob.text()).toBe("hello world");
+
+    const [, init] = fetchSpy.mock.calls[0];
+    const headers = new Headers(init?.headers);
+    expect(headers.get("authorization")).toBe("Bearer dl-secret-tok");
   });
 });

@@ -21,16 +21,17 @@ Embedders implement `ServeAuthenticator` to enforce bearer auth, JWTs, mTLS prox
 
 ### Route Access Matrix
 
-- **Public allowlist (no auth)**: `OPTIONS` preflight, `GET /`, `GET /health`, `GET /ui`, `GET /ui/*` (static Web Studio assets).
-- **Protected API routes**: all `/machines*`, `/trace`, `/internal/timers/tick`, `/mcp`, and `/machines/:machine/mcp` routes—including `POST/GET .../files`, `GET .../files/:blob_id`, `POST .../events`, and `DELETE .../instances/:id`. Auth runs before route lookup so unauthenticated callers cannot enumerate machines or instances.
+- **Public allowlist (no auth)**: `OPTIONS` preflight, `GET /`, `GET /health` (returns only `{"ok": true}` to unauthenticated callers when an authenticator is configured), `GET /ui`, `GET /ui/*` (static Web Studio assets).
+- **Protected API routes**: all `/machines*`, `/trace`, `/internal/timers/tick`, `/mcp`, and `/machines/:machine/mcp` routes—including `POST/GET .../files`, `GET .../files/:blob_id`, `POST .../events`, and `DELETE .../instances/:id`. Auth runs after header validation and before reading request bodies, so unauthenticated callers cannot enumerate machines or allocate 16 MiB bodies.
+- **DNS rebinding guard**: default unauthenticated loopback binds also verify the `Host` header is loopback (`localhost`, `127.0.0.1`, or `[::1]`, rejecting mismatches with `403 Forbidden`), and startup verifies `listener.local_addr()` in addition to `options.bind_addr`.
 
 ## Tight CORS Defaults
 
 `ServeOptions::cors_allowed_origins` (`--cors-origin`, repeatable) defaults to empty (same-origin only). No `Access-Control-Allow-Origin` header is emitted on any response (`OPTIONS`, JSON, text, bytes, SSE, or MCP) unless the request `Origin` matches an entry in `cors_allowed_origins` (or `"*"` was explicitly configured).
 
 When an origin is allowed:
-- The server echoes `Access-Control-Allow-Origin: <origin>` and `Vary: Origin` (for non-wildcard entries).
-- `OPTIONS` preflight responses include `Authorization` in `Access-Control-Allow-Headers`.
+- For explicit allowlist matches, the server echoes `Access-Control-Allow-Origin: <origin>` and `Vary: Origin`. For `"*"`, the server returns literal `Access-Control-Allow-Origin: *` (never reflecting arbitrary `Origin`).
+- `OPTIONS` preflight responses include `Authorization` in `Access-Control-Allow-Headers`, and actual MCP / file download responses emit `Access-Control-Expose-Headers`.
 
 ## File Download Hardening (`GET .../files/:blob_id`)
 

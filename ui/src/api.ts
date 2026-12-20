@@ -208,6 +208,38 @@ export async function uploadInstanceFile(
   );
 }
 
+/** Downloads a stored instance attachment using bearer auth and returns a temporary Blob URL. */
+export async function downloadInstanceFile(
+  machineId: string,
+  instanceId: string,
+  blobId: string,
+): Promise<{ blob: Blob; filename: string | null }> {
+  const res = await authFetch(
+    `/machines/${encodeURIComponent(machineId)}/instances/${encodeURIComponent(instanceId)}/files/${encodeURIComponent(blobId)}`,
+  );
+  if (res.status === 401) {
+    throw new UnauthorizedError();
+  }
+  if (!res.ok) {
+    const body = await res.text();
+    throw new Error(`${res.status} ${res.statusText}: ${body}`);
+  }
+  const cd = res.headers.get("content-disposition") ?? "";
+  const extMatch = /filename\*=UTF-8''([^;]+)/i.exec(cd);
+  const basicMatch = /filename="([^"]+)"/i.exec(cd);
+  let filename: string | null = null;
+  if (extMatch) {
+    try {
+      filename = decodeURIComponent(extMatch[1]);
+    } catch {
+      filename = extMatch[1];
+    }
+  } else if (basicMatch) {
+    filename = basicMatch[1];
+  }
+  return { blob: await res.blob(), filename };
+}
+
 export function subscribeInstanceTrace(
   machineId: string,
   instanceId: string,
@@ -232,56 +264,72 @@ export function subscribeInstanceTrace(
 
   const controller = new AbortController();
   void (async () => {
-    try {
-      const res = await fetch(url, {
-        headers: {
+    let lastEventId = "";
+    let attempt = 0;
+    const maxAttempts = 5;
+    while (!controller.signal.aborted) {
+      try {
+        const headers: Record<string, string> = {
           Accept: "text/event-stream",
           Authorization: `Bearer ${token}`,
-        },
-        signal: controller.signal,
-      });
-      if (res.status === 401) {
-        onUnauthorized?.();
-        return;
-      }
-      if (!res.ok || !res.body) {
-        return;
-      }
-      const reader = res.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = "";
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        let newlineIdx: number;
-        while ((newlineIdx = buffer.indexOf("\n")) !== -1) {
-          const line = buffer.slice(0, newlineIdx).replace(/\r$/, "");
-          buffer = buffer.slice(newlineIdx + 1);
-          if (line.startsWith("data:")) {
+        };
+        if (lastEventId) {
+          headers["Last-Event-ID"] = lastEventId;
+        }
+        const res = await fetch(url, {
+          headers,
+          signal: controller.signal,
+        });
+        if (res.status === 401) {
+          onUnauthorized?.();
+          return;
+        }
+        if (!res.ok || !res.body) {
+          return;
+        }
+        attempt = 0;
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        const processLine = (line: string) => {
+          if (line.startsWith("id:")) {
+            const idVal = line.slice(3).trim();
+            if (idVal) lastEventId = idVal;
+          } else if (line.startsWith("data:")) {
             const raw = line.slice(5).trimStart();
-            if (!raw) continue;
+            if (!raw) return;
             try {
               onRecord(JSON.parse(raw) as TraceRecord);
             } catch {
               // Ignore malformed SSE frames
             }
           }
-        }
-      }
-      const tail = buffer.replace(/\r$/, "");
-      if (tail.startsWith("data:")) {
-        const raw = tail.slice(5).trimStart();
-        if (raw) {
-          try {
-            onRecord(JSON.parse(raw) as TraceRecord);
-          } catch {
-            // Ignore malformed SSE frames
+        };
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          let newlineIdx: number;
+          while ((newlineIdx = buffer.indexOf("\n")) !== -1) {
+            const line = buffer.slice(0, newlineIdx).replace(/\r$/, "");
+            buffer = buffer.slice(newlineIdx + 1);
+            processLine(line);
           }
         }
+        buffer += decoder.decode();
+        if (buffer.trim().length > 0) {
+          for (const tail of buffer.split(/\r?\n/)) {
+            processLine(tail);
+          }
+        }
+        if (controller.signal.aborted) return;
+        return;
+      } catch {
+        if (controller.signal.aborted) return;
+        attempt += 1;
+        if (attempt >= maxAttempts) return;
+        await new Promise((resolve) => setTimeout(resolve, Math.min(2000, 150 * 2 ** attempt)));
       }
-    } catch {
-      // Ignore abort errors on unmount/resubscribe
     }
   })();
 

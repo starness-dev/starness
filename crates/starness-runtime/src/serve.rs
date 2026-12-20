@@ -221,6 +221,8 @@ struct ServerState {
     shutdown: Arc<Notify>,
     mcp: Mutex<Option<Arc<McpEndpoints>>>,
     authenticator: Option<Arc<dyn ServeAuthenticator>>,
+    allow_unauthenticated_remote: bool,
+    bound_loopback: bool,
     cors_allowed_origins: Vec<String>,
     allow_purge: bool,
 }
@@ -382,7 +384,11 @@ pub async fn serve_charts_http(
     if definitions.is_empty() {
         bail!("serve_charts_http requires at least one statechart definition");
     }
-    if !is_loopback_bind_addr(&options.bind_addr)
+    let bound_loopback = listener
+        .local_addr()
+        .map(|addr| addr.ip().is_loopback())
+        .unwrap_or(false);
+    if (!bound_loopback || !is_loopback_bind_addr(&options.bind_addr))
         && options.authenticator.is_none()
         && !options.allow_unauthenticated_remote
     {
@@ -466,12 +472,31 @@ pub async fn serve_charts_http(
         shutdown: Arc::clone(&shutdown),
         mcp: Mutex::new(None),
         authenticator: options.authenticator,
+        allow_unauthenticated_remote: options.allow_unauthenticated_remote,
+        bound_loopback,
         cors_allowed_origins: options.cors_allowed_origins,
         allow_purge: options.allow_purge,
     });
 
     // Reclaim any raw objects left stranded in the outbox by a prior crash or storage blip.
-    let _ = state.blob_store.drain_pending_deletes().await;
+    if let Err(err) = state.blob_store.drain_pending_deletes().await {
+        eprintln!("[serve] startup pending_blob_deletes sweep failed: {err:#}");
+    }
+    let drain_state = Arc::clone(&state);
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+        interval.tick().await;
+        loop {
+            tokio::select! {
+                _ = drain_state.shutdown.notified() => break,
+                _ = interval.tick() => {
+                    if let Err(err) = drain_state.blob_store.drain_pending_deletes().await {
+                        eprintln!("[serve] periodic pending_blob_deletes drain failed: {err:#}");
+                    }
+                }
+            }
+        }
+    });
 
     // Build stateless (2026-07-28) Streamable HTTP MCP endpoints for `/mcp` and `/machines/:m/mcp`.
     {
@@ -925,12 +950,30 @@ async fn handle_http_connection(
             break;
         }
         let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.contains(['\r', '\n', '\0']) {
+            return write_json_response(
+                &mut write_half,
+                "400 Bad Request",
+                &json!({ "error": "malformed HTTP header containing control characters" }),
+                None,
+            )
+            .await;
+        }
         if trimmed.is_empty() {
             break;
         }
         if let Some((k, v)) = trimmed.split_once(':') {
             let key = k.trim().to_ascii_lowercase();
             let val = v.trim();
+            if val.contains(['\r', '\n', '\0']) {
+                return write_json_response(
+                    &mut write_half,
+                    "400 Bad Request",
+                    &json!({ "error": "malformed HTTP header value" }),
+                    None,
+                )
+                .await;
+            }
             raw_headers.push((key.clone(), val.to_owned()));
             match key.as_str() {
                 "content-length" => content_length = val.parse::<usize>().unwrap_or(0),
@@ -954,20 +997,23 @@ async fn handle_http_connection(
 
     let cors_origin = resolve_cors_origin(&state.cors_allowed_origins, &raw_headers);
 
-    if content_length > 16 * 1024 * 1024 {
-        write_json_response(
+    if state.authenticator.is_none()
+        && !state.allow_unauthenticated_remote
+        && state.bound_loopback
+        && let Some(host) = raw_headers
+            .iter()
+            .rev()
+            .find(|(k, _)| k == "host")
+            .map(|(_, v)| v.as_str())
+        && !is_loopback_host_header(host)
+    {
+        return write_json_response(
             &mut write_half,
-            "413 Payload Too Large",
-            &json!({"error": "request body exceeds 16 MiB"}),
+            "403 Forbidden",
+            &json!({ "error": "non-loopback Host header rejected on unauthenticated loopback bind" }),
             cors_origin,
         )
-        .await?;
-        return Ok(());
-    }
-
-    let mut body_bytes = vec![0_u8; content_length];
-    if content_length > 0 {
-        reader.read_exact(&mut body_bytes).await?;
+        .await;
     }
 
     if method == "OPTIONS" {
@@ -976,7 +1022,11 @@ async fn handle_http_connection(
             push_cors_headers(&mut resp, origin);
             resp.push_str("Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n");
             resp.push_str("Access-Control-Allow-Headers: Authorization, Content-Type, Accept, Last-Event-ID, X-Filename, Mcp-Session-Id, Mcp-Protocol-Version, Mcp-Method, Mcp-Name\r\n");
-            resp.push_str("Access-Control-Expose-Headers: Mcp-Session-Id, Mcp-Protocol-Version\r\n");
+            resp.push_str("Access-Control-Expose-Headers: Mcp-Session-Id, Mcp-Protocol-Version, Content-Disposition, ETag\r\n");
+        } else if !state.cors_allowed_origins.is_empty()
+            && !state.cors_allowed_origins.iter().any(|o| o == "*")
+        {
+            resp.push_str("Vary: Origin\r\n");
         }
         resp.push_str("Content-Length: 0\r\nConnection: close\r\n\r\n");
         write_half.write_all(resp.as_bytes()).await?;
@@ -993,47 +1043,77 @@ async fn handle_http_connection(
         .collect();
     let seg_refs: Vec<&str> = segments.iter().map(String::as_str).collect();
 
-    if let Some(authenticator) = &state.authenticator
-        && let Some((action, machine_id, instance_id)) =
+    let authorization_header = raw_headers
+        .iter()
+        .rev()
+        .find(|(k, _)| k == "authorization")
+        .map(|(_, v)| v.as_str());
+    let mut is_authenticated_caller = state.authenticator.is_none();
+    if let Some(authenticator) = &state.authenticator {
+        if let Some((action, machine_id, instance_id)) =
             classify_auth_route(&method, seg_refs.as_slice(), &query_params)
-    {
-        let authorization_header = raw_headers
-            .iter()
-            .rev()
-            .find(|(k, _)| k == "authorization")
-            .map(|(_, v)| v.as_str());
-        let auth_req = AuthRequest {
-            method: &method,
-            path: raw_path,
-            action,
-            machine_id,
-            instance_id,
-            authorization_header,
-            headers: &raw_headers,
-        };
-        if let Err(auth_err) = authenticator.authenticate(&auth_req) {
-            match auth_err {
-                AuthError::Unauthorized(msg) => {
-                    return write_json_response_with_headers(
-                        &mut write_half,
-                        "401 Unauthorized",
-                        &json!({ "error": msg }),
-                        &[("WWW-Authenticate", "Bearer realm=\"starness\"")],
-                        cors_origin,
-                    )
-                    .await;
-                }
-                AuthError::Forbidden(msg) => {
-                    return write_json_response(
-                        &mut write_half,
-                        "403 Forbidden",
-                        &json!({ "error": msg }),
-                        cors_origin,
-                    )
-                    .await;
+        {
+            let auth_req = AuthRequest {
+                method: &method,
+                path: raw_path,
+                action,
+                machine_id,
+                instance_id,
+                authorization_header,
+                headers: &raw_headers,
+            };
+            if let Err(auth_err) = authenticator.authenticate(&auth_req) {
+                match auth_err {
+                    AuthError::Unauthorized(msg) => {
+                        return write_json_response_with_headers(
+                            &mut write_half,
+                            "401 Unauthorized",
+                            &json!({ "error": msg }),
+                            &[("WWW-Authenticate", "Bearer realm=\"starness\"")],
+                            cors_origin,
+                        )
+                        .await;
+                    }
+                    AuthError::Forbidden(msg) => {
+                        return write_json_response(
+                            &mut write_half,
+                            "403 Forbidden",
+                            &json!({ "error": msg }),
+                            cors_origin,
+                        )
+                        .await;
+                    }
                 }
             }
+            is_authenticated_caller = true;
+        } else if authorization_header.is_some() {
+            let probe = AuthRequest {
+                method: &method,
+                path: raw_path,
+                action: AuthAction::Read,
+                machine_id: None,
+                instance_id: None,
+                authorization_header,
+                headers: &raw_headers,
+            };
+            is_authenticated_caller = authenticator.authenticate(&probe).is_ok();
         }
+    }
+
+    if content_length > 16 * 1024 * 1024 {
+        write_json_response(
+            &mut write_half,
+            "413 Payload Too Large",
+            &json!({"error": "request body exceeds 16 MiB"}),
+            cors_origin,
+        )
+        .await?;
+        return Ok(());
+    }
+
+    let mut body_bytes = vec![0_u8; content_length];
+    if content_length > 0 {
+        reader.read_exact(&mut body_bytes).await?;
     }
 
     let mut res = HttpResponder {
@@ -1106,17 +1186,21 @@ async fn handle_http_connection(
 
         // GET / or GET /health
         ("GET", [] | ["health"]) => {
-            let machine_ids: Vec<&String> = state.machines.keys().collect();
-            res.json(
-                "200 OK",
-                &json!({
-                    "ok": true,
-                    "db": state.store.target(),
-                    "machines": machine_ids,
-                    "live_instances": state.live_count(),
-                }),
-            )
-            .await?;
+            if is_authenticated_caller {
+                let machine_ids: Vec<&String> = state.machines.keys().collect();
+                res.json(
+                    "200 OK",
+                    &json!({
+                        "ok": true,
+                        "db": state.store.target(),
+                        "machines": machine_ids,
+                        "live_instances": state.live_count(),
+                    }),
+                )
+                .await?;
+            } else {
+                res.json("200 OK", &json!({ "ok": true })).await?;
+            }
         }
 
         // GET /trace — server-wide firehose across all machines and instances
@@ -1127,12 +1211,12 @@ async fn handle_http_connection(
                 Some(raw) => match raw.trim().parse::<u64>() {
                     Ok(n) => i64::try_from(n).unwrap_or(i64::MAX),
                     Err(_) => {
-                        return write_json_response(
-                            &mut write_half,
-                            "400 Bad Request",
-                            &json!({ "error": format!("invalid `after` query parameter `{raw}`: expected non-negative integer") }),
-                        )
-                        .await;
+                        return res
+                            .json(
+                                "400 Bad Request",
+                                &json!({ "error": format!("invalid `after` query parameter `{raw}`: expected non-negative integer") }),
+                            )
+                            .await;
                     }
                 },
                 None if last_event_id_invalid => {
@@ -1464,16 +1548,31 @@ async fn handle_http_connection(
                     .not_found(format!("machine `{machine_id}` is not registered"))
                     .await;
             }
-            let exists = state.get_live(machine_id, instance_id).is_some()
-                || state
-                    .store
-                    .get_instance(machine_id, instance_id)?
-                    .is_some();
-            if !exists {
+            let live_opt = state.get_live(machine_id, instance_id);
+            let stored_opt = if live_opt.is_none() {
+                state.store.get_instance(machine_id, instance_id)?
+            } else {
+                None
+            };
+            if live_opt.is_none() && stored_opt.is_none() {
                 return res
                     .not_found(format!(
                         "instance `{instance_id}` not found for machine `{machine_id}`"
                     ))
+                    .await;
+            }
+            if stored_opt.as_ref().is_some_and(|s| s.status.is_terminal())
+                || live_opt
+                    .as_ref()
+                    .is_some_and(|l| l.finalized.load(Ordering::SeqCst))
+            {
+                return res
+                    .json(
+                        "409 Conflict",
+                        &json!({
+                            "error": "cannot upload files to a terminal instance"
+                        }),
+                    )
                     .await;
             }
             if body_bytes.is_empty() {
@@ -1605,6 +1704,7 @@ async fn handle_http_connection(
                     ("X-Content-Type-Options", "nosniff"),
                     ("Content-Security-Policy", "default-src 'none'; sandbox"),
                     ("Cache-Control", "private, no-store"),
+                    ("Access-Control-Expose-Headers", "Content-Disposition, ETag"),
                 ],
                 &bytes,
                 res.cors_origin,
@@ -1768,6 +1868,7 @@ async fn handle_http_connection(
                         )
                         .await;
                 }
+                let _lifecycle_guard = state.create_lock.lock().await;
                 if state
                     .get_live(machine_id, instance_id)
                     .is_some_and(|l| !l.finalized.load(Ordering::SeqCst))
@@ -1788,30 +1889,36 @@ async fn handle_http_connection(
                         ))
                         .await;
                 };
-                if !existing.status.is_terminal() {
-                    return res
-                        .json(
-                            "409 Conflict",
-                            &json!({
-                                "error": "instance must be in a terminal state (cancelled, completed, or failed) before purging; cancel it first"
-                            }),
-                        )
-                        .await;
+                match state
+                    .store
+                    .purge_instance_and_queue_blob_deletes(machine_id, instance_id)?
+                {
+                    crate::store::PurgeOutcome::NotFound => {
+                        return res
+                            .not_found(format!(
+                                "instance `{instance_id}` not found for machine `{machine_id}`"
+                            ))
+                            .await;
+                    }
+                    crate::store::PurgeOutcome::NotTerminal => {
+                        return res
+                            .json(
+                                "409 Conflict",
+                                &json!({
+                                    "error": "instance must be in a terminal state (cancelled, completed, or failed) before purging; cancel it first"
+                                }),
+                            )
+                            .await;
+                    }
+                    crate::store::PurgeOutcome::Purged(_) => {}
                 }
                 let _ = state.remove_live(machine_id, instance_id);
                 cancel_all_timers(&state, machine_id, instance_id, Some(&existing));
-                if state
-                    .store
-                    .purge_instance_and_queue_blob_deletes(machine_id, instance_id)?
-                    .is_none()
-                {
-                    return res
-                        .not_found(format!(
-                            "instance `{instance_id}` not found for machine `{machine_id}`"
-                        ))
-                        .await;
+                drop(_lifecycle_guard);
+                if let Err(err) = state.blob_store.drain_pending_deletes().await {
+                    eprintln!("[serve] post-purge pending_blob_deletes drain failed: {err:#}");
                 }
-                let _ = state.blob_store.drain_pending_deletes().await;
+                state.notify_instance_waiters(machine_id, instance_id);
                 state.global_trace_notify.notify_waiters();
                 return res
                     .json(
@@ -1825,23 +1932,34 @@ async fn handle_http_connection(
                     .await;
             }
 
-            if let Some(live) = state.remove_live(machine_id, instance_id) {
+            let _lifecycle_guard = state.create_lock.lock().await;
+            if let Some(live) = state.get_live(machine_id, instance_id) {
                 let _ev_guard = live.event_lock.lock().await;
                 live.finalized.store(true, Ordering::SeqCst);
                 let cancelled_snap = {
                     let _p_guard = live.persist_lock.lock().await;
-                    let mut snap = live
-                        .capture_snapshot(Some(InstanceStatus::Cancelled))
-                        .await;
-                    cancel_all_timers(&state, machine_id, instance_id, Some(&snap));
-                    snap.status = InstanceStatus::Cancelled;
-                    snap.done = false;
-                    snap.next_wake_at_epoch_ms = None;
-                    state.store.upsert_instance(&snap)?;
-                    snap
+                    if let Some(existing) = state.store.get_instance(machine_id, instance_id)?
+                        && existing.status.is_terminal()
+                    {
+                        existing
+                    } else {
+                        let mut snap = live
+                            .capture_snapshot(Some(InstanceStatus::Cancelled))
+                            .await;
+                        cancel_all_timers(&state, machine_id, instance_id, Some(&snap));
+                        snap.status = InstanceStatus::Cancelled;
+                        snap.done = false;
+                        snap.next_wake_at_epoch_ms = None;
+                        state.store.upsert_instance(&snap)?;
+                        snap
+                    }
                 };
+                let _ = state.remove_live(machine_id, instance_id);
+                drop(_lifecycle_guard);
                 live.actor.stop().await;
                 live.actor.trace_hub().close();
+                state.notify_instance_waiters(machine_id, instance_id);
+                state.global_trace_notify.notify_waiters();
                 return res
                     .json("200 OK", &serde_json::to_value(&cancelled_snap)?)
                     .await;
@@ -1865,6 +1983,7 @@ async fn handle_http_connection(
                 state.notify_instance_waiters(machine_id, instance_id);
                 state.global_trace_notify.notify_waiters();
             }
+            drop(_lifecycle_guard);
             res.json("200 OK", &serde_json::to_value(&existing)?).await?;
         }
 
@@ -2238,6 +2357,28 @@ fn guess_content_type(path: &std::path::Path) -> &'static str {
     }
 }
 
+fn is_loopback_host_header(raw_host: &str) -> bool {
+    let host = raw_host.trim();
+    let host_only = if let Some(rest) = host.strip_prefix('[') {
+        match rest.split_once(']') {
+            Some((ipv6, port_part)) if port_part.is_empty() || port_part.starts_with(':') => ipv6,
+            _ => return false,
+        }
+    } else if let Some((h, port)) = host.rsplit_once(':') {
+        if port.parse::<u16>().is_ok() {
+            h
+        } else {
+            host
+        }
+    } else {
+        host
+    };
+    host_only.eq_ignore_ascii_case("localhost")
+        || host_only
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
 fn resolve_cors_origin<'a>(
     allowed_origins: &'a [String],
     raw_headers: &'a [(String, String)],
@@ -2245,19 +2386,18 @@ fn resolve_cors_origin<'a>(
     if allowed_origins.is_empty() {
         return None;
     }
+    if allowed_origins.iter().any(|a| a == "*") {
+        return Some("*");
+    }
     let request_origin = raw_headers
         .iter()
         .rev()
         .find(|(k, _)| k == "origin")
         .map(|(_, v)| v.as_str());
-    if let Some(origin) = request_origin {
-        if allowed_origins.iter().any(|a| a == origin || a == "*") {
-            return Some(origin);
-        }
-        return None;
-    }
-    if allowed_origins.iter().any(|a| a == "*") {
-        return Some("*");
+    if let Some(origin) = request_origin
+        && allowed_origins.iter().any(|a| a == origin)
+    {
+        return Some(origin);
     }
     None
 }
@@ -3123,6 +3263,7 @@ async fn handle_mcp_http_request(
         let mut head = format!("HTTP/1.1 {status_line}\r\nCache-Control: no-cache\r\n");
         if let Some(origin) = cors_origin {
             push_cors_headers(&mut head, origin);
+            head.push_str("Access-Control-Expose-Headers: Mcp-Session-Id, Mcp-Protocol-Version\r\n");
         }
         head.push_str("Connection: close\r\n");
         for (name, value) in resp.headers() {
@@ -3162,6 +3303,7 @@ async fn handle_mcp_http_request(
         let mut head = format!("HTTP/1.1 {status_line}\r\nContent-Length: {}\r\n", bytes.len());
         if let Some(origin) = cors_origin {
             push_cors_headers(&mut head, origin);
+            head.push_str("Access-Control-Expose-Headers: Mcp-Session-Id, Mcp-Protocol-Version\r\n");
         }
         head.push_str("Connection: close\r\n");
         for (name, value) in &parts.headers {
@@ -4503,7 +4645,7 @@ chart = statechart(
             &self,
             machine_id: &str,
             instance_id: &str,
-        ) -> anyhow::Result<Option<Vec<String>>> {
+        ) -> anyhow::Result<crate::store::PurgeOutcome> {
             self.0
                 .purge_instance_and_queue_blob_deletes(machine_id, instance_id)
         }
@@ -4952,7 +5094,7 @@ chart = statechart(
                 &self,
                 m: &str,
                 id: &str,
-            ) -> anyhow::Result<Option<Vec<String>>> {
+            ) -> anyhow::Result<crate::store::PurgeOutcome> {
                 self.inner.purge_instance_and_queue_blob_deletes(m, id)
             }
             fn list_pending_blob_deletes(&self, limit: usize) -> anyhow::Result<Vec<String>> {
@@ -6133,5 +6275,184 @@ chart = statechart(
         );
         s3.notify_one();
         t3.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn serve_hardens_host_header_crlf_health_wildcard_cors_and_terminal_uploads() {
+        // 1. Unauthenticated loopback bind rejects non-loopback Host headers (DNS rebinding guard)
+        //    and allows reading blobs from terminal instances while rejecting new uploads.
+        let (l1, addr1) = bind_serve_listener("127.0.0.1:0").await.unwrap();
+        let s1 = Arc::new(Notify::new());
+        let t1 = tokio::spawn(serve_charts_http(
+            vec![ServeDefinition {
+                chart: simple_wait_chart("sec_m"),
+                callbacks: HostCallbacks::default(),
+                ui_sheet: None,
+            }],
+            l1,
+            ServeOptions {
+                bind_addr: addr1.to_string(),
+                shutdown: Some(Arc::clone(&s1)),
+                cors_allowed_origins: vec!["*".to_owned()],
+                ..ServeOptions::default()
+            },
+        ));
+
+        let (rebinding_st, _, _) = send_http_bytes(
+            addr1,
+            "GET",
+            "/health",
+            &[("Host", "evil.example:8080")],
+            &[],
+        )
+        .await;
+        assert_eq!(rebinding_st, 403);
+
+        // Wildcard CORS returns literal "*" instead of reflecting Origin.
+        let (wc_st, wc_headers, _) = send_http_bytes(
+            addr1,
+            "GET",
+            "/health",
+            &[("Origin", "https://random.example")],
+            &[],
+        )
+        .await;
+        assert_eq!(wc_st, 200);
+        assert!(
+            wc_headers
+                .iter()
+                .any(|(k, v)| k == "access-control-allow-origin" && v == "*"),
+            "wildcard CORS must emit literal '*', got: {wc_headers:?}"
+        );
+
+        // Invalid header containing raw CR in value returns 400.
+        let mut raw_stream = tokio::net::TcpStream::connect(addr1).await.unwrap();
+        raw_stream
+            .write_all(
+                b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Bad: a\rb\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut raw_resp = String::new();
+        raw_stream.read_to_string(&mut raw_resp).await.unwrap();
+        assert!(
+            raw_resp.starts_with("HTTP/1.1 400 "),
+            "expected 400 for CR in header, got: {raw_resp:?}"
+        );
+
+        // Upload before cancel succeeds; after cancel, POST fails 409 while GET list/download stay 200.
+        let (c_st, _, _) = send_http_bytes(
+            addr1,
+            "POST",
+            "/machines/sec_m/instances",
+            &[("Content-Type", "application/json")],
+            br#"{"id":"i1"}"#,
+        )
+        .await;
+        assert_eq!(c_st, 201);
+        let (up1_st, _, up1_body) = send_http_bytes(
+            addr1,
+            "POST",
+            "/machines/sec_m/instances/i1/files",
+            &[("X-Filename", "report.txt")],
+            b"ok-bytes",
+        )
+        .await;
+        assert_eq!(up1_st, 201);
+        let blob: crate::BlobRef = serde_json::from_slice(&up1_body).unwrap();
+
+        let (cancel_st, _, _) =
+            send_http_bytes(addr1, "DELETE", "/machines/sec_m/instances/i1", &[], &[]).await;
+        assert_eq!(cancel_st, 200);
+
+        let (up2_st, _, _) = send_http_bytes(
+            addr1,
+            "POST",
+            "/machines/sec_m/instances/i1/files",
+            &[("X-Filename", "late.txt")],
+            b"nope",
+        )
+        .await;
+        assert_eq!(up2_st, 409);
+
+        let (list_st, _, list_body) =
+            send_http_bytes(addr1, "GET", "/machines/sec_m/instances/i1/files", &[], &[]).await;
+        assert_eq!(list_st, 200);
+        assert!(String::from_utf8_lossy(&list_body).contains(&blob.blob_id));
+
+        let (dl_st, dl_headers, dl_body) = send_http_bytes(
+            addr1,
+            "GET",
+            &format!("/machines/sec_m/instances/i1/files/{}", blob.blob_id),
+            &[],
+            &[],
+        )
+        .await;
+        assert_eq!(dl_st, 200);
+        assert_eq!(dl_body, b"ok-bytes");
+        assert!(
+            dl_headers.iter().any(|(k, v)| {
+                k == "access-control-expose-headers"
+                    && v.to_ascii_lowercase().contains("content-disposition")
+            }),
+            "missing Access-Control-Expose-Headers on file download: {dl_headers:?}"
+        );
+
+        s1.notify_waiters();
+        t1.await.unwrap().unwrap();
+
+        // 2. Authenticated server redacts /health for unauthenticated callers.
+        let (l2, addr2) = bind_serve_listener("127.0.0.1:0").await.unwrap();
+        let s2 = Arc::new(Notify::new());
+        let t2 = tokio::spawn(serve_charts_http(
+            vec![ServeDefinition {
+                chart: simple_wait_chart("auth_health_m"),
+                callbacks: HostCallbacks::default(),
+                ui_sheet: None,
+            }],
+            l2,
+            ServeOptions {
+                bind_addr: addr2.to_string(),
+                shutdown: Some(Arc::clone(&s2)),
+                authenticator: Some(Arc::new(crate::BearerTokenAuthenticator::new(
+                    secrecy::SecretString::from("tok-health".to_owned()),
+                ))),
+                ..ServeOptions::default()
+            },
+        ));
+
+        let (h_unauth_st, _, h_unauth_body) =
+            send_http_bytes(addr2, "GET", "/health", &[], &[]).await;
+        assert_eq!(h_unauth_st, 200);
+        let h_unauth_json: Value = serde_json::from_slice(&h_unauth_body).unwrap();
+        assert_eq!(h_unauth_json, json!({ "ok": true }));
+
+        let (h_auth_st, _, h_auth_body) = send_http_bytes(
+            addr2,
+            "GET",
+            "/health",
+            &[("Authorization", "Bearer tok-health")],
+            &[],
+        )
+        .await;
+        assert_eq!(h_auth_st, 200);
+        let h_auth_json: Value = serde_json::from_slice(&h_auth_body).unwrap();
+        assert_eq!(h_auth_json["ok"], true);
+        assert!(h_auth_json.get("machines").is_some());
+
+        s2.notify_waiters();
+        t2.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn loopback_host_header_handles_ipv4_ipv6_ports_and_spoofs() {
+        assert!(is_loopback_host_header("localhost"));
+        assert!(is_loopback_host_header("LOCALHOST:8080"));
+        assert!(is_loopback_host_header("127.0.0.1:8080"));
+        assert!(is_loopback_host_header("[::1]:8080"));
+        assert!(is_loopback_host_header("[::1]"));
+        assert!(!is_loopback_host_header("evil.example"));
+        assert!(!is_loopback_host_header("localhost.evil.example"));
+        assert!(!is_loopback_host_header("[::1]evil"));
     }
 }

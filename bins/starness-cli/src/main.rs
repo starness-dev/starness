@@ -321,7 +321,9 @@ enum Commands {
         #[arg(long)]
         require_pricing: bool,
 
-        /// Bearer token required on protected API routes (`Authorization: Bearer <TOKEN>`; env: `STARNESS_SERVE_TOKEN`).
+        /// Bearer token required on protected API routes (`Authorization: Bearer <TOKEN>`).
+        /// Prefer setting `STARNESS_SERVE_TOKEN` over passing `--auth-token` on argv so the token
+        /// is not visible in process listings.
         #[arg(long = "auth-token", value_name = "TOKEN")]
         auth_token: Option<String>,
 
@@ -719,7 +721,7 @@ fn main() -> ExitCode {
                     eprintln!("ERROR --auth-token / STARNESS_SERVE_TOKEN must not be empty");
                     return ExitCode::from(1);
                 }
-                Some(raw) => Some(secrecy::SecretString::from(raw)),
+                Some(raw) => Some(secrecy::SecretString::from(raw.trim().to_owned())),
                 None => None,
             };
             run_serve(
