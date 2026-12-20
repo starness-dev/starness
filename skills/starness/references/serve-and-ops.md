@@ -124,6 +124,10 @@ curl -s -X DELETE "http://127.0.0.1:8080/machines/coding_session_llm/instances/$
 
   # Skip test or eval files when statically checking globs
   starness check examples/*.star --no-evals
+
+  # Structured JSON contracts on stdout (human logs go to stderr; schema_version = 1)
+  starness check examples/*.star --json
+  starness run examples/05_budget_fallback.star --json
   ```
 - **Harbor sandboxed evals & GEPA optimization**:
   - Run `.star` workflows and coding harnesses inside Harbor sandboxes with `integrations/harbor` (`StarnessInstalledAgent` or `StarnessHostAgent`, `--ak chart=... --ak max_cost_usd=...`).

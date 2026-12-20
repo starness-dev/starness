@@ -119,6 +119,14 @@ If a workflow routes service failures via `on_error` to a fallback state, trials
 - `service_error_counts` (e.g. `{"__starness_builtin_decide__": 149}`) and `service_error_samples` (first observed error message per service) in both `result.json` and top-level `summary.json` (omitted when zero errors occurred), and
 - a `WARN service errors detected across trials: ...` line in terminal output so misconfigurations are never buried inside raw trajectories.
 
+### Versioned JSON Output (`--json`) and Multi-Trial Fields
+
+`EvalSuiteReport` (`summary.json`) includes `schema_version: 1` (defaulting to `1` when reading legacy reports for `--compare`). Every `EvalTrialReport` across all attempts `1..N` includes:
+- `tool_errors`: array of `{ tool, message, call_id? }` populated from `ServiceFinished` events with `ok: false` or output `"is_error": true` (such as MCP tool errors).
+- `atif_path`: path to that attempt's `agent/trajectory.json` when artifact writing succeeded (`null` if `--out` was omitted or writing failed). `trajectory.json` is written before `result.json` so `result.json` never points at a missing file. Case names are normalized into single safe directory segments contained inside `--out`.
+
+Passing `--json` to `starness eval` prints `{"schema_version": 1, "ok": <bool>, "suites": [{"file", "ok", "report", "comparison"}]}` on `stdout`. Early failures include top-level `"error"` with `"ok": false` and empty `"suites"`; per-suite compile or runtime failures set `"ok": false`, `"error"`, `"diagnostics"`, and `"report": null` on that suite entry while exiting non-zero.
+
 You can also export an ATIF trajectory from any single `starness run` invocation with `--atif`:
 
 ```bash

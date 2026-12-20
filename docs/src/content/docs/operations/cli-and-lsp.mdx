@@ -7,9 +7,9 @@ description: Every starness subcommand plus the built-in Starlark Language Serve
 
 | Command | Description |
 | :--- | :--- |
-| `starness run <file.star> [--ui <ui.json>] [-i]` | Run a workflow headlessly (or interactively in the Terminal TUI with `-i`). Supports `--context '{...}'`, `--events-stdin`, `--trace -\|file.jsonl`, and `--atif trajectory.json` (Harbor ATIF export). |
+| `starness run <file.star> [--ui <ui.json>] [-i] [--json]` | Run a workflow headlessly (or interactively in the Terminal TUI with `-i`). Supports `--context '{...}'`, `--events-stdin`, `--trace -\|file.jsonl`, `--atif trajectory.json` (Harbor ATIF export), and `--json` (versioned `RunResult` on stdout). |
 | `starness serve <file_or_dir> [--ui <ui.json>] [--bind 127.0.0.1:8080] [--db starness.db]` | Host durable multi-instance workflows over HTTP + SSE with the built-in Web UI at `/ui`. |
-| `starness check <files...> [--ui <ui.json>] [--no-tests] [--no-evals]` | Ahead-of-time static typecheck, graph reachability check, secret-in-context check, `@starness/decide` and `@starness/llm` model compatibility check (via `models.dev`), `@starness/test` and `@starness/eval` validation, and UI view-sheet validation (zero I/O). |
+| `starness check <files...> [--ui <ui.json>] [--no-tests] [--no-evals] [--json]` | Ahead-of-time static typecheck, graph reachability check, secret-in-context check, `@starness/decide` and `@starness/llm` model compatibility check (via `models.dev`), `@starness/test` and `@starness/eval` validation, and UI view-sheet validation (zero I/O). |
 | `starness test <paths...> [--filter <substr>] [--json]` | Run deterministic offline `@starness/test` suites (`*_test.star` files or directories) with sealed stubs and virtual clocks. |
 | `starness eval <paths...> [--filter <substr>] [--trials N] [--max-cost-usd X] [--context '{...}'] [--out <dir>] [--compare <summary.json>] [--json]` | Run live, budgeted `@starness/eval` suites (`*_eval.star` files or directories) and emit Harbor-compatible `reward.json` + ATIF `trajectory.json` artifacts. |
 | `starness inspect <file.star> [--json]` | Statically audit a workflow's modules, capabilities, declared secrets, `--context` schema/defaults, external events, and Mermaid diagram (zero I/O). |
@@ -34,6 +34,15 @@ When checks pass, `starness check` prints a concise verification breakdown cover
 ![starness check passing output with per-file graph, Harel, schema, secret isolation, timing, and summary breakdown](../../../assets/cli-check-success.png)
 
 ANSI colors are automatically enabled on interactive terminals and disabled when piped so CI logs and scripts stay plain text (`NO_COLOR` disables color; `CLICOLOR_FORCE=1` forces color).
+
+## Headless JSON Contracts (`--json`)
+
+`starness check --json`, `starness test --json`, `starness run --json`, and `starness eval --json` emit machine-readable JSON on `stdout` and route human warnings and progress logs to `stderr`.
+
+- **Schema version:** `check`, `run`, `eval`, and the programmatic Rust API share `schema_version: 1` (`HEADLESS_SCHEMA_VERSION`).
+- **Error and exit-code parity:** Every early error (missing files, invalid `--context`, bad `--event`, compile failure, runtime error, or failing `on_final` output) still emits valid JSON on `stdout` with `ok: false` and exits non-zero.
+- **Conflicting flags:** `starness run --json` rejects `--trace -` and `--interactive` (`-i`) with a structured `RunResult` error because stdout carries only the final JSON payload.
+- **Programmatic Rust API:** `starness_runtime::headless` exposes `check_source`, `check_file`, `validate_chart_models`, `run_chart_headless`, and `complete_llm_headless` directly in-process without temporary `.star` files or subprocesses. `LlmCompletionRequest.api_key` is redacted in `Debug`, skipped during `Serialize`, and registered with `ExecCtx` secret scrubbing before calling the driver.
 
 ## Pulling & Sharing Workflows (`starness pull`)
 
