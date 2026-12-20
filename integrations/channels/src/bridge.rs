@@ -684,6 +684,7 @@ impl ChannelBridge {
         );
         let connected_channels: Vec<String> =
             self.channels.iter().map(|c| c.name().to_string()).collect();
+        let mut trace_handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
 
         // Re-attach SSE listeners for sessions persisted locally in `routing.state_path`.
         {
@@ -714,7 +715,7 @@ impl ChannelBridge {
                         turns: Arc::clone(&turns),
                     },
                 );
-                self.spawn_trace_listener(
+                trace_handles.push(self.spawn_trace_listener(
                     session.instance_id,
                     session.delivery_cursor,
                     Arc::clone(&sessions),
@@ -723,7 +724,7 @@ impl ChannelBridge {
                     turns,
                     Arc::clone(&channels_by_name),
                     cancel.clone(),
-                );
+                ));
             }
         }
 
@@ -744,6 +745,7 @@ impl ChannelBridge {
                     let Some((channel, msg)) = maybe_item else {
                         break;
                     };
+                    trace_handles.retain(|h| !h.is_finished());
                     if let Err(err) = self
                         .handle_inbound(
                             channel,
@@ -752,6 +754,7 @@ impl ChannelBridge {
                             &state_store,
                             &channels_by_name,
                             &connected_channels,
+                            &mut trace_handles,
                             cancel.clone(),
                         )
                         .await
@@ -764,6 +767,10 @@ impl ChannelBridge {
 
         for h in listener_handles {
             h.abort();
+        }
+        // Let active trace listeners finish any in-flight outbound delivery and cursor flush.
+        for h in trace_handles {
+            let _ = h.await;
         }
         Ok(())
     }
@@ -779,7 +786,7 @@ impl ChannelBridge {
         turns: Arc<Mutex<TurnTracker>>,
         all_channels: Arc<HashMap<String, Arc<dyn Channel>>>,
         sub_cancel: CancellationToken,
-    ) {
+    ) -> tokio::task::JoinHandle<()> {
         let client = self.client.clone();
         let machine_name = self.config.server.machine.clone();
         let routing = self.config.routing.clone();
@@ -1041,7 +1048,7 @@ impl ChannelBridge {
                 }
                 backoff = (backoff * 2).min(Duration::from_secs(2));
             }
-        });
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1053,6 +1060,7 @@ impl ChannelBridge {
         state_store: &Arc<Mutex<BridgeStateStore>>,
         channels_by_name: &Arc<HashMap<String, Arc<dyn Channel>>>,
         connected_channels: &[String],
+        trace_handles: &mut Vec<tokio::task::JoinHandle<()>>,
         cancel: CancellationToken,
     ) -> Result<()> {
         let machine = &self.config.server.machine;
@@ -1109,7 +1117,7 @@ impl ChannelBridge {
                     turns: Arc::clone(&turns),
                 },
             );
-            self.spawn_trace_listener(
+            trace_handles.push(self.spawn_trace_listener(
                 instance_id.clone(),
                 initial_cursor,
                 Arc::clone(sessions),
@@ -1118,7 +1126,7 @@ impl ChannelBridge {
                 turns,
                 Arc::clone(channels_by_name),
                 cancel,
-            );
+            ));
         }
         drop(guard);
 
