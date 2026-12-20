@@ -19,12 +19,17 @@ function parsePointerSegments(path: string): string[] {
     .map((s) => s.replace(/~1/g, "/").replace(/~0/g, "~"));
 }
 
-function pointerRootKey(path: string): string {
-  return parsePointerSegments(path)[0] ?? "";
-}
-
 function isSafeKey(key: string): boolean {
   return key !== "__proto__" && key !== "constructor" && key !== "prototype";
+}
+
+function isArrayIndex(seg: string): boolean {
+  return /^(0|[1-9]\d*)$/.test(seg);
+}
+
+function pointerMatchesOrUnder(ptr: string, target: string): boolean {
+  if (target === "/") return true;
+  return ptr === target || ptr.startsWith(`${target}/`);
 }
 
 function immutableSetPointer(
@@ -38,6 +43,17 @@ function immutableSetPointer(
   }
   const cloneAt = (node: unknown, idx: number): unknown => {
     const key = segments[idx];
+    const nextSeg = segments[idx + 1];
+    if (Array.isArray(node) && isArrayIndex(key)) {
+      const arr = [...node];
+      const i = Number(key);
+      if (idx === segments.length - 1) {
+        arr[i] = value;
+      } else {
+        arr[i] = cloneAt(arr[i], idx + 1);
+      }
+      return arr;
+    }
     const base =
       node && typeof node === "object" && !Array.isArray(node)
         ? { ...(node as Record<string, unknown>) }
@@ -46,10 +62,44 @@ function immutableSetPointer(
       base[key] = value;
       return base;
     }
-    base[key] = cloneAt(base[key], idx + 1);
+    const existing = base[key];
+    const seed =
+      existing !== undefined
+        ? existing
+        : nextSeg !== undefined && isArrayIndex(nextSeg)
+          ? []
+          : {};
+    base[key] = cloneAt(seed, idx + 1);
     return base;
   };
   return cloneAt(root, 0) as Record<string, unknown>;
+}
+
+export function deepMergePayload(
+  base: Record<string, unknown>,
+  override: Record<string, unknown>,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...base };
+  for (const [key, val] of Object.entries(override)) {
+    if (!isSafeKey(key)) continue;
+    const prev = out[key];
+    if (
+      prev &&
+      val &&
+      typeof prev === "object" &&
+      typeof val === "object" &&
+      !Array.isArray(prev) &&
+      !Array.isArray(val)
+    ) {
+      out[key] = deepMergePayload(
+        prev as Record<string, unknown>,
+        val as Record<string, unknown>,
+      );
+    } else {
+      out[key] = val;
+    }
+  }
+  return out;
 }
 
 function mergeDrafts(
@@ -71,6 +121,8 @@ export interface LayeredStateStore extends StateStore {
   setDraft: (path: string, value: unknown) => void;
   /** Clears all client drafts while keeping the current server context intact. */
   clearDrafts: () => void;
+  /** Clears only client drafts matching or nested under the given paths. */
+  clearDraftPaths: (paths: string[]) => void;
   /** Replaces server context and clears all client drafts (e.g. on instance switch). */
   reset: (nextServerContext: StateModel | null | undefined) => void;
   /** Returns the current read-only server context snapshot. */
@@ -141,6 +193,19 @@ export function createLayeredStateStore(
       draftPointers.clear();
       emit();
     },
+    clearDraftPaths: (paths: string[]) => {
+      const normPaths = paths.map(normalizePointer);
+      let changed = false;
+      for (const ptr of [...draftPointers.keys()]) {
+        if (normPaths.some((p) => pointerMatchesOrUnder(ptr, p))) {
+          draftPointers.delete(ptr);
+          changed = true;
+        }
+      }
+      if (changed) {
+        emit();
+      }
+    },
     reset: (nextServerContext: StateModel | null | undefined) => {
       serverContext = { ...(nextServerContext ?? {}) };
       draftPointers.clear();
@@ -149,25 +214,16 @@ export function createLayeredStateStore(
     getServerContext: () => serverContext,
     getDraftPointers: () => Object.fromEntries(draftPointers.entries()),
     getDraftPayload: (fields?: string[], omitPaths?: string[]) => {
-      const omitNorm = new Set((omitPaths ?? []).map(normalizePointer));
-      const omitRoots = new Set((omitPaths ?? []).map(pointerRootKey));
-      const fieldFilter = Array.isArray(fields)
-        ? new Set(fields.map(normalizePointer))
-        : null;
-      const fieldRoots = Array.isArray(fields)
-        ? new Set(fields.map(pointerRootKey))
-        : null;
+      const omitNorm = (omitPaths ?? []).map(normalizePointer);
+      const fieldNorm = Array.isArray(fields) ? fields.map(normalizePointer) : null;
 
       let out: Record<string, unknown> = {};
       for (const [ptr, val] of draftPointers.entries()) {
-        const root = pointerRootKey(ptr);
-        if (omitNorm.has(ptr) || omitRoots.has(root)) {
+        if (omitNorm.some((p) => pointerMatchesOrUnder(ptr, p))) {
           continue;
         }
-        if (fieldFilter !== null && fieldRoots !== null) {
-          if (!fieldFilter.has(ptr) && !fieldRoots.has(root)) {
-            continue;
-          }
+        if (fieldNorm !== null && !fieldNorm.some((p) => pointerMatchesOrUnder(ptr, p))) {
+          continue;
         }
         out = immutableSetPointer(out, ptr, val);
       }

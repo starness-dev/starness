@@ -196,9 +196,7 @@ fn run_ui_spec_prompt<R: BufRead, W: Write>(
                 reader,
                 writer,
             )?;
-            if idx + 1 == review_elems.len()
-                || !matches!(decision, InteractiveDecision::Dispatch { .. })
-            {
+            if matches!(decision, InteractiveDecision::Quit | InteractiveDecision::Dispatch { .. }) {
                 return Ok(decision);
             }
         }

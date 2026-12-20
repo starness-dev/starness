@@ -6,6 +6,7 @@ pub mod model;
 pub mod schema;
 pub mod secret;
 pub mod state_path;
+pub mod ui;
 pub mod usage;
 pub use conversation::{
     CanonicalMessage, ContentPart, MessageRole, NormalizedMessage, NormalizedToolCall,
@@ -24,6 +25,7 @@ pub use media::{MediaKind, classify_content_type, detect_mime, infer_mime_from_f
 pub use schema::{EventDef, MachineSchema, NamedTypeSchema, RecordFieldShape, TypeShape};
 pub use secret::{CredentialScope, DEFAULT_KEYCHAIN_SERVICE, SecretRef, SecretSource};
 pub use state_path::StatePath;
+pub use ui::{DiffSide, ReviewAnchor, ReviewComment};
 pub use usage::{
     BUDGET_EXCEEDED_EVENT, BUDGET_WARNING_EVENT, BillingMode, BudgetDef, BudgetExceededAction,
     BudgetOverride, CostSource, ModelPricing, ResolvedBilling, TokenUsage, UsageCost, UsageTotals,
@@ -1978,10 +1980,36 @@ fn format_allowed_ui_events(allowed: &[String]) -> String {
     }
 }
 
+const DISPLAY_ONLY_EVENT_PROPS: &[&str] = &[
+    "last_event",
+    "source_event",
+    "previous_event",
+    "prev_event",
+    "initial_event",
+    "trigger_event",
+];
+
+fn collect_on_handler_events(handler: &serde_json::Value, push_event: &mut impl FnMut(&str)) {
+    if let Some(arr) = handler.as_array() {
+        for item in arr {
+            collect_on_handler_events(item, push_event);
+        }
+        return;
+    }
+    if let Some(ev) = handler
+        .get("params")
+        .and_then(|p| p.get("event"))
+        .and_then(serde_json::Value::as_str)
+    {
+        push_event(ev);
+    }
+}
+
 /// Collects all static event names declared by interactive elements inside a `json-render` UI spec.
 ///
 /// Kept widget-type-agnostic so external and dynamic catalogs can introduce custom widgets freely:
-/// extracts any string prop named `event` or ending in `_event`, plus `on.*.params.event`.
+/// extracts any string prop named `event` or ending in `_event` (excluding display-only metadata
+/// keys such as `last_event`/`source_event`), plus object or array `on.*.params.event` handlers.
 pub fn collect_ui_spec_events(ui_val: &serde_json::Value) -> Vec<String> {
     let mut events = Vec::new();
     let mut seen = HashSet::new();
@@ -2000,6 +2028,7 @@ pub fn collect_ui_spec_events(ui_val: &serde_json::Value) -> Vec<String> {
         if let Some(props) = elem.get("props").and_then(serde_json::Value::as_object) {
             for (key, val) in props {
                 if (key == "event" || key.ends_with("_event"))
+                    && !DISPLAY_ONLY_EVENT_PROPS.contains(&key.as_str())
                     && let Some(ev) = val.as_str()
                 {
                     push_event(ev);
@@ -2008,13 +2037,7 @@ pub fn collect_ui_spec_events(ui_val: &serde_json::Value) -> Vec<String> {
         }
         if let Some(on_map) = elem.get("on").and_then(serde_json::Value::as_object) {
             for handler in on_map.values() {
-                if let Some(ev) = handler
-                    .get("params")
-                    .and_then(|p| p.get("event"))
-                    .and_then(serde_json::Value::as_str)
-                {
-                    push_event(ev);
-                }
+                collect_on_handler_events(handler, &mut push_event);
             }
         }
     }
@@ -2750,7 +2773,7 @@ mod tests {
     }
 
     #[test]
-    fn ui_view_sheet_rejects_unknown_widget_with_suggestion_and_validates_confirm_events() {
+    fn ui_view_sheet_allows_custom_widgets_and_validates_known_event_props() {
         let mut machine = MachineDef {
             id: "deploy_flow".to_owned(),
             initial: StateId::from("confirming"),
@@ -2890,6 +2913,18 @@ mod tests {
                 allowed: vec!["CONFIRM".to_owned(), "CANCEL".to_owned()],
             }
         );
+
+        let arr_and_meta = json!({
+            "root": "c",
+            "elements": {
+                "c": {
+                    "type": "CustomChart",
+                    "props": { "last_event": "IGNORED_META", "source_event": "BOOT" },
+                    "on": { "click": [{ "action": "send_event", "params": { "event": "CONFIRM" } }] }
+                }
+            }
+        });
+        assert_eq!(collect_ui_spec_events(&arr_and_meta), vec!["CONFIRM"]);
     }
 
     #[test]

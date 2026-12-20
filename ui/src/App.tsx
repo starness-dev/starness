@@ -25,7 +25,7 @@ import {
   uploadInstanceFile,
 } from "./api";
 import { starnessRegistry } from "./registry";
-import { createLayeredStateStore } from "./lib/layeredStore";
+import { createLayeredStateStore, deepMergePayload } from "./lib/layeredStore";
 import { MermaidDiagram } from "./components/MermaidDiagram";
 import { FallbackEventForm } from "./components/FallbackEventForm";
 import {
@@ -60,6 +60,7 @@ export function App() {
   const traceEndRef = useRef<HTMLDivElement | null>(null);
   const stateStoreRef = useRef(createLayeredStateStore({}));
   const lastInstanceIdRef = useRef<string>("");
+  const lastActiveStatesRef = useRef<string>("");
   const lastUiKeyRef = useRef<string>("");
 
   const refreshMachines = useCallback(async () => {
@@ -94,9 +95,12 @@ export function App() {
     try {
       const snap = await getInstance(machineId, instanceId);
       setSnapshot(snap);
-      const nextKey = `${snap.id}:${snap.active_states.join(",")}:${snap.updated_at_ms}`;
-      if (lastInstanceIdRef.current !== snap.id) {
+      const statesKey = snap.active_states.join(",");
+      const nextKey = `${snap.id}:${statesKey}:${snap.updated_at_ms}`;
+      const prevStatesKey = lastActiveStatesRef.current;
+      if (lastInstanceIdRef.current !== snap.id || prevStatesKey !== statesKey) {
         lastInstanceIdRef.current = snap.id;
+        lastActiveStatesRef.current = statesKey;
         lastUiKeyRef.current = nextKey;
         stateStoreRef.current.reset(snap.context);
       } else if (lastUiKeyRef.current !== nextKey) {
@@ -165,6 +169,7 @@ export function App() {
       setSelectedInstanceId(created.id);
       setSnapshot(created);
       lastInstanceIdRef.current = created.id;
+      lastActiveStatesRef.current = created.active_states.join(",");
       lastUiKeyRef.current = `${created.id}:${created.active_states.join(",")}:${created.updated_at_ms}`;
       stateStoreRef.current.reset(created.context);
     } catch (e) {
@@ -173,13 +178,29 @@ export function App() {
   };
 
   const handleDispatchEvent = useCallback(
-    async (eventType: string, payload?: Record<string, unknown>) => {
+    async (
+      eventType: string,
+      payload?: Record<string, unknown>,
+      dispatchedFields?: string[],
+    ) => {
       if (!selectedMachine || !selectedInstanceId) return;
       try {
         const updated = await sendEvent(selectedMachine, selectedInstanceId, eventType, payload);
         setSnapshot(updated);
-        lastUiKeyRef.current = `${updated.id}:${updated.active_states.join(",")}:${updated.updated_at_ms}`;
-        stateStoreRef.current.reset(updated.context);
+        const nextStatesKey = updated.active_states.join(",");
+        const statesChanged = lastActiveStatesRef.current !== nextStatesKey;
+        lastActiveStatesRef.current = nextStatesKey;
+        lastUiKeyRef.current = `${updated.id}:${nextStatesKey}:${updated.updated_at_ms}`;
+        if (statesChanged) {
+          stateStoreRef.current.reset(updated.context);
+        } else {
+          stateStoreRef.current.setServerContext(updated.context);
+          if (Array.isArray(dispatchedFields)) {
+            stateStoreRef.current.clearDraftPaths(dispatchedFields);
+          } else {
+            stateStoreRef.current.clearDrafts();
+          }
+        }
         await refreshInstances(selectedMachine);
       } catch (e) {
         setError(e instanceof Error ? e.message : String(e));
@@ -442,11 +463,11 @@ export function App() {
                                 fields,
                                 omitDrafts,
                               );
-                              const mergedPayload: Record<string, unknown> = {
-                                ...draftPayload,
-                                ...explicitPayload,
-                              };
-                              await handleDispatchEvent(evName, mergedPayload);
+                              const mergedPayload = deepMergePayload(
+                                draftPayload,
+                                explicitPayload,
+                              );
+                              await handleDispatchEvent(evName, mergedPayload, fields);
                             },
                           }}
                         >

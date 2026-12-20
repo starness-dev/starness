@@ -1249,17 +1249,31 @@ fn walk_ir_states(
     cap_map: &mut CapabilityAcc,
     ir_secrets: &mut Vec<SecretRequirement>,
 ) {
+    walk_ir_states_inner(states, stats, events, has_hitl, cap_map, ir_secrets, None);
+}
+
+fn walk_ir_states_inner(
+    states: &IndexMap<StateId, StateNodeDef>,
+    stats: &mut StateStats,
+    events: &mut BTreeSet<String>,
+    has_hitl: &mut bool,
+    cap_map: &mut CapabilityAcc,
+    ir_secrets: &mut Vec<SecretRequirement>,
+    inherited_human_gate: Option<bool>,
+) {
     for (id, node) in states {
         stats.total += 1;
         stats.ids.push(id.as_str().to_owned());
 
-        if let Some(true) = explicit_human_gate(node) {
+        let node_gate = explicit_human_gate(node);
+        let effective_gate = node_gate.or(inherited_human_gate);
+        if node_gate == Some(true) {
             *has_hitl = true;
         }
         let child_states: Option<&IndexMap<StateId, StateNodeDef>> = match &node.kind {
             StateKind::Atomic(body) => {
                 stats.atomic += 1;
-                if explicit_human_gate(node).is_none()
+                if effective_gate.is_none()
                     && body.invoke.is_empty()
                     && !body.on.is_empty()
                 {
@@ -1310,7 +1324,20 @@ fn walk_ir_states(
         }
 
         if let Some(children) = child_states {
-            walk_ir_states(children, stats, events, has_hitl, cap_map, ir_secrets);
+            let child_inherited = if node_gate == Some(false) {
+                Some(false)
+            } else {
+                inherited_human_gate
+            };
+            walk_ir_states_inner(
+                children,
+                stats,
+                events,
+                has_hitl,
+                cap_map,
+                ir_secrets,
+                child_inherited,
+            );
         }
     }
 }

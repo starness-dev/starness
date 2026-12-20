@@ -211,14 +211,9 @@ export const { registry: starnessRegistry } = defineRegistry(starnessCatalog, {
     Select: ({ props }) => {
       const store = useStateStore();
       const stored = store.get(props.bind);
+      const raw = stored !== undefined && stored !== null ? String(stored) : "";
       const fallback = props.value != null ? String(props.value) : (props.options[0] ?? "");
-      const val = stored !== undefined && stored !== null ? String(stored) : fallback;
-
-      useEffect(() => {
-        if ((stored === undefined || stored === null) && fallback !== "") {
-          store.set(props.bind, fallback);
-        }
-      }, [store, props.bind, stored, fallback]);
+      const val = props.options.includes(raw) ? raw : fallback;
 
       return (
         <label className="block space-y-1">
@@ -335,13 +330,17 @@ export const { registry: starnessRegistry } = defineRegistry(starnessCatalog, {
       const { execute } = useActions();
       const confirmStyle =
         props.variant === "danger" ? BUTTON_VARIANTS.danger : BUTTON_VARIANTS.primary;
-      const dispatch = (event: string) =>
+      const dispatch = (event: string, overrideFields?: string[]) =>
         execute({
           action: "send_event",
           params: {
             event,
             payload: {},
-            ...(props.fields !== undefined ? { fields: props.fields } : {}),
+            ...(overrideFields !== undefined
+              ? { fields: overrideFields }
+              : props.fields !== undefined
+                ? { fields: props.fields }
+                : {}),
           },
         });
       return (
@@ -353,7 +352,7 @@ export const { registry: starnessRegistry } = defineRegistry(starnessCatalog, {
           <div className="flex flex-wrap items-center justify-end gap-2">
             <button
               type="button"
-              onClick={() => void dispatch(props.cancel_event)}
+              onClick={() => void dispatch(props.cancel_event, [])}
               className={`inline-flex items-center justify-center rounded-lg border px-3.5 py-1.5 text-xs font-medium transition cursor-pointer ${BUTTON_VARIANTS.secondary}`}
             >
               {props.cancel_label ?? "Cancel"}

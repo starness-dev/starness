@@ -107,6 +107,7 @@ struct ActionBarItem {
     variant: String,
     payload: Map<String, Value>,
     comments_path: Option<String>,
+    fields: Option<Vec<String>>,
     show_comment_count: bool,
     shortcut: Option<String>,
 }
@@ -381,7 +382,7 @@ impl AppModel {
     }
 
     fn merge_client_drafts_payload(&self, base: &Map<String, Value>, omit_paths: &[&str]) -> Value {
-        merge_client_drafts_map(&self.client_drafts, base, omit_paths)
+        merge_client_drafts_map(&self.client_drafts, base, None, omit_paths)
     }
 
     fn sync_machine_state(
@@ -749,6 +750,12 @@ impl AppModel {
                             "heading": heading,
                             "quote": quote,
                             "comment": text,
+                            "anchor": {
+                                "markdown": {
+                                    "heading": heading,
+                                    "line": line,
+                                }
+                            },
                         });
                         self.set_draft_pointer(&comments_path, Value::Array(comments));
                         self.status_flash = Some(format!("Updated comment on L{line}"));
@@ -759,6 +766,12 @@ impl AppModel {
                             "heading": heading,
                             "quote": quote,
                             "comment": text,
+                            "anchor": {
+                                "markdown": {
+                                    "heading": heading,
+                                    "line": line,
+                                }
+                            },
                         }));
                         self.set_draft_pointer(&comments_path, Value::Array(comments));
                         self.status_flash = Some(format!("Comment attached to L{line}"));
@@ -788,8 +801,16 @@ impl AppModel {
                         self.status_flash = Some(format!("Deleted comment on {file}:{line}"));
                     }
                     (Some(idx), false) if idx < comments.len() => {
+                        let side = if quote.starts_with('-') {
+                            "old"
+                        } else if quote.starts_with('+') {
+                            "new"
+                        } else {
+                            "context"
+                        };
                         comments[idx] = json!({
                             "file": file,
+                            "side": side,
                             "line": line,
                             "quote": quote,
                             "comment": text,
@@ -798,8 +819,16 @@ impl AppModel {
                         self.status_flash = Some(format!("Updated comment on {file}:{line}"));
                     }
                     (None, false) => {
+                        let side = if quote.starts_with('-') {
+                            "old"
+                        } else if quote.starts_with('+') {
+                            "new"
+                        } else {
+                            "context"
+                        };
                         comments.push(json!({
                             "file": file,
+                            "side": side,
                             "line": line,
                             "quote": quote,
                             "comment": text,
@@ -1375,9 +1404,19 @@ impl AppModel {
                                 .unwrap_or_default();
                             let mut base = btn.payload.clone();
                             base.insert("comments".to_owned(), Value::Array(comments));
-                            merge_client_drafts_map(&self.client_drafts, &base, &[path.as_str()])
+                            merge_client_drafts_map(
+                                &self.client_drafts,
+                                &base,
+                                btn.fields.as_deref(),
+                                &[path.as_str()],
+                            )
                         } else {
-                            merge_client_drafts_map(&self.client_drafts, &btn.payload, &[])
+                            merge_client_drafts_map(
+                                &self.client_drafts,
+                                &btn.payload,
+                                btn.fields.as_deref(),
+                                &[],
+                            )
                         };
                         return AppAction::Dispatch {
                             event_type: btn.event.clone(),
@@ -4188,6 +4227,14 @@ fn collect_spec_nodes(
                     Some(sc) => format!("{base_label} ({sc})"),
                     None => base_label.to_owned(),
                 };
+                let fields = props
+                    .get("fields")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(str::to_owned))
+                            .collect::<Vec<_>>()
+                    });
                 action_buttons.push(ActionBarItem {
                     label,
                     event: ev.to_owned(),
@@ -4202,6 +4249,7 @@ fn collect_spec_nodes(
                         .cloned()
                         .unwrap_or_default(),
                     comments_path: None,
+                    fields,
                     show_comment_count: false,
                     shortcut,
                 });
@@ -4225,6 +4273,14 @@ fn collect_spec_nodes(
                     },
                 });
             }
+            let confirm_fields = props
+                .get("fields")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect::<Vec<_>>()
+                });
             if let Some(cancel_ev) = props.get("cancel_event").and_then(Value::as_str) {
                 action_buttons.push(ActionBarItem {
                     label: props
@@ -4236,6 +4292,7 @@ fn collect_spec_nodes(
                     variant: "secondary".to_owned(),
                     payload: Map::new(),
                     comments_path: None,
+                    fields: Some(Vec::new()),
                     show_comment_count: false,
                     shortcut: None,
                 });
@@ -4255,6 +4312,7 @@ fn collect_spec_nodes(
                         .to_owned(),
                     payload: Map::new(),
                     comments_path: None,
+                    fields: confirm_fields,
                     show_comment_count: false,
                     shortcut: None,
                 });
@@ -4282,6 +4340,7 @@ fn collect_spec_nodes(
                 variant: "success".to_owned(),
                 payload: Map::new(),
                 comments_path: Some(comments_path.clone()),
+                fields: None,
                 show_comment_count: false,
                 shortcut: None,
             });
@@ -4291,6 +4350,7 @@ fn collect_spec_nodes(
                 variant: "primary".to_owned(),
                 payload: Map::new(),
                 comments_path: Some(comments_path),
+                fields: None,
                 show_comment_count: true,
                 shortcut: None,
             });
@@ -4321,6 +4381,7 @@ fn collect_spec_nodes(
                 variant: "success".to_owned(),
                 payload: Map::new(),
                 comments_path: Some(comments_path.clone()),
+                fields: None,
                 show_comment_count: false,
                 shortcut: None,
             });
@@ -4330,6 +4391,7 @@ fn collect_spec_nodes(
                 variant: "primary".to_owned(),
                 payload: Map::new(),
                 comments_path: Some(comments_path),
+                fields: None,
                 show_comment_count: true,
                 shortcut: None,
             });
@@ -4425,7 +4487,7 @@ fn notes_for_md_line(notes: &[Value], ml: &MdLine) -> Vec<String> {
         } else {
             let nh = note.get("heading").and_then(Value::as_str);
             match nh {
-                None | Some("*") => ml.line_num == 1,
+                None | Some("*") => false,
                 Some(h) => ml.is_heading_line && h.eq_ignore_ascii_case(&ml.heading),
             }
         };
@@ -4905,24 +4967,79 @@ fn tui_attachment_from_path(path: &std::path::Path) -> Option<TuiAttachment> {
     })
 }
 
+fn unescape_json_pointer_segment(seg: &str) -> String {
+    seg.replace("~1", "/").replace("~0", "~")
+}
+
+fn normalize_json_pointer(path: &str) -> String {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed == "/" {
+        "/".to_owned()
+    } else if trimmed.starts_with('/') {
+        trimmed.to_owned()
+    } else {
+        format!("/{trimmed}")
+    }
+}
+
+fn pointer_matches_or_under(ptr: &str, target: &str) -> bool {
+    if target == "/" {
+        return true;
+    }
+    ptr == target || ptr.starts_with(&format!("{target}/"))
+}
+
 fn set_json_pointer(root: &mut Value, pointer: &str, new_val: Value) {
     let Some(stripped) = pointer.strip_prefix('/') else {
         return;
     };
-    let segments: Vec<&str> = stripped.split('/').filter(|s| !s.is_empty()).collect();
-    if segments.is_empty() {
+    let segments: Vec<String> = stripped
+        .split('/')
+        .map(unescape_json_pointer_segment)
+        .collect();
+    if segments.is_empty() || (segments.len() == 1 && segments[0].is_empty()) {
         return;
     }
     let mut cursor = root;
-    for seg in &segments[..segments.len() - 1] {
+    for idx in 0..segments.len() - 1 {
+        let seg = &segments[idx];
+        let next_is_index = segments[idx + 1].parse::<usize>().is_ok()
+            && (segments[idx + 1] == "0" || !segments[idx + 1].starts_with('0'));
+        let arr_idx_opt = if (seg == "0" || !seg.starts_with('0')) && cursor.is_array() {
+            seg.parse::<usize>().ok()
+        } else {
+            None
+        };
+        if let Some(arr_idx) = arr_idx_opt {
+            let arr = cursor.as_array_mut().unwrap();
+            while arr.len() <= arr_idx {
+                arr.push(Value::Null);
+            }
+            if arr[arr_idx].is_null() {
+                arr[arr_idx] = if next_is_index { json!([]) } else { json!({}) };
+            }
+            cursor = &mut cursor.as_array_mut().unwrap()[arr_idx];
+            continue;
+        }
         if !cursor.is_object() {
             *cursor = json!({});
         }
         cursor = cursor
             .as_object_mut()
             .unwrap()
-            .entry((*seg).to_owned())
-            .or_insert_with(|| json!({}));
+            .entry(seg.clone())
+            .or_insert_with(|| if next_is_index { json!([]) } else { json!({}) });
+    }
+    let last = &segments[segments.len() - 1];
+    if let Ok(arr_idx) = last.parse::<usize>()
+        && (last == "0" || !last.starts_with('0'))
+        && let Some(arr) = cursor.as_array_mut()
+    {
+        while arr.len() <= arr_idx {
+            arr.push(Value::Null);
+        }
+        arr[arr_idx] = new_val;
+        return;
     }
     if !cursor.is_object() {
         *cursor = json!({});
@@ -4930,7 +5047,7 @@ fn set_json_pointer(root: &mut Value, pointer: &str, new_val: Value) {
     cursor
         .as_object_mut()
         .unwrap()
-        .insert(segments[segments.len() - 1].to_owned(), new_val);
+        .insert(last.clone(), new_val);
 }
 
 fn set_draft_pointer_into(
@@ -4950,37 +5067,33 @@ fn set_draft_pointer_into(
 fn merge_client_drafts_map(
     client_drafts: &Map<String, Value>,
     base: &Map<String, Value>,
+    fields: Option<&[String]>,
     omit_paths: &[&str],
 ) -> Value {
+    let omit_norm: Vec<String> = omit_paths.iter().map(|p| normalize_json_pointer(p)).collect();
+    let fields_norm: Option<Vec<String>> =
+        fields.map(|fs| fs.iter().map(|p| normalize_json_pointer(p)).collect());
     let mut out_val = Value::Object(base.clone());
     for (ptr, val) in client_drafts {
-        if omit_paths.contains(&ptr.as_str()) {
+        let norm_ptr = normalize_json_pointer(ptr);
+        if omit_norm.iter().any(|p| pointer_matches_or_under(&norm_ptr, p)) {
             continue;
         }
-        let root_key = pointer_root_key(ptr);
-        if omit_paths.iter().any(|p| pointer_root_key(p) == root_key) {
+        if let Some(allowed) = &fields_norm
+            && !allowed.iter().any(|p| pointer_matches_or_under(&norm_ptr, p))
+        {
             continue;
         }
-        if !root_key.is_empty() && base.contains_key(&root_key) {
+        if out_val.pointer(&norm_ptr).is_some() {
             continue;
         }
-        set_json_pointer(&mut out_val, ptr, val.clone());
+        set_json_pointer(&mut out_val, &norm_ptr, val.clone());
     }
     if out_val.as_object().is_some_and(Map::is_empty) {
         Value::Null
     } else {
         out_val
     }
-}
-
-fn pointer_root_key(pointer: &str) -> String {
-    pointer
-        .strip_prefix('/')
-        .unwrap_or(pointer)
-        .split('/')
-        .next()
-        .unwrap_or("")
-        .to_owned()
 }
 
 fn overlay_client_drafts(context: &Value, client_drafts: &Map<String, Value>) -> Value {

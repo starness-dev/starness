@@ -63,14 +63,39 @@ export function parseUnifiedDiff(raw: string): DiffFileBlock[] {
   };
 
   for (const line of raw.split(/\r?\n/)) {
+    if (line.startsWith("\\ No newline at end of file")) {
+      continue;
+    }
     if (line.startsWith("diff --git ")) {
       flush();
-      const parts = line.split(" ");
-      currentFile = (parts[3] ?? parts[2] ?? "patch").replace(/^b\//, "");
+      const m = /^diff --git a\/.+ b\/(.+)$/.exec(line);
+      currentFile = m ? m[1] : (line.slice("diff --git ".length).split(" ")[1] ?? "patch").replace(/^b\//, "");
+      continue;
+    }
+    if (
+      line.startsWith("new file mode ") ||
+      line.startsWith("deleted file mode ") ||
+      line.startsWith("old mode ") ||
+      line.startsWith("new mode ") ||
+      line.startsWith("similarity index ") ||
+      line.startsWith("dissimilarity index ") ||
+      line.startsWith("rename from ") ||
+      line.startsWith("rename to ") ||
+      line.startsWith("copy from ") ||
+      line.startsWith("copy to ") ||
+      line.startsWith("Binary files ")
+    ) {
+      continue;
+    }
+    if (line.startsWith("--- ")) {
+      const prevName = line.slice(4).split("\t")[0].trim().replace(/^a\//, "");
+      if (prevName && prevName !== "/dev/null") {
+        currentFile = prevName;
+      }
       continue;
     }
     if (line.startsWith("+++ ")) {
-      const nextName = line.slice(4).trim().replace(/^b\//, "");
+      const nextName = line.slice(4).split("\t")[0].trim().replace(/^b\//, "");
       if (nextName && nextName !== "/dev/null") {
         if (currentLines.length > 0 && nextName !== currentFile) {
           flush();
@@ -79,14 +104,13 @@ export function parseUnifiedDiff(raw: string): DiffFileBlock[] {
       }
       continue;
     }
-    if (line.startsWith("--- ") || line.startsWith("index ")) {
+    if (line.startsWith("index ")) {
       continue;
     }
     if (line.startsWith("@@")) {
-      const oldMatch = /-(\d+)/.exec(line);
-      const newMatch = /\+(\d+)/.exec(line);
-      oldLineNum = oldMatch ? Number(oldMatch[1]) : 1;
-      newLineNum = newMatch ? Number(newMatch[1]) : 1;
+      const hunkMatch = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
+      oldLineNum = hunkMatch ? Number(hunkMatch[1]) : 1;
+      newLineNum = hunkMatch ? Number(hunkMatch[2]) : 1;
       currentLines.push({
         kind: "hunk",
         side: "hunk",

@@ -310,10 +310,11 @@ describe("Confirm, Button fields scoping, and Select defaults", () => {
       </TooltipProvider>,
     );
 
-    // Wait for Select's useEffect default commit.
-    await waitFor(() => {
-      expect(store.getDraftPayload()).toEqual({ env: "staging" });
-    });
+    // Mounting Select must NOT pollute clientDrafts before user interaction.
+    expect(store.getDraftPayload()).toEqual({});
+
+    fireEvent.change(screen.getByRole("combobox"), { target: { value: "prod" } });
+    expect(store.getDraftPayload()).toEqual({ env: "prod" });
 
     act(() => {
       store.setDraft("/scratch", "ignored by fields");
@@ -321,7 +322,23 @@ describe("Confirm, Button fields scoping, and Select defaults", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Submit Env" }));
     await waitFor(() => {
-      expect(dispatched).toEqual([{ event: "SUBMIT", payload: { env: "staging" } }]);
+      expect(dispatched).toEqual([{ event: "SUBMIT", payload: { env: "prod" } }]);
+    });
+
+    // Nested array edits and exact pointer-prefix filtering.
+    const arrStore = createLayeredStateStore({
+      items: [{ name: "a" }, { name: "b" }],
+    });
+    arrStore.setDraft("/items/0/name", "x");
+    expect(arrStore.get("/items")).toEqual([{ name: "x" }, { name: "b" }]);
+    arrStore.setDraft("/form/email", "a@b.co");
+    arrStore.setDraft("/form/secret", "shh");
+    expect(arrStore.getDraftPayload(["/form/email"])).toEqual({
+      form: { email: "a@b.co" },
+    });
+    expect(arrStore.getDraftPayload(undefined, ["/form/secret"])).toEqual({
+      items: [{ name: "x" }],
+      form: { email: "a@b.co" },
     });
 
     // Ensure catalog exposes Confirm and validates tightened schemas

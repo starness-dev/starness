@@ -103,21 +103,20 @@ function normalizeComments(raw: unknown): AnchoredComment[] {
   );
 }
 
-function isOverviewComment(c: AnchoredComment): boolean {
+function isOverviewComment(c: AnchoredComment, hasOverviewHeading = false): boolean {
   if (c.anchor?.kind === "overview") return true;
   if (c.anchor?.kind === "markdown") return false;
-  return (
-    typeof c.line !== "number" &&
-    (c.heading === "*" || c.heading.toLowerCase() === "overview")
-  );
+  if (typeof c.line === "number") return false;
+  if (c.heading === "*") return true;
+  return !hasOverviewHeading && c.heading.toLowerCase() === "overview";
 }
 
 function isOverviewNote(n: AgentNote): boolean {
   return typeof n.line !== "number" && (!n.heading || n.heading === "*");
 }
 
-function commentMatchesLine(c: AnchoredComment, ml: MdLine): boolean {
-  if (isOverviewComment(c)) return false;
+function commentMatchesLine(c: AnchoredComment, ml: MdLine, hasOverviewHeading = false): boolean {
+  if (isOverviewComment(c, hasOverviewHeading)) return false;
   if (c.anchor?.kind === "markdown") return c.anchor.line === ml.lineNum;
   if (typeof c.line === "number") return c.line === ml.lineNum;
   return ml.isHeadingLine && c.heading.toLowerCase() === ml.heading.toLowerCase();
@@ -284,22 +283,29 @@ export function MarkdownReviewView({ props }: { props: MarkdownReviewProps }) {
   const [overviewDraftText, setOverviewDraftText] = useState("");
   const [busy, setBusy] = useState(false);
 
+  const hasOverviewHeading = useMemo(
+    () => mdLines.some((ml) => ml.isHeadingLine && ml.heading.toLowerCase() === "overview"),
+    [mdLines],
+  );
   const overviewNotes = useMemo(() => agentNotes.filter(isOverviewNote), [agentNotes]);
   const overviewComments = useMemo(
-    () => comments.map((c, idx) => ({ c, idx })).filter(({ c }) => isOverviewComment(c)),
-    [comments],
+    () =>
+      comments
+        .map((c, idx) => ({ c, idx }))
+        .filter(({ c }) => isOverviewComment(c, hasOverviewHeading)),
+    [comments, hasOverviewHeading],
   );
 
   const activeLine = mdLines.find((ml) => ml.lineNum === activeLineNum) ?? null;
   const activeNotes = activeLine ? notesForLine(agentNotes, activeLine) : [];
   const activeCommentIdx = activeLine
-    ? comments.findIndex((c) => commentMatchesLine(c, activeLine))
+    ? comments.findIndex((c) => commentMatchesLine(c, activeLine, hasOverviewHeading))
     : -1;
   const activeComment = activeCommentIdx >= 0 ? comments[activeCommentIdx] : null;
 
   const selectLine = (ml: MdLine, openEditor: boolean) => {
     setActiveLineNum(ml.lineNum);
-    const idx = comments.findIndex((c) => commentMatchesLine(c, ml));
+    const idx = comments.findIndex((c) => commentMatchesLine(c, ml, hasOverviewHeading));
     if (openEditor) {
       setDraftText(idx >= 0 ? comments[idx].comment : "");
       setEditing(true);
@@ -496,7 +502,7 @@ export function MarkdownReviewView({ props }: { props: MarkdownReviewProps }) {
           const isWarnNote = lineNotes.some(
             (n) => (n.severity ?? "").toLowerCase() === "warning",
           );
-          const hasComment = comments.some((c) => commentMatchesLine(c, ml));
+          const hasComment = comments.some((c) => commentMatchesLine(c, ml, hasOverviewHeading));
           const isSelected = activeLineNum === ml.lineNum;
           const gutterH = ml.isHeadingLine && ml.level === 1 ? "h-6" : "h-5";
 
