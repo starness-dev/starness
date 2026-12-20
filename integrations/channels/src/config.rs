@@ -28,6 +28,10 @@ pub struct ServerConfig {
     /// Optional initial JSON context merged when creating a new instance.
     #[serde(default)]
     pub initial_context: Option<serde_json::Value>,
+    /// Optional bearer token sent as `Authorization: Bearer <token>` on protected `starness serve` routes.
+    /// Supports `${ENV_VAR}`, `env:ENV_VAR`, `keychain:KEY`, or literal values (resolved in `main.rs`).
+    #[serde(default)]
+    pub auth_token: Option<String>,
 }
 
 impl Default for ServerConfig {
@@ -36,6 +40,7 @@ impl Default for ServerConfig {
             url: default_server_url(),
             machine: default_machine(),
             initial_context: None,
+            auth_token: None,
         }
     }
 }

@@ -1,7 +1,7 @@
 //! Core bridge routing messages between `zeroclaw-channels` and `starness serve`.
 
 use crate::config::{ChannelsFile, RoutingConfig};
-use crate::starness_client::{StarnessClient, TraceMessage};
+use crate::starness_client::{InstanceNotFoundError, StarnessClient, TraceMessage};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -346,10 +346,60 @@ struct PersistedBridgeState {
     sessions: BTreeMap<String, PersistedSession>,
 }
 
+struct FlushPlan {
+    path: PathBuf,
+    tmp_path: PathBuf,
+    bytes: Vec<u8>,
+    flush_lock: Arc<Mutex<()>>,
+}
+
+async fn persist_snapshot(plan: Option<FlushPlan>) -> Result<()> {
+    let Some(plan) = plan else {
+        return Ok(());
+    };
+    let _guard = plan.flush_lock.lock().await;
+    tokio::task::spawn_blocking(move || {
+        if let Some(parent) = plan.path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!(
+                    "failed creating parent directory `{}` for bridge state",
+                    parent.display()
+                )
+            })?;
+        }
+        if let Err(err) = std::fs::write(&plan.tmp_path, plan.bytes) {
+            let _ = std::fs::remove_file(&plan.tmp_path);
+            return Err(err).with_context(|| {
+                format!(
+                    "failed writing temp bridge state `{}`",
+                    plan.tmp_path.display()
+                )
+            });
+        }
+        if let Err(err) = std::fs::rename(&plan.tmp_path, &plan.path) {
+            let _ = std::fs::remove_file(&plan.tmp_path);
+            return Err(err).with_context(|| {
+                format!(
+                    "failed atomically renaming `{}` to `{}`",
+                    plan.tmp_path.display(),
+                    plan.path.display()
+                )
+            });
+        }
+        Ok(())
+    })
+    .await
+    .context("bridge state persistence task failed")?
+}
+
 /// Bridge-local session and cursor store (in-memory, optionally persisted atomically to JSON).
 struct BridgeStateStore {
     path: Option<PathBuf>,
     sessions: BTreeMap<String, PersistedSession>,
+    flush_lock: Arc<Mutex<()>>,
+    tmp_seq: u64,
 }
 
 impl BridgeStateStore {
@@ -358,12 +408,16 @@ impl BridgeStateStore {
             return Ok(Self {
                 path: None,
                 sessions: BTreeMap::new(),
+                flush_lock: Arc::new(Mutex::new(())),
+                tmp_seq: 0,
             });
         };
         if !p.exists() {
             return Ok(Self {
                 path,
                 sessions: BTreeMap::new(),
+                flush_lock: Arc::new(Mutex::new(())),
+                tmp_seq: 0,
             });
         }
         let raw = std::fs::read_to_string(p)
@@ -373,6 +427,8 @@ impl BridgeStateStore {
         Ok(Self {
             path,
             sessions: parsed.sessions,
+            flush_lock: Arc::new(Mutex::new(())),
+            tmp_seq: 0,
         })
     }
 
@@ -388,7 +444,7 @@ impl BridgeStateStore {
         self.sessions.get(instance_id)
     }
 
-    fn upsert(&mut self, session: PersistedSession) -> Result<u64> {
+    fn upsert(&mut self, session: PersistedSession) -> u64 {
         let entry = self
             .sessions
             .entry(session.instance_id.clone())
@@ -398,62 +454,46 @@ impl BridgeStateStore {
         entry.reply_target = session.reply_target;
         entry.thread_ts = session.thread_ts;
         entry.delivery_cursor = entry.delivery_cursor.max(session.delivery_cursor);
-        let cursor = entry.delivery_cursor;
-        self.flush()?;
-        Ok(cursor)
+        entry.delivery_cursor
     }
 
-    fn advance_cursor(&mut self, instance_id: &str, seq: u64) -> Result<Option<u64>> {
-        let Some(entry) = self.sessions.get_mut(instance_id) else {
+    fn advance_cursor_in_memory(&mut self, instance_id: &str, seq: u64) -> Option<u64> {
+        let entry = self.sessions.get_mut(instance_id)?;
+        if seq > entry.delivery_cursor {
+            entry.delivery_cursor = seq;
+        }
+        Some(entry.delivery_cursor)
+    }
+
+    fn remove(&mut self, instance_id: &str) -> bool {
+        self.sessions.remove(instance_id).is_some()
+    }
+
+    fn prepare_flush(&mut self) -> Result<Option<FlushPlan>> {
+        let Some(ref path) = self.path else {
             return Ok(None);
         };
-        if seq <= entry.delivery_cursor {
-            return Ok(Some(entry.delivery_cursor));
-        }
-        entry.delivery_cursor = seq;
-        let updated = entry.delivery_cursor;
-        self.flush()?;
-        Ok(Some(updated))
-    }
-
-    fn flush(&self) -> Result<()> {
-        let Some(ref path) = self.path else {
-            return Ok(());
-        };
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent).with_context(|| {
-                format!(
-                    "failed creating parent directory `{}` for bridge state",
-                    parent.display()
-                )
-            })?;
-        }
+        self.tmp_seq = self.tmp_seq.wrapping_add(1);
         let payload = PersistedBridgeState {
             sessions: self.sessions.clone(),
         };
         let bytes = serde_json::to_vec_pretty(&payload)
             .context("failed serializing bridge state JSON")?;
         let tmp_name = format!(
-            ".{}.tmp-{}",
+            ".{}.tmp-{}-{}",
             path.file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("bridge-state"),
-            std::process::id()
+            std::process::id(),
+            self.tmp_seq
         );
         let tmp_path = path.with_file_name(tmp_name);
-        std::fs::write(&tmp_path, bytes).with_context(|| {
-            format!("failed writing temp bridge state `{}`", tmp_path.display())
-        })?;
-        std::fs::rename(&tmp_path, path).with_context(|| {
-            format!(
-                "failed atomically renaming `{}` to `{}`",
-                tmp_path.display(),
-                path.display()
-            )
-        })?;
-        Ok(())
+        Ok(Some(FlushPlan {
+            path: path.clone(),
+            tmp_path,
+            bytes,
+            flush_lock: Arc::clone(&self.flush_lock),
+        }))
     }
 }
 
@@ -490,6 +530,75 @@ fn is_terminal_trace(rec: &TraceMessage) -> bool {
         )
 }
 
+fn is_terminal_instance(inst: &Value) -> bool {
+    inst.get("done").and_then(Value::as_bool) == Some(true)
+        || inst.get("status").and_then(Value::as_str).is_some_and(|s| {
+            matches!(s, "completed" | "failed" | "cancelled" | "done" | "stopped")
+        })
+}
+
+async fn flush_state_store(state_store: &Arc<Mutex<BridgeStateStore>>, inst_id: &str, cursor_seq: u64) {
+    let plan = match state_store.lock().await.prepare_flush() {
+        Ok(p) => p,
+        Err(err) => {
+            warn!(
+                instance = %inst_id,
+                seq = cursor_seq,
+                "failed serializing local delivery cursor: {err:#}"
+            );
+            return;
+        }
+    };
+    if let Err(err) = persist_snapshot(plan).await {
+        warn!(
+            instance = %inst_id,
+            seq = cursor_seq,
+            "failed persisting local delivery cursor: {err:#}"
+        );
+    }
+}
+
+async fn cleanup_session(
+    sessions: &Arc<Mutex<HashMap<String, SessionSlot>>>,
+    state_store: &Arc<Mutex<BridgeStateStore>>,
+    inst_id: &str,
+    turns: &Arc<Mutex<TurnTracker>>,
+) {
+    {
+        let mut guard = sessions.lock().await;
+        if guard
+            .get(inst_id)
+            .is_some_and(|slot| Arc::ptr_eq(&slot.turns, turns))
+        {
+            guard.remove(inst_id);
+        } else {
+            return;
+        }
+    }
+    let plan = {
+        let mut store = state_store.lock().await;
+        if !store.remove(inst_id) {
+            return;
+        }
+        match store.prepare_flush() {
+            Ok(p) => p,
+            Err(err) => {
+                warn!(
+                    instance = %inst_id,
+                    "failed serializing bridge state after session cleanup: {err:#}"
+                );
+                return;
+            }
+        }
+    };
+    if let Err(err) = persist_snapshot(plan).await {
+        warn!(
+            instance = %inst_id,
+            "failed persisting bridge state after session cleanup: {err:#}"
+        );
+    }
+}
+
 /// Runs all enabled channels concurrently and bridges them to `starness serve`.
 pub struct ChannelBridge {
     config: ChannelsFile,
@@ -500,7 +609,10 @@ pub struct ChannelBridge {
 
 impl ChannelBridge {
     pub fn new(config: ChannelsFile, channels: Vec<Arc<dyn Channel>>) -> Self {
-        let client = StarnessClient::new(config.server.url.clone());
+        let client = StarnessClient::with_auth_token(
+            config.server.url.clone(),
+            config.server.auth_token.clone(),
+        );
         Self {
             config,
             client,
@@ -605,6 +717,7 @@ impl ChannelBridge {
                 self.spawn_trace_listener(
                     session.instance_id,
                     session.delivery_cursor,
+                    Arc::clone(&sessions),
                     Arc::clone(&state_store),
                     ch,
                     turns,
@@ -660,6 +773,7 @@ impl ChannelBridge {
         &self,
         inst_id: String,
         initial_cursor: u64,
+        sessions: Arc<Mutex<HashMap<String, SessionSlot>>>,
         state_store: Arc<Mutex<BridgeStateStore>>,
         ch: Arc<dyn Channel>,
         turns: Arc<Mutex<TurnTracker>>,
@@ -672,6 +786,7 @@ impl ChannelBridge {
 
         tokio::spawn(async move {
             let mut cursor_seq = initial_cursor;
+            let mut last_flushed_cursor = initial_cursor;
             let mut last_sent_reply: Option<(Option<String>, String)> = None;
             let mut backoff = Duration::from_millis(50);
 
@@ -693,11 +808,15 @@ impl ChannelBridge {
 
                 let mut saw_terminal = false;
                 let mut received_any = false;
+                let mut delivery_failed = false;
 
                 loop {
                     tokio::select! {
                         _ = sub_cancel.cancelled() => {
                             stream_task.abort();
+                            if cursor_seq > last_flushed_cursor {
+                                flush_state_store(&state_store, &inst_id, cursor_seq).await;
+                            }
                             return;
                         }
                         maybe_rec = trace_rx.recv() => {
@@ -707,6 +826,8 @@ impl ChannelBridge {
                             if is_terminal_trace(&rec) {
                                 saw_terminal = true;
                             }
+                            let mut actionable_delivered = false;
+                            let mut failed_this_record = false;
                             match rec.kind.as_str() {
                                 "service_started" if routing.typing_indicators => {
                                     let target = turns.lock().await.resolve(turn_id.as_deref());
@@ -722,8 +843,10 @@ impl ChannelBridge {
                                             let outbound = SendMessage::reply_to(&target, reply.clone());
                                             if let Err(err) = ch.send_final(&outbound).await {
                                                 error!(channel = ch.name(), instance = %inst_id, "failed sending emitted reply: {err:#}");
+                                                failed_this_record = true;
                                             } else {
                                                 last_sent_reply = Some((turn_id.clone(), reply));
+                                                actionable_delivered = true;
                                             }
                                         }
                                     } else if ev_name == "TYPING" {
@@ -756,10 +879,13 @@ impl ChannelBridge {
                                             );
                                         }
                                     } else if ev_name == "CHOICE" || ev_name == "APPROVAL_PROMPT" {
-                                        if let Some((prompt, options)) = extract_choice_payload(&rec.payload)
-                                            && let Err(err) = ch.send_choice(&target.reply_target, &prompt, &options).await
-                                        {
-                                            error!(channel = ch.name(), instance = %inst_id, "failed sending choice prompt: {err:#}");
+                                        if let Some((prompt, options)) = extract_choice_payload(&rec.payload) {
+                                            if let Err(err) = ch.send_choice(&target.reply_target, &prompt, &options).await {
+                                                error!(channel = ch.name(), instance = %inst_id, "failed sending choice prompt: {err:#}");
+                                                failed_this_record = true;
+                                            } else {
+                                                actionable_delivered = true;
+                                            }
                                         }
                                     } else if ev_name == "CHANNEL_SEND" {
                                         let target_channel = rec
@@ -787,6 +913,9 @@ impl ChannelBridge {
                                                     }
                                                     if let Err(err) = dest.send(&outbound).await {
                                                         error!(channel = target_channel, recipient, "failed sending CHANNEL_SEND: {err:#}");
+                                                        failed_this_record = true;
+                                                    } else {
+                                                        actionable_delivered = true;
                                                     }
                                                 }
                                             } else {
@@ -803,8 +932,10 @@ impl ChannelBridge {
                                             let outbound = SendMessage::reply_to(&target, reply.clone());
                                             if let Err(err) = ch.send_final(&outbound).await {
                                                 error!(channel = ch.name(), instance = %inst_id, "failed sending reply: {err:#}");
+                                                failed_this_record = true;
                                             } else {
                                                 last_sent_reply = Some(key);
+                                                actionable_delivered = true;
                                             }
                                         }
                                     }
@@ -816,44 +947,92 @@ impl ChannelBridge {
                                             &target,
                                             format!("Workflow error: {err_msg}"),
                                         );
-                                        let _ = ch.send(&outbound).await;
+                                        if let Err(err) = ch.send(&outbound).await {
+                                            error!(channel = ch.name(), instance = %inst_id, "failed sending workflow error: {err:#}");
+                                            failed_this_record = true;
+                                        } else {
+                                            actionable_delivered = true;
+                                        }
                                     }
                                 }
                                 _ => {}
                             }
 
+                            if failed_this_record {
+                                delivery_failed = true;
+                                stream_task.abort();
+                                break;
+                            }
+
                             if rec.seq > cursor_seq {
                                 cursor_seq = rec.seq;
-                                if let Err(err) = state_store
+                                state_store
                                     .lock()
                                     .await
-                                    .advance_cursor(&inst_id, cursor_seq)
-                                {
-                                    warn!(
-                                        instance = %inst_id,
-                                        seq = cursor_seq,
-                                        "failed persisting local delivery cursor: {err:#}"
-                                    );
+                                    .advance_cursor_in_memory(&inst_id, cursor_seq);
+                                if actionable_delivered && cursor_seq > last_flushed_cursor {
+                                    flush_state_store(&state_store, &inst_id, cursor_seq).await;
+                                    last_flushed_cursor = cursor_seq;
                                 }
                             }
                         }
                     }
                 }
 
+                let mut instance_gone = false;
+                let mut stream_clean_eof = false;
                 match stream_task.await {
                     Ok(Err(err)) => {
-                        warn!(instance = %inst_id, since_seq = cursor_seq, "SSE trace stream ended with error: {err:#}");
+                        if err.downcast_ref::<InstanceNotFoundError>().is_some() {
+                            info!(instance = %inst_id, "instance not found (404); cleaning up persisted session");
+                            instance_gone = true;
+                        } else {
+                            warn!(instance = %inst_id, after = cursor_seq, "SSE trace stream ended with error: {err:#}");
+                        }
                     }
                     Err(join_err) => {
-                        warn!(instance = %inst_id, "SSE trace task failed: {join_err}");
+                        if !delivery_failed {
+                            warn!(instance = %inst_id, "SSE trace task failed: {join_err}");
+                        }
                     }
-                    Ok(Ok(())) => {}
+                    Ok(Ok(())) => {
+                        stream_clean_eof = true;
+                    }
                 }
 
-                if saw_terminal || sub_cancel.is_cancelled() {
+                if instance_gone || (saw_terminal && !delivery_failed) {
+                    cleanup_session(&sessions, &state_store, &inst_id, &turns).await;
                     break;
                 }
-                if received_any {
+
+                if stream_clean_eof && !received_any && !delivery_failed {
+                    match client.get_instance(&machine_name, &inst_id).await {
+                        Ok(None) => {
+                            info!(instance = %inst_id, "instance missing after empty SSE EOF; cleaning up session");
+                            cleanup_session(&sessions, &state_store, &inst_id, &turns).await;
+                            break;
+                        }
+                        Ok(Some(inst)) if is_terminal_instance(&inst) => {
+                            info!(instance = %inst_id, "instance already terminal after empty SSE EOF; cleaning up session");
+                            cleanup_session(&sessions, &state_store, &inst_id, &turns).await;
+                            break;
+                        }
+                        Ok(Some(_)) => {}
+                        Err(err) => {
+                            warn!(instance = %inst_id, "failed checking instance status after empty SSE EOF: {err:#}");
+                        }
+                    }
+                }
+
+                if cursor_seq > last_flushed_cursor {
+                    flush_state_store(&state_store, &inst_id, cursor_seq).await;
+                    last_flushed_cursor = cursor_seq;
+                }
+
+                if sub_cancel.is_cancelled() {
+                    break;
+                }
+                if received_any && !delivery_failed {
                     backoff = Duration::from_millis(50);
                 }
                 tokio::select! {
@@ -897,21 +1076,23 @@ impl ChannelBridge {
             )
             .await?;
 
-        let initial_cursor = {
+        let (initial_cursor, flush_plan) = {
             let mut store = state_store.lock().await;
             let existing_cursor = store
                 .get(&instance_id)
                 .map(|s| s.delivery_cursor)
                 .unwrap_or(0);
-            store.upsert(PersistedSession {
+            let cursor = store.upsert(PersistedSession {
                 machine: machine.clone(),
                 channel: channel.name().to_string(),
                 reply_target: msg.reply_target.clone(),
-                thread_ts: effective_thread.map(str::to_string),
+                thread_ts: msg.thread_ts.clone(),
                 instance_id: instance_id.clone(),
                 delivery_cursor: existing_cursor,
-            })?
+            });
+            (cursor, store.prepare_flush()?)
         };
+        persist_snapshot(flush_plan).await?;
         let turn_id = self.allocate_turn_id(&msg);
 
         // Record inbound turn in the bounded turn_id map and spawn SSE listener once.
@@ -931,6 +1112,7 @@ impl ChannelBridge {
             self.spawn_trace_listener(
                 instance_id.clone(),
                 initial_cursor,
+                Arc::clone(sessions),
                 Arc::clone(state_store),
                 Arc::clone(&channel),
                 turns,

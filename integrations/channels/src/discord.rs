@@ -3,7 +3,6 @@
 //! Workflows control reactions explicitly via `emit_event(event = "REACT", ...)`,
 //! so this adapter never sends automatic ACK emoji reactions on incoming messages.
 
-use crate::starness_client::ChannelAddress;
 use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
 use serenity::all::{
@@ -359,24 +358,19 @@ impl EventHandler for DiscordHandler {
         } else {
             None
         };
-        let address = ChannelAddress {
-            platform: "discord".to_string(),
-            chat_id: channel_id_str,
-            thread_id: thread_ts,
-        };
 
         let timestamp = u64::try_from(msg.timestamp.unix_timestamp()).unwrap_or(0);
         let channel_msg = ChannelMessage {
             id: msg.id.to_string(),
             sender: author_id.clone(),
             platform_sender_id: Some(author_id),
-            reply_target: address.chat_id,
+            reply_target: channel_id_str,
             content: cleaned,
-            channel: address.platform,
+            channel: "discord".to_string(),
             channel_alias: Some(self.alias.clone()),
             timestamp,
-            thread_ts: address.thread_id.clone(),
-            interruption_scope_id: address.thread_id,
+            thread_ts: thread_ts.clone(),
+            interruption_scope_id: thread_ts,
             explicitly_addressed: is_dm || mentioned,
             conversation_scope: if is_dm {
                 ChannelConversationScope::Sender

@@ -3,7 +3,7 @@ use clap::{Parser, Subcommand};
 use starness_channels::bridge::ChannelBridge;
 use starness_channels::config::ChannelsFile;
 use starness_channels::registry::build_channels;
-use starness_channels::secrets::SystemSecretResolver;
+use starness_channels::secrets::{SystemSecretResolver, resolve_secret_string};
 use starness_channels::starness_client::StarnessClient;
 use std::path::PathBuf;
 use tokio_util::sync::CancellationToken;
@@ -33,6 +33,9 @@ enum Command {
         /// Override `server.machine` from `channels.toml`.
         #[arg(long, env = "STARNESS_MACHINE")]
         machine: Option<String>,
+        /// Optional bearer token for authenticating against `starness serve --auth-token`.
+        #[arg(long, env = "STARNESS_SERVE_TOKEN")]
+        auth_token: Option<String>,
         /// Skip the startup `/health` check against `starness serve`.
         #[arg(long)]
         skip_health_check: bool,
@@ -101,6 +104,7 @@ async fn main() -> Result<()> {
             config,
             server,
             machine,
+            auth_token,
             skip_health_check,
         } => {
             let mut cfg = ChannelsFile::load(&config)?;
@@ -112,6 +116,11 @@ async fn main() -> Result<()> {
             }
 
             let resolver = SystemSecretResolver::for_machine(&cfg.server.machine);
+            if let Some(tok) = auth_token {
+                cfg.server.auth_token = Some(tok);
+            } else if let Some(ref raw_tok) = cfg.server.auth_token {
+                cfg.server.auth_token = Some(resolve_secret_string(raw_tok, &resolver)?);
+            }
             let channels = build_channels(&cfg, &resolver)?;
             if channels.is_empty() {
                 bail!(
@@ -121,7 +130,10 @@ async fn main() -> Result<()> {
             }
 
             if !skip_health_check {
-                let client = StarnessClient::new(cfg.server.url.clone());
+                let client = StarnessClient::with_auth_token(
+                    cfg.server.url.clone(),
+                    cfg.server.auth_token.clone(),
+                );
                 client.health().await?;
             }
 

@@ -4,13 +4,30 @@ use anyhow::{Context, Result, bail};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::fmt;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+
+/// Returned by [`StarnessClient::stream_trace_since`] when the server responds with `404 Not Found`
+/// (the instance was purged or no longer exists).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstanceNotFoundError {
+    pub instance_id: String,
+}
+
+impl fmt::Display for InstanceNotFoundError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "instance `{}` not found on starness serve", self.instance_id)
+    }
+}
+
+impl std::error::Error for InstanceNotFoundError {}
 
 /// Thin HTTP/SSE client for a running `starness serve` daemon.
 #[derive(Debug, Clone)]
 pub struct StarnessClient {
     base_url: String,
+    auth_token: Option<String>,
     http: reqwest::Client,
 }
 
@@ -45,15 +62,6 @@ pub struct TraceMessage {
     pub payload: Value,
 }
 
-/// Normalized platform-level conversation address local to `starness-channels`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ChannelAddress {
-    pub platform: String,
-    pub chat_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub thread_id: Option<String>,
-}
-
 #[derive(Debug, Serialize)]
 struct CreateInstanceBody<'a> {
     id: &'a str,
@@ -64,10 +72,25 @@ struct CreateInstanceBody<'a> {
 
 impl StarnessClient {
     pub fn new(base_url: impl Into<String>) -> Self {
+        Self::with_auth_token(base_url, None)
+    }
+
+    pub fn with_auth_token(base_url: impl Into<String>, auth_token: Option<String>) -> Self {
         let base_url = base_url.into().trim_end_matches('/').to_string();
+        let auth_token = auth_token
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
         Self {
             base_url,
+            auth_token,
             http: reqwest::Client::new(),
+        }
+    }
+
+    fn apply_auth(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        match self.auth_token.as_deref() {
+            Some(token) => req.bearer_auth(token),
+            None => req,
         }
     }
 
@@ -106,9 +129,7 @@ impl StarnessClient {
             context: initial_context,
         };
         let resp = self
-            .http
-            .post(&url)
-            .json(&body)
+            .apply_auth(self.http.post(&url).json(&body))
             .send()
             .await
             .with_context(|| format!("POST `{url}` failed"))?;
@@ -120,6 +141,33 @@ impl StarnessClient {
         resp.json()
             .await
             .context("invalid JSON from POST /instances")
+    }
+
+    /// Fetch an instance snapshot (`GET /machines/:machine/instances/:id`).
+    /// Returns `Ok(None)` when the server responds with `404 Not Found`.
+    pub async fn get_instance(&self, machine: &str, instance_id: &str) -> Result<Option<Value>> {
+        let url = format!(
+            "{}/machines/{machine}/instances/{instance_id}",
+            self.base_url
+        );
+        let resp = self
+            .apply_auth(self.http.get(&url))
+            .send()
+            .await
+            .with_context(|| format!("GET `{url}` failed"))?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            bail!("get_instance `{instance_id}` failed ({status}): {text}");
+        }
+        let body = resp
+            .json()
+            .await
+            .context("invalid JSON from GET /instances/:id")?;
+        Ok(Some(body))
     }
 
     /// Dispatch an event to an instance (`POST /machines/:machine/instances/:id/events`).
@@ -134,9 +182,7 @@ impl StarnessClient {
             self.base_url
         );
         let resp = self
-            .http
-            .post(&url)
-            .json(event)
+            .apply_auth(self.http.post(&url).json(event))
             .send()
             .await
             .with_context(|| format!("POST `{url}` failed"))?;
@@ -163,9 +209,9 @@ impl StarnessClient {
             .await
     }
 
-    /// Subscribe to `GET /machines/:machine/instances/:id/trace?since_seq=<since_seq>` (SSE)
-    /// with `Last-Event-ID: <since_seq>`, parsing `id:` and `seq` frames cleanly and skipping
-    /// any boundary event with `seq <= since_seq`.
+    /// Subscribe to `GET /machines/:machine/instances/:id/trace?after=<after_seq>` (SSE)
+    /// with `Last-Event-ID: <after_seq>`, parsing `id:` and `seq` frames cleanly and skipping
+    /// any boundary event with `seq <= after_seq`.
     pub async fn stream_trace_since(
         &self,
         machine: &str,
@@ -175,12 +221,11 @@ impl StarnessClient {
         cancel: CancellationToken,
     ) -> Result<()> {
         let url = format!(
-            "{}/machines/{machine}/instances/{instance_id}/trace?since_seq={since_seq}",
+            "{}/machines/{machine}/instances/{instance_id}/trace?after={since_seq}",
             self.base_url
         );
         let mut req = self
-            .http
-            .get(&url)
+            .apply_auth(self.http.get(&url))
             .header(reqwest::header::ACCEPT, "text/event-stream");
         if since_seq > 0 {
             req = req.header("Last-Event-ID", since_seq.to_string());
@@ -190,6 +235,11 @@ impl StarnessClient {
             .await
             .with_context(|| format!("GET `{url}` failed"))?;
 
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Err(anyhow::Error::new(InstanceNotFoundError {
+                instance_id: instance_id.to_string(),
+            }));
+        }
         if !resp.status().is_success() {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();

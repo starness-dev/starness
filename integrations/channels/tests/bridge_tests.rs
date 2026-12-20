@@ -19,7 +19,7 @@ use starness_channels::discord::{
 };
 use starness_channels::registry::build_channels;
 use starness_channels::secrets::{MemorySecretResolver, resolve_secret_string};
-use starness_channels::starness_client::TraceMessage;
+use starness_channels::starness_client::{StarnessClient, TraceMessage};
 use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -39,6 +39,7 @@ struct StubChannel {
     name: String,
     inbound_rx: Mutex<Option<mpsc::Receiver<ChannelMessage>>>,
     sent: Arc<Mutex<Vec<SendMessage>>>,
+    fail_next_sends: Arc<AtomicUsize>,
     typing_recipients: Arc<Mutex<Vec<String>>>,
     reactions: Arc<Mutex<Vec<(String, String, String)>>>,
     choices: Arc<Mutex<Vec<RecordedChoice>>>,
@@ -51,6 +52,7 @@ impl StubChannel {
             name: name.to_string(),
             inbound_rx: Mutex::new(Some(rx)),
             sent: Arc::new(Mutex::new(Vec::new())),
+            fail_next_sends: Arc::new(AtomicUsize::new(0)),
             typing_recipients: Arc::new(Mutex::new(Vec::new())),
             reactions: Arc::new(Mutex::new(Vec::new())),
             choices: Arc::new(Mutex::new(Vec::new())),
@@ -76,6 +78,15 @@ impl Channel for StubChannel {
     }
 
     async fn send(&self, message: &SendMessage) -> Result<()> {
+        if self
+            .fail_next_sends
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                n.checked_sub(1)
+            })
+            .is_ok()
+        {
+            anyhow::bail!("simulated transient channel send error");
+        }
         self.sent.lock().await.push(message.clone());
         Ok(())
     }
@@ -490,7 +501,7 @@ async fn mock_send_event(
 
 #[derive(Debug, Default, Deserialize)]
 struct TraceQuery {
-    since_seq: Option<u64>,
+    after: Option<u64>,
 }
 
 async fn mock_trace_sse(
@@ -507,8 +518,8 @@ async fn mock_trace_sse(
         .trace_requests
         .lock()
         .await
-        .push((id.clone(), query.since_seq, hdr_id));
-    let since = query.since_seq.or(hdr_id).unwrap_or(0);
+        .push((id.clone(), query.after, hdr_id));
+    let since = query.after.or(hdr_id).unwrap_or(0);
     let rx = state.sender_for(&id).await.subscribe();
     let replay: Vec<(u64, String)> = state
         .trace_history
@@ -1151,8 +1162,8 @@ async fn sse_reconnect_resumes_from_local_cursor_without_replaying_old_frames() 
         st.trace_requests
             .lock()
             .await
-            .push((id.clone(), query.since_seq, hdr_id));
-        let since = query.since_seq.or(hdr_id).unwrap_or(0);
+            .push((id.clone(), query.after, hdr_id));
+        let since = query.after.or(hdr_id).unwrap_or(0);
         let attempt = st.sse_attempts.fetch_add(1, Ordering::SeqCst);
 
         let frames: Vec<Result<Event, Infallible>> = if attempt == 0 {
@@ -1247,10 +1258,8 @@ async fn sse_reconnect_resumes_from_local_cursor_without_replaying_old_frames() 
     for _ in 0..50 {
         let raw = std::fs::read_to_string(&state_path).unwrap_or_default();
         let val: Value = serde_json::from_str(&raw).unwrap_or_default();
-        let cursor = val["sessions"]["flaky-1"]["delivery_cursor"]
-            .as_u64()
-            .unwrap_or(0);
-        if slack.sent.lock().await.len() >= 2 && cursor >= 2 {
+        let cleaned = val["sessions"].get("flaky-1").is_none();
+        if slack.sent.lock().await.len() >= 2 && cleaned {
             break;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
@@ -1276,7 +1285,375 @@ async fn sse_reconnect_resumes_from_local_cursor_without_replaying_old_frames() 
     assert_eq!(reqs[1].2, Some(1));
     let final_state: Value =
         serde_json::from_str(&std::fs::read_to_string(&state_path).unwrap()).unwrap();
-    assert_eq!(final_state["sessions"]["flaky-1"]["delivery_cursor"], 2);
+    assert!(
+        final_state["sessions"].get("flaky-1").is_none(),
+        "completed session must be cleaned from bridge state, got {final_state}"
+    );
+}
+
+#[tokio::test]
+async fn completed_and_purged_sessions_cleanup_state_and_do_not_spin_reconnects() {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    let serve_state = MockServeState::default();
+    let status_checks = Arc::new(AtomicUsize::new(0));
+    let checks_for_route = Arc::clone(&status_checks);
+
+    async fn mock_empty_or_404_sse(
+        Path((_machine, id)): Path<(String, String)>,
+        Query(query): Query<TraceQuery>,
+        headers: HeaderMap,
+        State(st): State<MockServeState>,
+    ) -> axum::response::Response {
+        let hdr_id = headers
+            .get("last-event-id")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u64>().ok());
+        st.trace_requests
+            .lock()
+            .await
+            .push((id.clone(), query.after, hdr_id));
+        if id == "purged-1" {
+            return (StatusCode::NOT_FOUND, Json(json!({"error": "not found"}))).into_response();
+        }
+        // Empty clean EOF for already-completed session.
+        let empty = tokio_stream::iter(Vec::<Result<Event, Infallible>>::new());
+        Sse::new(empty).into_response()
+    }
+
+    let app = Router::new()
+        .route("/health", get(mock_health))
+        .route(
+            "/machines/{machine}/instances/{id}",
+            get(move |Path((_m, id)): Path<(String, String)>| {
+                let c = Arc::clone(&checks_for_route);
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    if id == "completed-1" {
+                        (
+                            StatusCode::OK,
+                            Json(json!({"id": id, "status": "completed", "done": true})),
+                        )
+                    } else {
+                        (StatusCode::NOT_FOUND, Json(json!({"error": "not found"})))
+                    }
+                }
+            }),
+        )
+        .route(
+            "/machines/{machine}/instances/{id}/trace",
+            get(mock_empty_or_404_sse),
+        )
+        .with_state(serve_state.clone());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let state_path = tmp_dir.path().join("bridge-state.json");
+    let mut seed = BTreeMap::new();
+    for id in ["completed-1", "purged-1"] {
+        seed.insert(
+            id.to_string(),
+            PersistedSession {
+                machine: "clean_m".to_string(),
+                channel: "slack".to_string(),
+                reply_target: "C-clean".to_string(),
+                thread_ts: None,
+                instance_id: id.to_string(),
+                delivery_cursor: 5,
+            },
+        );
+    }
+    std::fs::write(
+        &state_path,
+        serde_json::to_vec_pretty(&json!({"sessions": seed})).unwrap(),
+    )
+    .unwrap();
+
+    let mut cfg = ChannelsFile::default();
+    cfg.server.url = format!("http://{addr}");
+    cfg.server.machine = "clean_m".to_string();
+    cfg.routing.state_path = Some(state_path.clone());
+
+    let (slack, _inbound_tx) = StubChannel::new("slack");
+    let cancel = CancellationToken::new();
+    let bridge_task = tokio::spawn({
+        let c = cancel.clone();
+        async move { ChannelBridge::new(cfg, vec![slack]).run(c).await }
+    });
+
+    for _ in 0..40 {
+        let raw = std::fs::read_to_string(&state_path).unwrap_or_default();
+        let val: Value = serde_json::from_str(&raw).unwrap_or_default();
+        if val["sessions"]
+            .as_object()
+            .is_some_and(|m| m.is_empty())
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Give time to confirm neither session reconnect-loops.
+    tokio::time::sleep(Duration::from_millis(180)).await;
+    cancel.cancel();
+    let _ = bridge_task.await;
+    server_task.abort();
+
+    let final_state: Value =
+        serde_json::from_str(&std::fs::read_to_string(&state_path).unwrap()).unwrap();
+    assert_eq!(final_state["sessions"], json!({}));
+    assert_eq!(status_checks.load(Ordering::SeqCst), 1);
+
+    let reqs = serve_state.trace_requests.lock().await;
+    assert_eq!(
+        reqs.iter().filter(|(id, _, _)| id == "completed-1").count(),
+        1
+    );
+    assert_eq!(
+        reqs.iter().filter(|(id, _, _)| id == "purged-1").count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn failed_outbound_delivery_does_not_advance_cursor_and_retries_on_reconnect() {
+    let serve_state = MockServeState::default();
+
+    async fn mock_retry_sse(
+        Path((_machine, id)): Path<(String, String)>,
+        Query(query): Query<TraceQuery>,
+        headers: HeaderMap,
+        State(st): State<MockServeState>,
+    ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+        let hdr_id = headers
+            .get("last-event-id")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u64>().ok());
+        st.trace_requests
+            .lock()
+            .await
+            .push((id, query.after, hdr_id));
+        let since = query.after.or(hdr_id).unwrap_or(0);
+        let all = vec![
+            (
+                1u64,
+                json!({
+                    "seq": 1,
+                    "kind": "event_emitted",
+                    "event": "REPLY",
+                    "payload": {"text": "first-ok"},
+                }),
+            ),
+            (
+                2u64,
+                json!({
+                    "seq": 2,
+                    "kind": "event_emitted",
+                    "event": "REPLY",
+                    "payload": {"text": "retry-me"},
+                }),
+            ),
+        ];
+        let frames: Vec<Result<Event, Infallible>> = all
+            .into_iter()
+            .filter(|(seq, _)| *seq > since)
+            .map(|(seq, body)| Ok(Event::default().id(seq.to_string()).data(body.to_string())))
+            .collect();
+        Sse::new(tokio_stream::iter(frames))
+    }
+
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let state_path = tmp_dir.path().join("bridge-state.json");
+    let mut seed = BTreeMap::new();
+    seed.insert(
+        "retry-1".to_string(),
+        PersistedSession {
+            machine: "retry_m".to_string(),
+            channel: "slack".to_string(),
+            reply_target: "C-retry".to_string(),
+            thread_ts: None,
+            instance_id: "retry-1".to_string(),
+            delivery_cursor: 0,
+        },
+    );
+    std::fs::write(
+        &state_path,
+        serde_json::to_vec_pretty(&json!({"sessions": seed})).unwrap(),
+    )
+    .unwrap();
+
+    let app = Router::new()
+        .route("/health", get(mock_health))
+        .route(
+            "/machines/{machine}/instances/{id}",
+            get(|| async { Json(json!({"id": "retry-1", "status": "waiting", "done": false})) }),
+        )
+        .route(
+            "/machines/{machine}/instances/{id}/trace",
+            get(mock_retry_sse),
+        )
+        .with_state(serve_state.clone());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let mut cfg = ChannelsFile::default();
+    cfg.server.url = format!("http://{addr}");
+    cfg.server.machine = "retry_m".to_string();
+    cfg.routing.state_path = Some(state_path.clone());
+
+    let (slack, _tx) = StubChannel::new("slack");
+    // Fail seq=1 once and assert reconnect starts at after=0 without advancing the cursor.
+    slack.fail_next_sends.store(1, Ordering::SeqCst);
+
+    let cancel = CancellationToken::new();
+    let bridge_task = tokio::spawn({
+        let c = cancel.clone();
+        let ch = slack.clone();
+        async move { ChannelBridge::new(cfg, vec![ch]).run(c).await }
+    });
+
+    for _ in 0..60 {
+        let raw = std::fs::read_to_string(&state_path).unwrap_or_default();
+        let val: Value = serde_json::from_str(&raw).unwrap_or_default();
+        let cursor = val["sessions"]["retry-1"]["delivery_cursor"]
+            .as_u64()
+            .unwrap_or(0);
+        if slack.sent.lock().await.len() >= 2 && cursor >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    cancel.cancel();
+    let _ = bridge_task.await;
+    server_task.abort();
+
+    let contents: Vec<String> = slack
+        .sent
+        .lock()
+        .await
+        .iter()
+        .map(|m| m.content.clone())
+        .collect();
+    assert_eq!(contents, vec!["first-ok", "retry-me"]);
+
+    let reqs = serve_state.trace_requests.lock().await;
+    assert!(reqs.len() >= 2, "expected retry reconnect, got {reqs:?}");
+    assert_eq!(reqs[0].1, Some(0));
+    assert_eq!(reqs[1].1, Some(0), "failed seq 1 must not advance cursor");
+
+    let final_state: Value =
+        serde_json::from_str(&std::fs::read_to_string(&state_path).unwrap()).unwrap();
+    assert_eq!(final_state["sessions"]["retry-1"]["delivery_cursor"], 2);
+}
+
+#[tokio::test]
+async fn starness_client_sends_bearer_token_when_configured() {
+    type AuthLog = Arc<Mutex<Vec<(String, Option<String>)>>>;
+    let seen_auth: AuthLog = Arc::new(Mutex::new(Vec::new()));
+    let log_ensure = Arc::clone(&seen_auth);
+    let log_get = Arc::clone(&seen_auth);
+    let log_event = Arc::clone(&seen_auth);
+    let log_trace = Arc::clone(&seen_auth);
+
+    let app = Router::new()
+        .route(
+            "/machines/{machine}/instances",
+            post(move |headers: HeaderMap| {
+                let l = Arc::clone(&log_ensure);
+                async move {
+                    let auth = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string);
+                    l.lock().await.push(("ensure".to_string(), auth));
+                    Json(json!({"id": "i1", "status": "waiting"}))
+                }
+            }),
+        )
+        .route(
+            "/machines/{machine}/instances/{id}",
+            get(move |headers: HeaderMap| {
+                let l = Arc::clone(&log_get);
+                async move {
+                    let auth = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string);
+                    l.lock().await.push(("get".to_string(), auth));
+                    Json(json!({"id": "i1", "status": "waiting", "done": false}))
+                }
+            }),
+        )
+        .route(
+            "/machines/{machine}/instances/{id}/events",
+            post(move |headers: HeaderMap| {
+                let l = Arc::clone(&log_event);
+                async move {
+                    let auth = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string);
+                    l.lock().await.push(("event".to_string(), auth));
+                    Json(json!({"id": "i1", "status": "running"}))
+                }
+            }),
+        )
+        .route(
+            "/machines/{machine}/instances/{id}/trace",
+            get(move |headers: HeaderMap| {
+                let l = Arc::clone(&log_trace);
+                async move {
+                    let auth = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string);
+                    l.lock().await.push(("trace".to_string(), auth));
+                    Sse::new(tokio_stream::iter(Vec::<Result<Event, Infallible>>::new()))
+                }
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = StarnessClient::with_auth_token(format!("http://{addr}"), Some("secret-tok".into()));
+    client.ensure_instance("m", "i1", None).await.unwrap();
+    assert!(client.get_instance("m", "i1").await.unwrap().is_some());
+    client
+        .send_event("m", "i1", &json!({"type": "PING"}))
+        .await
+        .unwrap();
+    let (tx, _rx) = mpsc::channel(4);
+    client
+        .stream_trace_since("m", "i1", 0, tx, CancellationToken::new())
+        .await
+        .unwrap();
+    server_task.abort();
+
+    let logged = seen_auth.lock().await;
+    assert_eq!(
+        *logged,
+        vec![
+            ("ensure".to_string(), Some("Bearer secret-tok".to_string())),
+            ("get".to_string(), Some("Bearer secret-tok".to_string())),
+            ("event".to_string(), Some("Bearer secret-tok".to_string())),
+            ("trace".to_string(), Some("Bearer secret-tok".to_string())),
+        ]
+    );
 }
 
 #[tokio::test]
