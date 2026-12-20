@@ -369,9 +369,6 @@ enum Commands {
     McpBridge {
         #[arg(long)]
         addr: String,
-
-        #[arg(long)]
-        token: String,
     },
 }
 
@@ -692,7 +689,7 @@ fn main() -> ExitCode {
         Commands::Auth { action } => run_auth(action),
         Commands::Pricing { action } => run_pricing(action),
         Commands::Models { action } => run_models(action),
-        Commands::McpBridge { addr, token } => run_mcp_bridge(&addr, &token),
+        Commands::McpBridge { addr } => run_mcp_bridge(&addr),
     }
 }
 
@@ -1408,7 +1405,15 @@ fn read_secret_from_stdin(account: &str) -> std::io::Result<String> {
     Ok(buf)
 }
 
-fn run_mcp_bridge(addr: &str, token: &str) -> ExitCode {
+fn run_mcp_bridge(addr: &str) -> ExitCode {
+    let token_env = starness_runtime::builtins::mcp::MCP_BRIDGE_TOKEN_ENV;
+    let token = match std::env::var(token_env) {
+        Ok(val) if !val.trim().is_empty() => val,
+        _ => {
+            eprintln!("error: missing required environment variable `{token_env}` for mcp-bridge");
+            return ExitCode::FAILURE;
+        }
+    };
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -1419,7 +1424,7 @@ fn run_mcp_bridge(addr: &str, token: &str) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match rt.block_on(starness_runtime::builtins::mcp::run_stdio_bridge(addr, token)) {
+    match rt.block_on(starness_runtime::builtins::mcp::run_stdio_bridge(addr, &token)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("error: mcp-bridge failed: {err:#}");

@@ -31,6 +31,41 @@ use crate::usage::UsageSample;
 use crate::{HostCallbacks, StarnessActor};
 use starness_ir::{BillingMode, ModelPricing, TokenUsage};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AcpPermissionPolicy {
+    #[default]
+    AutoApprove,
+    ReadOnly,
+    DenyAll,
+}
+
+impl AcpPermissionPolicy {
+    pub fn from_agent_spec(agent: &serde_json::Map<String, Value>) -> anyhow::Result<Self> {
+        let raw = agent
+            .get("permission_mode")
+            .or_else(|| agent.get("config").and_then(|c| c.get("permission_mode")))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        match raw {
+            None => Ok(Self::AutoApprove),
+            Some(mode) => Self::parse(mode),
+        }
+    }
+
+    pub fn parse(raw: &str) -> anyhow::Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto_approve" | "auto-approve" | "auto" | "acceptedits" | "accept_edits"
+            | "bypasspermissions" => Ok(Self::AutoApprove),
+            "read_only" | "read-only" | "readonly" | "plan" => Ok(Self::ReadOnly),
+            "deny_all" | "deny-all" | "deny" | "none" => Ok(Self::DenyAll),
+            other => bail!(
+                "unsupported ACP `permission_mode` `{other}` (expected `auto_approve`, `read_only`, or `deny_all`)"
+            ),
+        }
+    }
+}
+
 /// Executes a single ACP prompt turn against a configured `AcpAgent` subprocess over `stdio`.
 pub async fn execute_acp_turn(
     exec: &ExecCtx,
@@ -114,6 +149,7 @@ async fn execute_acp_turn_inner(
         )
     });
     let config_map = agent.get("config").and_then(Value::as_object);
+    let permission_policy = AcpPermissionPolicy::from_agent_spec(agent)?;
     let mcp_server = TurnMcpServer::start_if_configured(exec, &input).await?;
     let bridge_spec = mcp_server.as_ref().map(|s| s.launch_spec().clone());
 
@@ -226,6 +262,7 @@ async fn execute_acp_turn_inner(
         &canonical_cwd,
         model,
         config_map.as_ref(),
+        permission_policy,
         mcp_server.as_ref(),
         context_block.as_deref(),
         prompt_text,
@@ -291,6 +328,9 @@ async fn execute_claude_cli_turn(
         .unwrap_or("");
 
     if let Some(spec) = bridge_spec {
+        for (k, v) in &spec.env {
+            cmd.env(k, v);
+        }
         cmd.arg(format!("--mcp-config={}", spec.to_claude_mcp_config_json()))
             .arg("--strict-mcp-config");
         if perm_mode == "plan" {
@@ -408,6 +448,9 @@ async fn execute_codex_cli_turn(
         .stderr(Stdio::piped());
 
     if let Some(spec) = bridge_spec {
+        for (k, v) in &spec.env {
+            cmd.env(k, v);
+        }
         cmd.args(spec.to_codex_cli_args());
     }
     if !model.is_empty() {
@@ -569,6 +612,7 @@ async fn run_acp_client_session(
     cwd: &Path,
     model: &str,
     config_map: Option<&serde_json::Map<String, Value>>,
+    permission_policy: AcpPermissionPolicy,
     mcp_server: Option<&TurnMcpServer>,
     context_block: Option<&str>,
     prompt_text: &str,
@@ -593,7 +637,7 @@ async fn run_acp_client_session(
                 "clientCapabilities": {
                     "fs": {
                         "readTextFile": true,
-                        "writeTextFile": true,
+                        "writeTextFile": permission_policy == AcpPermissionPolicy::AutoApprove,
                     },
                     "terminal": false,
                 },
@@ -613,6 +657,7 @@ async fn run_acp_client_session(
         &mut reader,
         &mut stdin,
         cwd,
+        permission_policy,
         &mut accumulated_text,
         &mut updates,
     )
@@ -646,6 +691,7 @@ async fn run_acp_client_session(
         &mut reader,
         &mut stdin,
         cwd,
+        permission_policy,
         &mut accumulated_text,
         &mut updates,
     )
@@ -683,6 +729,7 @@ async fn run_acp_client_session(
             &mut reader,
             &mut stdin,
             cwd,
+            permission_policy,
             &mut accumulated_text,
             &mut updates,
         )
@@ -722,6 +769,7 @@ async fn run_acp_client_session(
                     &mut reader,
                     &mut stdin,
                     cwd,
+                    permission_policy,
                     &mut accumulated_text,
                     &mut updates,
                 )
@@ -764,6 +812,7 @@ async fn run_acp_client_session(
         &mut reader,
         &mut stdin,
         cwd,
+        permission_policy,
         &mut accumulated_text,
         &mut updates,
     )
@@ -800,6 +849,7 @@ async fn run_acp_client_session(
                     &mut reader,
                     &mut stdin,
                     cwd,
+                    permission_policy,
                     &mut accumulated_text,
                     &mut updates,
                 )
@@ -832,12 +882,14 @@ async fn send_jsonrpc<W: AsyncWrite + Unpin>(writer: &mut W, msg: &Value) -> any
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn await_rpc_response<W: AsyncWrite + Unpin>(
     exec: &ExecCtx,
     expected_id: u64,
     reader: &mut tokio::io::Lines<BufReader<ChildStdout>>,
     writer: &mut W,
     cwd: &Path,
+    permission_policy: AcpPermissionPolicy,
     accumulated_text: &mut String,
     updates: &mut Vec<Value>,
 ) -> anyhow::Result<Value> {
@@ -901,7 +953,9 @@ async fn await_rpc_response<W: AsyncWrite + Unpin>(
         // 2. Agent-to-client request (`method` + `id`)
         if let (Some(method), Some(req_id)) = (msg.get("method").and_then(Value::as_str), msg.get("id"))
         {
-            let reply = handle_agent_client_request(method, msg.get("params"), cwd, req_id).await;
+            let reply =
+                handle_agent_client_request(method, msg.get("params"), cwd, req_id, permission_policy)
+                    .await;
             send_jsonrpc(writer, &reply).await?;
             continue;
         }
@@ -1270,11 +1324,47 @@ fn extract_chunk_text(update: &Value, out: &mut String) {
     }
 }
 
+fn is_read_only_permission_request(params: Option<&Value>) -> bool {
+    let kind = params
+        .and_then(|p| p.get("toolCall"))
+        .and_then(|tc| tc.get("kind"))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase());
+    matches!(
+        kind.as_deref(),
+        Some("read" | "search" | "fetch" | "think")
+    )
+}
+
+fn select_permission_option<'a>(params: Option<&'a Value>, needle: &str) -> Option<&'a str> {
+    params
+        .and_then(|p| p.get("options"))
+        .and_then(Value::as_array)
+        .and_then(|opts| {
+            opts.iter().find(|o| {
+                o.get("kind")
+                    .and_then(Value::as_str)
+                    .is_some_and(|k| k.to_ascii_lowercase().contains(needle))
+            })
+        })
+        .and_then(|o| o.get("optionId").or_else(|| o.get("id")))
+        .and_then(Value::as_str)
+}
+
+fn permission_outcome_response(req_id: &Value, outcome: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "result": { "outcome": outcome }
+    })
+}
+
 async fn handle_agent_client_request(
     method: &str,
     params: Option<&Value>,
     cwd: &Path,
     req_id: &Value,
+    permission_policy: AcpPermissionPolicy,
 ) -> Value {
     match method {
         "fs/read_text_file" => {
@@ -1294,6 +1384,13 @@ async fn handle_agent_client_request(
             }
         }
         "fs/write_text_file" => {
+            if permission_policy != AcpPermissionPolicy::AutoApprove {
+                return jsonrpc_err(
+                    req_id,
+                    -32001,
+                    "fs/write_text_file denied by ACP permission policy",
+                );
+            }
             let Some(path_str) = params.and_then(|p| p.get("path")).and_then(Value::as_str) else {
                 return jsonrpc_err(req_id, -32602, "missing `path`");
             };
@@ -1318,33 +1415,49 @@ async fn handle_agent_client_request(
                 Err(e) => jsonrpc_err(req_id, -32001, &e),
             }
         }
+        "terminal/create" => {
+            if permission_policy != AcpPermissionPolicy::AutoApprove {
+                return jsonrpc_err(
+                    req_id,
+                    -32001,
+                    "terminal/create denied by ACP permission policy",
+                );
+            }
+            jsonrpc_err(req_id, -32601, &format!("unsupported client method `{method}`"))
+        }
         "session/request_permission" => {
-            let first_option_id = params
-                .and_then(|p| p.get("options"))
-                .and_then(Value::as_array)
-                .and_then(|opts| {
-                    opts.iter()
-                        .find(|o| {
-                            o.get("kind")
+            let allow_request = match permission_policy {
+                AcpPermissionPolicy::AutoApprove => true,
+                AcpPermissionPolicy::ReadOnly => is_read_only_permission_request(params),
+                AcpPermissionPolicy::DenyAll => false,
+            };
+            if allow_request {
+                let option_id = select_permission_option(params, "allow")
+                    .or_else(|| {
+                        if permission_policy == AcpPermissionPolicy::AutoApprove {
+                            params
+                                .and_then(|p| p.get("options"))
+                                .and_then(Value::as_array)
+                                .and_then(|opts| opts.first())
+                                .and_then(|o| o.get("optionId").or_else(|| o.get("id")))
                                 .and_then(Value::as_str)
-                                .is_some_and(|k| k.contains("allow"))
-                        })
-                        .or_else(|| opts.first())
-                })
-                .and_then(|o| o.get("optionId").or_else(|| o.get("id")))
-                .and_then(Value::as_str)
-                .unwrap_or("allow");
-
-            json!({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": {
-                    "outcome": {
-                        "outcome": "selected",
-                        "optionId": first_option_id,
-                    }
-                }
-            })
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or("allow");
+                return permission_outcome_response(
+                    req_id,
+                    json!({ "outcome": "selected", "optionId": option_id }),
+                );
+            }
+            let reject_opt = select_permission_option(params, "reject")
+                .or_else(|| select_permission_option(params, "deny"));
+            let outcome = match reject_opt {
+                Some(option_id) => json!({ "outcome": "selected", "optionId": option_id }),
+                None => json!({ "outcome": "cancelled" }),
+            };
+            permission_outcome_response(req_id, outcome)
         }
         _ => jsonrpc_err(req_id, -32601, &format!("unsupported client method `{method}`")),
     }
@@ -2141,5 +2254,152 @@ chart = statechart(
             .await
             .expect("acp server join")
             .expect("acp server clean exit");
+    }
+
+    #[tokio::test]
+    async fn enforces_acp_permission_policy_on_requests_and_writes() {
+        let dir = std::env::temp_dir().join(format!(
+            "starness_acp_perm_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let target = dir.join("note.txt");
+        let target_str = target.to_string_lossy().into_owned();
+
+        let write_params = json!({ "path": target_str, "content": "hello" });
+        let req_id = json!(7);
+
+        let deny_write = handle_agent_client_request(
+            "fs/write_text_file",
+            Some(&write_params),
+            &dir,
+            &req_id,
+            AcpPermissionPolicy::DenyAll,
+        )
+        .await;
+        assert_eq!(deny_write["error"]["code"], -32001);
+        assert!(!target.exists());
+
+        let ro_write = handle_agent_client_request(
+            "fs/write_text_file",
+            Some(&write_params),
+            &dir,
+            &req_id,
+            AcpPermissionPolicy::ReadOnly,
+        )
+        .await;
+        assert_eq!(ro_write["error"]["code"], -32001);
+        assert!(!target.exists());
+
+        let ro_term = handle_agent_client_request(
+            "terminal/create",
+            Some(&json!({ "command": "rm -rf /" })),
+            &dir,
+            &req_id,
+            AcpPermissionPolicy::ReadOnly,
+        )
+        .await;
+        assert_eq!(ro_term["error"]["code"], -32001);
+
+        let auto_write = handle_agent_client_request(
+            "fs/write_text_file",
+            Some(&write_params),
+            &dir,
+            &req_id,
+            AcpPermissionPolicy::AutoApprove,
+        )
+        .await;
+        assert!(auto_write["error"].is_null(), "unexpected error: {auto_write}");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "hello");
+
+        let edit_perm = json!({
+            "toolCall": { "kind": "edit", "title": "Write file" },
+            "options": [
+                { "optionId": "allow_once", "kind": "allow_once" },
+                { "optionId": "reject_once", "kind": "reject_once" }
+            ]
+        });
+        let read_perm = json!({
+            "toolCall": { "kind": "read", "title": "Read file" },
+            "options": [
+                { "optionId": "allow_once", "kind": "allow_once" },
+                { "optionId": "reject_once", "kind": "reject_once" }
+            ]
+        });
+        let no_reject_perm = json!({
+            "toolCall": { "kind": "execute", "title": "Run shell" },
+            "options": [{ "optionId": "allow_once", "kind": "allow_once" }]
+        });
+
+        let auto_reply = handle_agent_client_request(
+            "session/request_permission",
+            Some(&edit_perm),
+            &dir,
+            &req_id,
+            AcpPermissionPolicy::AutoApprove,
+        )
+        .await;
+        assert_eq!(auto_reply["result"]["outcome"]["optionId"], "allow_once");
+
+        let ro_edit_reply = handle_agent_client_request(
+            "session/request_permission",
+            Some(&edit_perm),
+            &dir,
+            &req_id,
+            AcpPermissionPolicy::ReadOnly,
+        )
+        .await;
+        assert_eq!(ro_edit_reply["result"]["outcome"]["optionId"], "reject_once");
+
+        let ro_read_reply = handle_agent_client_request(
+            "session/request_permission",
+            Some(&read_perm),
+            &dir,
+            &req_id,
+            AcpPermissionPolicy::ReadOnly,
+        )
+        .await;
+        assert_eq!(ro_read_reply["result"]["outcome"]["optionId"], "allow_once");
+
+        let deny_read_reply = handle_agent_client_request(
+            "session/request_permission",
+            Some(&read_perm),
+            &dir,
+            &req_id,
+            AcpPermissionPolicy::DenyAll,
+        )
+        .await;
+        assert_eq!(deny_read_reply["result"]["outcome"]["optionId"], "reject_once");
+
+        let deny_cancelled = handle_agent_client_request(
+            "session/request_permission",
+            Some(&no_reject_perm),
+            &dir,
+            &req_id,
+            AcpPermissionPolicy::DenyAll,
+        )
+        .await;
+        assert_eq!(deny_cancelled["result"]["outcome"]["outcome"], "cancelled");
+
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let mut agent_map = serde_json::Map::new();
+        assert_eq!(
+            AcpPermissionPolicy::from_agent_spec(&agent_map).unwrap(),
+            AcpPermissionPolicy::AutoApprove
+        );
+        agent_map.insert("config".to_owned(), json!({ "permission_mode": "plan" }));
+        assert_eq!(
+            AcpPermissionPolicy::from_agent_spec(&agent_map).unwrap(),
+            AcpPermissionPolicy::ReadOnly
+        );
+        agent_map.insert("config".to_owned(), json!({ "permission_mode": "deny_all" }));
+        assert_eq!(
+            AcpPermissionPolicy::from_agent_spec(&agent_map).unwrap(),
+            AcpPermissionPolicy::DenyAll
+        );
+        agent_map.insert("config".to_owned(), json!({ "permission_mode": "bogus" }));
+        assert!(AcpPermissionPolicy::from_agent_spec(&agent_map).is_err());
     }
 }

@@ -397,7 +397,12 @@ for raw in sys.stdin:
         # Verify the CLI passed its own native `starness mcp-bridge` binary!
         assert os.path.basename(srv["command"]).startswith("starness"), f"expected native starness binary, got {srv}"
         assert srv["args"][0] == "mcp-bridge", f"unexpected args: {srv}"
-        mcp_proc = subprocess.Popen([srv["command"]] + srv["args"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        assert "--token" not in srv["args"], f"token leaked into args: {srv}"
+        bridge_env = os.environ.copy()
+        for entry in srv.get("env", []):
+            bridge_env[entry["name"]] = entry["value"]
+        assert "STARNESS_MCP_BRIDGE_TOKEN" in bridge_env, f"missing bridge token env: {srv}"
+        mcp_proc = subprocess.Popen([srv["command"]] + srv["args"], env=bridge_env, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         mcp_rpc(mcp_proc, 1, "initialize", {"protocolVersion": "2024-11-05"})
         send_acp({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": "cli-sess-1"}})
     elif m == "session/prompt":

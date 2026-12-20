@@ -3332,7 +3332,7 @@ chart = machine(
         // provided in `session/new`, calls `tools/list` + `tools/call` (`read_tool`, invalid
         // `artifact_tool` -> self-repair -> `replace`, `append`, and `once`), and completes turn.
         let mock_acp_agent_py = r#"
-import json, subprocess, sys
+import json, os, subprocess, sys
 
 def send_acp(obj):
     sys.stdout.write(json.dumps(obj) + "\n")
@@ -3358,8 +3358,13 @@ for raw in sys.stdin:
         servers = req["params"]["mcpServers"]
         assert len(servers) == 1, f"expected 1 mcpServer, got {servers}"
         srv = servers[0]
+        assert "--token" not in srv["args"], f"token leaked into args: {srv}"
+        bridge_env = os.environ.copy()
+        for entry in srv.get("env", []):
+            bridge_env[entry["name"]] = entry["value"]
         mcp_proc = subprocess.Popen(
             [srv["command"]] + srv["args"],
+            env=bridge_env,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
         )
@@ -3811,7 +3816,7 @@ chart = machine(
     #[tokio::test]
     async fn invoke_agent_state_context_and_update_and_artifact_helpers_work_end_to_end() {
         let mock_agent_py = r#"
-import json, subprocess, sys
+import json, os, subprocess, sys
 
 def send_acp(obj):
     sys.stdout.write(json.dumps(obj) + "\n")
@@ -3833,7 +3838,11 @@ for raw in sys.stdin:
         send_acp({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1, "agentCapabilities": {}}})
     elif m == "session/new":
         srv = req["params"]["mcpServers"][0]
-        mcp_proc = subprocess.Popen([srv["command"]] + srv["args"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        assert "--token" not in srv["args"], f"token leaked into args: {srv}"
+        bridge_env = os.environ.copy()
+        for entry in srv.get("env", []):
+            bridge_env[entry["name"]] = entry["value"]
+        mcp_proc = subprocess.Popen([srv["command"]] + srv["args"], env=bridge_env, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         mcp_rpc(mcp_proc, 1, "initialize", {"protocolVersion": "2024-11-05"})
         send_acp({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": "ctx-sess-1"}})
     elif m == "session/prompt":
