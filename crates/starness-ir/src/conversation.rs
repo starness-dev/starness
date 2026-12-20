@@ -1,3 +1,12 @@
+//! Canonical conversation IR owned by `starness-ir`.
+//!
+//! [`CanonicalMessage`] serializes as `{ "role": "...", "parts": [...] }` using snake_case
+//! externally tagged [`ContentPart`] variants (avoiding `#[serde(flatten)]` and internally tagged
+//! numeric enums so `serde_json/arbitrary_precision` round-trips cleanly). Provider adapters such as
+//! `genai` in `starness-runtime` translate into this schema at the edge; unrecognized or opaque
+//! provider blocks (e.g. Anthropic `redacted_thinking`, OpenRouter `reasoning_details`) round-trip
+//! losslessly through [`ContentPart::Custom`].
+
 use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
@@ -64,6 +73,13 @@ pub enum ContentPart {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
         data_url_or_ref: String,
+    },
+    Custom {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model_name: Option<String>,
+        data: Value,
     },
 }
 
@@ -499,6 +515,7 @@ fn push_canonical_message(out: &mut Vec<NormalizedMessage>, msg: CanonicalMessag
                     Some(data_url_or_ref.as_str()),
                 ));
             }
+            ContentPart::Custom { .. } => {}
         }
     }
 
@@ -712,12 +729,34 @@ mod tests {
                     name: Some("shot.png".to_owned()),
                     data_url_or_ref: "data:image/png;base64,aGVsbG8=".to_owned(),
                 },
+                ContentPart::Custom {
+                    provider: Some("anthropic".to_owned()),
+                    model_name: Some("claude-haiku-5-5".to_owned()),
+                    data: json!({"type": "redacted_thinking", "data": "enc_123", "index": 0}),
+                },
             ],
         };
 
         let val = serde_json::to_value(&msg).expect("serialize");
         let decoded: CanonicalMessage = serde_json::from_value(val).expect("deserialize");
         assert_eq!(decoded, msg);
+        assert!(!msg.text().contains("enc_123"));
+        assert!(!msg.text().contains("redacted_thinking"));
+
+        let normalized = normalize_conversation(&[serde_json::to_value(&msg).expect("to_value")]);
+        assert_eq!(normalized.len(), 2);
+        assert_eq!(normalized[0].text, "Running checks");
+        assert_eq!(
+            normalized[0].reasoning.as_deref(),
+            Some("Inspecting workspace")
+        );
+        assert_eq!(normalized[0].tool_calls.len(), 1);
+        assert_eq!(normalized[1].role, MessageRole::Tool);
+        assert!(
+            normalized
+                .iter()
+                .all(|m| !m.text.contains("enc_123") && !m.text.contains("redacted_thinking"))
+        );
     }
 
     #[test]

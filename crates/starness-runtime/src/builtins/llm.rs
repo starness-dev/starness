@@ -11,13 +11,14 @@ use std::time::Duration;
 
 use anyhow::{Context, bail};
 use futures::StreamExt;
-use genai::Client;
+use genai::adapter::AdapterKind;
 use genai::chat::{
     Binary, BinarySource, CacheControl, ChatMessage, ChatOptions, ChatRequest, ChatResponseFormat,
-    ChatRole, ChatStreamEvent, ContentPart, JsonSpec, MessageContent, MessageOptions,
+    ChatRole, ChatStreamEvent, ContentPart, CustomPart, JsonSpec, MessageContent, MessageOptions,
     ReasoningEffort, StopReason, Tool, ToolCall, ToolChoice, ToolResponse, Usage,
 };
 use genai::resolver::{AuthData, Endpoint};
+use genai::{Client, ModelIden};
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
 
@@ -36,6 +37,17 @@ use starness_ir::{
     BillingMode, CanonicalMessage, ContentPart as IrContentPart, MessageRole, ModelPricing,
     TokenUsage,
 };
+
+fn adapter_kind_to_wire(kind: AdapterKind) -> String {
+    match kind {
+        AdapterKind::Custom(n) => format!("genai_{n}"),
+        other => other.as_lower_str().to_owned(),
+    }
+}
+
+fn adapter_kind_from_wire(raw: &str) -> Option<AdapterKind> {
+    AdapterKind::from_lower_str(&raw.trim().to_ascii_lowercase())
+}
 
 pub fn genai_to_canonical(msg: &ChatMessage) -> CanonicalMessage {
     let role = match msg.role {
@@ -79,9 +91,20 @@ pub fn genai_to_canonical(msg: &ChatMessage) -> CanonicalMessage {
                     data_url_or_ref,
                 });
             }
-            ContentPart::Custom(custom) => parts.push(IrContentPart::Text {
-                text: custom.data.to_string(),
-            }),
+            ContentPart::Custom(custom) => {
+                let (provider, model_name) = match &custom.model_iden {
+                    Some(iden) => (
+                        Some(adapter_kind_to_wire(iden.adapter_kind)),
+                        Some(iden.model_name.to_string()),
+                    ),
+                    None => (None, None),
+                };
+                parts.push(IrContentPart::Custom {
+                    provider,
+                    model_name,
+                    data: custom.data.clone(),
+                });
+            }
         }
     }
     CanonicalMessage { role, parts }
@@ -147,6 +170,21 @@ pub fn canonical_to_genai(msg: &CanonicalMessage) -> ChatMessage {
                     Binary::from_url(content_type.clone(), data_url_or_ref.clone(), name.clone())
                 };
                 parts.push(ContentPart::Binary(binary));
+            }
+            IrContentPart::Custom {
+                provider,
+                model_name,
+                data,
+            } => {
+                let model_iden = provider
+                    .as_deref()
+                    .and_then(adapter_kind_from_wire)
+                    .zip(model_name.as_deref())
+                    .map(|(kind, model)| ModelIden::new(kind, model));
+                parts.push(ContentPart::Custom(CustomPart {
+                    model_iden,
+                    data: data.clone(),
+                }));
             }
         }
     }
@@ -1158,12 +1196,29 @@ mod tests {
             }),
             ContentPart::from_binary_base64("image/png", "iVBORw0KGgo=", Some("shot.png".to_owned())),
             ContentPart::from_binary_url("image/jpeg", "https://example.com/a.jpg", None),
+            ContentPart::Custom(CustomPart {
+                model_iden: Some(ModelIden::new(AdapterKind::Anthropic, "claude-haiku-5-5")),
+                data: json!({"type": "redacted_thinking", "data": "enc_blob_123"}),
+            }),
+            ContentPart::Custom(CustomPart {
+                model_iden: Some(ModelIden::new(AdapterKind::OpenRouter, "gpt-6-luna")),
+                data: json!({"type": "reasoning.encrypted", "data": "enc_or_456", "index": 0}),
+            }),
+            ContentPart::Custom(CustomPart {
+                model_iden: None,
+                data: json!({"type": "opaque_no_iden", "payload": 42}),
+            }),
+            ContentPart::Custom(CustomPart {
+                model_iden: Some(ModelIden::new(AdapterKind::Custom(2), "local-model")),
+                data: json!({"type": "custom_adapter", "ok": true}),
+            }),
         ]));
 
         let canonical = genai_to_canonical(&original);
         assert_eq!(canonical.role, MessageRole::Assistant);
-        assert_eq!(canonical.parts.len(), 7);
+        assert_eq!(canonical.parts.len(), 11);
         assert_eq!(canonical.tool_calls().len(), 2);
+        assert_eq!(canonical.text(), "Calling read_file twice.");
 
         let serialized = serde_json::to_value(&canonical).expect("serialize canonical");
         let deserialized: CanonicalMessage =
@@ -1171,7 +1226,7 @@ mod tests {
         assert_eq!(deserialized, canonical);
 
         let restored = canonical_to_genai(&deserialized);
-        assert_eq!(restored.content.len(), 7);
+        assert_eq!(restored.content.len(), 11);
         assert_eq!(restored.content.tool_calls().len(), 2);
         assert_eq!(restored.content.tool_calls()[0].call_id, "call_1");
         assert_eq!(
@@ -1180,6 +1235,45 @@ mod tests {
         );
         assert_eq!(restored.content.tool_calls()[1].call_id, "call_2");
         assert_eq!(restored.content.texts(), vec!["Calling read_file twice."]);
+
+        let custom_parts: Vec<&CustomPart> = restored
+            .content
+            .iter()
+            .filter_map(|part| match part {
+                ContentPart::Custom(custom) => Some(custom),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(custom_parts.len(), 4);
+        assert_eq!(
+            custom_parts[0].model_iden,
+            Some(ModelIden::new(AdapterKind::Anthropic, "claude-haiku-5-5"))
+        );
+        assert_eq!(
+            custom_parts[0].data,
+            json!({"type": "redacted_thinking", "data": "enc_blob_123"})
+        );
+        assert_eq!(
+            custom_parts[1].model_iden,
+            Some(ModelIden::new(AdapterKind::OpenRouter, "gpt-6-luna"))
+        );
+        assert_eq!(
+            custom_parts[1].data,
+            json!({"type": "reasoning.encrypted", "data": "enc_or_456", "index": 0})
+        );
+        assert_eq!(custom_parts[2].model_iden, None);
+        assert_eq!(
+            custom_parts[2].data,
+            json!({"type": "opaque_no_iden", "payload": 42})
+        );
+        assert_eq!(
+            custom_parts[3].model_iden,
+            Some(ModelIden::new(AdapterKind::Custom(2), "local-model"))
+        );
+        assert_eq!(
+            custom_parts[3].data,
+            json!({"type": "custom_adapter", "ok": true})
+        );
 
         let tool_canonical = CanonicalMessage {
             role: MessageRole::Tool,
