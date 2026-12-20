@@ -139,6 +139,7 @@ impl ChartEngineHost {
             .with_tools(tools)
             .with_statecharts(statecharts)
             .with_clock(Arc::clone(&self.clock))
+            .with_sandbox(self.callbacks.sandbox.clone())
             .with_cancel_token(cancel_token)
     }
 

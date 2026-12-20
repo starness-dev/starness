@@ -11,6 +11,7 @@ pub mod exec_ctx;
 pub mod mcp_auth;
 pub mod mcp_server;
 pub mod pricing;
+pub mod sandbox;
 pub mod scxml;
 pub mod serve;
 pub mod store;
@@ -53,6 +54,7 @@ pub use engine::{
     ActorView, EngineClock, EngineLifecycle, EngineSnapshot, FatalAbort, MachineStatus, RealClock,
     SimulatedClock, StopReason, TimerDeadline, earliest_wall_epoch_ms,
 };
+pub use sandbox::{ExecSandbox, PreparedCommand};
 pub use timer_scheduler::{
     InMemoryTimerScheduler, NoopTimerScheduler, TimerScheduler, TimerSchedulerEvent,
 };
@@ -136,6 +138,7 @@ pub struct HostCallbacks {
     sync_services: HashMap<String, SyncServiceHandler>,
     async_services: HashMap<String, AsyncServiceHandler>,
     effect_driver: Option<Arc<dyn EffectDriver>>,
+    sandbox: ExecSandbox,
     strict_actions: bool,
     budget_override: Option<starness_ir::BudgetOverride>,
 }
@@ -162,6 +165,7 @@ impl std::fmt::Debug for HostCallbacks {
                 &self.async_services.keys().collect::<Vec<_>>(),
             )
             .field("has_effect_driver", &self.effect_driver.is_some())
+            .field("sandbox", &self.sandbox)
             .field("strict_actions", &self.strict_actions)
             .finish()
     }
@@ -195,6 +199,17 @@ impl HostCallbacks {
     #[must_use]
     pub fn register_builtins(self) -> Self {
         builtins::register_builtin_drivers(self)
+    }
+
+    /// Attaches an [`ExecSandbox`] isolation policy for `@starness/exec` invocations.
+    #[must_use]
+    pub fn with_sandbox(mut self, sandbox: ExecSandbox) -> Self {
+        self.sandbox = sandbox;
+        self
+    }
+
+    pub fn sandbox(&self) -> &ExecSandbox {
+        &self.sandbox
     }
 
     /// Require every action declared in the Starlark statechart to have an explicit Rust handler.

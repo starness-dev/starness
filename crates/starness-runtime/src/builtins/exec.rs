@@ -58,9 +58,20 @@ async fn execute_command_inner(
         bail!("`@starness/exec` `cmd` must contain at least a program name");
     };
 
-    let mut command = Command::new(program);
+    let env_entries: Vec<(String, secrecy::SecretString)> = resolved_envs
+        .into_iter()
+        .collect();
+    let prepared = exec.sandbox().prepare_command(
+        program,
+        args,
+        cwd.as_deref(),
+        &env_entries,
+        stdin_str.is_some(),
+    )?;
+
+    let mut command = Command::new(&prepared.program);
     command
-        .args(args)
+        .args(&prepared.args)
         .kill_on_drop(true)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -77,17 +88,17 @@ async fn execute_command_inner(
         command.stdin(Stdio::null());
     }
 
-    if let Some(dir) = &cwd {
+    if let Some(dir) = &prepared.cwd {
         command.current_dir(dir);
     }
 
-    for (k, val_str) in &resolved_envs {
+    for (k, val_str) in &prepared.host_env {
         command.env(k, val_str.expose_secret());
     }
 
     let mut child = command
         .spawn()
-        .with_context(|| format!("failed to spawn command `{program}`"))?;
+        .with_context(|| format!("failed to spawn command `{}`", prepared.program))?;
 
     #[cfg(unix)]
     let mut pg_guard = ProcessGroupGuard::new(child.id());

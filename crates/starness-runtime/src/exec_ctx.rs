@@ -13,6 +13,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::HostCallbacks;
 use crate::engine::{ActorMailbox, ChildMailboxMap, EngineClock, RealClock};
+use crate::sandbox::ExecSandbox;
 use crate::trace::{ProgressKind, TraceEvent, TraceHub};
 use crate::usage::{BudgetViolation, UsageSample, UsageTracker};
 
@@ -49,7 +50,7 @@ pub struct StateChartRuntimeScope {
 }
 
 /// Explicit per-invocation capability handle carrying tracing, budget accounting,
-/// secret redaction, clock, MCP tool evaluation, and child statechart runtime access.
+/// secret redaction, clock, sandbox, MCP tool evaluation, and child statechart runtime access.
 #[derive(Clone)]
 pub struct ExecCtx {
     trace_hub: Option<Arc<TraceHub>>,
@@ -58,6 +59,7 @@ pub struct ExecCtx {
     tools: Option<ToolRuntimeScope>,
     statecharts: Option<StateChartRuntimeScope>,
     clock: Arc<dyn EngineClock>,
+    sandbox: ExecSandbox,
     cancel_token: CancellationToken,
 }
 
@@ -74,6 +76,7 @@ impl std::fmt::Debug for ExecCtx {
             .field("invoke_meta", &self.invoke_meta)
             .field("has_tools", &self.tools.is_some())
             .field("has_statecharts", &self.statecharts.is_some())
+            .field("sandbox", &self.sandbox)
             .finish_non_exhaustive()
     }
 }
@@ -95,6 +98,7 @@ impl ExecCtx {
             tools: None,
             statecharts: None,
             clock: Arc::new(RealClock::new()),
+            sandbox: ExecSandbox::Local,
             cancel_token: CancellationToken::new(),
         }
     }
@@ -107,6 +111,16 @@ impl ExecCtx {
 
     pub fn clock(&self) -> &Arc<dyn EngineClock> {
         &self.clock
+    }
+
+    #[must_use]
+    pub fn with_sandbox(mut self, sandbox: ExecSandbox) -> Self {
+        self.sandbox = sandbox;
+        self
+    }
+
+    pub fn sandbox(&self) -> &ExecSandbox {
+        &self.sandbox
     }
 
     #[must_use]

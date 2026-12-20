@@ -276,6 +276,10 @@ enum Commands {
         /// Skip static pre-flight check for required `@starness/secrets` before starting execution.
         #[arg(long)]
         skip_preflight: bool,
+
+        /// Execution sandbox for `@starness/exec` (`local`, `docker:<container>`, or `workspace:<dir>`).
+        #[arg(long, default_value = "local", value_name = "SPEC")]
+        sandbox: String,
     },
 
     /// Run one or more `.star` statecharts as a multi-instance HTTP + SSE daemon backed by SQLite.
@@ -311,6 +315,10 @@ enum Commands {
         /// Fail immediately if a metered model has no known pricing instead of warning.
         #[arg(long)]
         require_pricing: bool,
+
+        /// Execution sandbox for `@starness/exec` (`local`, `docker:<container>`, or `workspace:<dir>`).
+        #[arg(long, default_value = "local", value_name = "SPEC")]
+        sandbox: String,
     },
 
     /// Expose a `.star` statechart workflow over `stdio` as an Agent Client Protocol (ACP v1) agent.
@@ -635,11 +643,19 @@ fn main() -> ExitCode {
             require_pricing,
             no_usage_summary,
             skip_preflight,
+            sandbox,
         } => {
             let cli_budget = match build_cli_budget(max_tokens, max_cost_usd, require_pricing) {
                 Ok(b) => b,
                 Err(msg) => {
                     eprintln!("ERROR {msg}");
+                    return ExitCode::from(1);
+                }
+            };
+            let exec_sandbox = match starness_runtime::ExecSandbox::parse_str(&sandbox) {
+                Ok(sb) => sb,
+                Err(err) => {
+                    eprintln!("ERROR {err:#}");
                     return ExitCode::from(1);
                 }
             };
@@ -657,6 +673,7 @@ fn main() -> ExitCode {
                 cli_budget,
                 no_usage_summary,
                 skip_preflight,
+                exec_sandbox,
             )
         }
         Commands::Serve {
@@ -668,6 +685,7 @@ fn main() -> ExitCode {
             max_tokens,
             max_cost_usd,
             require_pricing,
+            sandbox,
         } => {
             let cli_budget = match build_cli_budget(max_tokens, max_cost_usd, require_pricing) {
                 Ok(b) => b,
@@ -676,7 +694,22 @@ fn main() -> ExitCode {
                     return ExitCode::from(1);
                 }
             };
-            run_serve(&paths, export.as_deref(), &ui, &bind, &db, cli_budget)
+            let exec_sandbox = match starness_runtime::ExecSandbox::parse_str(&sandbox) {
+                Ok(sb) => sb,
+                Err(err) => {
+                    eprintln!("ERROR {err:#}");
+                    return ExitCode::from(1);
+                }
+            };
+            run_serve(
+                &paths,
+                export.as_deref(),
+                &ui,
+                &bind,
+                &db,
+                cli_budget,
+                exec_sandbox,
+            )
         }
         Commands::Acp { file, export } => run_acp_server(&file, export.as_deref()),
         Commands::Mcp {
@@ -2271,6 +2304,7 @@ fn run_execute(
     cli_budget: Option<starness_ir::BudgetOverride>,
     no_usage_summary: bool,
     skip_preflight: bool,
+    sandbox: starness_runtime::ExecSandbox,
 ) -> ExitCode {
     let trace_out = match trace_target.map(open_trace_sink).transpose() {
         Ok(sink) => sink,
@@ -2397,6 +2431,7 @@ fn run_execute(
             atif_path,
             cli_budget,
             no_usage_summary,
+            sandbox,
         );
     }
 
@@ -2409,6 +2444,7 @@ fn run_execute(
         atif_path,
         cli_budget,
         no_usage_summary,
+        sandbox,
     )
 }
 
@@ -2535,6 +2571,7 @@ fn run_execute_async(
     atif_path: Option<&Path>,
     cli_budget: Option<starness_ir::BudgetOverride>,
     no_usage_summary: bool,
+    sandbox: starness_runtime::ExecSandbox,
 ) -> ExitCode {
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -2548,7 +2585,8 @@ fn run_execute_async(
     };
 
     let code = rt.block_on(async move {
-        let mut callbacks = build_cli_callbacks(action_names, service_names, true);
+        let mut callbacks =
+            build_cli_callbacks(action_names, service_names, true).with_sandbox(sandbox);
         if let Some(budget) = cli_budget {
             callbacks = callbacks.with_budget_override(budget);
         }
@@ -3085,8 +3123,10 @@ fn run_execute_sync(
     atif_path: Option<&Path>,
     cli_budget: Option<starness_ir::BudgetOverride>,
     no_usage_summary: bool,
+    sandbox: starness_runtime::ExecSandbox,
 ) -> ExitCode {
-    let mut callbacks = build_cli_callbacks(action_names, service_names, false);
+    let mut callbacks =
+        build_cli_callbacks(action_names, service_names, false).with_sandbox(sandbox);
     if let Some(budget) = cli_budget {
         callbacks = callbacks.with_budget_override(budget);
     }
@@ -3239,6 +3279,7 @@ fn run_serve(
     bind: &str,
     db: &str,
     default_budget: Option<starness_ir::BudgetOverride>,
+    sandbox: starness_runtime::ExecSandbox,
 ) -> ExitCode {
     let star_files = match collect_star_files(paths) {
         Ok(list) => list,
@@ -3279,7 +3320,8 @@ fn run_serve(
         let mut action_names = HashSet::new();
         let mut service_names = HashSet::new();
         collect_actions_and_services(&compiled.ir.states, &mut action_names, &mut service_names);
-        let callbacks = build_cli_callbacks(action_names, service_names, true);
+        let callbacks =
+            build_cli_callbacks(action_names, service_names, true).with_sandbox(sandbox.clone());
         machine_ids.push(compiled.ir.id.clone());
         definitions.push(ServeDefinition {
             chart: compiled,
