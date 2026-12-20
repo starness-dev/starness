@@ -3183,6 +3183,19 @@ fn drive_sync(
         }
     }
 
+    if raw_events.is_empty() && runner.is_done() {
+        say!(
+            "[done] machine=`{}` active={:?} done={} output={} context={}",
+            compiled.ir.id,
+            runner.active_states(),
+            runner.is_done(),
+            runner
+                .resolved_output()
+                .unwrap_or_else(|_| runner.output().clone()),
+            runner.context()
+        );
+    }
+
     ExitCode::SUCCESS
 }
 
