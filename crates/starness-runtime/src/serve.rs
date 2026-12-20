@@ -462,6 +462,21 @@ pub async fn serve_charts_http(
     Ok(())
 }
 
+#[derive(Debug)]
+struct InvalidLaunchInputError(anyhow::Error);
+
+impl std::fmt::Display for InvalidLaunchInputError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl std::error::Error for InvalidLaunchInputError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.0.as_ref())
+    }
+}
+
 async fn spawn_or_rehydrate_instance(
     server: &Arc<ServerState>,
     reg: &Arc<RegisteredMachine>,
@@ -488,11 +503,24 @@ async fn spawn_or_rehydrate_instance(
             (saved.created_at_ms, Some(snap))
         }
         None => {
-            if let Some(patch) = context_patch
-                && let Value::Object(ctx_map) = &mut chart.ir.context
-            {
-                for (k, v) in patch {
-                    ctx_map.insert(k.clone(), v.clone());
+            if chart.context_init_callable.is_some() || chart.input_record_type.is_some() {
+                let raw_input_val = context_patch.map(|m| Value::Object(m.clone()));
+                chart.ir.context =
+                    crate::eval_initial_context_for_input(&chart, raw_input_val.as_ref())
+                        .map_err(InvalidLaunchInputError)?;
+            } else if let Some(patch) = context_patch {
+                let patch_val = Value::Object(patch.clone());
+                if let Some(secret_path) = starness_ir::find_secret_marker_path(&patch_val) {
+                    return Err(InvalidLaunchInputError(anyhow::anyhow!(
+                        "secret descriptor at `{secret_path}` cannot be passed into statechart `{}` launch input",
+                        chart.ir.id
+                    ))
+                    .into());
+                }
+                if let Value::Object(ctx_map) = &mut chart.ir.context {
+                    for (k, v) in patch {
+                        ctx_map.insert(k.clone(), v.clone());
+                    }
                 }
             }
             (now_epoch_ms(), None)
@@ -688,6 +716,8 @@ async fn sync_and_maybe_finalize(
 struct CreateInstanceBody {
     #[serde(default)]
     id: Option<String>,
+    #[serde(default)]
+    input: Option<Value>,
     #[serde(default)]
     context: Option<Value>,
     #[serde(default)]
@@ -945,10 +975,26 @@ async fn handle_http_connection(
                 }
             };
 
-            let context_patch = match &req_body.context {
-                None | Some(Value::Null) => None,
-                Some(Value::Object(map)) => Some(map),
-                Some(_) => {
+            let context_patch = match (&req_body.input, &req_body.context) {
+                (Some(inp), Some(ctx)) if !inp.is_null() && !ctx.is_null() => {
+                    return write_json_response(
+                        &mut write_half,
+                        "400 Bad Request",
+                        &json!({"error": "specify either `input` or `context`, not both"}),
+                    )
+                    .await;
+                }
+                (Some(Value::Object(map)), _) => Some(map),
+                (Some(v), _) if !v.is_null() => {
+                    return write_json_response(
+                        &mut write_half,
+                        "400 Bad Request",
+                        &json!({"error": "`input` must be a JSON object"}),
+                    )
+                    .await;
+                }
+                (_, Some(Value::Object(map))) => Some(map),
+                (_, Some(v)) if !v.is_null() => {
                     return write_json_response(
                         &mut write_half,
                         "400 Bad Request",
@@ -956,6 +1002,7 @@ async fn handle_http_connection(
                     )
                     .await;
                 }
+                _ => None,
             };
 
             let instance_id = match req_body.id {
@@ -1013,9 +1060,14 @@ async fn handle_http_connection(
             {
                 Ok(snap) => snap,
                 Err(err) => {
+                    let status = if err.downcast_ref::<InvalidLaunchInputError>().is_some() {
+                        "400 Bad Request"
+                    } else {
+                        "500 Internal Server Error"
+                    };
                     return write_json_response(
                         &mut write_half,
-                        "500 Internal Server Error",
+                        status,
                         &json!({"error": format!("{err:#}")}),
                     )
                     .await;

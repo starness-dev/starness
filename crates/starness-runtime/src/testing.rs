@@ -1896,9 +1896,36 @@ pub fn run_scenario(suite: &CompiledTestSuite, scenario: &ScenarioSpec) -> Scena
     let started = Instant::now();
     let mut failures = Vec::new();
 
-    // Clone chart and apply scenario context overrides.
+    // Clone chart and apply scenario context overrides (or initialize via `input` factory).
     let mut chart = suite.chart.clone();
-    if !scenario.context_overrides.is_empty()
+    if chart.context_init_callable.is_some() || chart.input_record_type.is_some() {
+        let scenario_input = if scenario.context_overrides.is_empty() {
+            None
+        } else {
+            let map: serde_json::Map<String, JsonValue> = scenario
+                .context_overrides
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            Some(JsonValue::Object(map))
+        };
+        match crate::eval_initial_context_for_input(&chart, scenario_input.as_ref()) {
+            Ok(ctx) => chart.ir.context = ctx,
+            Err(e) => {
+                failures.push(format!("failed to initialize statechart context: {e:#}"));
+                return ScenarioReport {
+                    name: scenario.name.clone(),
+                    passed: false,
+                    duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    transitions: 0,
+                    final_states: Vec::new(),
+                    terminal: false,
+                    failures,
+                    invocations: Vec::new(),
+                };
+            }
+        }
+    } else if !scenario.context_overrides.is_empty()
         && let Some(obj) = chart.ir.context.as_object_mut()
     {
         for (k, v) in &scenario.context_overrides {

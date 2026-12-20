@@ -1625,6 +1625,25 @@ async fn send_agent_chunk<W: AsyncWrite + Unpin>(
     .await
 }
 
+fn build_acp_chart_input(chart: &CompiledChart, prompt_text: &str) -> Option<Value> {
+    if let Some(props) = chart
+        .ir
+        .schema
+        .input
+        .as_ref()
+        .and_then(|s| s.json_schema.get("properties"))
+        .and_then(Value::as_object)
+    {
+        if props.contains_key("prompt") {
+            return Some(json!({ "prompt": prompt_text }));
+        }
+        if props.contains_key("task") {
+            return Some(json!({ "task": prompt_text }));
+        }
+    }
+    None
+}
+
 async fn execute_chart_prompt_turn<R, W>(
     base_chart: &CompiledChart,
     session_id: &str,
@@ -1648,7 +1667,11 @@ where
             prev.stop().await;
         }
         let mut turn_chart = base_chart.clone();
-        if let Value::Object(ctx_map) = &mut turn_chart.ir.context {
+        if turn_chart.context_init_callable.is_some() || turn_chart.input_record_type.is_some() {
+            let raw_input = build_acp_chart_input(&turn_chart, prompt_text);
+            turn_chart.ir.context =
+                crate::eval_initial_context_for_input(&turn_chart, raw_input.as_ref())?;
+        } else if let Value::Object(ctx_map) = &mut turn_chart.ir.context {
             if ctx_map.contains_key("prompt") {
                 ctx_map.insert("prompt".to_owned(), Value::String(prompt_text.to_owned()));
             } else if ctx_map.contains_key("task") {
