@@ -1,3 +1,4 @@
+mod cloud;
 mod pull;
 mod term;
 mod tui;
@@ -391,6 +392,15 @@ enum Commands {
         action: ModelsCommand,
     },
 
+    /// Manage Starness Cloud workspaces, deployments, runs, and trace logs.
+    Cloud {
+        #[command(subcommand)]
+        action: cloud::CloudCommand,
+    },
+
+    /// Bundle and deploy a `.star` workflow to Starness Cloud (alias for `starness cloud deploy`).
+    Deploy(cloud::DeployArgs),
+
     /// Internal stdio <-> localhost TCP bridge for turn-scoped MCP tools.
     #[command(name = "mcp-bridge", hide = true)]
     McpBridge {
@@ -748,6 +758,8 @@ fn main() -> ExitCode {
         Commands::Auth { action } => run_auth(action),
         Commands::Pricing { action } => run_pricing(action),
         Commands::Models { action } => run_models(action),
+        Commands::Cloud { action } => cloud::run_cloud(action),
+        Commands::Deploy(args) => cloud::run_deploy(args),
         Commands::McpBridge { addr } => run_mcp_bridge(&addr),
     }
 }
