@@ -1,5 +1,43 @@
 # Changelog
 
+## [0.3.0](https://github.com/starness-dev/starness/compare/v0.2.2...v0.3.0) (2026-12-21)
+
+
+### Features
+
+* **benchmarks:** add 3-way spreadsheet enrichment benchmark and docs walkthrough ([#72](https://github.com/starness-dev/starness/issues/72)) ([32e6c65](https://github.com/starness-dev/starness/commit/32e6c651297f7e41d9e15161230220767a026cf2))
+* **ir,starlark,runtime:** add @starness/clock and scale-to-zero TimerScheduler/wake endpoints ([#79](https://github.com/starness-dev/starness/issues/79)) ([75b7236](https://github.com/starness-dev/starness/commit/75b72363f4ac2f79610fc0d1a94f80060fe79433))
+* **runtime,channels,ci,docs:** harden ?after= SSE trace resume and make channels a pure MESSAGE transport with local cursor state ([#81](https://github.com/starness-dev/starness/issues/81)) ([7369421](https://github.com/starness-dev/starness/commit/736942125268aadafcd95b14820eff4d57d386d4))
+* **runtime,cli,ui,docs:** add serve auth/CORS hardening, crash-safe opt-in purge, and progressive-disclosure docs ([#83](https://github.com/starness-dev/starness/issues/83)) ([e19737e](https://github.com/starness-dev/starness/commit/e19737e547dc16d40f070a2c47c6ae2e27de2cbd))
+* **runtime,cli:** add versioned headless JSON contracts, programmatic API, and structured multi-trial eval reporting ([#82](https://github.com/starness-dev/starness/issues/82)) ([b8dc0b5](https://github.com/starness-dev/starness/commit/b8dc0b56e7bf0608502f4a692b0470e7e3c2a524))
+* **statechart:** expose child usage report and duration_ms on invoke_statechart ([#69](https://github.com/starness-dev/starness/issues/69)) ([c7e9ac1](https://github.com/starness-dev/starness/commit/c7e9ac189d5afa64011212095135f4f7895184d3))
+
+
+### Bug Fixes
+
+* **ir,starlark,ui,cli:** isolate client drafts, fix review anchors, and keep .ui.json open to dynamic widgets ([#80](https://github.com/starness-dev/starness/issues/80)) ([242c728](https://github.com/starness-dev/starness/commit/242c7281e674367085b1f08c9c2701f371a4b182))
+
+
+### Architecture & Refactoring
+
+* **ir,runtime,cli,ui:** add InstanceStore, decoupled BlobStore, and content-type-aware HTTP/MCP media decoding ([#78](https://github.com/starness-dev/starness/issues/78)) ([34aa430](https://github.com/starness-dev/starness/commit/34aa43027b50e5255e32f35dfc41018bb51ce0cc))
+* **ir,runtime,cli:** add typed billing, BudgetOverride, persisted SQLite usage ledger, and hierarchical suite budgets ([#75](https://github.com/starness-dev/starness/issues/75)) ([ea1170f](https://github.com/starness-dev/starness/commit/ea1170f19aa0ee41c314c8d86d7971c5502bf0a8))
+* **ir,runtime,starlark:** add starness_ir::model, StatePath, and algebraic StateNodeDef ([#64](https://github.com/starness-dev/starness/issues/64)) ([e9afa4f](https://github.com/starness-dev/starness/commit/e9afa4f4f4b29f9307e9aae3d48889ed70d34c76))
+* **ir,starlark,runtime,cli,ui:** add canonical conversation IR, env bridge token, and ACP permission policy ([#77](https://github.com/starness-dev/starness/issues/77)) ([8a4e15e](https://github.com/starness-dev/starness/commit/8a4e15e9b2edd898a99a50a79683ba5ff1fd60b4))
+* **ir,starlark,runtime,cli:** add typed secret ontology, full-outcome redaction, and OAuth refresh scrubbing ([#74](https://github.com/starness-dev/starness/issues/74)) ([defdb9d](https://github.com/starness-dev/starness/commit/defdb9dbed4c23886bcc15a488a10446f6a120d8))
+* **ir,starlark,runtime:** add BuiltinService, ServiceRef, EmitPayload, and fix decide grader ([#66](https://github.com/starness-dev/starness/issues/66)) ([f230b0e](https://github.com/starness-dev/starness/commit/f230b0e682f75436108a0929ada8f47dc280641b))
+* **ir,starlark,runtime:** add typed launch input, on_final, structured child cancel, and explicit branch identity ([#76](https://github.com/starness-dev/starness/issues/76)) ([2800f2d](https://github.com/starness-dev/starness/commit/2800f2d7375a378253eb2f5e08309c7f32759504))
+* **ir,starlark,runtime:** centralize schema ontology in starness_ir::schema ([#65](https://github.com/starness-dev/starness/issues/65)) ([31424c7](https://github.com/starness-dev/starness/commit/31424c7c147cc44eb6faeb2215539f6b011c9a42))
+* **ir,starlark,runtime:** replace invoke JSON sentinels with EffectSpec and unified callables ([#68](https://github.com/starness-dev/starness/issues/68)) ([d9744ea](https://github.com/starness-dev/starness/commit/d9744ea9e2efd14c3200d8e9dd8358df6e813213))
+* **runtime,cli:** replace ambient scopes with ExecCtx and EffectDriver ([#73](https://github.com/starness-dev/starness/issues/73)) ([eb17d68](https://github.com/starness-dev/starness/commit/eb17d6865ba11db300a139497d7be6ecb09b6529))
+* **runtime,cli:** replace xstate-statemachine with owned Harel engine ([#71](https://github.com/starness-dev/starness/issues/71)) ([c3a100f](https://github.com/starness-dev/starness/commit/c3a100f701c1f426a27d7041176b1f569eb9a889))
+* **starlark,ir,cli:** isolate internal hooks, unify BUILTIN_MODULES, and consolidate MachineSpans ([#67](https://github.com/starness-dev/starness/issues/67)) ([02a7835](https://github.com/starness-dev/starness/commit/02a7835df74c67b9c84b7cd40a99e068e2ac24c3))
+
+
+### Miscellaneous Chores
+
+* **release:** target 0.3.0 in release-please-config.json ([#89](https://github.com/starness-dev/starness/issues/89)) ([059ee25](https://github.com/starness-dev/starness/commit/059ee25e83eb0da81c052313ac5674b64b4f5eab))
+
 ## [0.2.2](https://github.com/starness-dev/starness/compare/v0.2.1...v0.2.2) (2026-12-15)
 
 
