@@ -1,0 +1,100 @@
+---
+title: "Starness v0.3.0: Owned Harel Engine, Scale-to-Zero Timers & Hardened Serve"
+description: "Starness v0.3.0 ships an owned Rust Harel statechart engine, @starness/clock with scale-to-zero timers, hardened starness serve authentication, versioned headless JSON contracts, resumable SSE traces, and decoupled persistence."
+sidebar:
+  label: "v0.3.0 — 2026-12-20"
+  order: 999700
+---
+
+import { Tabs, TabItem } from "@astrojs/starlight/components";
+
+**Released:** 2026-12-20 · **Version:** `v0.3.0` · [GitHub Release](https://github.com/starness-dev/starness/releases/tag/v0.3.0) · [Full Diff (v0.2.2...v0.3.0)](https://github.com/starness-dev/starness/compare/v0.2.2...v0.3.0)
+
+### Install or upgrade Starness v0.3.0
+
+<Tabs>
+  <TabItem label="Homebrew">
+    ```bash
+    brew upgrade starness-dev/tap/starness
+    ```
+  </TabItem>
+  <TabItem label="Shell">
+    ```bash
+    curl -fsSL https://starness.dev/install.sh | sh
+    ```
+  </TabItem>
+  <TabItem label="Cargo">
+    ```bash
+    cargo install --git https://github.com/starness-dev/starness starness-cli
+    ```
+  </TabItem>
+</Tabs>
+
+See [Install & Agent Skill](/getting-started/install/) for checksum verification and coding-agent skill setup.
+
+Starness v0.3.0 replaces its underlying statechart runtime with an owned Rust Harel engine and brings production-grade durability across timers, HTTP serving, channels, and headless automation. Alongside a ground-up typed IR overhaul, this release introduces `@starness/clock`, hardened `starness serve` security, versioned `--json` CLI contracts, and decoupled storage and billing ledgers.
+
+## Owned Harel Statechart Engine & Typed IR
+
+Starness now runs on an owned Rust Harel statechart engine, replacing `xstate-statemachine` (`#71`) and laying a stricter, end-to-end typed foundation across the compiler and runtime:
+
+- **Algebraic IR and centralized schemas**: Added `starness_ir::model`, `StatePath`, algebraic `StateNodeDef` (`#64`), and centralized schema definitions in `starness_ir::schema` (`#65`).
+- **Typed effects and explicit execution contexts**: Replaced legacy invoke JSON sentinels with `EffectSpec` and unified callables (`#68`), and replaced ambient runtime scopes with explicit `ExecCtx` and `EffectDriver` boundaries (`#73`).
+- **Richer sub-statechart orchestration**: Added typed launch inputs, `on_final`, structured child cancellation, and explicit branch identity (`#76`), and exposed child usage reports alongside `duration_ms` on `invoke_statechart` (`#69`).
+
+See the [Statechart DSL](/core/statecharts/), [@starness/statechart](/modules/statechart/), and [Types, Context & Modules](/core/types-and-modules/) docs for details.
+
+## `@starness/clock` and Scale-to-Zero Timers
+
+Workflows can now read deterministic wall-clock timestamps directly through the new [@starness/clock](/modules/clock/) built-in module without shelling out to OS commands (`#79`).
+
+On the server side, v0.3.0 introduces a scale-to-zero `TimerScheduler` and wake endpoints so parked timed instances can stay dormant and resume cleanly when their scheduled deadlines fire. See [Durable Hosting](/operations/serve/) for server lifecycle details.
+
+## Hardened `starness serve` Security & Crash-Safe Purge
+
+Hosting workflows with [starness serve](/operations/serve/) is significantly hardened for networked deployments (`#83`):
+
+- **Auth and HTTP hardening**: Added bearer token authentication, pre-body auth checks, strict CORS/Host/CR-LF header validation, safer file downloads, and dedicated CLI security flags.
+- **Web Studio authentication**: The embedded Web UI now supports bearer token unlock and authenticated SSE streams.
+- **Crash-safe opt-in purge**: Added transactional instance purging backed by a crash-safe purge outbox so stored instances and blobs are cleaned up reliably even across restarts.
+
+## Versioned Headless JSON Contracts & Multi-Trial Evals
+
+Automation pipelines and external orchestrators now get stable, versioned `--json` contracts with exit-code parity and structured error envelopes across `check`, `run`, and `eval` (`#82`):
+
+```bash
+starness check --json workflow.star
+starness run --json workflow.star
+starness eval --json workflow_eval.star
+```
+
+This release also adds a programmatic headless Rust API (`starness_runtime::headless`) and structured multi-trial reporting for [@starness/eval](/modules/eval/). See the [CLI Reference & Agent LSP](/operations/cli-and-lsp/) for command usage.
+
+## Resumable SSE Traces & Pure-Transport Channels
+
+Long-running event streams and external messaging bridges are now resilient to disconnects and restarts (`#81`):
+
+- **Canonical `?after=` SSE resume**: Trace streaming supports both `?after=` and `Last-Event-ID` resume with full drain, strict validation (failing closed on invalid cursors), keepalives, and per-instance notifications for parked runs.
+- **Pure `MESSAGE` transport in `starness-channels`**: Refactored the multi-channel bridge into a pure message transport with local cursor persistence, `turn_id` routing, bearer auth, reconnect storm protection, dead-letter retry caps, and bounded Discord caching.
+
+```http
+GET /instances/{id}/trace?after=42 HTTP/1.1
+Authorization: Bearer <token>
+Last-Event-ID: 42
+```
+
+Read more in [Multi-Channel Bridge](/channels/overview/), [Semantic Events](/channels/semantic-events/), and [Durable Hosting](/operations/serve/).
+
+## Architecture, Storage, Billing & Security Foundations
+
+- **Decoupled storage & media decoding (`#78`)**: Introduced `InstanceStore`, a decoupled `BlobStore`, and content-type-aware HTTP and MCP media decoding for [@starness/http](/modules/http/) and [@starness/mcp](/modules/mcp/).
+- **Typed billing & persisted usage ledger (`#75`)**: Added typed billing models, `BudgetOverride`, a persisted SQLite usage ledger, and hierarchical suite budgets ([Costs, Usage & Budgeting](/operations/costs-and-budgeting/)).
+- **Typed secrets & OAuth scrubbing (`#74`)**: Added a typed secret ontology, full-outcome redaction, and OAuth refresh token scrubbing ([Secrets & Hygiene](/core/secrets/)).
+- **Canonical conversation IR & ACP policy (`#77`)**: Unified conversation representation across [@starness/llm](/modules/llm/) and [@starness/acp](/modules/acp/) with env bridge tokens and ACP permission policies.
+- **3-way spreadsheet enrichment benchmark (`#72`)**: Added a reproducible benchmark and walkthrough comparing a deterministic Starness statechart, an LLM loop, and a coding harness on token spend, USD cost, latency, and accuracy ([Spreadsheet Enrichment Benchmark](/examples/spreadsheet-enrichment-benchmark/)).
+
+## UI, TUI & Bug Fixes
+
+- **Isolated client drafts & dynamic widgets (`#80`)**: Separated `serverContext` from `clientDrafts` across both Web Studio and the Ratatui TUI, fixed `DiffReview` and `MarkdownReview` review anchors, added a `Confirm` widget, and kept [External UI View-Sheets](/operations/ui-view-sheets/) (`.ui.json`) open to dynamic widgets.
+- **Decide grader & builtin service types (`#66`)**: Fixed the [@starness/decide](/modules/decide/) grader and introduced `BuiltinService`, `ServiceRef`, and `EmitPayload`.
+- **Starlark loader cleanup (`#67`)**: Isolated internal hooks, unified `BUILTIN_MODULES`, and consolidated `MachineSpans`.
