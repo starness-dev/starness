@@ -267,6 +267,51 @@ fn run_cli_piped_jq(
     (parsed, elapsed)
 }
 
+async fn list_tb03_sprites(http: &reqwest::Client, api_url: &str, org_token: &str) -> Vec<String> {
+    let list_url = format!("{}/v1/sprites?prefix=tb03-", api_url.trim_end_matches('/'));
+    let resp = http
+        .get(&list_url)
+        .bearer_auth(org_token)
+        .header("Sprites-Api-Version", "2026-12-01")
+        .send()
+        .await
+        .expect("list tb03- sprites");
+    assert!(
+        resp.status().is_success(),
+        "list tb03- sprites failed: {}",
+        resp.status()
+    );
+    let val: Value = resp.json().await.expect("list tb03- sprites json");
+    val.get("sprites")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|sp| sp.get("name").and_then(Value::as_str).map(str::to_owned))
+                .filter(|name| name.starts_with("tb03-"))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn drop_test_database(psql: &Path, admin_db_url: &str, db_name: &str) {
+    let _ = Command::new(psql)
+        .args([
+            "-v",
+            "ON_ERROR_STOP=0",
+            admin_db_url,
+            "-c",
+            &format!(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '{db_name}' AND pid <> pg_backend_pid();"
+            ),
+            "-c",
+            &format!("DROP DATABASE IF EXISTS {db_name};"),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
 async fn sweep_tb03_sprites(api_url: &str, org_token: &str, sprite_cli: &Path, org: &str) {
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
@@ -341,21 +386,7 @@ impl LiveTracerGuard {
             &self.sprites_org,
         )
         .await;
-        let _ = Command::new(&self.psql)
-            .args([
-                "-v",
-                "ON_ERROR_STOP=0",
-                &self.admin_db_url,
-                "-c",
-                &format!(
-                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '{}' AND pid <> pg_backend_pid(); DROP DATABASE IF EXISTS {};",
-                    self.db_name, self.db_name
-                ),
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        drop_test_database(&self.psql, &self.admin_db_url, &self.db_name);
         let _ = fs::remove_dir_all(&self.bundle_dir);
     }
 }
@@ -392,21 +423,7 @@ impl Drop for LiveTracerGuard {
             }
         })
         .join();
-        let _ = Command::new(&self.psql)
-            .args([
-                "-v",
-                "ON_ERROR_STOP=0",
-                &self.admin_db_url,
-                "-c",
-                &format!(
-                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '{}' AND pid <> pg_backend_pid(); DROP DATABASE IF EXISTS {};",
-                    self.db_name, self.db_name
-                ),
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        drop_test_database(&self.psql, &self.admin_db_url, &self.db_name);
         let _ = fs::remove_dir_all(&self.bundle_dir);
     }
 }
@@ -1023,10 +1040,14 @@ chart = statechart(
         &pat_token,
         ".schema_version == 1 and .ok == true and .reloaded_in_place == true and .version == 2",
     );
-    let warm_ms = warm_dur.as_secs_f64() * 1000.0;
+    let warm_redeploy_ms = warm_dur.as_secs_f64() * 1000.0;
     eprintln!(
-        "[TB-03 LIVE] warm re-deploy ok in {warm_ms:.1} ms: dep={}, v={}",
+        "[TB-03 LIVE] warm re-deploy ok in {warm_redeploy_ms:.1} ms: dep={}, v={}",
         warm_deploy["deployment_id"], warm_deploy["version"]
+    );
+    assert!(
+        warm_redeploy_ms < 400.0,
+        "expected warm_redeploy_ms < 400.0, got {warm_redeploy_ms:.1} ms"
     );
 
     // 4. starness cloud run hello_fireworks --input '{}' --wait --json
@@ -1112,29 +1133,19 @@ chart = statechart(
         del_resp.status()
     );
 
+    let del_deadline = Instant::now() + Duration::from_secs(10);
+    let mut remaining = list_tb03_sprites(&http, &sprites_api_url, &org_token).await;
+    while !remaining.is_empty() && Instant::now() < del_deadline {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        remaining = list_tb03_sprites(&http, &sprites_api_url, &org_token).await;
+    }
+    assert!(
+        remaining.is_empty(),
+        "expected 0 tb03-* Sprites after DELETE workspace (10 s poll), found {}: {remaining:?}",
+        remaining.len()
+    );
+
     guard.finish().await;
 
-    let remaining_resp: Value = http
-        .get(format!(
-            "{}/v1/sprites?prefix=tb03-",
-            sprites_api_url.trim_end_matches('/')
-        ))
-        .bearer_auth(&org_token)
-        .header("Sprites-Api-Version", "2026-12-01")
-        .send()
-        .await
-        .expect("list remaining tb03- sprites")
-        .json()
-        .await
-        .expect("remaining sprites json");
-    let remaining_count = remaining_resp
-        .get("sprites")
-        .and_then(Value::as_array)
-        .map(Vec::len)
-        .unwrap_or(0);
-    assert_eq!(
-        remaining_count, 0,
-        "expected 0 tb03-* Sprites after teardown, found {remaining_count}"
-    );
-    eprintln!("[TB-03 LIVE] PASS: 0 tb03-* Sprites remain, warm_redeploy_ms={warm_ms:.1}");
+    eprintln!("[TB-03 LIVE] PASS: 0 tb03-* Sprites remain, warm_redeploy_ms={warm_redeploy_ms:.1}");
 }
