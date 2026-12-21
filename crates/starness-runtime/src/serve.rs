@@ -19,14 +19,16 @@
 //! - `DELETE /machines/:machine/instances/:id` — cancel instance (or delete from store & blob store with `?purge=true`)
 //! - `GET /machines/:machine/instances/:id/trace` — per-instance SSE (`text/event-stream`) or JSONL (`?format=jsonl`)
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::future::Future;
 use std::net::SocketAddr;
+use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail};
 use bytes::Bytes;
@@ -46,7 +48,7 @@ use serde_json::{Value, json};
 use starness_ir::{MachineDef, StateId, UiViewSheet};
 use starness_starlark::CompiledChart;
 use tokio::net::TcpListener;
-use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc};
+use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use crate::engine::{
     EngineClock, EngineLifecycle, EngineSnapshot, MachineStatus as Status, RealClock,
@@ -142,6 +144,16 @@ pub struct ServeOptions {
     pub cors_allowed_origins: Vec<String>,
     /// Allow `DELETE /machines/:machine/instances/:id?purge=true` on terminal instances.
     pub allow_purge: bool,
+    /// Optional `.star` file or directory paths re-compiled on `POST /reload`.
+    pub reload_paths: Vec<PathBuf>,
+    /// Optional `*.ui.json` file or directory paths reloaded on `POST /reload`.
+    pub reload_ui_paths: Vec<PathBuf>,
+    /// Optional exported Starlark symbol name used on `POST /reload`.
+    pub reload_export: Option<String>,
+    /// Optional override binary path for `sprite-env keep-awake` lease management.
+    pub sprite_keep_awake_bin: Option<PathBuf>,
+    /// Optional override renewal interval for `sprite-env keep-awake` (defaults to `60 s`).
+    pub sprite_keep_awake_renew_interval: Option<Duration>,
 }
 
 impl std::fmt::Debug for ServeOptions {
@@ -159,6 +171,14 @@ impl std::fmt::Debug for ServeOptions {
             .field("allow_unauthenticated_remote", &self.allow_unauthenticated_remote)
             .field("cors_allowed_origins", &self.cors_allowed_origins)
             .field("allow_purge", &self.allow_purge)
+            .field("reload_paths", &self.reload_paths)
+            .field("reload_ui_paths", &self.reload_ui_paths)
+            .field("reload_export", &self.reload_export)
+            .field("sprite_keep_awake_bin", &self.sprite_keep_awake_bin)
+            .field(
+                "sprite_keep_awake_renew_interval",
+                &self.sprite_keep_awake_renew_interval,
+            )
             .finish()
     }
 }
@@ -178,6 +198,11 @@ impl Default for ServeOptions {
             allow_unauthenticated_remote: false,
             cors_allowed_origins: Vec::new(),
             allow_purge: false,
+            reload_paths: Vec::new(),
+            reload_ui_paths: Vec::new(),
+            reload_export: None,
+            sprite_keep_awake_bin: None,
+            sprite_keep_awake_renew_interval: None,
         }
     }
 }
@@ -188,6 +213,96 @@ struct RegisteredMachine {
     ui_sheet: Option<UiViewSheet>,
     diagram: String,
     completable: bool,
+}
+
+struct MachineCatalog {
+    machines: IndexMap<String, Arc<RegisteredMachine>>,
+    mcp: Option<Arc<McpEndpoints>>,
+}
+
+#[derive(Clone, Default)]
+struct ReloadSource {
+    paths: Vec<PathBuf>,
+    ui_paths: Vec<PathBuf>,
+    export: Option<String>,
+}
+
+struct InvokeActivityTracker {
+    inner: Mutex<(usize, watch::Sender<bool>)>,
+}
+
+impl InvokeActivityTracker {
+    fn new() -> (Arc<Self>, watch::Receiver<bool>) {
+        let (tx, rx) = watch::channel(false);
+        (
+            Arc::new(Self {
+                inner: Mutex::new((0, tx)),
+            }),
+            rx,
+        )
+    }
+
+    fn adjust(&self, prev: usize, next: usize) {
+        if prev == next {
+            return;
+        }
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.0 = guard.0.saturating_sub(prev).saturating_add(next);
+        let active = guard.0 > 0;
+        guard.1.send_if_modified(|cur| {
+            if *cur == active {
+                false
+            } else {
+                *cur = active;
+                true
+            }
+        });
+    }
+
+    fn total(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .0
+    }
+}
+
+struct ActorInvokeSlot {
+    tracker: Arc<InvokeActivityTracker>,
+    current: usize,
+}
+
+impl ActorInvokeSlot {
+    fn new(tracker: Arc<InvokeActivityTracker>, initial: usize) -> Self {
+        if initial > 0 {
+            tracker.adjust(0, initial);
+        }
+        Self {
+            tracker,
+            current: initial,
+        }
+    }
+
+    fn update(&mut self, next: usize) {
+        if self.current != next {
+            let prev = self.current;
+            self.current = next;
+            self.tracker.adjust(prev, next);
+        }
+    }
+}
+
+impl Drop for ActorInvokeSlot {
+    fn drop(&mut self) {
+        if self.current > 0 {
+            let prev = self.current;
+            self.current = 0;
+            self.tracker.adjust(prev, 0);
+        }
+    }
 }
 
 struct LiveInstance {
@@ -217,7 +332,11 @@ type ServeBody = BoxBody<Bytes, std::io::Error>;
 const MAX_REQUEST_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 struct ServerState {
-    machines: IndexMap<String, Arc<RegisteredMachine>>,
+    catalog: RwLock<Arc<MachineCatalog>>,
+    reload_source: ReloadSource,
+    reload_lock: AsyncMutex<()>,
+    default_budget: Option<starness_ir::BudgetOverride>,
+    invoke_tracker: Arc<InvokeActivityTracker>,
     store: Arc<dyn InstanceStore>,
     blob_store: Arc<ObjectBlobStore>,
     timer_scheduler: Arc<dyn TimerScheduler>,
@@ -229,7 +348,6 @@ struct ServerState {
     next_id_counter: AtomicU64,
     global_trace_notify: Notify,
     cancel: CancellationToken,
-    mcp: Mutex<Option<Arc<McpEndpoints>>>,
     authenticator: Option<Arc<dyn ServeAuthenticator>>,
     allow_unauthenticated_remote: bool,
     bound_loopback: bool,
@@ -316,6 +434,27 @@ impl LiveInstance {
 }
 
 impl ServerState {
+    fn catalog(&self) -> Arc<MachineCatalog> {
+        Arc::clone(
+            &self
+                .catalog
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
+    fn in_flight_invokes(&self) -> usize {
+        let live_sum: usize = self
+            .live_instances
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .filter(|inst| !inst.finalized.load(Ordering::Relaxed))
+            .map(|inst| inst.actor.subscribe().borrow().in_flight_invokes)
+            .sum();
+        live_sum.max(self.invoke_tracker.total())
+    }
+
     fn get_live(&self, machine_id: &str, instance_id: &str) -> Option<Arc<LiveInstance>> {
         let guard = self
             .live_instances
@@ -408,40 +547,9 @@ pub async fn serve_charts_http(
         );
     }
 
-    let mut machines = IndexMap::with_capacity(definitions.len());
-    for def in definitions {
-        let id = def.chart.ir.id.clone();
-        if machines.contains_key(&id) {
-            bail!("duplicate machine id `{id}` registered in starness serve");
-        }
-        if let Some(sheet) = &def.ui_sheet
-            && let Err(errs) = sheet.validate_against(&def.chart.ir)
-        {
-            let joined = errs
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join("\n  ");
-            bail!("invalid UI view-sheet for machine `{id}`:\n  {joined}");
-        }
-        let diagram = render_mermaid(&def.chart)
-            .with_context(|| format!("failed rendering Mermaid diagram for `{id}`"))?;
-        let completable = machine_is_completable(&def.chart.ir);
-        let callbacks = match &options.default_budget {
-            Some(b) => def.callbacks.with_budget_override(b.clone()),
-            None => def.callbacks,
-        };
-        machines.insert(
-            id,
-            Arc::new(RegisteredMachine {
-                chart: def.chart,
-                callbacks,
-                ui_sheet: def.ui_sheet,
-                diagram,
-                completable,
-            }),
-        );
-    }
+    let reload_source = resolve_reload_source(&definitions, &options);
+    let initial_machines =
+        build_registered_machines(definitions, options.default_budget.as_ref())?;
 
     let store: Arc<dyn InstanceStore> = match options.instance_store {
         Some(custom) => custom,
@@ -467,9 +575,21 @@ pub async fn serve_charts_http(
         .shutdown
         .unwrap_or_else(|| Arc::new(Notify::new()));
     let cancel = CancellationToken::new();
+    let (invoke_tracker, invoke_active_rx) = InvokeActivityTracker::new();
+    let keep_awake_bin = resolve_sprite_keep_awake_bin(options.sprite_keep_awake_bin.as_deref());
+    let keep_awake_renew = options
+        .sprite_keep_awake_renew_interval
+        .unwrap_or(Duration::from_secs(60));
 
     let state = Arc::new(ServerState {
-        machines,
+        catalog: RwLock::new(Arc::new(MachineCatalog {
+            machines: initial_machines,
+            mcp: None,
+        })),
+        reload_source,
+        reload_lock: AsyncMutex::new(()),
+        default_budget: options.default_budget,
+        invoke_tracker,
         store,
         blob_store,
         timer_scheduler,
@@ -481,7 +601,6 @@ pub async fn serve_charts_http(
         next_id_counter: AtomicU64::new(0),
         global_trace_notify: Notify::new(),
         cancel: cancel.clone(),
-        mcp: Mutex::new(None),
         authenticator: options.authenticator,
         allow_unauthenticated_remote: options.allow_unauthenticated_remote,
         bound_loopback,
@@ -489,12 +608,33 @@ pub async fn serve_charts_http(
         allow_purge: options.allow_purge,
     });
 
+    {
+        let current_machines = state.catalog().machines.clone();
+        let mcp = build_mcp_endpoints(&current_machines, &Arc::downgrade(&state));
+        *state
+            .catalog
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(MachineCatalog {
+            machines: current_machines,
+            mcp: Some(mcp),
+        });
+    }
+
+    let keep_awake_handle = keep_awake_bin.map(|bin_path| {
+        tokio::spawn(run_sprite_keep_awake_loop(
+            bin_path,
+            keep_awake_renew,
+            invoke_active_rx,
+            cancel.clone(),
+        ))
+    });
+
     if let Err(err) = state.blob_store.drain_pending_deletes().await {
         eprintln!("[serve] startup pending_blob_deletes sweep failed: {err:#}");
     }
     let drain_state = Arc::clone(&state);
     tokio::spawn(async move {
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+        let mut interval = tokio::time::interval(Duration::from_secs(60));
         interval.tick().await;
         loop {
             tokio::select! {
@@ -508,70 +648,21 @@ pub async fn serve_charts_http(
         }
     });
 
-    // Build stateless (2026-07-28) Streamable HTTP MCP endpoints for `/mcp` and `/machines/:m/mcp`.
-    {
-        let mcp_cancel = CancellationToken::new();
-        let all_entries: Vec<McpMachineEntry> = state
-            .machines
-            .iter()
-            .map(|(id, reg)| McpMachineEntry {
-                machine_id: id.clone(),
-                chart: reg.chart.clone(),
-                diagram: reg.diagram.clone(),
-            })
-            .collect();
-        let root_backend: Arc<dyn McpMachineBackend> = Arc::new(ServeMcpBackend {
-            server: Arc::downgrade(&state),
-            machines: all_entries.clone(),
-        });
-        let root_svc = Arc::new(build_stateless_http_mcp_service(
-            root_backend,
-            mcp_cancel.child_token(),
-        ));
-        let mut per_machine = HashMap::with_capacity(all_entries.len());
-        for entry in all_entries {
-            let mid = entry.machine_id.clone();
-            let backend: Arc<dyn McpMachineBackend> = Arc::new(ServeMcpBackend {
-                server: Arc::downgrade(&state),
-                machines: vec![entry],
-            });
-            per_machine.insert(
-                mid,
-                Arc::new(build_stateless_http_mcp_service(
-                    backend,
-                    mcp_cancel.child_token(),
-                )),
-            );
-        }
-        *state
-            .mcp
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(McpEndpoints {
-            root: root_svc,
-            per_machine,
-            cancel: mcp_cancel,
-        }));
-    }
-
-    // Rehydrate any `active` or `waiting` instances stored in SQLite across restarts.
+    let startup_catalog = state.catalog();
     let resumable = state.store.list_resumable_instances()?;
     for saved in resumable {
-        if let Some(reg) = state.machines.get(&saved.machine).cloned() {
+        if let Some(reg) = startup_catalog.machines.get(&saved.machine).cloned() {
             let _ = spawn_or_rehydrate_instance(&state, &reg, saved.id.clone(), None, Some(&saved))
                 .await?;
         }
     }
+    drop(startup_catalog);
 
     loop {
         tokio::select! {
             _ = shutdown.notified() => {
                 cancel.cancel();
-                if let Some(mcp) = state
-                    .mcp
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .as_ref()
-                {
+                if let Some(ref mcp) = state.catalog().mcp {
                     mcp.cancel.cancel();
                 }
                 break;
@@ -641,6 +732,10 @@ pub async fn serve_charts_http(
         }
         live.actor.stop().await;
         live.actor.trace_hub().close();
+    }
+
+    if let Some(handle) = keep_awake_handle {
+        let _ = handle.await;
     }
 
     Ok(())
@@ -749,6 +844,11 @@ async fn spawn_or_rehydrate_instance(
         }
     };
     let mut trace_rx = actor.subscribe_traces();
+    let mut view_rx = actor.subscribe();
+    let mut invoke_slot = ActorInvokeSlot::new(
+        Arc::clone(&server.invoke_tracker),
+        view_rx.borrow().in_flight_invokes,
+    );
 
     let live = Arc::new(LiveInstance {
         machine_id: machine_id.clone(),
@@ -864,19 +964,18 @@ async fn spawn_or_rehydrate_instance(
         trace_server.global_trace_notify.notify_waiters();
     });
 
-    // Background task 2: persist autonomous state transitions (`invoke` / `after`) and drop
-    // completed/failed actors from RAM as soon as they reach a terminal state.
     let watch_server = Arc::clone(server);
     let watch_live = Arc::clone(&live);
     tokio::spawn(async move {
-        let mut rx = watch_live.actor.subscribe();
+        invoke_slot.update(view_rx.borrow().in_flight_invokes);
         if !watch_live.finalized.load(Ordering::SeqCst)
             && let Ok(snap) = sync_and_maybe_finalize(&watch_server, &watch_live, None).await
             && snap.status.is_terminal()
         {
             return;
         }
-        while rx.changed().await.is_ok() {
+        while view_rx.changed().await.is_ok() {
+            invoke_slot.update(view_rx.borrow().in_flight_invokes);
             if watch_live.finalized.load(Ordering::SeqCst) {
                 break;
             }
@@ -1036,12 +1135,13 @@ async fn dispatch_http_request(
             .map(|(_, v)| v.as_str())
         && !is_loopback_host_header(host)
     {
+        let close = drain_small_rejected_body(incoming, content_length, has_unread_body).await;
         return Ok(build_json_response(
             StatusCode::FORBIDDEN,
             &json!({ "error": "non-loopback Host header rejected on unauthenticated loopback bind" }),
             &[],
             cors_origin,
-            has_unread_body,
+            close,
         ));
     }
 
@@ -1103,20 +1203,22 @@ async fn dispatch_http_request(
                 headers: &raw_headers,
             };
             if let Err(auth_err) = authenticator.authenticate(&auth_req) {
+                let close =
+                    drain_small_rejected_body(incoming, content_length, has_unread_body).await;
                 return Ok(match auth_err {
                     AuthError::Unauthorized(msg) => build_json_response(
                         StatusCode::UNAUTHORIZED,
                         &json!({ "error": msg }),
                         &[("WWW-Authenticate", "Bearer realm=\"starness\"")],
                         cors_origin,
-                        has_unread_body,
+                        close,
                     ),
                     AuthError::Forbidden(msg) => build_json_response(
                         StatusCode::FORBIDDEN,
                         &json!({ "error": msg }),
                         &[],
                         cors_origin,
-                        has_unread_body,
+                        close,
                     ),
                 });
             }
@@ -1171,15 +1273,13 @@ async fn dispatch_http_request(
     };
 
     let res = HttpResponder { cors_origin };
+    let catalog = state.catalog();
 
     match (method.as_str(), seg_refs.as_slice()) {
+        ("POST", ["reload"]) => Ok(handle_reload_request(state, &body_bytes, res.cors_origin).await),
+
         (_, ["mcp"]) => {
-            let svc = state
-                .mcp
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .as_ref()
-                .map(|m| Arc::clone(&m.root));
+            let svc = catalog.mcp.as_ref().map(|m| Arc::clone(&m.root));
             if let Some(svc) = svc {
                 handle_mcp_http_request(
                     &svc,
@@ -1195,10 +1295,8 @@ async fn dispatch_http_request(
             }
         }
         (_, ["machines", machine_id, "mcp"]) => {
-            let svc = state
+            let svc = catalog
                 .mcp
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .as_ref()
                 .and_then(|m| m.per_machine.get(*machine_id).cloned());
             if let Some(svc) = svc {
@@ -1228,14 +1326,20 @@ async fn dispatch_http_request(
 
         ("GET", [] | ["health"]) => {
             if is_authenticated_caller {
-                let machine_ids: Vec<&String> = state.machines.keys().collect();
+                let machine_ids: Vec<&String> = catalog.machines.keys().collect();
+                let target = state.store.target();
+                let next_wake_at_epoch_ms =
+                    state.store.earliest_next_wake_at_epoch_ms().ok().flatten();
                 Ok(res.json(
                     StatusCode::OK,
                     &json!({
                         "ok": true,
-                        "db": state.store.target(),
+                        "db": target,
                         "machines": machine_ids,
                         "live_instances": state.live_count(),
+                        "in_flight_invokes": state.in_flight_invokes(),
+                        "disk_used_bytes": compute_disk_used_bytes(target),
+                        "next_wake_at_epoch_ms": next_wake_at_epoch_ms,
                     }),
                 ))
             } else {
@@ -1272,8 +1376,8 @@ async fn dispatch_http_request(
         }
 
         ("GET", ["machines"]) => {
-            let mut list = Vec::with_capacity(state.machines.len());
-            for (id, reg) in &state.machines {
+            let mut list = Vec::with_capacity(catalog.machines.len());
+            for (id, reg) in &catalog.machines {
                 let counts = state
                     .store
                     .count_instances_by_status(id)
@@ -1284,7 +1388,7 @@ async fn dispatch_http_request(
         }
 
         ("GET", ["machines", machine_id]) => {
-            let Some(reg) = state.machines.get(*machine_id) else {
+            let Some(reg) = catalog.machines.get(*machine_id) else {
                 return Ok(res.not_found(format!("machine `{machine_id}` is not registered")));
             };
             let counts = state
@@ -1295,14 +1399,14 @@ async fn dispatch_http_request(
         }
 
         ("GET", ["machines", machine_id, "diagram"]) => {
-            let Some(reg) = state.machines.get(*machine_id) else {
+            let Some(reg) = catalog.machines.get(*machine_id) else {
                 return Ok(res.not_found(format!("machine `{machine_id}` is not registered")));
             };
             Ok(res.text(StatusCode::OK, "text/plain; charset=utf-8", &reg.diagram))
         }
 
         ("POST", ["machines", machine_id, "instances"]) => {
-            let Some(reg) = state.machines.get(*machine_id).cloned() else {
+            let Some(reg) = catalog.machines.get(*machine_id).cloned() else {
                 return Ok(res.not_found(format!("machine `{machine_id}` is not registered")));
             };
 
@@ -1410,7 +1514,7 @@ async fn dispatch_http_request(
         }
 
         ("GET", ["machines", machine_id, "instances"]) => {
-            if !state.machines.contains_key(*machine_id) {
+            if !catalog.machines.contains_key(*machine_id) {
                 return Ok(res.not_found(format!("machine `{machine_id}` is not registered")));
             }
 
@@ -1443,7 +1547,13 @@ async fn dispatch_http_request(
         }
 
         ("GET", ["machines", machine_id, "instances", instance_id]) => {
-            let Some(reg) = state.machines.get(*machine_id).cloned() else {
+            let Some(reg) = catalog.machines.get(*machine_id).cloned() else {
+                if let Some(live) = state.get_live(machine_id, instance_id)
+                    && !live.finalized.load(Ordering::SeqCst)
+                {
+                    let snap = sync_and_maybe_finalize(state, &live, None).await?;
+                    return Ok(res.json(StatusCode::OK, &serde_json::to_value(&snap)?));
+                }
                 return Ok(res.not_found(format!("machine `{machine_id}` is not registered")));
             };
             if let Some(live) = state.get_live(machine_id, instance_id)
@@ -1465,7 +1575,7 @@ async fn dispatch_http_request(
             ["machines", machine_id, "instances", instance_id, "events" | "event"]
             | ["machines", machine_id, "instances", instance_id, "events", _],
         ) => {
-            let Some(reg) = state.machines.get(*machine_id).cloned() else {
+            let Some(reg) = catalog.machines.get(*machine_id).cloned() else {
                 return Ok(res.not_found(format!("machine `{machine_id}` is not registered")));
             };
 
@@ -1523,7 +1633,9 @@ async fn dispatch_http_request(
         }
 
         ("POST", ["machines", machine_id, "instances", instance_id, "files"]) => {
-            if !state.machines.contains_key(*machine_id) {
+            if !catalog.machines.contains_key(*machine_id)
+                && state.get_live(machine_id, instance_id).is_none()
+            {
                 return Ok(res.not_found(format!("machine `{machine_id}` is not registered")));
             }
             let live_opt = state.get_live(machine_id, instance_id);
@@ -1587,7 +1699,9 @@ async fn dispatch_http_request(
         }
 
         ("GET", ["machines", machine_id, "instances", instance_id, "files"]) => {
-            if !state.machines.contains_key(*machine_id) {
+            if !catalog.machines.contains_key(*machine_id)
+                && state.get_live(machine_id, instance_id).is_none()
+            {
                 return Ok(res.not_found(format!("machine `{machine_id}` is not registered")));
             }
             let exists = state.get_live(machine_id, instance_id).is_some()
@@ -1614,7 +1728,9 @@ async fn dispatch_http_request(
         }
 
         ("GET", ["machines", machine_id, "instances", instance_id, "files", blob_id]) => {
-            if !state.machines.contains_key(*machine_id) {
+            if !catalog.machines.contains_key(*machine_id)
+                && state.get_live(machine_id, instance_id).is_none()
+            {
                 return Ok(res.not_found(format!("machine `{machine_id}` is not registered")));
             }
             let exists = state.get_live(machine_id, instance_id).is_some()
@@ -1703,7 +1819,7 @@ async fn dispatch_http_request(
                 .clock
                 .wall_epoch_ms()
                 .unwrap_or_else(|| i64::try_from(now_epoch_ms()).unwrap_or(i64::MAX));
-            let machine_ids: Vec<String> = state.machines.keys().cloned().collect();
+            let machine_ids: Vec<String> = catalog.machines.keys().cloned().collect();
             let mut checked = 0_usize;
             let mut woken = 0_usize;
             let mut failed = 0_usize;
@@ -1723,7 +1839,7 @@ async fn dispatch_http_request(
                 for (machine_id, instance_id, due_ms) in due {
                     checked += 1;
                     after_cursor = Some((due_ms, machine_id.clone(), instance_id.clone()));
-                    let Some(reg) = state.machines.get(&machine_id).cloned() else {
+                    let Some(reg) = catalog.machines.get(&machine_id).cloned() else {
                         continue;
                     };
                     match wake_instance(state, &reg, &machine_id, &instance_id).await {
@@ -1752,7 +1868,7 @@ async fn dispatch_http_request(
         }
 
         ("POST", ["machines", machine_id, "instances", instance_id, "wake"]) => {
-            let Some(reg) = state.machines.get(*machine_id).cloned() else {
+            let Some(reg) = catalog.machines.get(*machine_id).cloned() else {
                 return Ok(res.not_found(format!("machine `{machine_id}` is not registered")));
             };
             match wake_instance(state, &reg, machine_id, instance_id).await? {
@@ -1784,7 +1900,9 @@ async fn dispatch_http_request(
 
         ("DELETE", ["machines", machine_id, "instances", instance_id])
         | ("POST", ["machines", machine_id, "instances", instance_id, "cancel"]) => {
-            if !state.machines.contains_key(*machine_id) {
+            if !catalog.machines.contains_key(*machine_id)
+                && state.get_live(machine_id, instance_id).is_none()
+            {
                 return Ok(res.not_found(format!("machine `{machine_id}` is not registered")));
             }
             let purge = method == "DELETE"
@@ -1907,7 +2025,9 @@ async fn dispatch_http_request(
         }
 
         ("GET", ["machines", machine_id, "instances", instance_id, "trace"]) => {
-            if !state.machines.contains_key(*machine_id) {
+            if !catalog.machines.contains_key(*machine_id)
+                && state.get_live(machine_id, instance_id).is_none()
+            {
                 return Ok(res.not_found(format!("machine `{machine_id}` is not registered")));
             }
             if state
@@ -1961,7 +2081,9 @@ async fn dispatch_http_request(
         }
 
         ("GET", ["machines", machine_id, "instances", instance_id, "usage"]) => {
-            if !state.machines.contains_key(*machine_id) {
+            if !catalog.machines.contains_key(*machine_id)
+                && state.get_live(machine_id, instance_id).is_none()
+            {
                 return Ok(res.not_found(format!("machine `{machine_id}` is not registered")));
             }
             if state
@@ -2400,6 +2522,27 @@ fn full_body(bytes: Bytes) -> ServeBody {
     Full::new(bytes)
         .map_err(|never: Infallible| match never {})
         .boxed()
+}
+
+async fn drain_small_rejected_body(
+    incoming: Incoming,
+    content_length: Option<usize>,
+    has_unread_body: bool,
+) -> bool {
+    const MAX_DRAIN_BYTES: usize = 16 * 1024;
+    if let Some(len) = content_length
+        && len > 0
+        && len <= MAX_DRAIN_BYTES
+        && tokio::time::timeout(
+            Duration::from_millis(25),
+            Limited::new(incoming, MAX_DRAIN_BYTES).collect(),
+        )
+        .await
+        .is_ok_and(|res| res.is_ok())
+    {
+        return false;
+    }
+    has_unread_body
 }
 
 fn build_bytes_response(
@@ -3027,6 +3170,7 @@ impl McpMachineBackend for ServeMcpBackend {
         Box::pin(async move {
             let server = self.upgrade_server()?;
             let reg = server
+                .catalog()
                 .machines
                 .get(machine_id)
                 .cloned()
@@ -3062,6 +3206,7 @@ impl McpMachineBackend for ServeMcpBackend {
         Box::pin(async move {
             let server = self.upgrade_server()?;
             let reg = server
+                .catalog()
                 .machines
                 .get(machine_id)
                 .cloned()
@@ -3105,6 +3250,7 @@ impl McpMachineBackend for ServeMcpBackend {
         Box::pin(async move {
             let server = self.upgrade_server()?;
             let reg = server
+                .catalog()
                 .machines
                 .get(machine_id)
                 .cloned()
@@ -3226,6 +3372,860 @@ async fn handle_mcp_http_request(
         .map_err(|err| match err {})
         .boxed();
     Ok(Response::from_parts(parts, mapped_body))
+}
+
+fn build_registered_machines(
+    definitions: Vec<ServeDefinition>,
+    default_budget: Option<&starness_ir::BudgetOverride>,
+) -> anyhow::Result<IndexMap<String, Arc<RegisteredMachine>>> {
+    let mut machines = IndexMap::with_capacity(definitions.len());
+    for def in definitions {
+        let id = def.chart.ir.id.clone();
+        if machines.contains_key(&id) {
+            bail!("duplicate machine id `{id}` registered in starness serve");
+        }
+        if let Some(sheet) = &def.ui_sheet
+            && let Err(errs) = sheet.validate_against(&def.chart.ir)
+        {
+            let joined = errs
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n  ");
+            bail!("invalid UI view-sheet for machine `{id}`:\n  {joined}");
+        }
+        let diagram = render_mermaid(&def.chart)
+            .with_context(|| format!("failed rendering Mermaid diagram for `{id}`"))?;
+        let completable = machine_is_completable(&def.chart.ir);
+        let callbacks = match default_budget {
+            Some(b) => def.callbacks.with_budget_override(b.clone()),
+            None => def.callbacks,
+        };
+        machines.insert(
+            id,
+            Arc::new(RegisteredMachine {
+                chart: def.chart,
+                callbacks,
+                ui_sheet: def.ui_sheet,
+                diagram,
+                completable,
+            }),
+        );
+    }
+    Ok(machines)
+}
+
+fn build_mcp_endpoints(
+    machines: &IndexMap<String, Arc<RegisteredMachine>>,
+    server: &Weak<ServerState>,
+) -> Arc<McpEndpoints> {
+    let mcp_cancel = CancellationToken::new();
+    let all_entries: Vec<McpMachineEntry> = machines
+        .iter()
+        .map(|(id, reg)| McpMachineEntry {
+            machine_id: id.clone(),
+            chart: reg.chart.clone(),
+            diagram: reg.diagram.clone(),
+        })
+        .collect();
+    let root_backend: Arc<dyn McpMachineBackend> = Arc::new(ServeMcpBackend {
+        server: Weak::clone(server),
+        machines: all_entries.clone(),
+    });
+    let root_svc = Arc::new(build_stateless_http_mcp_service(
+        root_backend,
+        mcp_cancel.child_token(),
+    ));
+    let mut per_machine = HashMap::with_capacity(all_entries.len());
+    for entry in all_entries {
+        let mid = entry.machine_id.clone();
+        let backend: Arc<dyn McpMachineBackend> = Arc::new(ServeMcpBackend {
+            server: Weak::clone(server),
+            machines: vec![entry],
+        });
+        per_machine.insert(
+            mid,
+            Arc::new(build_stateless_http_mcp_service(
+                backend,
+                mcp_cancel.child_token(),
+            )),
+        );
+    }
+    Arc::new(McpEndpoints {
+        root: root_svc,
+        per_machine,
+        cancel: mcp_cancel,
+    })
+}
+
+fn resolve_reload_source(definitions: &[ServeDefinition], options: &ServeOptions) -> ReloadSource {
+    if !options.reload_paths.is_empty() {
+        return ReloadSource {
+            paths: options.reload_paths.clone(),
+            ui_paths: options.reload_ui_paths.clone(),
+            export: options.reload_export.clone(),
+        };
+    }
+    if let Some(cli_src) = infer_cli_serve_reload_sources() {
+        return cli_src;
+    }
+    let mut span_paths = Vec::new();
+    let mut seen = HashSet::new();
+    for def in definitions {
+        let Some(ref span) = def.chart.ir.span else {
+            return ReloadSource::default();
+        };
+        let p = PathBuf::from(&span.file);
+        if !p.is_file() {
+            return ReloadSource::default();
+        }
+        if seen.insert(p.clone()) {
+            span_paths.push(p);
+        }
+    }
+    ReloadSource {
+        paths: span_paths,
+        ui_paths: options.reload_ui_paths.clone(),
+        export: options.reload_export.clone(),
+    }
+}
+
+fn infer_cli_serve_reload_sources() -> Option<ReloadSource> {
+    let args: Vec<String> = std::env::args_os()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    if args.get(1).map(String::as_str) != Some("serve") {
+        return None;
+    }
+    let mut paths = Vec::new();
+    let mut ui_paths = Vec::new();
+    let mut export = None;
+    let mut positional_only = false;
+    let mut idx = 2;
+    while idx < args.len() {
+        let arg = &args[idx];
+        if !positional_only && arg == "--" {
+            positional_only = true;
+            idx += 1;
+            continue;
+        }
+        if !positional_only && let Some(flag_rest) = arg.strip_prefix("--") {
+            let (name, inline_val) = match flag_rest.split_once('=') {
+                Some((n, v)) => (n, Some(v)),
+                None => (flag_rest, None),
+            };
+            match name {
+                "ui" => {
+                    let val = match inline_val {
+                        Some(v) => v,
+                        None => {
+                            idx += 1;
+                            args.get(idx)?.as_str()
+                        }
+                    };
+                    ui_paths.push(PathBuf::from(val));
+                }
+                "export" => {
+                    let val = match inline_val {
+                        Some(v) => v,
+                        None => {
+                            idx += 1;
+                            args.get(idx)?.as_str()
+                        }
+                    };
+                    export = Some(val.to_owned());
+                }
+                "bind" | "db" | "max-tokens" | "max-cost-usd" | "auth-token" | "cors-origin" => {
+                    if inline_val.is_none() {
+                        idx += 1;
+                    }
+                }
+                "require-pricing" | "insecure-no-auth" | "allow-purge" => {}
+                _ => return None,
+            }
+            idx += 1;
+            continue;
+        }
+        if !positional_only && arg.starts_with('-') {
+            return None;
+        }
+        paths.push(PathBuf::from(arg));
+        idx += 1;
+    }
+    if paths.is_empty() || !paths.iter().all(|p| p.exists()) {
+        return None;
+    }
+    Some(ReloadSource {
+        paths,
+        ui_paths,
+        export,
+    })
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReloadRequestBody {
+    #[serde(default)]
+    files: Option<IndexMap<String, String>>,
+    #[serde(default)]
+    entrypoints: Option<Vec<String>>,
+    #[serde(default)]
+    export: Option<String>,
+}
+
+enum ReloadError {
+    Unprocessable(String),
+}
+
+struct TempReloadDir(PathBuf);
+
+impl TempReloadDir {
+    fn create() -> std::io::Result<Self> {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed) + 1;
+        let dir = std::env::temp_dir().join(format!(
+            "starness-reload-{}-{}-{seq}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        std::fs::create_dir_all(&dir)?;
+        Ok(Self(dir))
+    }
+}
+
+impl Drop for TempReloadDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn validate_safe_relative_path(raw: &str) -> Result<&Path, String> {
+    if raw.is_empty() || raw.contains('\0') {
+        return Err(format!("invalid file path `{raw}`"));
+    }
+    let path = Path::new(raw);
+    if path.is_absolute() {
+        return Err(format!("file path `{raw}` must be relative"));
+    }
+    let mut saw_normal = false;
+    for comp in path.components() {
+        match comp {
+            Component::Normal(_) => saw_normal = true,
+            Component::CurDir => {}
+            _ => {
+                return Err(format!(
+                    "file path `{raw}` must not traverse parent directories"
+                ));
+            }
+        }
+    }
+    if !saw_normal {
+        return Err(format!("invalid file path `{raw}`"));
+    }
+    Ok(path)
+}
+
+async fn handle_reload_request(
+    state: &Arc<ServerState>,
+    body_bytes: &[u8],
+    cors_origin: Option<&str>,
+) -> Response<ServeBody> {
+    let res = HttpResponder { cors_origin };
+    let _reload_guard = state.reload_lock.lock().await;
+
+    let req_body: ReloadRequestBody = if body_bytes.iter().all(u8::is_ascii_whitespace) {
+        ReloadRequestBody::default()
+    } else {
+        match serde_json::from_slice(body_bytes) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                return res.json(
+                    StatusCode::BAD_REQUEST,
+                    &json!({ "ok": false, "error": format!("invalid JSON body: {err}") }),
+                );
+            }
+        }
+    };
+
+    let prev_catalog = state.catalog();
+    let export_override = req_body
+        .export
+        .as_deref()
+        .or(state.reload_source.export.as_deref());
+
+    let compiled_defs = if let Some(ref files_map) = req_body.files {
+        if files_map.is_empty() {
+            return res.json(
+                StatusCode::BAD_REQUEST,
+                &json!({ "ok": false, "error": "`files` map must not be empty" }),
+            );
+        }
+        let temp_dir = match TempReloadDir::create() {
+            Ok(d) => d,
+            Err(err) => {
+                return res.json(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &json!({ "ok": false, "error": format!("failed creating reload scratch dir: {err}") }),
+                );
+            }
+        };
+        for (rel_raw, content) in files_map {
+            let rel = match validate_safe_relative_path(rel_raw) {
+                Ok(p) => p,
+                Err(msg) => {
+                    return res.json(StatusCode::BAD_REQUEST, &json!({ "ok": false, "error": msg }));
+                }
+            };
+            let full = temp_dir.0.join(rel);
+            if let Some(parent) = full.parent()
+                && let Err(err) = std::fs::create_dir_all(parent)
+            {
+                return res.json(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &json!({ "ok": false, "error": format!("failed preparing `{rel_raw}`: {err}") }),
+                );
+            }
+            if let Err(err) = std::fs::write(&full, content) {
+                return res.json(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &json!({ "ok": false, "error": format!("failed writing `{rel_raw}`: {err}") }),
+                );
+            }
+        }
+        let reload_paths = match resolve_entrypoint_paths(&temp_dir.0, req_body.entrypoints.as_deref()) {
+            Ok(p) => p,
+            Err(msg) => {
+                return res.json(StatusCode::BAD_REQUEST, &json!({ "ok": false, "error": msg }));
+            }
+        };
+        compile_reload_definitions(
+            &reload_paths,
+            &[],
+            export_override,
+            &prev_catalog.machines,
+            state.default_budget.as_ref(),
+        )
+    } else {
+        if state.reload_source.paths.is_empty() {
+            return res.json(
+                StatusCode::BAD_REQUEST,
+                &json!({ "ok": false, "error": "no reload source paths configured on server" }),
+            );
+        }
+        let reload_paths = if let Some(ref entries) = req_body.entrypoints {
+            let Some(base_dir) = state.reload_source.paths.iter().find(|p| p.is_dir()) else {
+                return res.json(
+                    StatusCode::BAD_REQUEST,
+                    &json!({ "ok": false, "error": "`entrypoints` requires a directory reload source" }),
+                );
+            };
+            match resolve_entrypoint_paths(base_dir, Some(entries.as_slice())) {
+                Ok(p) => p,
+                Err(msg) => {
+                    return res.json(StatusCode::BAD_REQUEST, &json!({ "ok": false, "error": msg }));
+                }
+            }
+        } else {
+            state.reload_source.paths.clone()
+        };
+        compile_reload_definitions(
+            &reload_paths,
+            &state.reload_source.ui_paths,
+            export_override,
+            &prev_catalog.machines,
+            state.default_budget.as_ref(),
+        )
+    };
+
+    let definitions = match compiled_defs {
+        Ok(defs) => defs,
+        Err(ReloadError::Unprocessable(msg)) => {
+            return res.json(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                &json!({ "ok": false, "error": msg }),
+            );
+        }
+    };
+
+    let new_machines = match build_registered_machines(definitions, state.default_budget.as_ref()) {
+        Ok(m) => m,
+        Err(err) => {
+            return res.json(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                &json!({ "ok": false, "error": format!("{err:#}") }),
+            );
+        }
+    };
+    let machine_ids: Vec<String> = new_machines.keys().cloned().collect();
+    let new_mcp = build_mcp_endpoints(&new_machines, &Arc::downgrade(state));
+    let new_catalog = Arc::new(MachineCatalog {
+        machines: new_machines,
+        mcp: Some(new_mcp),
+    });
+
+    let old_catalog = {
+        let mut guard = state
+            .catalog
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::mem::replace(&mut *guard, new_catalog)
+    };
+    if let Some(ref old_mcp) = old_catalog.mcp {
+        old_mcp.cancel.cancel();
+    }
+
+    res.json(
+        StatusCode::OK,
+        &json!({
+            "ok": true,
+            "machines": machine_ids,
+        }),
+    )
+}
+
+fn resolve_entrypoint_paths(
+    base_dir: &Path,
+    entrypoints: Option<&[String]>,
+) -> Result<Vec<PathBuf>, String> {
+    let Some(entries) = entrypoints else {
+        return Ok(vec![base_dir.to_path_buf()]);
+    };
+    if entries.is_empty() {
+        return Err("`entrypoints` list must not be empty".to_owned());
+    }
+    let mut out = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let rel = validate_safe_relative_path(entry)?;
+        out.push(base_dir.join(rel));
+    }
+    Ok(out)
+}
+
+fn collect_reload_star_candidates(
+    paths: &[PathBuf],
+) -> Result<Vec<(PathBuf, bool)>, ReloadError> {
+    fn walk_star_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), ReloadError> {
+        let entries = std::fs::read_dir(dir).map_err(|err| {
+            ReloadError::Unprocessable(format!(
+                "failed reading directory `{}`: {err}",
+                dir.display()
+            ))
+        })?;
+        let mut children: Vec<PathBuf> = entries
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .collect();
+        children.sort();
+        for child in children {
+            let Some(name) = child.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name.starts_with('.') {
+                continue;
+            }
+            if child.is_dir() {
+                walk_star_dir(&child, out)?;
+            } else if child.is_file()
+                && child.extension().and_then(|s| s.to_str()) == Some("star")
+                && !name.ends_with("_test.star")
+                && !name.ends_with("_eval.star")
+            {
+                out.push(child);
+            }
+        }
+        Ok(())
+    }
+
+    let mut out = Vec::new();
+    for path in paths {
+        if path.is_dir() {
+            let mut dir_files = Vec::new();
+            walk_star_dir(path, &mut dir_files)?;
+            if dir_files.is_empty() {
+                return Err(ReloadError::Unprocessable(format!(
+                    "no `.star` files found in directory `{}`",
+                    path.display()
+                )));
+            }
+            for f in dir_files {
+                out.push((f, false));
+            }
+        } else if path.is_file() {
+            out.push((path.clone(), true));
+        } else {
+            return Err(ReloadError::Unprocessable(format!(
+                "reload source path `{}` does not exist",
+                path.display()
+            )));
+        }
+    }
+    Ok(out)
+}
+
+type LoadedUiSheets = HashMap<String, (PathBuf, UiViewSheet)>;
+
+fn load_reload_ui_sheets(
+    reload_paths: &[PathBuf],
+    explicit_ui_paths: &[PathBuf],
+) -> Result<(LoadedUiSheets, bool), ReloadError> {
+    fn walk_ui_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), ReloadError> {
+        let entries = std::fs::read_dir(dir).map_err(|err| {
+            ReloadError::Unprocessable(format!(
+                "failed reading directory `{}`: {err}",
+                dir.display()
+            ))
+        })?;
+        let mut children: Vec<PathBuf> = entries
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .collect();
+        children.sort();
+        for child in children {
+            let Some(name) = child.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name.starts_with('.') {
+                continue;
+            }
+            if child.is_dir() {
+                walk_ui_dir(&child, out)?;
+            } else if child.is_file() && name.ends_with(".ui.json") {
+                out.push(child);
+            }
+        }
+        Ok(())
+    }
+
+    let strict_unmatched = !explicit_ui_paths.is_empty();
+    let mut ui_files = Vec::new();
+    let mut seen_files = HashSet::new();
+    if strict_unmatched {
+        for path in explicit_ui_paths {
+            if path.is_dir() {
+                let mut found = Vec::new();
+                walk_ui_dir(path, &mut found)?;
+                for f in found {
+                    if seen_files.insert(f.clone()) {
+                        ui_files.push(f);
+                    }
+                }
+            } else if path.is_file() {
+                if seen_files.insert(path.clone()) {
+                    ui_files.push(path.clone());
+                }
+            } else {
+                return Err(ReloadError::Unprocessable(format!(
+                    "UI view-sheet path `{}` does not exist",
+                    path.display()
+                )));
+            }
+        }
+    } else {
+        for path in reload_paths {
+            if path.is_dir() {
+                let mut found = Vec::new();
+                walk_ui_dir(path, &mut found)?;
+                for f in found {
+                    if seen_files.insert(f.clone()) {
+                        ui_files.push(f);
+                    }
+                }
+            } else if path.is_file() {
+                let companion = path.with_extension("ui.json");
+                if companion.is_file() && seen_files.insert(companion.clone()) {
+                    ui_files.push(companion);
+                }
+            }
+        }
+    }
+
+    let mut map = HashMap::new();
+    for file in ui_files {
+        let raw = std::fs::read_to_string(&file).map_err(|err| {
+            ReloadError::Unprocessable(format!("failed reading `{}`: {err}", file.display()))
+        })?;
+        let sheet = UiViewSheet::from_json_str(&raw).map_err(|err| {
+            ReloadError::Unprocessable(format!(
+                "invalid UI view-sheet JSON in `{}`: {err}",
+                file.display()
+            ))
+        })?;
+        if sheet.machine.trim().is_empty() {
+            return Err(ReloadError::Unprocessable(format!(
+                "UI view-sheet `{}` is missing a non-empty `machine` id",
+                file.display()
+            )));
+        }
+        let machine_id = sheet.machine.clone();
+        if let Some((prev, _)) = map.insert(machine_id.clone(), (file.clone(), sheet)) {
+            return Err(ReloadError::Unprocessable(format!(
+                "duplicate UI view-sheet for machine `{machine_id}` in `{}` and `{}`",
+                prev.display(),
+                file.display()
+            )));
+        }
+    }
+    Ok((map, strict_unmatched))
+}
+
+fn collect_custom_services(
+    states: &IndexMap<StateId, starness_ir::StateNodeDef>,
+    services: &mut HashSet<String>,
+) {
+    for node in states.values() {
+        for inv in node.invoke() {
+            let svc_ref = inv.service_ref();
+            let svc = svc_ref.as_service_name();
+            if !starness_starlark::is_builtin_service(svc) {
+                services.insert(svc.to_owned());
+            }
+        }
+        if let Some(children) = node.children() {
+            collect_custom_services(children, services);
+        }
+    }
+}
+
+fn build_reloaded_callbacks(
+    chart: &CompiledChart,
+    prev_machines: &IndexMap<String, Arc<RegisteredMachine>>,
+    default_budget: Option<&starness_ir::BudgetOverride>,
+) -> HostCallbacks {
+    let mut callbacks = match prev_machines.get(&chart.ir.id) {
+        Some(prev) => prev.callbacks.clone(),
+        None => {
+            let base = HostCallbacks::with_builtins();
+            match default_budget {
+                Some(b) => base.with_budget_override(b.clone()),
+                None => base,
+            }
+        }
+    };
+    let mut custom_services = HashSet::new();
+    collect_custom_services(&chart.ir.states, &mut custom_services);
+    let mut sorted: Vec<String> = custom_services.into_iter().collect();
+    sorted.sort();
+    for svc in sorted {
+        if !callbacks.sync_services.contains_key(&svc)
+            && !callbacks.async_services.contains_key(&svc)
+        {
+            callbacks = callbacks.on_sync_service(svc, |_exec, _ctx, _input| Ok(json!({})));
+        }
+    }
+    callbacks
+}
+
+fn compile_reload_definitions(
+    reload_paths: &[PathBuf],
+    explicit_ui_paths: &[PathBuf],
+    export: Option<&str>,
+    prev_machines: &IndexMap<String, Arc<RegisteredMachine>>,
+    default_budget: Option<&starness_ir::BudgetOverride>,
+) -> Result<Vec<ServeDefinition>, ReloadError> {
+    let star_candidates = collect_reload_star_candidates(reload_paths)?;
+    let (mut ui_sheets, strict_unmatched_ui) =
+        load_reload_ui_sheets(reload_paths, explicit_ui_paths)?;
+
+    let mut definitions = Vec::with_capacity(star_candidates.len());
+    let mut seen_ids = HashSet::new();
+    for (file, explicit_file) in star_candidates {
+        let compiled = match starness_starlark::compile_starlark_file(&file, export) {
+            Ok(c) => c,
+            Err(starness_starlark::ChartCompileError::NoStateChartExport { .. })
+                if !explicit_file =>
+            {
+                continue;
+            }
+            Err(err) => {
+                return Err(ReloadError::Unprocessable(format!(
+                    "{}:\n{err}",
+                    file.display()
+                )));
+            }
+        };
+        if !seen_ids.insert(compiled.ir.id.clone()) {
+            return Err(ReloadError::Unprocessable(format!(
+                "duplicate machine id `{}` in `{}`",
+                compiled.ir.id,
+                file.display()
+            )));
+        }
+        let ui_sheet = ui_sheets.remove(&compiled.ir.id).map(|(_, s)| s);
+        let callbacks = build_reloaded_callbacks(&compiled, prev_machines, default_budget);
+        definitions.push(ServeDefinition {
+            chart: compiled,
+            callbacks,
+            ui_sheet,
+        });
+    }
+
+    if definitions.is_empty() {
+        return Err(ReloadError::Unprocessable(
+            "no exported `statechart(...)` definitions found in reload sources".to_owned(),
+        ));
+    }
+    if strict_unmatched_ui
+        && let Some((machine_id, (ui_path, _))) = ui_sheets.into_iter().next()
+    {
+        return Err(ReloadError::Unprocessable(format!(
+            "UI view-sheet `{}` targets machine `{machine_id}`, which was not among the reloaded `.star` files",
+            ui_path.display()
+        )));
+    }
+    Ok(definitions)
+}
+
+fn compute_disk_used_bytes(db_target: &str) -> u64 {
+    if db_target.is_empty() || db_target == ":memory:" {
+        return 0;
+    }
+    fn file_len(path: &Path) -> u64 {
+        std::fs::symlink_metadata(path)
+            .ok()
+            .filter(|m| m.is_file())
+            .map(|m| m.len())
+            .unwrap_or(0)
+    }
+    fn dir_len_recursive(dir: &Path) -> u64 {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return 0;
+        };
+        let mut total = 0_u64;
+        for entry in entries.flatten() {
+            let Ok(meta) = entry.file_type() else {
+                continue;
+            };
+            if meta.is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                total = total.saturating_add(dir_len_recursive(&entry.path()));
+            } else if meta.is_file() {
+                total = total.saturating_add(entry.metadata().map(|m| m.len()).unwrap_or(0));
+            }
+        }
+        total
+    }
+
+    let mut total = file_len(Path::new(db_target));
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let sidecar = format!("{db_target}{suffix}");
+        total = total.saturating_add(file_len(Path::new(&sidecar)));
+    }
+    let blob_root = default_blob_root_for_db(db_target);
+    total.saturating_add(dir_len_recursive(&blob_root))
+}
+
+const DEFAULT_SPRITE_ENV_BIN: &str = "/.sprite/bin/sprite-env";
+
+fn resolve_sprite_keep_awake_bin(override_bin: Option<&Path>) -> Option<PathBuf> {
+    if let Some(explicit) = override_bin {
+        return Some(explicit.to_path_buf());
+    }
+    if let Ok(raw) = std::env::var("STARNESS_SPRITE_KEEP_AWAKE_BIN") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    let enabled_by_env = std::env::var("STARNESS_SPRITE_KEEP_AWAKE")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    if enabled_by_env || Path::new(DEFAULT_SPRITE_ENV_BIN).exists() {
+        return Some(PathBuf::from(DEFAULT_SPRITE_ENV_BIN));
+    }
+    None
+}
+
+async fn invoke_sprite_keep_awake(bin: &Path, args: &[&str]) {
+    let fut = tokio::process::Command::new(bin)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output();
+    match tokio::time::timeout(Duration::from_secs(10), fut).await {
+        Ok(Ok(out)) if out.status.success() => {}
+        Ok(Ok(out)) => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            eprintln!(
+                "[serve] WARN sprite keep-awake `{}` {:?} exited {}: {}",
+                bin.display(),
+                args,
+                out.status,
+                stderr.trim()
+            );
+        }
+        Ok(Err(err)) => {
+            eprintln!(
+                "[serve] WARN failed spawning sprite keep-awake `{}` {:?}: {err}",
+                bin.display(),
+                args
+            );
+        }
+        Err(_) => {
+            eprintln!(
+                "[serve] WARN sprite keep-awake `{}` {:?} timed out after 10s",
+                bin.display(),
+                args
+            );
+        }
+    }
+}
+
+async fn run_sprite_keep_awake_loop(
+    bin: PathBuf,
+    renew_interval: Duration,
+    mut active_rx: watch::Receiver<bool>,
+    cancel: CancellationToken,
+) {
+    let mut lease_held = false;
+    let mut renew_deadline = tokio::time::Instant::now() + renew_interval;
+    loop {
+        if cancel.is_cancelled() {
+            break;
+        }
+        let want_awake = *active_rx.borrow_and_update();
+        if want_awake && !lease_held {
+            invoke_sprite_keep_awake(&bin, &["keep-awake", "--for", "5m"]).await;
+            lease_held = true;
+            renew_deadline = tokio::time::Instant::now() + renew_interval;
+            continue;
+        }
+        if !want_awake && lease_held {
+            invoke_sprite_keep_awake(&bin, &["keep-awake", "--release"]).await;
+            lease_held = false;
+            continue;
+        }
+        if lease_held {
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                changed = active_rx.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                }
+                _ = tokio::time::sleep_until(renew_deadline) => {
+                    if *active_rx.borrow() {
+                        invoke_sprite_keep_awake(&bin, &["keep-awake", "--for", "5m"]).await;
+                        renew_deadline = tokio::time::Instant::now() + renew_interval;
+                    }
+                }
+            }
+        } else {
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                changed = active_rx.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if lease_held {
+        invoke_sprite_keep_awake(&bin, &["keep-awake", "--release"]).await;
+    }
 }
 
 #[cfg(test)]
@@ -6481,5 +7481,361 @@ chart = statechart(
 
         shutdown.notify_waiters();
         server_task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn reload_swaps_catalog_atomically_preserves_live_actors_blobs_and_rejects_bad_star() {
+        let dir = std::env::temp_dir().join(format!(
+            "starness-test-reload-{}-{}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("reload.db");
+        let star_path = dir.join("flow.star");
+        let ui_path = dir.join("flow.ui.json");
+
+        let v1_star = r#"
+S = state_space("review", "done")
+chart = statechart(
+    id = "flow",
+    initial = S.review,
+    context = {"version": 1},
+    states = {
+        S.review: state(on = [transition(event = "APPROVE", target = S.done)]),
+        S.done: final_state(),
+    },
+)
+"#;
+        let v1_ui = r#"{
+  "machine": "flow",
+  "views": {
+    "review": {
+      "root": "card",
+      "elements": {
+        "card": { "type": "Card", "props": { "title": "Review v1" } }
+      }
+    }
+  }
+}"#;
+        std::fs::write(&star_path, v1_star).unwrap();
+        std::fs::write(&ui_path, v1_ui).unwrap();
+
+        let compiled_v1 = starness_starlark::compile_starlark_file(&star_path, None).unwrap();
+        let sheet_v1 = UiViewSheet::from_json_str(v1_ui).unwrap();
+
+        let (listener, addr) = bind_serve_listener("127.0.0.1:0").await.unwrap();
+        let shutdown = Arc::new(Notify::new());
+        let server_task = tokio::spawn(serve_charts_http(
+            vec![ServeDefinition {
+                chart: compiled_v1,
+                callbacks: HostCallbacks::with_builtins(),
+                ui_sheet: Some(sheet_v1),
+            }],
+            listener,
+            ServeOptions {
+                bind_addr: addr.to_string(),
+                db: db_path.to_string_lossy().into_owned(),
+                shutdown: Some(Arc::clone(&shutdown)),
+                reload_paths: vec![dir.clone()],
+                authenticator: Some(Arc::new(crate::BearerTokenAuthenticator::new(
+                    secrecy::SecretString::from("tok-reload".to_owned()),
+                ))),
+                ..ServeOptions::default()
+            },
+        ));
+
+        let auth_hdr = ("Authorization", "Bearer tok-reload");
+
+        let (unauth_rel_st, _, _) = send_http_bytes(addr, "POST", "/reload", &[], &[]).await;
+        assert_eq!(unauth_rel_st, 401);
+
+        let (c1_st, _, _) = send_http_bytes(
+            addr,
+            "POST",
+            "/machines/flow/instances",
+            &[auth_hdr, ("Content-Type", "application/json")],
+            br#"{"id":"live-1"}"#,
+        )
+        .await;
+        assert_eq!(c1_st, 201);
+
+        let (up_st, _, up_body) = send_http_bytes(
+            addr,
+            "POST",
+            "/machines/flow/instances/live-1/files",
+            &[auth_hdr, ("X-Filename", "artifact.txt")],
+            b"persisted-across-reload",
+        )
+        .await;
+        assert_eq!(up_st, 201);
+        let blob: crate::BlobRef = serde_json::from_slice(&up_body).unwrap();
+
+        let (h1_st, _, h1_body) =
+            send_http_bytes(addr, "GET", "/health", &[auth_hdr], &[]).await;
+        assert_eq!(h1_st, 200);
+        let h1: Value = serde_json::from_slice(&h1_body).unwrap();
+        assert_eq!(h1["in_flight_invokes"], 0);
+        assert!(
+            h1["disk_used_bytes"].as_u64().unwrap_or(0) >= 23,
+            "expected disk_used_bytes > 0 for SQLite + blob dir, got: {h1}"
+        );
+        assert_eq!(h1["next_wake_at_epoch_ms"], Value::Null);
+
+        std::fs::write(&star_path, "this is not valid starlark ((((").unwrap();
+        let (bad_st, _, bad_body) =
+            send_http_bytes(addr, "POST", "/reload", &[auth_hdr], &[]).await;
+        assert_eq!(bad_st, 422);
+        let bad_json: Value = serde_json::from_slice(&bad_body).unwrap();
+        assert_eq!(bad_json["ok"], false);
+
+        let (still_st, _, still_body) =
+            send_http_bytes(addr, "GET", "/machines/flow", &[auth_hdr], &[]).await;
+        assert_eq!(still_st, 200);
+        let still_m: Value = serde_json::from_slice(&still_body).unwrap();
+        assert_eq!(still_m["default_context"]["version"], 1);
+
+        let v2_star = r#"
+load("helper.star", "VERSION")
+S = state_space("triage", "done")
+chart = statechart(
+    id = "flow",
+    initial = S.triage,
+    context = {"version": VERSION},
+    states = {
+        S.triage: state(on = [transition(event = "SHIP", target = S.done)]),
+        S.done: final_state(),
+    },
+)
+"#;
+        let v2_ui = r#"{
+  "machine": "flow",
+  "views": {
+    "triage": {
+      "root": "card",
+      "elements": {
+        "card": { "type": "Card", "props": { "title": "Triage v2" } }
+      }
+    }
+  }
+}"#;
+        std::fs::write(dir.join("helper.star"), "VERSION = 2\n").unwrap();
+        std::fs::write(&star_path, v2_star).unwrap();
+        std::fs::write(&ui_path, v2_ui).unwrap();
+        std::fs::write(
+            dir.join("extra.star"),
+            r#"
+S = state_space("idle")
+chart = statechart(id = "extra", initial = S.idle, states = {S.idle: state()})
+"#,
+        )
+        .unwrap();
+
+        let (ok_st, _, ok_body) =
+            send_http_bytes(addr, "POST", "/reload", &[auth_hdr], &[]).await;
+        assert_eq!(ok_st, 200, "reload failed: {}", String::from_utf8_lossy(&ok_body));
+        let ok_json: Value = serde_json::from_slice(&ok_body).unwrap();
+        assert_eq!(ok_json["ok"], true);
+        let reloaded_machines = ok_json["machines"].as_array().unwrap();
+        assert!(reloaded_machines.contains(&json!("flow")));
+        assert!(reloaded_machines.contains(&json!("extra")));
+
+        let (m2_st, _, m2_body) =
+            send_http_bytes(addr, "GET", "/machines/flow", &[auth_hdr], &[]).await;
+        assert_eq!(m2_st, 200);
+        let m2: Value = serde_json::from_slice(&m2_body).unwrap();
+        assert_eq!(m2["initial"], "triage");
+        assert_eq!(m2["default_context"]["version"], 2);
+        assert_eq!(
+            m2["initial_ui"]["elements"]["card"]["props"]["title"],
+            "Triage v2"
+        );
+
+        let (c2_st, _, c2_body) = send_http_bytes(
+            addr,
+            "POST",
+            "/machines/flow/instances",
+            &[auth_hdr, ("Content-Type", "application/json")],
+            br#"{"id":"live-2"}"#,
+        )
+        .await;
+        assert_eq!(c2_st, 201);
+        let c2: Value = serde_json::from_slice(&c2_body).unwrap();
+        assert_eq!(c2["active_states"], json!(["triage"]));
+
+        let (dl_st, _, dl_bytes) = send_http_bytes(
+            addr,
+            "GET",
+            &format!("/machines/flow/instances/live-1/files/{}", blob.blob_id),
+            &[auth_hdr],
+            &[],
+        )
+        .await;
+        assert_eq!(dl_st, 200);
+        assert_eq!(dl_bytes, b"persisted-across-reload");
+
+        let (ev_st, _, ev_body) = send_http_bytes(
+            addr,
+            "POST",
+            "/machines/flow/instances/live-1/events/APPROVE",
+            &[auth_hdr],
+            &[],
+        )
+        .await;
+        assert_eq!(ev_st, 200);
+        let ev_snap: Value = serde_json::from_slice(&ev_body).unwrap();
+        assert_eq!(ev_snap["status"], "completed");
+
+        shutdown.notify_waiters();
+        server_task.await.unwrap().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sprite_keep_awake_acquires_renews_releases_and_tolerates_nonzero_exit() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "starness-test-keepawake-{}-{}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("keepawake.log");
+        let fail_flag = dir.join("fail.flag");
+        let bin_path = dir.join("fake-sprite-env");
+        let script = format!(
+            "#!/bin/sh\necho \"$*\" >> \"{}\"\nif [ -f \"{}\" ]; then\n  echo \"simulated failure\" >&2\n  exit 1\nfi\nexit 0\n",
+            log_path.display(),
+            fail_flag.display(),
+        );
+        std::fs::write(&bin_path, script).unwrap();
+        let mut perms = std::fs::metadata(&bin_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&bin_path, perms).unwrap();
+
+        let chart_src = r#"
+S = state_space("working", "done")
+chart = statechart(
+    id = "work_m",
+    initial = S.working,
+    states = {
+        S.working: state(
+            invoke = invoke(
+                src = "slow_job",
+                on_done = [outcome(target = S.done)],
+            ),
+        ),
+        S.done: final_state(),
+    },
+)
+"#;
+        let compiled = starness_starlark::compile_starlark_str("work.star", chart_src, None).unwrap();
+        let release_job = Arc::new(Notify::new());
+        let job_started = Arc::new(Notify::new());
+        let rel_clone = Arc::clone(&release_job);
+        let started_clone = Arc::clone(&job_started);
+        let callbacks = HostCallbacks::new().on_async_service(
+            "slow_job",
+            move |_exec, _ctx, _input| {
+                let rel = Arc::clone(&rel_clone);
+                let st = Arc::clone(&started_clone);
+                Box::pin(async move {
+                    st.notify_waiters();
+                    rel.notified().await;
+                    Ok(json!({"ok": true}))
+                })
+            },
+        );
+
+        let (listener, addr) = bind_serve_listener("127.0.0.1:0").await.unwrap();
+        let shutdown = Arc::new(Notify::new());
+        let server_task = tokio::spawn(serve_charts_http(
+            vec![ServeDefinition {
+                chart: compiled,
+                callbacks,
+                ui_sheet: None,
+            }],
+            listener,
+            ServeOptions {
+                bind_addr: addr.to_string(),
+                shutdown: Some(Arc::clone(&shutdown)),
+                sprite_keep_awake_bin: Some(bin_path.clone()),
+                sprite_keep_awake_renew_interval: Some(Duration::from_millis(60)),
+                ..ServeOptions::default()
+            },
+        ));
+
+        let started_fut = job_started.notified();
+        let (c_st, _, _) = send_http_bytes(
+            addr,
+            "POST",
+            "/machines/work_m/instances",
+            &[("Content-Type", "application/json")],
+            br#"{"id":"job-1"}"#,
+        )
+        .await;
+        assert_eq!(c_st, 201);
+        tokio::time::timeout(Duration::from_secs(2), started_fut)
+            .await
+            .expect("slow_job should start");
+
+        let (h_st, _, h_body) = send_http_bytes(addr, "GET", "/health", &[], &[]).await;
+        assert_eq!(h_st, 200);
+        let h_json: Value = serde_json::from_slice(&h_body).unwrap();
+        assert_eq!(h_json["in_flight_invokes"], 1);
+        assert_eq!(h_json["disk_used_bytes"], 0);
+
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        std::fs::write(&fail_flag, "1").unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let _ = std::fs::remove_file(&fail_flag);
+
+        release_job.notify_waiters();
+
+        let mut released_seen = false;
+        for _ in 0..40 {
+            if let Ok(contents) = std::fs::read_to_string(&log_path)
+                && contents.lines().any(|l| l.trim() == "keep-awake --release")
+            {
+                released_seen = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            released_seen,
+            "expected keep-awake --release after invoke completed, log={:?}",
+            std::fs::read_to_string(&log_path)
+        );
+
+        let lines: Vec<String> = std::fs::read_to_string(&log_path)
+            .unwrap()
+            .lines()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let hold_count = lines
+            .iter()
+            .filter(|l| l.as_str() == "keep-awake --for 5m")
+            .count();
+        assert!(
+            hold_count >= 2,
+            "expected initial acquire plus at least one renewal, got lines: {lines:?}"
+        );
+        assert_eq!(
+            lines.last().map(String::as_str),
+            Some("keep-awake --release")
+        );
+
+        let (h2_st, _, h2_body) = send_http_bytes(addr, "GET", "/health", &[], &[]).await;
+        assert_eq!(h2_st, 200);
+        let h2_json: Value = serde_json::from_slice(&h2_body).unwrap();
+        assert_eq!(h2_json["in_flight_invokes"], 0);
+
+        shutdown.notify_waiters();
+        server_task.await.unwrap().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
