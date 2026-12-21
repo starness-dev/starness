@@ -373,6 +373,16 @@ impl LoadedCatalog {
             return Some(e);
         }
 
+        if let Some((ns, rest)) = raw_model.split_once("::") {
+            let ns_prov = ProviderId::parse(ns);
+            if !ns_prov.is_empty()
+                && let Some(models) = self.providers.get(ns_prov.as_str())
+                && let Some(e) = lookup_in_provider(models, rest.trim())
+            {
+                return Some(e);
+            }
+        }
+
         if let Some(prefix_prov) = &parsed.provider
             && let Some(models) = self.providers.get(prefix_prov.as_str())
             && let Some(e) = lookup_in_provider(models, &parsed.name.to_ascii_lowercase())
@@ -481,6 +491,16 @@ impl LoadedCatalog {
         }
         let raw_model = model.trim().to_ascii_lowercase();
 
+        if let Some((ns, rest)) = raw_model.split_once("::") {
+            let ns_prov = ProviderId::parse(ns);
+            if !ns_prov.is_empty()
+                && let Some(models) = self.providers.get(ns_prov.as_str())
+                && let Some(entry) = lookup_in_provider(models, rest.trim())
+            {
+                return llm_check_for_entry(entry);
+            }
+        }
+
         if let Some(prefix_prov) = &parsed.provider {
             let rest_lower = parsed.name.to_ascii_lowercase();
             if let Some(models) = self.providers.get(prefix_prov.as_str())
@@ -533,6 +553,16 @@ fn lookup_in_provider<'a>(
     raw_model: &str,
 ) -> Option<&'a CatalogEntry> {
     if let Some(e) = models.get(raw_model) {
+        return Some(e);
+    }
+    if let Some((_, rest)) = raw_model.split_once("::")
+        && let Some(e) = lookup_in_provider(models, rest.trim())
+    {
+        return Some(e);
+    }
+    if !raw_model.contains('/')
+        && let Some(e) = models.get(&format!("accounts/fireworks/models/{raw_model}"))
+    {
         return Some(e);
     }
     // Try stripping a `provider/` prefix if present (when querying the lab provider directly).
@@ -1663,5 +1693,32 @@ mod tests {
         assert_eq!(mini.model_type, None); // default chat omitted for compactness
         assert_eq!(mini.structured_output, Some(true));
         assert_eq!(mini.context_limit, Some(400_000));
+    }
+
+    #[test]
+    fn fireworks_ai_resolves_as_primary_provider_in_catalog() {
+        let svc = PricingService::global();
+
+        let full = svc.lookup("fireworks-ai", "accounts/fireworks/models/qwen3p8-max");
+        assert!(full.is_some());
+        let short = svc.lookup("fireworks", "qwen3p8-max");
+        assert_eq!(short, full);
+
+        assert!(matches!(
+            svc.check_llm_model("fireworks-ai/accounts/fireworks/models/qwen3p8-max"),
+            LlmModelCheck::Supported { .. }
+        ));
+        assert!(matches!(
+            svc.check_llm_model("fireworks::qwen3p8-max"),
+            LlmModelCheck::Supported { .. }
+        ));
+
+        let primary_fw = svc.list_models(&ModelListFilter {
+            search: Some("accounts/fireworks/models/".to_owned()),
+            limit: 10,
+            ..Default::default()
+        });
+        assert!(!primary_fw.is_empty());
+        assert!(primary_fw.iter().all(|r| r.provider == "fireworks-ai"));
     }
 }

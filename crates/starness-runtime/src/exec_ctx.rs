@@ -80,6 +80,7 @@ impl std::fmt::Debug for ExecCtx {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ExecCtx")
             .field("machine_id", &self.machine_id())
+            .field("instance_id", &self.instance_id())
             .field("invoke_meta", &self.invoke_meta)
             .field("has_tools", &self.tools.is_some())
             .field("has_statecharts", &self.statecharts.is_some())
@@ -176,6 +177,10 @@ impl ExecCtx {
 
     pub fn machine_id(&self) -> Option<&str> {
         self.trace_hub.as_deref().map(TraceHub::machine_id)
+    }
+
+    pub fn instance_id(&self) -> Option<&str> {
+        self.trace_hub().and_then(|h| h.instance_id())
     }
 
     pub fn usage_tracker(&self) -> Option<&Arc<UsageTracker>> {
@@ -336,5 +341,29 @@ impl ExecCtx {
                 duration_ms,
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn instance_id_delegates_to_trace_hub() {
+        assert_eq!(ExecCtx::empty().instance_id(), None);
+
+        let uninstanced = TraceHub::new("m_plain", HashMap::new());
+        assert_eq!(ExecCtx::new(Some(uninstanced), None).instance_id(), None);
+
+        let instanced = TraceHub::with_instance_context(
+            "m_hosted",
+            Some("inst-abc-1".to_owned()),
+            0,
+            HashMap::new(),
+            16,
+        );
+        let ctx = ExecCtx::new(Some(instanced), None);
+        assert_eq!(ctx.machine_id(), Some("m_hosted"));
+        assert_eq!(ctx.instance_id(), Some("inst-abc-1"));
     }
 }

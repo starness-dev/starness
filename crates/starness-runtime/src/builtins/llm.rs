@@ -33,10 +33,16 @@ use crate::pricing::{
 use crate::exec_ctx::ExecCtx;
 use crate::trace::ProgressKind;
 use crate::usage::UsageSample;
+use starness_ir::model::ProviderId;
 use starness_ir::{
     BillingMode, CanonicalMessage, ContentPart as IrContentPart, MessageRole, ModelPricing,
     TokenUsage,
 };
+
+pub const AI_GATEWAY_URL_ENV: &str = "STARNESS_AI_GATEWAY_URL";
+pub const AI_GATEWAY_TOKEN_ENV: &str = "STARNESS_AI_GATEWAY_TOKEN";
+const FIREWORKS_DIRECT_ENDPOINT: &str = "https://api.fireworks.ai/inference/v1/";
+const FIREWORKS_API_KEY_ENV: &str = "FIREWORKS_API_KEY";
 
 fn adapter_kind_to_wire(kind: AdapterKind) -> String {
     match kind {
@@ -244,10 +250,199 @@ struct ParsedModelSpec {
     pricing: Option<ModelPricing>,
 }
 
+#[derive(Debug, Clone, Default)]
+struct GatewayEnvConfig {
+    base_url: Option<String>,
+    token: Option<SecretString>,
+}
+
+impl GatewayEnvConfig {
+    fn from_process_env() -> Self {
+        let base_url = std::env::var(AI_GATEWAY_URL_ENV)
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty());
+        let token = std::env::var(AI_GATEWAY_TOKEN_ENV)
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(SecretString::from);
+        Self { base_url, token }
+    }
+}
+
+#[derive(Debug)]
+struct NormalizedLlmTarget {
+    genai_arg: String,
+    fireworks_model: Option<String>,
+    explicit_gateway_slug: Option<String>,
+    logical_provider: Option<String>,
+}
+
+fn format_fireworks_model_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.contains('/') {
+        trimmed.to_owned()
+    } else {
+        format!("accounts/fireworks/models/{trimmed}")
+    }
+}
+
+fn gateway_slug_for_provider(prov: &ProviderId) -> String {
+    match prov {
+        ProviderId::Anthropic => "anthropic".to_owned(),
+        ProviderId::OpenAi => "openai".to_owned(),
+        ProviderId::Google => "gemini".to_owned(),
+        ProviderId::DeepSeek => "deepseek".to_owned(),
+        ProviderId::XAi => "xai".to_owned(),
+        ProviderId::FireworksAi => "fireworks-ai".to_owned(),
+        ProviderId::OpenRouter => "openrouter".to_owned(),
+        ProviderId::CloudflareWorkersAi => "cloudflare-workers-ai".to_owned(),
+        ProviderId::TypeSafe => "typesafe".to_owned(),
+        ProviderId::Other(s) => s.clone(),
+    }
+}
+
+fn gateway_slug_for_adapter(kind: AdapterKind) -> String {
+    match kind {
+        AdapterKind::OpenAI | AdapterKind::OpenAIResp => "openai".to_owned(),
+        AdapterKind::Gemini | AdapterKind::GeminiIx => "gemini".to_owned(),
+        AdapterKind::Anthropic => "anthropic".to_owned(),
+        AdapterKind::Fireworks => "fireworks-ai".to_owned(),
+        AdapterKind::OpenRouter => "openrouter".to_owned(),
+        other => other.as_lower_str().to_owned(),
+    }
+}
+
+fn normalize_llm_model_target(raw: &str) -> NormalizedLlmTarget {
+    let trimmed = raw.trim();
+    if let Some((ns, rest)) = trimmed.split_once("::") {
+        let ns_trimmed = ns.trim();
+        let rest_trimmed = rest.trim();
+        if !ns_trimmed.is_empty() && !rest_trimmed.is_empty() {
+            let parsed = ProviderId::parse(ns_trimmed);
+            if parsed == ProviderId::FireworksAi {
+                let fw_model = format_fireworks_model_name(rest_trimmed);
+                return NormalizedLlmTarget {
+                    genai_arg: format!("openai::{fw_model}"),
+                    fireworks_model: Some(fw_model),
+                    explicit_gateway_slug: Some("fireworks-ai".to_owned()),
+                    logical_provider: Some("fireworks-ai".to_owned()),
+                };
+            }
+            let slug = if parsed.is_primary() {
+                gateway_slug_for_provider(&parsed)
+            } else {
+                ns_trimmed.to_ascii_lowercase()
+            };
+            return NormalizedLlmTarget {
+                genai_arg: trimmed.to_owned(),
+                fireworks_model: None,
+                explicit_gateway_slug: Some(slug),
+                logical_provider: None,
+            };
+        }
+    }
+
+    if trimmed.to_ascii_lowercase().starts_with("accounts/fireworks/") {
+        return NormalizedLlmTarget {
+            genai_arg: format!("openai::{trimmed}"),
+            fireworks_model: Some(trimmed.to_owned()),
+            explicit_gateway_slug: Some("fireworks-ai".to_owned()),
+            logical_provider: Some("fireworks-ai".to_owned()),
+        };
+    }
+
+    if let Some((prefix, rest)) = trimmed.split_once('/') {
+        let prefix_trimmed = prefix.trim();
+        let rest_trimmed = rest.trim();
+        if !prefix_trimmed.is_empty() && !rest_trimmed.is_empty() {
+            let parsed = ProviderId::parse(prefix_trimmed);
+            if parsed == ProviderId::FireworksAi {
+                let fw_model = format_fireworks_model_name(rest_trimmed);
+                return NormalizedLlmTarget {
+                    genai_arg: format!("openai::{fw_model}"),
+                    fireworks_model: Some(fw_model),
+                    explicit_gateway_slug: Some("fireworks-ai".to_owned()),
+                    logical_provider: Some("fireworks-ai".to_owned()),
+                };
+            }
+            if parsed.is_primary() {
+                let genai_arg = match &parsed {
+                    ProviderId::Anthropic => format!("anthropic::{rest_trimmed}"),
+                    ProviderId::OpenAi => rest_trimmed.to_owned(),
+                    ProviderId::Google => {
+                        if rest_trimmed.to_ascii_lowercase().starts_with("gemini") {
+                            rest_trimmed.to_owned()
+                        } else {
+                            format!("gemini::{rest_trimmed}")
+                        }
+                    }
+                    ProviderId::DeepSeek => format!("deepseek::{rest_trimmed}"),
+                    ProviderId::XAi => format!("xai::{rest_trimmed}"),
+                    ProviderId::OpenRouter => format!("open_router::{rest_trimmed}"),
+                    _ => trimmed.to_owned(),
+                };
+                return NormalizedLlmTarget {
+                    genai_arg,
+                    fireworks_model: None,
+                    explicit_gateway_slug: Some(gateway_slug_for_provider(&parsed)),
+                    logical_provider: None,
+                };
+            }
+        }
+    }
+
+    NormalizedLlmTarget {
+        genai_arg: trimmed.to_owned(),
+        fireworks_model: None,
+        explicit_gateway_slug: None,
+        logical_provider: None,
+    }
+}
+
+fn sanitize_header_value(raw: &str) -> String {
+    raw.chars().filter(|c| !c.is_control()).collect()
+}
+
+fn build_gateway_attribution_headers(exec: &ExecCtx) -> Vec<(&'static str, String)> {
+    let mut headers = Vec::with_capacity(3);
+    if let Some(machine) = exec.machine_id() {
+        let clean = sanitize_header_value(machine);
+        if !clean.is_empty() {
+            headers.push(("X-Starness-Machine", clean));
+        }
+    }
+    let run_id = exec
+        .instance_id()
+        .or_else(|| exec.invoke_meta().map(|m| m.invoke_id.as_str()));
+    if let Some(id) = run_id {
+        let clean = sanitize_header_value(id);
+        if !clean.is_empty() {
+            headers.push(("X-Starness-Run-Id", clean));
+        }
+    }
+    if let Some(state) = exec.invoke_meta().map(|m| m.state.as_str()) {
+        let clean = sanitize_header_value(state);
+        if !clean.is_empty() {
+            headers.push(("X-Starness-State", clean));
+        }
+    }
+    headers
+}
+
 /// Executes an `invoke_llm(...)` specification from `@starness/llm`.
 pub async fn execute_llm(exec: &ExecCtx, ctx: Value, input: Value) -> anyhow::Result<Value> {
+    execute_llm_with_gateway(exec, ctx, input, GatewayEnvConfig::from_process_env()).await
+}
+
+async fn execute_llm_with_gateway(
+    exec: &ExecCtx,
+    ctx: Value,
+    input: Value,
+    gateway: GatewayEnvConfig,
+) -> anyhow::Result<Value> {
     let mut scrubber = SecretScrubber::with_exec(exec);
-    let res = execute_llm_inner(exec, &ctx, &input, &mut scrubber).await;
+    let res = execute_llm_inner(exec, &ctx, &input, &gateway, &mut scrubber).await;
     scrubber.scrub_outcome(res)
 }
 
@@ -255,6 +450,7 @@ async fn execute_llm_inner(
     exec: &ExecCtx,
     machine_ctx: &Value,
     input: &Value,
+    gateway: &GatewayEnvConfig,
     scrubber: &mut SecretScrubber,
 ) -> anyhow::Result<Value> {
     let obj = input
@@ -385,18 +581,51 @@ async fn execute_llm_inner(
         bail!("`invoke_llm` `timeout_ms` must be > 0");
     }
 
+    let normalized_target = normalize_llm_model_target(&model_spec.model);
     let client = shared_genai_client()?;
     let mut target = client
-        .resolve_service_target(model_spec.model.as_str())
+        .resolve_service_target(normalized_target.genai_arg.as_str())
         .await
         .with_context(|| format!("failed resolving LLM model `{}`", model_spec.model))?;
 
+    if let Some(fw_model) = &normalized_target.fireworks_model {
+        target.model = ModelIden::new(AdapterKind::OpenAI, fw_model.as_str());
+        target.endpoint = Endpoint::from_static(FIREWORKS_DIRECT_ENDPOINT);
+        target.auth = AuthData::from_env(FIREWORKS_API_KEY_ENV);
+    }
+
+    let gateway_base = if model_spec.endpoint.is_none() {
+        gateway.base_url.as_deref()
+    } else {
+        None
+    };
+
     if let Some(ep) = &model_spec.endpoint {
         target.endpoint = Endpoint::from_owned(normalize_base_endpoint(ep));
+    } else if let Some(gw_url) = gateway_base {
+        let provider_slug = normalized_target
+            .explicit_gateway_slug
+            .clone()
+            .unwrap_or_else(|| gateway_slug_for_adapter(target.model.adapter_kind));
+        let gw_base = gw_url.trim_end_matches('/');
+        target.endpoint = Endpoint::from_owned(format!("{gw_base}/llm/{provider_slug}/"));
     }
 
     if let Some(api_key) = &model_spec.api_key {
         target.auth = AuthData::from_single(api_key.expose_secret());
+    } else if gateway_base.is_some() {
+        if let Some(gw_token) = &gateway.token {
+            scrubber.register(AI_GATEWAY_TOKEN_ENV, gw_token);
+            target.auth = AuthData::from_single(gw_token.expose_secret());
+        } else if let AuthData::FromEnv(env_name) = &target.auth {
+            if let Some(val) = std::env::var(env_name).ok().filter(|v| !v.is_empty()) {
+                let secret = SecretString::from(val.clone());
+                scrubber.register(env_name, &secret);
+                target.auth = AuthData::from_single(val);
+            } else {
+                target.auth = AuthData::from_single("");
+            }
+        }
     } else if let AuthData::FromEnv(env_name) = &target.auth {
         let env_val = std::env::var(env_name).ok().filter(|v| !v.is_empty());
         let active_machine = exec.machine_id();
@@ -405,8 +634,6 @@ async fn execute_llm_inner(
             scrubber.register(env_name, &secret);
             target.auth = AuthData::from_single(val);
         } else if model_spec.endpoint.is_some() {
-            // Local/self-hosted OpenAI-compatible servers (Ollama, vLLM, llama.cpp, mock servers)
-            // frequently require no API key when `endpoint` is explicitly overridden.
             target.auth = AuthData::from_single("");
         } else if let Ok(Some(sec)) = crate::builtins::secrets::keychain_get_scoped(
             crate::builtins::secrets::DEFAULT_KEYCHAIN_SERVICE,
@@ -418,7 +645,9 @@ async fn execute_llm_inner(
         }
     }
 
-    let provider_str = target.model.adapter_kind.as_lower_str().to_owned();
+    let provider_str = normalized_target
+        .logical_provider
+        .unwrap_or_else(|| target.model.adapter_kind.as_lower_str().to_owned());
     let requested_model_name = target.model.model_name.to_string();
 
     let mut options = ChatOptions::default()
@@ -426,6 +655,12 @@ async fn execute_llm_inner(
         .with_capture_content(true)
         .with_capture_reasoning_content(true)
         .with_capture_tool_calls(true);
+    if gateway_base.is_some() {
+        let attribution = build_gateway_attribution_headers(exec);
+        if !attribution.is_empty() {
+            options = options.with_extra_headers(attribution);
+        }
+    }
     if let Some(temp) = model_spec.temperature {
         options = options.with_temperature(temp);
     }
@@ -2490,5 +2725,218 @@ mod tests {
         assert!(resolved["attachments"][0].get("blob_id").is_none());
         assert_eq!(resolved["attachments"][0]["mime"], "image/png");
         assert_eq!(resolved["attachments"][0]["name"], "shot.png");
+    }
+
+    #[tokio::test]
+    async fn gateway_routes_providers_maps_fireworks_to_openai_sets_headers_and_scrubs_token() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let mut captured = Vec::new();
+            for idx in 0..3 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 32768];
+                let n = sock.read(&mut buf).await.unwrap();
+                let raw_req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                captured.push(raw_req);
+
+                if idx < 2 {
+                    let sse_body = concat!(
+                        "data: {\"id\":\"cmpl-fw\",\"model\":\"accounts/fireworks/models/qwen3p8-max\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hello st_sp_secret_gateway_tok\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":4,\"total_tokens\":14}}\n\n",
+                        "data: [DONE]\n\n"
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse_body}",
+                        sse_body.len()
+                    );
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                } else {
+                    let err_body = "{\"error\":{\"message\":\"rejected token st_sp_secret_gateway_tok\"}}";
+                    let resp = format!(
+                        "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err_body}",
+                        err_body.len()
+                    );
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                }
+                let _ = sock.shutdown().await;
+            }
+            captured
+        });
+
+        let hub = crate::trace::TraceHub::with_instance_context(
+            "triage_machine",
+            Some("inst-run-99".to_owned()),
+            0,
+            std::collections::HashMap::new(),
+            64,
+        );
+        let meta = crate::exec_ctx::InvokeMeta {
+            invoke_id: "inv-1".to_owned(),
+            state: "classify".to_owned(),
+            src: "llm".to_owned(),
+            ordinal: 0,
+            branch_name: None,
+        };
+        let exec = ExecCtx::new(Some(std::sync::Arc::clone(&hub)), Some(meta));
+        let gw = GatewayEnvConfig {
+            base_url: Some(format!("http://{addr}/gw/")),
+            token: Some(SecretString::from("st_sp_secret_gateway_tok".to_owned())),
+        };
+
+        let out1 = execute_llm_with_gateway(
+            &exec,
+            json!({}),
+            json!({
+                "model": "fireworks-ai/qwen3p8-max",
+                "prompt": "Ping",
+                "stream": true,
+                "timeout_ms": 10000
+            }),
+            gw.clone(),
+        )
+        .await
+        .expect("fireworks gateway call 1");
+        assert_eq!(out1["provider"], "fireworks-ai");
+        assert_eq!(out1["model"], "accounts/fireworks/models/qwen3p8-max");
+        assert!(
+            !out1["text"].as_str().unwrap_or("").contains("st_sp_secret_gateway_tok"),
+            "token must be scrubbed from Ok output: {out1}"
+        );
+        assert!(
+            out1["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("<secret:STARNESS_AI_GATEWAY_TOKEN>")
+        );
+        assert!(out1["usage"]["cost_usd"].as_f64().unwrap_or(0.0) > 0.0);
+
+        let _ = execute_llm_with_gateway(
+            &exec,
+            json!({}),
+            json!({
+                "model": "anthropic/claude-haiku-4-5",
+                "prompt": "Ping",
+                "stream": true,
+                "timeout_ms": 10000
+            }),
+            gw.clone(),
+        )
+        .await;
+
+        let err_res = execute_llm_with_gateway(
+            &exec,
+            json!({}),
+            json!({
+                "model": "fireworks::accounts/fireworks/models/qwen3p8-max",
+                "prompt": "Ping",
+                "stream": false,
+                "timeout_ms": 10000
+            }),
+            gw,
+        )
+        .await
+        .expect_err("401 must error");
+        let err_text = format!("{err_res:#}");
+        assert!(
+            !err_text.contains("st_sp_secret_gateway_tok"),
+            "gateway token leaked in Err: {err_text}"
+        );
+        assert!(
+            exec.scrub_text("leaked st_sp_secret_gateway_tok")
+                .contains("<secret:STARNESS_AI_GATEWAY_TOKEN>")
+        );
+        for rec in hub.history() {
+            let line = rec.to_json_line();
+            assert!(
+                !line.contains("st_sp_secret_gateway_tok"),
+                "gateway token leaked in TraceHub record: {line}"
+            );
+        }
+
+        let captured = server.await.unwrap();
+        let req_fw = &captured[0];
+        let req_fw_lower = req_fw.to_ascii_lowercase();
+        assert!(
+            req_fw.starts_with("POST /gw/llm/fireworks-ai/chat/completions "),
+            "unexpected fireworks path:\n{req_fw}"
+        );
+        assert!(req_fw_lower.contains("authorization: bearer st_sp_secret_gateway_tok"));
+        assert!(req_fw_lower.contains("x-starness-machine: triage_machine"));
+        assert!(req_fw_lower.contains("x-starness-run-id: inst-run-99"));
+        assert!(req_fw_lower.contains("x-starness-state: classify"));
+        let (_, fw_body_str) = req_fw.split_once("\r\n\r\n").unwrap();
+        let fw_body: Value = serde_json::from_str(fw_body_str).unwrap();
+        assert_eq!(fw_body["model"], "accounts/fireworks/models/qwen3p8-max");
+        assert_eq!(fw_body["stream_options"]["include_usage"], true);
+        assert!(
+            fw_body.get("max_tokens").is_none(),
+            "OpenAI adapter mapping must not inject Fireworks 512k max_tokens: {fw_body}"
+        );
+
+        let req_anth = &captured[1];
+        let req_anth_lower = req_anth.to_ascii_lowercase();
+        assert!(
+            req_anth.starts_with("POST /gw/llm/anthropic/messages "),
+            "unexpected anthropic path:\n{req_anth}"
+        );
+        assert!(req_anth_lower.contains("x-api-key: st_sp_secret_gateway_tok"));
+        assert!(req_anth_lower.contains("x-starness-machine: triage_machine"));
+        assert!(req_anth_lower.contains("x-starness-run-id: inst-run-99"));
+        assert!(req_anth_lower.contains("x-starness-state: classify"));
+    }
+
+    #[tokio::test]
+    async fn explicit_endpoint_bypasses_ai_gateway_url() {
+        let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gw_addr = gw_listener.local_addr().unwrap();
+        let custom_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let custom_addr = custom_listener.local_addr().unwrap();
+
+        let custom_srv = tokio::spawn(async move {
+            let (mut sock, _) = custom_listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 16384];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let body = json!({
+                "id": "cmpl-custom",
+                "model": "gpt-4o-mini",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "direct"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 1, "total_tokens": 6}
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            let _ = sock.shutdown().await;
+            req
+        });
+
+        let gw = GatewayEnvConfig {
+            base_url: Some(format!("http://{gw_addr}")),
+            token: Some(SecretString::from("st_sp_should_not_be_used".to_owned())),
+        };
+        let out = execute_llm_with_gateway(
+            &ExecCtx::empty(),
+            json!({}),
+            json!({
+                "model": {
+                    "model": "openai::gpt-4o-mini",
+                    "endpoint": format!("http://{custom_addr}/custom/v1")
+                },
+                "prompt": "Hi",
+                "stream": false,
+                "timeout_ms": 5000
+            }),
+            gw,
+        )
+        .await
+        .expect("custom endpoint call");
+        assert_eq!(out["text"], "direct");
+        let req = custom_srv.await.unwrap();
+        assert!(req.starts_with("POST /custom/v1/chat/completions "));
+        assert!(!req.contains("st_sp_should_not_be_used"));
     }
 }
