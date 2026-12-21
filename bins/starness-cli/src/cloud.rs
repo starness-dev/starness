@@ -1001,32 +1001,36 @@ fn format_trace_record_line(record: &Value) -> String {
     format!("{seq} {kind} {record}")
 }
 
-fn parse_sse_frames(buffer: &mut String) -> Vec<String> {
-    let mut frames = Vec::new();
-    loop {
-        let split_at = buffer
-            .find("\n\n")
-            .map(|idx| (idx, 2))
-            .into_iter()
-            .chain(buffer.find("\r\n\r\n").map(|idx| (idx, 4)))
-            .min_by_key(|(idx, _)| *idx);
-        let Some((idx, sep_len)) = split_at else {
-            break;
-        };
-        let block = buffer[..idx].to_owned();
-        buffer.drain(..idx + sep_len);
-        let mut data_lines = Vec::new();
-        for line in block.lines() {
-            let trimmed = line.trim_end_matches('\r');
-            if let Some(rest) = trimmed.strip_prefix("data:") {
-                data_lines.push(rest.strip_prefix(' ').unwrap_or(rest));
+#[derive(Default)]
+struct SseDecoder {
+    raw_buf: Vec<u8>,
+    pending_data: Vec<String>,
+}
+
+impl SseDecoder {
+    fn push(&mut self, chunk: &[u8]) -> Vec<String> {
+        self.raw_buf.extend_from_slice(chunk);
+        let mut frames = Vec::new();
+        while let Some(nl_pos) = self.raw_buf.iter().position(|&b| b == b'\n') {
+            let mut line_bytes: Vec<u8> = self.raw_buf.drain(..=nl_pos).collect();
+            line_bytes.pop();
+            if line_bytes.last() == Some(&b'\r') {
+                line_bytes.pop();
+            }
+            if line_bytes.is_empty() {
+                if !self.pending_data.is_empty() {
+                    frames.push(std::mem::take(&mut self.pending_data).join("\n"));
+                }
+                continue;
+            }
+            let line = String::from_utf8_lossy(&line_bytes);
+            if let Some(rest) = line.strip_prefix("data:") {
+                let data = rest.strip_prefix(' ').unwrap_or(rest);
+                self.pending_data.push(data.to_owned());
             }
         }
-        if !data_lines.is_empty() {
-            frames.push(data_lines.join("\n"));
-        }
+        frames
     }
-    frames
 }
 
 async fn exec_logs(args: CloudLogsArgs) -> Result<(), CloudError> {
@@ -1124,7 +1128,7 @@ async fn exec_logs(args: CloudLogsArgs) -> Result<(), CloudError> {
         return Err(parse_api_error(resp).await);
     }
 
-    let mut buffer = String::new();
+    let mut decoder = SseDecoder::default();
     let mut stdout = std::io::stdout().lock();
     loop {
         let next_chunk = tokio::select! {
@@ -1136,11 +1140,10 @@ async fn exec_logs(args: CloudLogsArgs) -> Result<(), CloudError> {
         let Some(bytes) = next_chunk else {
             break;
         };
-        buffer.push_str(&String::from_utf8_lossy(&bytes));
-        for data in parse_sse_frames(&mut buffer) {
+        for data in decoder.push(&bytes) {
             let parsed = serde_json::from_str::<Value>(&data)
                 .unwrap_or_else(|_| json!({ "raw": data }));
-            if args.json {
+            let write_res = if args.json {
                 let line = json!({
                     "schema_version": HEADLESS_SCHEMA_VERSION,
                     "ok": true,
@@ -1149,11 +1152,18 @@ async fn exec_logs(args: CloudLogsArgs) -> Result<(), CloudError> {
                     "instance_id": instance_id,
                     "record": parsed,
                 });
-                let _ = writeln!(stdout, "{line}");
-                let _ = stdout.flush();
+                writeln!(stdout, "{line}").and_then(|()| stdout.flush())
             } else {
-                let _ = writeln!(stdout, "{}", format_trace_record_line(&parsed));
-                let _ = stdout.flush();
+                writeln!(stdout, "{}", format_trace_record_line(&parsed))
+                    .and_then(|()| stdout.flush())
+            };
+            if let Err(err) = write_res {
+                if err.kind() == std::io::ErrorKind::BrokenPipe {
+                    return Ok(());
+                }
+                return Err(CloudError::Transport {
+                    message: format!("failed writing trace output: {err}"),
+                });
             }
         }
     }
@@ -1298,13 +1308,29 @@ x = X
     }
 
     #[test]
-    fn parse_sse_frames_handles_crlf_lf_and_partial_chunks() {
-        let mut buf = String::from("id: 1\ndata: {\"seq\":1}\n\nid: 2\r\ndata: {\"seq\":2}\r\n\r\ndata: {\"par");
-        let frames = parse_sse_frames(&mut buf);
+    fn sse_decoder_handles_crlf_lf_and_partial_chunks() {
+        let mut dec = SseDecoder::default();
+        let frames = dec.push(b"id: 1\ndata: {\"seq\":1}\n\nid: 2\r\ndata: {\"seq\":2}\r\n\r\ndata: {\"par");
         assert_eq!(frames, vec![r#"{"seq":1}"#, r#"{"seq":2}"#]);
-        buf.push_str("tial\":3}\n\n");
-        let rest = parse_sse_frames(&mut buf);
+        let rest = dec.push(b"tial\":3}\n\n");
         assert_eq!(rest, vec![r#"{"partial":3}"#]);
-        assert!(buf.is_empty());
+        assert!(dec.raw_buf.is_empty());
+        assert!(dec.pending_data.is_empty());
+    }
+
+    #[test]
+    fn sse_decoder_preserves_multibyte_utf8_emoji_split_across_chunks() {
+        let full = "data: {\"msg\":\"hello 🚀 world\"}\n\n".as_bytes();
+        let emoji_start = full
+            .windows(4)
+            .position(|w| w == "🚀".as_bytes())
+            .expect("emoji bytes present");
+        let split_at = emoji_start + 2;
+
+        let mut dec = SseDecoder::default();
+        assert!(dec.push(&full[..split_at]).is_empty());
+        let frames = dec.push(&full[split_at..]);
+        assert_eq!(frames, vec![r#"{"msg":"hello 🚀 world"}"#]);
+        assert!(!frames[0].contains('\u{FFFD}'));
     }
 }
