@@ -494,6 +494,8 @@ async fn resolve_workspace_id(
 
     if let Some(raw_ws) = workspace_flag {
         let trimmed = raw_ws.trim();
+        // Control Plane workspace IDs always carry the `ws_` prefix; use them directly
+        // to avoid an extra lookup round-trip before deploy/run/logs.
         if trimmed.starts_with("ws_") {
             return validate_path_segment("workspace_id", trimmed);
         }
@@ -747,6 +749,8 @@ fn package_star_bundle(entry_path: &Path) -> Result<StarBundle, CloudError> {
             }
         }
 
+        // Parse via Starlark's AST rather than regex scanning so multiline `load(...)`
+        // statements are discovered accurately and string literals cannot produce false loads.
         let ast = AstModule::parse(&rel_key, source, &dialect).map_err(|e| CloudError::Bundle {
             code: "parse_error",
             message: format!("failed to parse `{rel_key}`: {e}"),
@@ -791,6 +795,9 @@ fn package_star_bundle(entry_path: &Path) -> Result<StarBundle, CloudError> {
                 });
             }
 
+            // Canonicalize before checking `starts_with(&canon_root)` so symlinks and
+            // nested `..` segments that escape the entry directory are rejected locally
+            // before any network request is made.
             let canon_dep = fs::canonicalize(&candidate).map_err(|e| CloudError::Bundle {
                 code: "io_error",
                 message: format!("failed to resolve load `{module_id}` in `{rel_key}`: {e}"),
@@ -1001,6 +1008,12 @@ fn format_trace_record_line(record: &Value) -> String {
     format!("{seq} {kind} {record}")
 }
 
+/// Incremental SSE `data:` frame decoder.
+///
+/// Buffers raw bytes until `\n` before decoding UTF-8 because TCP/HTTP chunks can split a
+/// multibyte UTF-8 code point across chunk boundaries. Since `0x0A` never appears inside a
+/// multibyte UTF-8 sequence, line-delimited decoding preserves split characters without
+/// spurious U+FFFD replacement.
 #[derive(Default)]
 struct SseDecoder {
     raw_buf: Vec<u8>,
@@ -1158,6 +1171,8 @@ async fn exec_logs(args: CloudLogsArgs) -> Result<(), CloudError> {
                     .and_then(|()| stdout.flush())
             };
             if let Err(err) = write_res {
+                // Treat downstream pipe closure (e.g. `starness cloud logs -f | head`) as a
+                // clean stop rather than a transport error.
                 if err.kind() == std::io::ErrorKind::BrokenPipe {
                     return Ok(());
                 }
