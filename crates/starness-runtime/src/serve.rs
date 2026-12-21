@@ -658,6 +658,7 @@ pub async fn serve_charts_http(
     }
     drop(startup_catalog);
 
+    let mut conn_tasks = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
             _ = shutdown.notified() => {
@@ -667,6 +668,7 @@ pub async fn serve_charts_http(
                 }
                 break;
             }
+            Some(_) = conn_tasks.join_next(), if !conn_tasks.is_empty() => {}
             accept_res = listener.accept() => {
                 let (stream, _peer) = match accept_res {
                     Ok(pair) => pair,
@@ -675,7 +677,7 @@ pub async fn serve_charts_http(
                 let _ = stream.set_nodelay(true);
                 let conn_state = Arc::clone(&state);
                 let conn_cancel = cancel.clone();
-                tokio::spawn(async move {
+                conn_tasks.spawn(async move {
                     let io = TokioIo::new(stream);
                     let svc = tower::service_fn(move |req: http::Request<Incoming>| {
                         let st = Arc::clone(&conn_state);
@@ -691,7 +693,7 @@ pub async fn serve_charts_http(
                         _ = conn_cancel.cancelled() => {
                             conn.as_mut().graceful_shutdown();
                             let _ = tokio::time::timeout(
-                                std::time::Duration::from_secs(2),
+                                Duration::from_millis(250),
                                 conn,
                             )
                             .await;
@@ -733,6 +735,8 @@ pub async fn serve_charts_http(
         live.actor.stop().await;
         live.actor.trace_hub().close();
     }
+
+    while conn_tasks.join_next().await.is_some() {}
 
     if let Some(handle) = keep_awake_handle {
         let _ = handle.await;
@@ -2078,6 +2082,7 @@ async fn dispatch_http_request(
                 follow,
                 res.cors_origin,
             )
+            .await
         }
 
         ("GET", ["machines", machine_id, "instances", instance_id, "usage"]) => {
@@ -2828,7 +2833,7 @@ async fn send_instance_trace_batches(
     }
 }
 
-fn stream_instance_trace(
+async fn stream_instance_trace(
     state: &Arc<ServerState>,
     machine_id: &str,
     instance_id: &str,
@@ -2838,7 +2843,32 @@ fn stream_instance_trace(
     cors_origin: Option<&str>,
 ) -> anyhow::Result<Response<ServeBody>> {
     let content_type = trace_content_type(as_jsonl);
-    if !follow {
+    if let Some(live) = state.get_live(machine_id, instance_id)
+        && live.finalized.load(Ordering::SeqCst)
+    {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !live.trace_closed.load(Ordering::SeqCst) {
+            let notified = live.trace_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if live.trace_closed.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::select! {
+                _ = state.cancel.cancelled() => break,
+                _ = tokio::time::sleep_until(deadline) => break,
+                _ = notified => {}
+            }
+        }
+    }
+    let is_settled_terminal = state
+        .get_live(machine_id, instance_id)
+        .is_none_or(|l| l.trace_closed.load(Ordering::SeqCst))
+        && state
+            .store
+            .get_instance(machine_id, instance_id)?
+            .is_some_and(|snap| snap.status.is_terminal());
+    if !follow || is_settled_terminal {
         let mut out = String::new();
         loop {
             let batch =
@@ -2859,7 +2889,7 @@ fn stream_instance_trace(
             &[("Cache-Control", "no-cache")],
             Bytes::from(out),
             cors_origin,
-            false,
+            follow,
         ));
     }
 
@@ -3065,7 +3095,8 @@ fn build_streaming_response(
     let mut builder = Response::builder()
         .status(StatusCode::OK)
         .header(http::header::CONTENT_TYPE, content_type)
-        .header(http::header::CACHE_CONTROL, "no-cache");
+        .header(http::header::CACHE_CONTROL, "no-cache")
+        .header(http::header::CONNECTION, "close");
     if let Some(origin) = cors_origin {
         builder = apply_cors_headers(builder, origin);
     }
