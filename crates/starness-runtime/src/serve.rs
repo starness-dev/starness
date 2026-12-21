@@ -20,6 +20,7 @@
 //! - `GET /machines/:machine/instances/:id/trace` — per-instance SSE (`text/event-stream`) or JSONL (`?format=jsonl`)
 
 use std::collections::HashMap;
+use std::convert::Infallible;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -29,7 +30,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail};
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full};
+use http::{HeaderName, HeaderValue, Response, StatusCode};
+use http_body::Frame;
+use http_body_util::combinators::BoxBody;
+use http_body_util::{BodyExt, Full, Limited, StreamBody};
+use hyper::body::Incoming;
+use hyper::server::conn::http1;
+use hyper_util::rt::TokioIo;
+use hyper_util::service::TowerToHyperService;
 use indexmap::IndexMap;
 use rmcp::transport::streamable_http_server::StreamableHttpService;
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
@@ -37,9 +45,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use starness_ir::{MachineDef, StateId, UiViewSheet};
 use starness_starlark::CompiledChart;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Mutex as AsyncMutex, Notify};
+use tokio::net::TcpListener;
+use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 use crate::engine::{
     EngineClock, EngineLifecycle, EngineSnapshot, MachineStatus as Status, RealClock,
@@ -206,6 +213,9 @@ struct McpEndpoints {
     cancel: CancellationToken,
 }
 
+type ServeBody = BoxBody<Bytes, std::io::Error>;
+const MAX_REQUEST_BODY_BYTES: usize = 16 * 1024 * 1024;
+
 struct ServerState {
     machines: IndexMap<String, Arc<RegisteredMachine>>,
     store: Arc<dyn InstanceStore>,
@@ -218,7 +228,7 @@ struct ServerState {
     create_lock: AsyncMutex<()>,
     next_id_counter: AtomicU64,
     global_trace_notify: Notify,
-    shutdown: Arc<Notify>,
+    cancel: CancellationToken,
     mcp: Mutex<Option<Arc<McpEndpoints>>>,
     authenticator: Option<Arc<dyn ServeAuthenticator>>,
     allow_unauthenticated_remote: bool,
@@ -456,6 +466,7 @@ pub async fn serve_charts_http(
     let shutdown = options
         .shutdown
         .unwrap_or_else(|| Arc::new(Notify::new()));
+    let cancel = CancellationToken::new();
 
     let state = Arc::new(ServerState {
         machines,
@@ -469,7 +480,7 @@ pub async fn serve_charts_http(
         create_lock: AsyncMutex::new(()),
         next_id_counter: AtomicU64::new(0),
         global_trace_notify: Notify::new(),
-        shutdown: Arc::clone(&shutdown),
+        cancel: cancel.clone(),
         mcp: Mutex::new(None),
         authenticator: options.authenticator,
         allow_unauthenticated_remote: options.allow_unauthenticated_remote,
@@ -478,7 +489,6 @@ pub async fn serve_charts_http(
         allow_purge: options.allow_purge,
     });
 
-    // Reclaim any raw objects left stranded in the outbox by a prior crash or storage blip.
     if let Err(err) = state.blob_store.drain_pending_deletes().await {
         eprintln!("[serve] startup pending_blob_deletes sweep failed: {err:#}");
     }
@@ -488,7 +498,7 @@ pub async fn serve_charts_http(
         interval.tick().await;
         loop {
             tokio::select! {
-                _ = drain_state.shutdown.notified() => break,
+                _ = drain_state.cancel.cancelled() => break,
                 _ = interval.tick() => {
                     if let Err(err) = drain_state.blob_store.drain_pending_deletes().await {
                         eprintln!("[serve] periodic pending_blob_deletes drain failed: {err:#}");
@@ -555,6 +565,7 @@ pub async fn serve_charts_http(
     loop {
         tokio::select! {
             _ = shutdown.notified() => {
+                cancel.cancel();
                 if let Some(mcp) = state
                     .mcp
                     .lock()
@@ -570,9 +581,31 @@ pub async fn serve_charts_http(
                     Ok(pair) => pair,
                     Err(_) => continue,
                 };
+                let _ = stream.set_nodelay(true);
                 let conn_state = Arc::clone(&state);
+                let conn_cancel = cancel.clone();
                 tokio::spawn(async move {
-                    let _ = handle_http_connection(stream, conn_state).await;
+                    let io = TokioIo::new(stream);
+                    let svc = tower::service_fn(move |req: http::Request<Incoming>| {
+                        let st = Arc::clone(&conn_state);
+                        async move { Ok::<_, Infallible>(handle_http_request(req, st).await) }
+                    });
+                    let hyper_svc = TowerToHyperService::new(svc);
+                    let conn = http1::Builder::new()
+                        .keep_alive(true)
+                        .serve_connection(io, hyper_svc);
+                    tokio::pin!(conn);
+                    tokio::select! {
+                        _ = conn.as_mut() => {}
+                        _ = conn_cancel.cancelled() => {
+                            conn.as_mut().graceful_shutdown();
+                            let _ = tokio::time::timeout(
+                                std::time::Duration::from_secs(2),
+                                conn,
+                            )
+                            .await;
+                        }
+                    }
                 });
             }
         }
@@ -909,92 +942,88 @@ struct CreateInstanceBody {
     idempotent: Option<bool>,
 }
 
-async fn handle_http_connection(
-    stream: TcpStream,
+async fn handle_http_request(
+    req: http::Request<Incoming>,
     state: Arc<ServerState>,
-) -> anyhow::Result<()> {
-    let (read_half, mut write_half) = stream.into_split();
-    let mut reader = BufReader::new(read_half);
-
-    let mut request_line = String::new();
-    if reader.read_line(&mut request_line).await? == 0 {
-        return Ok(());
+) -> Response<ServeBody> {
+    match dispatch_http_request(req, &state).await {
+        Ok(resp) => resp,
+        Err(err) => {
+            eprintln!("[serve] unhandled internal error: {err:#}");
+            build_json_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &json!({ "error": "internal server error" }),
+                &[],
+                None,
+                false,
+            )
+        }
     }
-    let parts: Vec<&str> = request_line.split_whitespace().collect();
-    if parts.len() < 2 {
-        write_json_response(
-            &mut write_half,
-            "400 Bad Request",
-            &json!({"error": "malformed request line"}),
-            None,
-        )
-        .await?;
-        return Ok(());
-    }
-    let method = parts[0].to_ascii_uppercase();
-    let raw_target = parts[1];
-    let (raw_path, query) = match raw_target.split_once('?') {
-        Some((p, q)) => (p, q),
-        None => (raw_target, ""),
-    };
+}
 
-    let mut content_length: usize = 0;
+async fn dispatch_http_request(
+    req: http::Request<Incoming>,
+    state: &Arc<ServerState>,
+) -> anyhow::Result<Response<ServeBody>> {
+    let (parts, incoming) = req.into_parts();
+    let method = parts.method.as_str().to_ascii_uppercase();
+    let raw_path = parts.uri.path();
+    let query = parts.uri.query().unwrap_or("");
+    let raw_target = parts
+        .uri
+        .path_and_query()
+        .map(http::uri::PathAndQuery::as_str)
+        .unwrap_or(raw_path);
+
+    let mut content_length: Option<usize> = None;
     let mut accept_header = String::new();
     let mut last_event_id: Option<u64> = None;
     let mut last_event_id_invalid = false;
-    let mut raw_headers: Vec<(String, String)> = Vec::new();
-    let mut line = String::new();
-    loop {
-        line.clear();
-        if reader.read_line(&mut line).await? == 0 {
-            break;
-        }
-        let trimmed = line.trim_end_matches(['\r', '\n']);
-        if trimmed.contains(['\r', '\n', '\0']) {
-            return write_json_response(
-                &mut write_half,
-                "400 Bad Request",
-                &json!({ "error": "malformed HTTP header containing control characters" }),
+    let mut raw_headers: Vec<(String, String)> = Vec::with_capacity(parts.headers.len());
+    for (name, value) in &parts.headers {
+        let bytes = value.as_bytes();
+        if bytes
+            .iter()
+            .any(|&b| b == b'\r' || b == b'\n' || b == b'\0' || (b < 0x20 && b != b'\t'))
+        {
+            return Ok(build_json_response(
+                StatusCode::BAD_REQUEST,
+                &json!({ "error": "malformed HTTP header value" }),
+                &[],
                 None,
-            )
-            .await;
+                true,
+            ));
         }
-        if trimmed.is_empty() {
-            break;
-        }
-        if let Some((k, v)) = trimmed.split_once(':') {
-            let key = k.trim().to_ascii_lowercase();
-            let val = v.trim();
-            if val.contains(['\r', '\n', '\0']) {
-                return write_json_response(
-                    &mut write_half,
-                    "400 Bad Request",
-                    &json!({ "error": "malformed HTTP header value" }),
-                    None,
-                )
-                .await;
+        let Ok(val_str) = std::str::from_utf8(bytes) else {
+            return Ok(build_json_response(
+                StatusCode::BAD_REQUEST,
+                &json!({ "error": "malformed HTTP header value" }),
+                &[],
+                None,
+                true,
+            ));
+        };
+        let key = name.as_str().to_ascii_lowercase();
+        let val = val_str.trim();
+        raw_headers.push((key.clone(), val.to_owned()));
+        match key.as_str() {
+            "content-length" => {
+                content_length = val.parse::<usize>().ok();
             }
-            raw_headers.push((key.clone(), val.to_owned()));
-            match key.as_str() {
-                "content-length" => content_length = val.parse::<usize>().unwrap_or(0),
-                "accept" => accept_header = val.to_ascii_lowercase(),
-                "last-event-id" => {
-                    let trimmed_id = val.trim();
-                    if !trimmed_id.is_empty() {
-                        match trimmed_id.parse::<u64>() {
-                            Ok(n) => {
-                                last_event_id = Some(n);
-                                last_event_id_invalid = false;
-                            }
-                            Err(_) => last_event_id_invalid = true,
-                        }
-                    }
+            "accept" => accept_header = val.to_ascii_lowercase(),
+            "last-event-id" if !val.is_empty() => match val.parse::<u64>() {
+                Ok(n) => {
+                    last_event_id = Some(n);
+                    last_event_id_invalid = false;
                 }
-                _ => {}
-            }
+                Err(_) => last_event_id_invalid = true,
+            },
+            _ => {}
         }
     }
 
+    let has_unread_body = content_length.unwrap_or(0) > 0
+        || parts.headers.contains_key(http::header::TRANSFER_ENCODING);
     let cors_origin = resolve_cors_origin(&state.cors_allowed_origins, &raw_headers);
 
     if state.authenticator.is_none()
@@ -1007,31 +1036,42 @@ async fn handle_http_connection(
             .map(|(_, v)| v.as_str())
         && !is_loopback_host_header(host)
     {
-        return write_json_response(
-            &mut write_half,
-            "403 Forbidden",
+        return Ok(build_json_response(
+            StatusCode::FORBIDDEN,
             &json!({ "error": "non-loopback Host header rejected on unauthenticated loopback bind" }),
+            &[],
             cors_origin,
-        )
-        .await;
+            has_unread_body,
+        ));
     }
 
     if method == "OPTIONS" {
-        let mut resp = "HTTP/1.1 204 No Content\r\n".to_owned();
+        let mut builder = Response::builder().status(StatusCode::NO_CONTENT);
         if let Some(origin) = cors_origin {
-            push_cors_headers(&mut resp, origin);
-            resp.push_str("Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n");
-            resp.push_str("Access-Control-Allow-Headers: Authorization, Content-Type, Accept, Last-Event-ID, X-Filename, Mcp-Session-Id, Mcp-Protocol-Version, Mcp-Method, Mcp-Name\r\n");
-            resp.push_str("Access-Control-Expose-Headers: Mcp-Session-Id, Mcp-Protocol-Version, Content-Disposition, ETag\r\n");
+            builder = apply_cors_headers(builder, origin)
+                .header(
+                    "Access-Control-Allow-Methods",
+                    "GET, POST, DELETE, OPTIONS",
+                )
+                .header(
+                    "Access-Control-Allow-Headers",
+                    "Authorization, Content-Type, Accept, Last-Event-ID, X-Filename, Mcp-Session-Id, Mcp-Protocol-Version, Mcp-Method, Mcp-Name",
+                )
+                .header(
+                    "Access-Control-Expose-Headers",
+                    "Mcp-Session-Id, Mcp-Protocol-Version, Content-Disposition, ETag",
+                );
         } else if !state.cors_allowed_origins.is_empty()
             && !state.cors_allowed_origins.iter().any(|o| o == "*")
         {
-            resp.push_str("Vary: Origin\r\n");
+            builder = builder.header(http::header::VARY, "Origin");
         }
-        resp.push_str("Content-Length: 0\r\nConnection: close\r\n\r\n");
-        write_half.write_all(resp.as_bytes()).await?;
-        write_half.flush().await?;
-        return Ok(());
+        if has_unread_body {
+            builder = builder.header(http::header::CONNECTION, "close");
+        }
+        return Ok(builder
+            .body(full_body(Bytes::new()))
+            .expect("valid OPTIONS response"));
     }
 
     let query_params = parse_query_params(query);
@@ -1063,27 +1103,22 @@ async fn handle_http_connection(
                 headers: &raw_headers,
             };
             if let Err(auth_err) = authenticator.authenticate(&auth_req) {
-                match auth_err {
-                    AuthError::Unauthorized(msg) => {
-                        return write_json_response_with_headers(
-                            &mut write_half,
-                            "401 Unauthorized",
-                            &json!({ "error": msg }),
-                            &[("WWW-Authenticate", "Bearer realm=\"starness\"")],
-                            cors_origin,
-                        )
-                        .await;
-                    }
-                    AuthError::Forbidden(msg) => {
-                        return write_json_response(
-                            &mut write_half,
-                            "403 Forbidden",
-                            &json!({ "error": msg }),
-                            cors_origin,
-                        )
-                        .await;
-                    }
-                }
+                return Ok(match auth_err {
+                    AuthError::Unauthorized(msg) => build_json_response(
+                        StatusCode::UNAUTHORIZED,
+                        &json!({ "error": msg }),
+                        &[("WWW-Authenticate", "Bearer realm=\"starness\"")],
+                        cors_origin,
+                        has_unread_body,
+                    ),
+                    AuthError::Forbidden(msg) => build_json_response(
+                        StatusCode::FORBIDDEN,
+                        &json!({ "error": msg }),
+                        &[],
+                        cors_origin,
+                        has_unread_body,
+                    ),
+                });
             }
             is_authenticated_caller = true;
         } else if authorization_header.is_some() {
@@ -1100,29 +1135,44 @@ async fn handle_http_connection(
         }
     }
 
-    if content_length > 16 * 1024 * 1024 {
-        write_json_response(
-            &mut write_half,
-            "413 Payload Too Large",
+    if content_length.is_some_and(|len| len > MAX_REQUEST_BODY_BYTES) {
+        return Ok(build_json_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
             &json!({"error": "request body exceeds 16 MiB"}),
+            &[],
             cors_origin,
-        )
-        .await?;
-        return Ok(());
+            true,
+        ));
     }
 
-    let mut body_bytes = vec![0_u8; content_length];
-    if content_length > 0 {
-        reader.read_exact(&mut body_bytes).await?;
-    }
-
-    let mut res = HttpResponder {
-        writer: &mut write_half,
-        cors_origin,
+    let body_bytes = match Limited::new(incoming, MAX_REQUEST_BODY_BYTES).collect().await {
+        Ok(collected) => collected.to_bytes(),
+        Err(err) => {
+            if err
+                .downcast_ref::<http_body_util::LengthLimitError>()
+                .is_some()
+            {
+                return Ok(build_json_response(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    &json!({"error": "request body exceeds 16 MiB"}),
+                    &[],
+                    cors_origin,
+                    true,
+                ));
+            }
+            return Ok(build_json_response(
+                StatusCode::BAD_REQUEST,
+                &json!({"error": format!("malformed request body: {err}")}),
+                &[],
+                cors_origin,
+                true,
+            ));
+        }
     };
 
+    let res = HttpResponder { cors_origin };
+
     match (method.as_str(), seg_refs.as_slice()) {
-        // Stateless (2026-07-28) Streamable HTTP MCP endpoints
         (_, ["mcp"]) => {
             let svc = state
                 .mcp
@@ -1132,7 +1182,6 @@ async fn handle_http_connection(
                 .map(|m| Arc::clone(&m.root));
             if let Some(svc) = svc {
                 handle_mcp_http_request(
-                    res.writer,
                     &svc,
                     &method,
                     raw_target,
@@ -1140,10 +1189,9 @@ async fn handle_http_connection(
                     body_bytes,
                     res.cors_origin,
                 )
-                .await?;
+                .await
             } else {
-                res.not_found("MCP service is not initialized".to_owned())
-                    .await?;
+                Ok(res.not_found("MCP service is not initialized".to_owned()))
             }
         }
         (_, ["machines", machine_id, "mcp"]) => {
@@ -1155,7 +1203,6 @@ async fn handle_http_connection(
                 .and_then(|m| m.per_machine.get(*machine_id).cloned());
             if let Some(svc) = svc {
                 handle_mcp_http_request(
-                    res.writer,
                     &svc,
                     &method,
                     raw_target,
@@ -1163,47 +1210,39 @@ async fn handle_http_connection(
                     body_bytes,
                     res.cors_origin,
                 )
-                .await?;
+                .await
             } else {
-                res.not_found(format!("machine `{machine_id}` is not registered"))
-                    .await?;
+                Ok(res.not_found(format!("machine `{machine_id}` is not registered")))
             }
         }
 
-        // GET /ui or GET /ui/* — embedded / static Web Studio
-        ("GET", ["ui"]) => {
-            serve_web_ui(res.writer, "", res.cors_origin).await?;
-        }
+        ("GET", ["ui"]) => Ok(serve_web_ui("", res.cors_origin).await),
         ("GET", ["ui", rest @ ..]) => {
             let sub = rest.join("/");
-            serve_web_ui(res.writer, &sub, res.cors_origin).await?;
+            Ok(serve_web_ui(&sub, res.cors_origin).await)
         }
 
-        // GET / (HTML browsers get Web Studio; API clients get JSON health)
         ("GET", []) if accept_header.contains("text/html") => {
-            serve_web_ui(res.writer, "", res.cors_origin).await?;
+            Ok(serve_web_ui("", res.cors_origin).await)
         }
 
-        // GET / or GET /health
         ("GET", [] | ["health"]) => {
             if is_authenticated_caller {
                 let machine_ids: Vec<&String> = state.machines.keys().collect();
-                res.json(
-                    "200 OK",
+                Ok(res.json(
+                    StatusCode::OK,
                     &json!({
                         "ok": true,
                         "db": state.store.target(),
                         "machines": machine_ids,
                         "live_instances": state.live_count(),
                     }),
-                )
-                .await?;
+                ))
             } else {
-                res.json("200 OK", &json!({ "ok": true })).await?;
+                Ok(res.json(StatusCode::OK, &json!({ "ok": true })))
             }
         }
 
-        // GET /trace — server-wide firehose across all machines and instances
         ("GET", ["trace"]) => {
             let wants_jsonl = query_params.get("format").is_some_and(|v| v == "jsonl")
                 || accept_header.contains("application/x-ndjson");
@@ -1211,21 +1250,17 @@ async fn handle_http_connection(
                 Some(raw) => match raw.trim().parse::<u64>() {
                     Ok(n) => i64::try_from(n).unwrap_or(i64::MAX),
                     Err(_) => {
-                        return res
-                            .json(
-                                "400 Bad Request",
-                                &json!({ "error": format!("invalid `after` query parameter `{raw}`: expected non-negative integer") }),
-                            )
-                            .await;
+                        return Ok(res.json(
+                            StatusCode::BAD_REQUEST,
+                            &json!({ "error": format!("invalid `after` query parameter `{raw}`: expected non-negative integer") }),
+                        ));
                     }
                 },
                 None if last_event_id_invalid => {
-                    return res
-                        .json(
-                            "400 Bad Request",
-                            &json!({ "error": "invalid `Last-Event-ID` header: expected non-negative integer" }),
-                        )
-                        .await;
+                    return Ok(res.json(
+                        StatusCode::BAD_REQUEST,
+                        &json!({ "error": "invalid `Last-Event-ID` header: expected non-negative integer" }),
+                    ));
                 }
                 None => last_event_id.and_then(|n| i64::try_from(n).ok()).unwrap_or(0),
             };
@@ -1233,18 +1268,9 @@ async fn handle_http_connection(
                 .get("follow")
                 .map(|v| v != "false" && v != "0")
                 .unwrap_or(true);
-            stream_global_trace(
-                res.writer,
-                &state,
-                after_rowid,
-                wants_jsonl,
-                follow,
-                res.cors_origin,
-            )
-            .await?;
+            stream_global_trace(state, after_rowid, wants_jsonl, follow, res.cors_origin)
         }
 
-        // GET /machines — list registered machine definitions
         ("GET", ["machines"]) => {
             let mut list = Vec::with_capacity(state.machines.len());
             for (id, reg) in &state.machines {
@@ -1254,41 +1280,30 @@ async fn handle_http_connection(
                     .unwrap_or_default();
                 list.push(machine_summary_json(reg, &counts));
             }
-            res.json("200 OK", &json!({ "machines": list })).await?;
+            Ok(res.json(StatusCode::OK, &json!({ "machines": list })))
         }
 
-        // GET /machines/:machine
         ("GET", ["machines", machine_id]) => {
             let Some(reg) = state.machines.get(*machine_id) else {
-                return res
-                    .not_found(format!("machine `{machine_id}` is not registered"))
-                    .await;
+                return Ok(res.not_found(format!("machine `{machine_id}` is not registered")));
             };
             let counts = state
                 .store
                 .count_instances_by_status(machine_id)
                 .unwrap_or_default();
-            res.json("200 OK", &machine_summary_json(reg, &counts))
-                .await?;
+            Ok(res.json(StatusCode::OK, &machine_summary_json(reg, &counts)))
         }
 
-        // GET /machines/:machine/diagram
         ("GET", ["machines", machine_id, "diagram"]) => {
             let Some(reg) = state.machines.get(*machine_id) else {
-                return res
-                    .not_found(format!("machine `{machine_id}` is not registered"))
-                    .await;
+                return Ok(res.not_found(format!("machine `{machine_id}` is not registered")));
             };
-            res.text("200 OK", "text/plain; charset=utf-8", &reg.diagram)
-                .await?;
+            Ok(res.text(StatusCode::OK, "text/plain; charset=utf-8", &reg.diagram))
         }
 
-        // POST /machines/:machine/instances — spawn a new instance
         ("POST", ["machines", machine_id, "instances"]) => {
             let Some(reg) = state.machines.get(*machine_id).cloned() else {
-                return res
-                    .not_found(format!("machine `{machine_id}` is not registered"))
-                    .await;
+                return Ok(res.not_found(format!("machine `{machine_id}` is not registered")));
             };
 
             let req_body: CreateInstanceBody = if body_bytes.iter().all(u8::is_ascii_whitespace) {
@@ -1297,42 +1312,34 @@ async fn handle_http_connection(
                 match serde_json::from_slice(&body_bytes) {
                     Ok(parsed) => parsed,
                     Err(err) => {
-                        return res
-                            .json(
-                                "400 Bad Request",
-                                &json!({"error": format!("invalid JSON body: {err}")}),
-                            )
-                            .await;
+                        return Ok(res.json(
+                            StatusCode::BAD_REQUEST,
+                            &json!({"error": format!("invalid JSON body: {err}")}),
+                        ));
                     }
                 }
             };
 
             let context_patch = match (&req_body.input, &req_body.context) {
                 (Some(inp), Some(ctx)) if !inp.is_null() && !ctx.is_null() => {
-                    return res
-                        .json(
-                            "400 Bad Request",
-                            &json!({"error": "specify either `input` or `context`, not both"}),
-                        )
-                        .await;
+                    return Ok(res.json(
+                        StatusCode::BAD_REQUEST,
+                        &json!({"error": "specify either `input` or `context`, not both"}),
+                    ));
                 }
                 (Some(Value::Object(map)), _) => Some(map),
                 (Some(v), _) if !v.is_null() => {
-                    return res
-                        .json(
-                            "400 Bad Request",
-                            &json!({"error": "`input` must be a JSON object"}),
-                        )
-                        .await;
+                    return Ok(res.json(
+                        StatusCode::BAD_REQUEST,
+                        &json!({"error": "`input` must be a JSON object"}),
+                    ));
                 }
                 (_, Some(Value::Object(map))) => Some(map),
                 (_, Some(v)) if !v.is_null() => {
-                    return res
-                        .json(
-                            "400 Bad Request",
-                            &json!({"error": "`context` override must be a JSON object"}),
-                        )
-                        .await;
+                    return Ok(res.json(
+                        StatusCode::BAD_REQUEST,
+                        &json!({"error": "`context` override must be a JSON object"}),
+                    ));
                 }
                 _ => None,
             };
@@ -1344,12 +1351,10 @@ async fn handle_http_connection(
                         || trimmed.contains('/')
                         || trimmed.chars().any(char::is_whitespace)
                     {
-                        return res
-                            .json(
-                                "400 Bad Request",
-                                &json!({"error": "instance `id` must be non-empty and must not contain `/` or whitespace"}),
-                            )
-                            .await;
+                        return Ok(res.json(
+                            StatusCode::BAD_REQUEST,
+                            &json!({"error": "instance `id` must be non-empty and must not contain `/` or whitespace"}),
+                        ));
                     }
                     trimmed
                 }
@@ -1363,10 +1368,10 @@ async fn handle_http_connection(
 
             let _create_guard = state.create_lock.lock().await;
             if let Some(existing) = state.store.get_instance(machine_id, &instance_id)? {
-                let status_line = if idempotent {
-                    "200 OK"
+                let status_code = if idempotent {
+                    StatusCode::OK
                 } else {
-                    "409 Conflict"
+                    StatusCode::CONFLICT
                 };
                 let body = if idempotent {
                     enriched_instance_json(&reg, &existing)?
@@ -1378,11 +1383,11 @@ async fn handle_http_connection(
                         "instance": enriched_instance_json(&reg, &existing)?,
                     })
                 };
-                return res.json(status_line, &body).await;
+                return Ok(res.json(status_code, &body));
             }
 
             let created = match spawn_or_rehydrate_instance(
-                &state,
+                state,
                 &reg,
                 instance_id,
                 context_patch,
@@ -1393,36 +1398,30 @@ async fn handle_http_connection(
                 Ok(snap) => snap,
                 Err(err) => {
                     let status = if err.downcast_ref::<InvalidLaunchInputError>().is_some() {
-                        "400 Bad Request"
+                        StatusCode::BAD_REQUEST
                     } else {
-                        "500 Internal Server Error"
+                        StatusCode::INTERNAL_SERVER_ERROR
                     };
-                    return res.json(status, &json!({"error": format!("{err:#}")})).await;
+                    return Ok(res.json(status, &json!({"error": format!("{err:#}")})));
                 }
             };
 
-            res.json("201 Created", &enriched_instance_json(&reg, &created)?)
-                .await?;
+            Ok(res.json(StatusCode::CREATED, &enriched_instance_json(&reg, &created)?))
         }
 
-        // GET /machines/:machine/instances — list instances
         ("GET", ["machines", machine_id, "instances"]) => {
             if !state.machines.contains_key(*machine_id) {
-                return res
-                    .not_found(format!("machine `{machine_id}` is not registered"))
-                    .await;
-            };
+                return Ok(res.not_found(format!("machine `{machine_id}` is not registered")));
+            }
 
             let status_filter = match query_params.get("status") {
                 Some(raw_status) => match InstanceStatus::parse_str(raw_status) {
                     Some(st) => Some(st),
                     None => {
-                        return res
-                            .json(
-                                "400 Bad Request",
-                                &json!({"error": format!("unknown instance status filter `{raw_status}`")}),
-                            )
-                            .await;
+                        return Ok(res.json(
+                            StatusCode::BAD_REQUEST,
+                            &json!({"error": format!("unknown instance status filter `{raw_status}`")}),
+                        ));
                     }
                 },
                 None => None,
@@ -1434,55 +1433,40 @@ async fn handle_http_connection(
             let instances = state
                 .store
                 .list_instances(machine_id, status_filter, limit)?;
-            res.json(
-                "200 OK",
+            Ok(res.json(
+                StatusCode::OK,
                 &json!({
                     "machine": machine_id,
                     "instances": instances,
                 }),
-            )
-            .await?;
+            ))
         }
 
-        // GET /machines/:machine/instances/:id — inspect instance snapshot
         ("GET", ["machines", machine_id, "instances", instance_id]) => {
             let Some(reg) = state.machines.get(*machine_id).cloned() else {
-                return res
-                    .not_found(format!("machine `{machine_id}` is not registered"))
-                    .await;
+                return Ok(res.not_found(format!("machine `{machine_id}` is not registered")));
             };
             if let Some(live) = state.get_live(machine_id, instance_id)
                 && !live.finalized.load(Ordering::SeqCst)
             {
-                let snap = sync_and_maybe_finalize(&state, &live, None).await?;
-                return res
-                    .json("200 OK", &enriched_instance_json(&reg, &snap)?)
-                    .await;
+                let snap = sync_and_maybe_finalize(state, &live, None).await?;
+                return Ok(res.json(StatusCode::OK, &enriched_instance_json(&reg, &snap)?));
             }
             match state.store.get_instance(machine_id, instance_id)? {
-                Some(snap) => {
-                    res.json("200 OK", &enriched_instance_json(&reg, &snap)?)
-                        .await?;
-                }
-                None => {
-                    res.not_found(format!(
-                        "instance `{instance_id}` not found for machine `{machine_id}`"
-                    ))
-                    .await?;
-                }
+                Some(snap) => Ok(res.json(StatusCode::OK, &enriched_instance_json(&reg, &snap)?)),
+                None => Ok(res.not_found(format!(
+                    "instance `{instance_id}` not found for machine `{machine_id}`"
+                ))),
             }
         }
 
-        // POST /machines/:machine/instances/:id/events[/:event]
         (
             "POST",
             ["machines", machine_id, "instances", instance_id, "events" | "event"]
             | ["machines", machine_id, "instances", instance_id, "events", _],
         ) => {
             let Some(reg) = state.machines.get(*machine_id).cloned() else {
-                return res
-                    .not_found(format!("machine `{machine_id}` is not registered"))
-                    .await;
+                return Ok(res.not_found(format!("machine `{machine_id}` is not registered")));
             };
 
             let path_event = if seg_refs.len() == 6 {
@@ -1493,34 +1477,31 @@ async fn handle_http_connection(
             let (event_type, payload) = match parse_http_event(path_event, &body_bytes) {
                 Ok(pair) => pair,
                 Err(err) => {
-                    return res
-                        .json("400 Bad Request", &json!({ "error": format!("{err:#}") }))
-                        .await;
+                    return Ok(res.json(
+                        StatusCode::BAD_REQUEST,
+                        &json!({ "error": format!("{err:#}") }),
+                    ));
                 }
             };
 
-            let live = match ensure_live_instance(&state, &reg, machine_id, instance_id).await? {
+            let live = match ensure_live_instance(state, &reg, machine_id, instance_id).await? {
                 EnsureLiveResult::Live(l) => l,
                 EnsureLiveResult::Terminal(snap) => {
-                    return res
-                        .json(
-                            "409 Conflict",
-                            &json!({
-                                "error": format!(
-                                    "instance `{instance_id}` is `{}` and no longer accepts events",
-                                    snap.status.as_str()
-                                ),
-                                "instance": snap,
-                            }),
-                        )
-                        .await;
+                    return Ok(res.json(
+                        StatusCode::CONFLICT,
+                        &json!({
+                            "error": format!(
+                                "instance `{instance_id}` is `{}` and no longer accepts events",
+                                snap.status.as_str()
+                            ),
+                            "instance": snap,
+                        }),
+                    ));
                 }
                 EnsureLiveResult::NotFound => {
-                    return res
-                        .not_found(format!(
-                            "instance `{instance_id}` not found for machine `{machine_id}`"
-                        ))
-                        .await;
+                    return Ok(res.not_found(format!(
+                        "instance `{instance_id}` not found for machine `{machine_id}`"
+                    )));
                 }
             };
 
@@ -1531,22 +1512,19 @@ async fn handle_http_connection(
                 live.actor.send_with_payload(&event_type, payload).await
             };
             if let Err(err) = send_res {
-                return res
-                    .json("500 Internal Server Error", &json!({ "error": err.to_string() }))
-                    .await;
+                return Ok(res.json(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &json!({ "error": err.to_string() }),
+                ));
             }
 
-            let snap = sync_and_maybe_finalize(&state, &live, None).await?;
-            res.json("200 OK", &enriched_instance_json(&reg, &snap)?)
-                .await?;
+            let snap = sync_and_maybe_finalize(state, &live, None).await?;
+            Ok(res.json(StatusCode::OK, &enriched_instance_json(&reg, &snap)?))
         }
 
-        // POST /machines/:machine/instances/:id/files — upload an attachment to scoped BlobStore
         ("POST", ["machines", machine_id, "instances", instance_id, "files"]) => {
             if !state.machines.contains_key(*machine_id) {
-                return res
-                    .not_found(format!("machine `{machine_id}` is not registered"))
-                    .await;
+                return Ok(res.not_found(format!("machine `{machine_id}` is not registered")));
             }
             let live_opt = state.get_live(machine_id, instance_id);
             let stored_opt = if live_opt.is_none() {
@@ -1555,30 +1533,27 @@ async fn handle_http_connection(
                 None
             };
             if live_opt.is_none() && stored_opt.is_none() {
-                return res
-                    .not_found(format!(
-                        "instance `{instance_id}` not found for machine `{machine_id}`"
-                    ))
-                    .await;
+                return Ok(res.not_found(format!(
+                    "instance `{instance_id}` not found for machine `{machine_id}`"
+                )));
             }
             if stored_opt.as_ref().is_some_and(|s| s.status.is_terminal())
                 || live_opt
                     .as_ref()
                     .is_some_and(|l| l.finalized.load(Ordering::SeqCst))
             {
-                return res
-                    .json(
-                        "409 Conflict",
-                        &json!({
-                            "error": "cannot upload files to a terminal instance"
-                        }),
-                    )
-                    .await;
+                return Ok(res.json(
+                    StatusCode::CONFLICT,
+                    &json!({
+                        "error": "cannot upload files to a terminal instance"
+                    }),
+                ));
             }
             if body_bytes.is_empty() {
-                return res
-                    .json("400 Bad Request", &json!({ "error": "uploaded file body is empty" }))
-                    .await;
+                return Ok(res.json(
+                    StatusCode::BAD_REQUEST,
+                    &json!({ "error": "uploaded file body is empty" }),
+                ));
             }
 
             let raw_name = raw_headers
@@ -1601,25 +1576,19 @@ async fn handle_http_connection(
                 Ok(b) => b,
                 Err(err) => {
                     eprintln!("blob put failed for `{machine_id}/{instance_id}`: {err:#}");
-                    return res
-                        .json(
-                            "500 Internal Server Error",
-                            &json!({ "error": "failed storing uploaded file" }),
-                        )
-                        .await;
+                    return Ok(res.json(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        &json!({ "error": "failed storing uploaded file" }),
+                    ));
                 }
             };
 
-            res.json("201 Created", &serde_json::to_value(&blob_ref)?)
-                .await?;
+            Ok(res.json(StatusCode::CREATED, &serde_json::to_value(&blob_ref)?))
         }
 
-        // GET /machines/:machine/instances/:id/files — list stored BlobRef handles for an instance
         ("GET", ["machines", machine_id, "instances", instance_id, "files"]) => {
             if !state.machines.contains_key(*machine_id) {
-                return res
-                    .not_found(format!("machine `{machine_id}` is not registered"))
-                    .await;
+                return Ok(res.not_found(format!("machine `{machine_id}` is not registered")));
             }
             let exists = state.get_live(machine_id, instance_id).is_some()
                 || state
@@ -1627,33 +1596,26 @@ async fn handle_http_connection(
                     .get_instance(machine_id, instance_id)?
                     .is_some();
             if !exists {
-                return res
-                    .not_found(format!(
-                        "instance `{instance_id}` not found for machine `{machine_id}`"
-                    ))
-                    .await;
+                return Ok(res.not_found(format!(
+                    "instance `{instance_id}` not found for machine `{machine_id}`"
+                )));
             }
             let blobs = match state.blob_store.list(machine_id, instance_id).await {
                 Ok(list) => list,
                 Err(err) => {
                     eprintln!("blob list failed for `{machine_id}/{instance_id}`: {err:#}");
-                    return res
-                        .json(
-                            "500 Internal Server Error",
-                            &json!({ "error": "failed listing stored files" }),
-                        )
-                        .await;
+                    return Ok(res.json(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        &json!({ "error": "failed listing stored files" }),
+                    ));
                 }
             };
-            res.json("200 OK", &serde_json::to_value(&blobs)?).await?;
+            Ok(res.json(StatusCode::OK, &serde_json::to_value(&blobs)?))
         }
 
-        // GET /machines/:machine/instances/:id/files/:blob_id — fetch raw bytes for a stored blob
         ("GET", ["machines", machine_id, "instances", instance_id, "files", blob_id]) => {
             if !state.machines.contains_key(*machine_id) {
-                return res
-                    .not_found(format!("machine `{machine_id}` is not registered"))
-                    .await;
+                return Ok(res.not_found(format!("machine `{machine_id}` is not registered")));
             }
             let exists = state.get_live(machine_id, instance_id).is_some()
                 || state
@@ -1661,11 +1623,9 @@ async fn handle_http_connection(
                     .get_instance(machine_id, instance_id)?
                     .is_some();
             if !exists {
-                return res
-                    .not_found(format!(
-                        "instance `{instance_id}` not found for machine `{machine_id}`"
-                    ))
-                    .await;
+                return Ok(res.not_found(format!(
+                    "instance `{instance_id}` not found for machine `{machine_id}`"
+                )));
             }
             let (meta, bytes) = match state
                 .blob_store
@@ -1674,29 +1634,24 @@ async fn handle_http_connection(
             {
                 Ok(Some(pair)) => pair,
                 Ok(None) => {
-                    return res
-                        .not_found(format!(
-                            "blob `{blob_id}` not found for `{machine_id}/{instance_id}`"
-                        ))
-                        .await;
+                    return Ok(res.not_found(format!(
+                        "blob `{blob_id}` not found for `{machine_id}/{instance_id}`"
+                    )));
                 }
                 Err(err) => {
                     eprintln!(
                         "[serve] blob read error for `{machine_id}/{instance_id}/{blob_id}`: {err:#}"
                     );
-                    return res
-                        .json(
-                            "500 Internal Server Error",
-                            &json!({ "error": "blob integrity or storage error" }),
-                        )
-                        .await;
+                    return Ok(res.json(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        &json!({ "error": "blob integrity or storage error" }),
+                    ));
                 }
             };
             let disposition = format_content_disposition(&meta.name);
             let etag = format!("\"{}\"", meta.sha256);
-            write_bytes_response_with_headers(
-                res.writer,
-                "200 OK",
+            Ok(build_bytes_response(
+                StatusCode::OK,
                 &meta.mime,
                 &[
                     ("Content-Disposition", disposition.as_str()),
@@ -1706,13 +1661,12 @@ async fn handle_http_connection(
                     ("Cache-Control", "private, no-store"),
                     ("Access-Control-Expose-Headers", "Content-Disposition, ETag"),
                 ],
-                &bytes,
+                Bytes::from(bytes),
                 res.cors_origin,
-            )
-            .await?;
+                false,
+            ))
         }
 
-        // POST /internal/timers/tick — wake up to `limit` due sleeping instances using the server clock
         ("POST", ["internal", "timers", "tick"]) => {
             #[derive(Default, Deserialize)]
             #[serde(deny_unknown_fields)]
@@ -1728,24 +1682,19 @@ async fn handle_http_connection(
                 match serde_json::from_slice::<TimerTickBody>(&body_bytes) {
                     Ok(parsed) => parsed,
                     Err(err) => {
-                        return res
-                            .json(
-                                "400 Bad Request",
-                                &json!({ "error": format!("invalid JSON body: {err}") }),
-                            )
-                            .await;
+                        return Ok(res.json(
+                            StatusCode::BAD_REQUEST,
+                            &json!({ "error": format!("invalid JSON body: {err}") }),
+                        ));
                     }
                 }
             };
             let limit = match body.limit {
                 Some(0) => {
-                    return write_json_response(
-                        &mut write_half,
-                        "400 Bad Request",
+                    return Ok(res.json(
+                        StatusCode::BAD_REQUEST,
                         &json!({ "error": "`limit` must be at least 1" }),
-                        cors_origin,
-                    )
-                    .await;
+                    ));
                 }
                 Some(n) => n.min(MAX_TICK_LIMIT),
                 None => DEFAULT_TICK_LIMIT,
@@ -1777,7 +1726,7 @@ async fn handle_http_connection(
                     let Some(reg) = state.machines.get(&machine_id).cloned() else {
                         continue;
                     };
-                    match wake_instance(&state, &reg, &machine_id, &instance_id).await {
+                    match wake_instance(state, &reg, &machine_id, &instance_id).await {
                         Ok(WakeOutcome::Checked { woke: true, .. }) => woken += 1,
                         Ok(_) => {}
                         Err(err) => {
@@ -1792,65 +1741,51 @@ async fn handle_http_connection(
                     break;
                 }
             }
-            res.json(
-                "200 OK",
+            Ok(res.json(
+                StatusCode::OK,
                 &json!({
                     "checked": checked,
                     "woken": woken,
                     "failed": failed,
                 }),
-            )
-            .await?;
+            ))
         }
 
-        // POST /machines/:machine/instances/:id/wake — idempotent on-demand timer wakeup
         ("POST", ["machines", machine_id, "instances", instance_id, "wake"]) => {
             let Some(reg) = state.machines.get(*machine_id).cloned() else {
-                return res
-                    .not_found(format!("machine `{machine_id}` is not registered"))
-                    .await;
+                return Ok(res.not_found(format!("machine `{machine_id}` is not registered")));
             };
-            match wake_instance(&state, &reg, machine_id, instance_id).await? {
-                WakeOutcome::NotFound => {
-                    res.not_found(format!(
-                        "instance `{instance_id}` not found for machine `{machine_id}`"
-                    ))
-                    .await?;
-                }
-                WakeOutcome::Terminal(snap) => {
-                    res.json(
-                        "200 OK",
-                        &json!({
-                            "woke": false,
-                            "status": snap.status.as_str(),
-                            "next_wake_at_epoch_ms": Value::Null,
-                        }),
-                    )
-                    .await?;
-                }
+            match wake_instance(state, &reg, machine_id, instance_id).await? {
+                WakeOutcome::NotFound => Ok(res.not_found(format!(
+                    "instance `{instance_id}` not found for machine `{machine_id}`"
+                ))),
+                WakeOutcome::Terminal(snap) => Ok(res.json(
+                    StatusCode::OK,
+                    &json!({
+                        "woke": false,
+                        "status": snap.status.as_str(),
+                        "next_wake_at_epoch_ms": Value::Null,
+                    }),
+                )),
                 WakeOutcome::Checked { woke, instance } => {
                     let next_wake = instance.next_wake_at_epoch_ms;
-                    res.json(
-                        "200 OK",
+                    Ok(res.json(
+                        StatusCode::OK,
                         &json!({
                             "woke": woke,
                             "status": instance.status.as_str(),
                             "instance": enriched_instance_json(&reg, &instance)?,
                             "next_wake_at_epoch_ms": next_wake,
                         }),
-                    )
-                    .await?;
+                    ))
                 }
             }
         }
 
-        // DELETE /machines/:machine/instances/:id (or POST .../cancel)
         ("DELETE", ["machines", machine_id, "instances", instance_id])
         | ("POST", ["machines", machine_id, "instances", instance_id, "cancel"]) => {
             if !state.machines.contains_key(*machine_id) {
-                return res
-                    .not_found(format!("machine `{machine_id}` is not registered"))
-                    .await;
+                return Ok(res.not_found(format!("machine `{machine_id}` is not registered")));
             }
             let purge = method == "DELETE"
                 && query_params
@@ -1859,77 +1794,65 @@ async fn handle_http_connection(
 
             if purge {
                 if !state.allow_purge {
-                    return res
-                        .json(
-                            "403 Forbidden",
-                            &json!({
-                                "error": "instance purge is disabled (start server with --allow-purge)"
-                            }),
-                        )
-                        .await;
+                    return Ok(res.json(
+                        StatusCode::FORBIDDEN,
+                        &json!({
+                            "error": "instance purge is disabled (start server with --allow-purge)"
+                        }),
+                    ));
                 }
                 let _lifecycle_guard = state.create_lock.lock().await;
                 if state
                     .get_live(machine_id, instance_id)
                     .is_some_and(|l| !l.finalized.load(Ordering::SeqCst))
                 {
-                    return res
-                        .json(
-                            "409 Conflict",
-                            &json!({
-                                "error": "instance must be in a terminal state (cancelled, completed, or failed) before purging; cancel it first"
-                            }),
-                        )
-                        .await;
+                    return Ok(res.json(
+                        StatusCode::CONFLICT,
+                        &json!({
+                            "error": "instance must be in a terminal state (cancelled, completed, or failed) before purging; cancel it first"
+                        }),
+                    ));
                 }
                 let Some(existing) = state.store.get_instance(machine_id, instance_id)? else {
-                    return res
-                        .not_found(format!(
-                            "instance `{instance_id}` not found for machine `{machine_id}`"
-                        ))
-                        .await;
+                    return Ok(res.not_found(format!(
+                        "instance `{instance_id}` not found for machine `{machine_id}`"
+                    )));
                 };
                 match state
                     .store
                     .purge_instance_and_queue_blob_deletes(machine_id, instance_id)?
                 {
                     crate::store::PurgeOutcome::NotFound => {
-                        return res
-                            .not_found(format!(
-                                "instance `{instance_id}` not found for machine `{machine_id}`"
-                            ))
-                            .await;
+                        return Ok(res.not_found(format!(
+                            "instance `{instance_id}` not found for machine `{machine_id}`"
+                        )));
                     }
                     crate::store::PurgeOutcome::NotTerminal => {
-                        return res
-                            .json(
-                                "409 Conflict",
-                                &json!({
-                                    "error": "instance must be in a terminal state (cancelled, completed, or failed) before purging; cancel it first"
-                                }),
-                            )
-                            .await;
+                        return Ok(res.json(
+                            StatusCode::CONFLICT,
+                            &json!({
+                                "error": "instance must be in a terminal state (cancelled, completed, or failed) before purging; cancel it first"
+                            }),
+                        ));
                     }
                     crate::store::PurgeOutcome::Purged(_) => {}
                 }
                 let _ = state.remove_live(machine_id, instance_id);
-                cancel_all_timers(&state, machine_id, instance_id, Some(&existing));
+                cancel_all_timers(state, machine_id, instance_id, Some(&existing));
                 drop(_lifecycle_guard);
                 if let Err(err) = state.blob_store.drain_pending_deletes().await {
                     eprintln!("[serve] post-purge pending_blob_deletes drain failed: {err:#}");
                 }
                 state.notify_instance_waiters(machine_id, instance_id);
                 state.global_trace_notify.notify_waiters();
-                return res
-                    .json(
-                        "200 OK",
-                        &json!({
-                            "deleted": true,
-                            "machine": machine_id,
-                            "id": instance_id,
-                        }),
-                    )
-                    .await;
+                return Ok(res.json(
+                    StatusCode::OK,
+                    &json!({
+                        "deleted": true,
+                        "machine": machine_id,
+                        "id": instance_id,
+                    }),
+                ));
             }
 
             let _lifecycle_guard = state.create_lock.lock().await;
@@ -1946,7 +1869,7 @@ async fn handle_http_connection(
                         let mut snap = live
                             .capture_snapshot(Some(InstanceStatus::Cancelled))
                             .await;
-                        cancel_all_timers(&state, machine_id, instance_id, Some(&snap));
+                        cancel_all_timers(state, machine_id, instance_id, Some(&snap));
                         snap.status = InstanceStatus::Cancelled;
                         snap.done = false;
                         snap.next_wake_at_epoch_ms = None;
@@ -1960,21 +1883,17 @@ async fn handle_http_connection(
                 live.actor.trace_hub().close();
                 state.notify_instance_waiters(machine_id, instance_id);
                 state.global_trace_notify.notify_waiters();
-                return res
-                    .json("200 OK", &serde_json::to_value(&cancelled_snap)?)
-                    .await;
+                return Ok(res.json(StatusCode::OK, &serde_json::to_value(&cancelled_snap)?));
             }
 
             let Some(mut existing) = state.store.get_instance(machine_id, instance_id)? else {
-                return res
-                    .not_found(format!(
-                        "instance `{instance_id}` not found for machine `{machine_id}`"
-                    ))
-                    .await;
+                return Ok(res.not_found(format!(
+                    "instance `{instance_id}` not found for machine `{machine_id}`"
+                )));
             };
 
             if !existing.status.is_terminal() {
-                cancel_all_timers(&state, machine_id, instance_id, Some(&existing));
+                cancel_all_timers(state, machine_id, instance_id, Some(&existing));
                 existing.status = InstanceStatus::Cancelled;
                 existing.done = false;
                 existing.next_wake_at_epoch_ms = None;
@@ -1984,26 +1903,21 @@ async fn handle_http_connection(
                 state.global_trace_notify.notify_waiters();
             }
             drop(_lifecycle_guard);
-            res.json("200 OK", &serde_json::to_value(&existing)?).await?;
+            Ok(res.json(StatusCode::OK, &serde_json::to_value(&existing)?))
         }
 
-        // GET /machines/:machine/instances/:id/trace — per-instance SSE or JSONL stream
         ("GET", ["machines", machine_id, "instances", instance_id, "trace"]) => {
             if !state.machines.contains_key(*machine_id) {
-                return res
-                    .not_found(format!("machine `{machine_id}` is not registered"))
-                    .await;
+                return Ok(res.not_found(format!("machine `{machine_id}` is not registered")));
             }
             if state
                 .store
                 .get_instance(machine_id, instance_id)?
                 .is_none()
             {
-                return res
-                    .not_found(format!(
-                        "instance `{instance_id}` not found for machine `{machine_id}`"
-                    ))
-                    .await;
+                return Ok(res.not_found(format!(
+                    "instance `{instance_id}` not found for machine `{machine_id}`"
+                )));
             }
 
             let wants_jsonl = query_params.get("format").is_some_and(|v| v == "jsonl")
@@ -2012,25 +1926,21 @@ async fn handle_http_connection(
                 Some(raw) => match raw.parse::<u64>() {
                     Ok(seq) => seq,
                     Err(_) => {
-                        return res
-                            .json(
-                                "400 Bad Request",
-                                &json!({
-                                    "error": format!(
-                                        "invalid `after` query parameter `{raw}`: expected a non-negative integer"
-                                    )
-                                }),
-                            )
-                            .await;
+                        return Ok(res.json(
+                            StatusCode::BAD_REQUEST,
+                            &json!({
+                                "error": format!(
+                                    "invalid `after` query parameter `{raw}`: expected a non-negative integer"
+                                )
+                            }),
+                        ));
                     }
                 },
                 None if last_event_id_invalid => {
-                    return res
-                        .json(
-                            "400 Bad Request",
-                            &json!({ "error": "invalid `Last-Event-ID` header: expected non-negative integer" }),
-                        )
-                        .await;
+                    return Ok(res.json(
+                        StatusCode::BAD_REQUEST,
+                        &json!({ "error": "invalid `Last-Event-ID` header: expected non-negative integer" }),
+                    ));
                 }
                 None => last_event_id.unwrap_or(0),
             };
@@ -2040,8 +1950,7 @@ async fn handle_http_connection(
                 .unwrap_or(true);
 
             stream_instance_trace(
-                res.writer,
-                &state,
+                state,
                 machine_id,
                 instance_id,
                 after_seq,
@@ -2049,42 +1958,31 @@ async fn handle_http_connection(
                 follow,
                 res.cors_origin,
             )
-            .await?;
         }
 
-        // GET /machines/:machine/instances/:id/usage — token & cost usage report
         ("GET", ["machines", machine_id, "instances", instance_id, "usage"]) => {
             if !state.machines.contains_key(*machine_id) {
-                return res
-                    .not_found(format!("machine `{machine_id}` is not registered"))
-                    .await;
+                return Ok(res.not_found(format!("machine `{machine_id}` is not registered")));
             }
             if state
                 .store
                 .get_instance(machine_id, instance_id)?
                 .is_none()
             {
-                return res
-                    .not_found(format!(
-                        "instance `{instance_id}` not found for machine `{machine_id}`"
-                    ))
-                    .await;
+                return Ok(res.not_found(format!(
+                    "instance `{instance_id}` not found for machine `{machine_id}`"
+                )));
             }
             let report = if let Some(live) = state.get_live(machine_id, instance_id) {
                 live.actor.usage_report()
             } else {
                 state.store.load_instance_usage(machine_id, instance_id)?
             };
-            res.json("200 OK", &serde_json::to_value(&report)?).await?;
+            Ok(res.json(StatusCode::OK, &serde_json::to_value(&report)?))
         }
 
-        _ => {
-            res.not_found(format!("route `{method} {raw_path}` not found"))
-                .await?;
-        }
+        _ => Ok(res.not_found(format!("route `{method} {raw_path}` not found"))),
     }
-
-    Ok(())
 }
 
 enum WakeOutcome {
@@ -2291,12 +2189,7 @@ async fn ensure_live_instance(
 #[folder = "ui_dist/"]
 struct EmbeddedUiAssets;
 
-/// Serves a static UI asset from `STARNESS_UI_DIR` (if set) or falls back to the embedded Web Studio.
-async fn serve_web_ui<W: AsyncWriteExt + Unpin>(
-    writer: &mut W,
-    sub_path: &str,
-    cors_origin: Option<&str>,
-) -> anyhow::Result<()> {
+async fn serve_web_ui(sub_path: &str, cors_origin: Option<&str>) -> Response<ServeBody> {
     let rel = sub_path.trim_start_matches('/');
     let rel = if rel.is_empty() { "index.html" } else { rel };
 
@@ -2312,7 +2205,14 @@ async fn serve_web_ui<W: AsyncWriteExt + Unpin>(
         };
         if let Ok(bytes) = tokio::fs::read(&target).await {
             let ct = guess_content_type(&target);
-            return write_bytes_response(writer, "200 OK", ct, &bytes, cors_origin).await;
+            return build_bytes_response(
+                StatusCode::OK,
+                ct,
+                &[],
+                Bytes::from(bytes),
+                cors_origin,
+                false,
+            );
         }
     }
 
@@ -2320,28 +2220,35 @@ async fn serve_web_ui<W: AsyncWriteExt + Unpin>(
         && let Some(file) = EmbeddedUiAssets::get(rel)
     {
         let ct = guess_content_type(std::path::Path::new(rel));
-        return write_bytes_response(writer, "200 OK", ct, file.data.as_ref(), cors_origin).await;
+        return build_bytes_response(
+            StatusCode::OK,
+            ct,
+            &[],
+            Bytes::copy_from_slice(file.data.as_ref()),
+            cors_origin,
+            false,
+        );
     }
 
     if let Some(index) = EmbeddedUiAssets::get("index.html") {
-        return write_bytes_response(
-            writer,
-            "200 OK",
+        return build_bytes_response(
+            StatusCode::OK,
             "text/html; charset=utf-8",
-            index.data.as_ref(),
+            &[],
+            Bytes::copy_from_slice(index.data.as_ref()),
             cors_origin,
-        )
-        .await;
+            false,
+        );
     }
 
-    write_text_response(
-        writer,
-        "404 Not Found",
+    build_text_response(
+        StatusCode::NOT_FOUND,
         "text/plain; charset=utf-8",
+        &[],
         "Embedded Web Studio assets not found (run `cd ui && npm run build`).",
         cors_origin,
+        false,
     )
-    .await
 }
 
 fn guess_content_type(path: &std::path::Path) -> &'static str {
@@ -2402,11 +2309,15 @@ fn resolve_cors_origin<'a>(
     None
 }
 
-fn push_cors_headers(header: &mut String, origin: &str) {
-    header.push_str(&format!("Access-Control-Allow-Origin: {origin}\r\n"));
+fn apply_cors_headers(
+    mut builder: http::response::Builder,
+    origin: &str,
+) -> http::response::Builder {
+    builder = builder.header(http::header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
     if origin != "*" {
-        header.push_str("Vary: Origin\r\n");
+        builder = builder.header(http::header::VARY, "Origin");
     }
+    builder
 }
 
 fn classify_auth_route<'a>(
@@ -2415,8 +2326,8 @@ fn classify_auth_route<'a>(
     query_params: &HashMap<String, String>,
 ) -> Option<(AuthAction, Option<&'a str>, Option<&'a str>)> {
     match (method, seg_refs) {
-        // Public allowlist: health, root, and Web Studio static assets.
         ("GET", [] | ["health"] | ["ui"] | ["ui", ..]) => None,
+        ("POST", ["reload"]) => Some((AuthAction::Reload, None, None)),
         (_, ["mcp"]) => Some((AuthAction::Mcp, None, None)),
         (_, ["machines", m, "mcp"]) => Some((AuthAction::Mcp, Some(m), None)),
         ("POST", ["machines", m, "instances", id, "files"]) => {
@@ -2461,64 +2372,96 @@ fn classify_auth_route<'a>(
     }
 }
 
-struct HttpResponder<'a, W> {
-    writer: &'a mut W,
+struct HttpResponder<'a> {
     cors_origin: Option<&'a str>,
 }
 
-impl<W: AsyncWriteExt + Unpin> HttpResponder<'_, W> {
-    async fn json(&mut self, status: &str, body: &Value) -> anyhow::Result<()> {
-        write_json_response(self.writer, status, body, self.cors_origin).await
+impl HttpResponder<'_> {
+    fn json(&self, status: StatusCode, body: &Value) -> Response<ServeBody> {
+        build_json_response(status, body, &[], self.cors_origin, false)
     }
 
-    async fn text(&mut self, status: &str, content_type: &str, body: &str) -> anyhow::Result<()> {
-        write_text_response(self.writer, status, content_type, body, self.cors_origin).await
+    fn text(&self, status: StatusCode, content_type: &str, body: &str) -> Response<ServeBody> {
+        build_text_response(status, content_type, &[], body, self.cors_origin, false)
     }
 
-    async fn not_found(&mut self, msg: String) -> anyhow::Result<()> {
-        write_json_response(
-            self.writer,
-            "404 Not Found",
+    fn not_found(&self, msg: String) -> Response<ServeBody> {
+        build_json_response(
+            StatusCode::NOT_FOUND,
             &json!({ "error": msg }),
+            &[],
             self.cors_origin,
+            false,
         )
-        .await
     }
 }
 
-async fn write_bytes_response<W: AsyncWriteExt + Unpin>(
-    writer: &mut W,
-    status: &str,
-    content_type: &str,
-    body: &[u8],
-    cors_origin: Option<&str>,
-) -> anyhow::Result<()> {
-    write_bytes_response_with_headers(writer, status, content_type, &[], body, cors_origin).await
+fn full_body(bytes: Bytes) -> ServeBody {
+    Full::new(bytes)
+        .map_err(|never: Infallible| match never {})
+        .boxed()
 }
 
-async fn write_bytes_response_with_headers<W: AsyncWriteExt + Unpin>(
-    writer: &mut W,
-    status: &str,
+fn build_bytes_response(
+    status: StatusCode,
     content_type: &str,
     extra_headers: &[(&str, &str)],
-    body: &[u8],
+    body: Bytes,
     cors_origin: Option<&str>,
-) -> anyhow::Result<()> {
-    let mut header = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n",
-        body.len()
-    );
+    close_connection: bool,
+) -> Response<ServeBody> {
+    let mut builder = Response::builder()
+        .status(status)
+        .header(http::header::CONTENT_TYPE, content_type)
+        .header(http::header::CONTENT_LENGTH, body.len());
     for (name, val) in extra_headers {
-        header.push_str(&format!("{name}: {val}\r\n"));
+        builder = builder.header(*name, *val);
     }
     if let Some(origin) = cors_origin {
-        push_cors_headers(&mut header, origin);
+        builder = apply_cors_headers(builder, origin);
     }
-    header.push_str("Connection: close\r\n\r\n");
-    writer.write_all(header.as_bytes()).await?;
-    writer.write_all(body).await?;
-    writer.flush().await?;
-    Ok(())
+    if close_connection {
+        builder = builder.header(http::header::CONNECTION, "close");
+    }
+    builder
+        .body(full_body(body))
+        .expect("valid HTTP response")
+}
+
+fn build_text_response(
+    status: StatusCode,
+    content_type: &str,
+    extra_headers: &[(&str, &str)],
+    body: &str,
+    cors_origin: Option<&str>,
+    close_connection: bool,
+) -> Response<ServeBody> {
+    build_bytes_response(
+        status,
+        content_type,
+        extra_headers,
+        Bytes::copy_from_slice(body.as_bytes()),
+        cors_origin,
+        close_connection,
+    )
+}
+
+fn build_json_response(
+    status: StatusCode,
+    body: &Value,
+    extra_headers: &[(&str, &str)],
+    cors_origin: Option<&str>,
+    close_connection: bool,
+) -> Response<ServeBody> {
+    let serialized = serde_json::to_vec(body).unwrap_or_else(|_| b"{}".to_vec());
+    build_bytes_response(
+        status,
+        "application/json; charset=utf-8",
+        extra_headers,
+        Bytes::from(serialized),
+        cors_origin,
+        close_connection,
+    )
 }
 
 fn format_content_disposition(filename: &str) -> String {
@@ -2694,32 +2637,55 @@ fn parse_http_event(path_event: Option<&str>, body: &[u8]) -> anyhow::Result<(St
     }
 }
 
-async fn drain_instance_traces<W: AsyncWriteExt + Unpin>(
-    writer: &mut W,
+fn format_trace_frame(id: u64, json_line: &str, as_jsonl: bool) -> String {
+    if as_jsonl {
+        format!("{json_line}\n")
+    } else {
+        format!("id: {id}\ndata: {json_line}\n\n")
+    }
+}
+
+fn trace_content_type(as_jsonl: bool) -> &'static str {
+    if as_jsonl {
+        "application/x-ndjson; charset=utf-8"
+    } else {
+        "text/event-stream; charset=utf-8"
+    }
+}
+
+async fn send_instance_trace_batches(
+    tx: &mpsc::Sender<Result<Frame<Bytes>, std::io::Error>>,
     state: &Arc<ServerState>,
     machine_id: &str,
     instance_id: &str,
     cursor_seq: &mut u64,
     as_jsonl: bool,
-) -> anyhow::Result<()> {
+) -> bool {
     loop {
-        let batch = state
+        let Ok(batch) = state
             .store
-            .read_instance_traces_after(machine_id, instance_id, *cursor_seq, 256)?;
+            .read_instance_traces_after(machine_id, instance_id, *cursor_seq, 256)
+        else {
+            return false;
+        };
         if batch.is_empty() {
-            break;
+            return true;
         }
         for (seq, json_line) in batch {
-            write_raw_trace_frame(writer, seq, &json_line, as_jsonl).await?;
+            let frame = format_trace_frame(seq, &json_line, as_jsonl);
+            if tx
+                .send(Ok(Frame::data(Bytes::from(frame))))
+                .await
+                .is_err()
+            {
+                return false;
+            }
             *cursor_seq = seq;
         }
     }
-    Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn stream_instance_trace<W: AsyncWriteExt + Unpin>(
-    writer: &mut W,
+fn stream_instance_trace(
     state: &Arc<ServerState>,
     machine_id: &str,
     instance_id: &str,
@@ -2727,128 +2693,153 @@ async fn stream_instance_trace<W: AsyncWriteExt + Unpin>(
     as_jsonl: bool,
     follow: bool,
     cors_origin: Option<&str>,
-) -> anyhow::Result<()> {
-    write_stream_headers(writer, as_jsonl, cors_origin).await?;
-
-    let key = (machine_id.to_owned(), instance_id.to_owned());
-    loop {
-        // Register and enable notification futures BEFORE reading SQLite so we never miss a wakeup
-        // while `drain_instance_traces` awaits socket I/O or `get_instance` checks SQLite.
-        let parked_notify = {
-            let mut map = state
-                .instance_notifies
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            Arc::clone(map.entry(key.clone()).or_insert_with(|| Arc::new(Notify::new())))
-        };
-        let parked_notified = parked_notify.notified();
-        tokio::pin!(parked_notified);
-        parked_notified.as_mut().enable();
-
-        let live_opt = state.get_live(machine_id, instance_id);
-        let notify_arc = live_opt.as_ref().map(|l| Arc::clone(&l.trace_notify));
-        let mut notified_fut = notify_arc.as_ref().map(|n| Box::pin(n.notified()));
-        if let Some(ref mut f) = notified_fut {
-            f.as_mut().enable();
-        }
-
-        drain_instance_traces(
-            writer,
-            state,
-            machine_id,
-            instance_id,
-            &mut cursor_seq,
-            as_jsonl,
-        )
-        .await?;
-
-        if !follow {
-            break;
-        }
-
-        match (live_opt, notified_fut) {
-            (Some(live), Some(notified)) => {
-                if live.trace_closed.load(Ordering::SeqCst) {
-                    drain_instance_traces(
-                        writer,
-                        state,
-                        machine_id,
-                        instance_id,
-                        &mut cursor_seq,
-                        as_jsonl,
-                    )
-                    .await?;
-                    break;
-                }
-                tokio::select! {
-                    _ = state.shutdown.notified() => break,
-                    _ = notified => {}
-                    _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {
-                        if !as_jsonl {
-                            writer.write_all(b": keepalive\n\n").await?;
-                            writer.flush().await?;
-                        }
-                    }
-                }
-            }
-            _ => {
-                let is_non_terminal = state
+) -> anyhow::Result<Response<ServeBody>> {
+    let content_type = trace_content_type(as_jsonl);
+    if !follow {
+        let mut out = String::new();
+        loop {
+            let batch =
+                state
                     .store
-                    .get_instance(machine_id, instance_id)?
-                    .is_some_and(|snap| !snap.status.is_terminal());
-                if !is_non_terminal {
-                    drain_instance_traces(
-                        writer,
-                        state,
-                        machine_id,
-                        instance_id,
-                        &mut cursor_seq,
-                        as_jsonl,
-                    )
-                    .await?;
-                    break;
+                    .read_instance_traces_after(machine_id, instance_id, cursor_seq, 256)?;
+            if batch.is_empty() {
+                break;
+            }
+            for (seq, json_line) in batch {
+                out.push_str(&format_trace_frame(seq, &json_line, as_jsonl));
+                cursor_seq = seq;
+            }
+        }
+        return Ok(build_bytes_response(
+            StatusCode::OK,
+            content_type,
+            &[("Cache-Control", "no-cache")],
+            Bytes::from(out),
+            cors_origin,
+            false,
+        ));
+    }
+
+    let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, std::io::Error>>(64);
+    let task_state = Arc::clone(state);
+    let mid = machine_id.to_owned();
+    let iid = instance_id.to_owned();
+    tokio::spawn(async move {
+        let key = (mid.clone(), iid.clone());
+        loop {
+            let parked_notify = {
+                let mut map = task_state
+                    .instance_notifies
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                Arc::clone(map.entry(key.clone()).or_insert_with(|| Arc::new(Notify::new())))
+            };
+            let parked_notified = parked_notify.notified();
+            tokio::pin!(parked_notified);
+            parked_notified.as_mut().enable();
+
+            let live_opt = task_state.get_live(&mid, &iid);
+            let notify_arc = live_opt.as_ref().map(|l| Arc::clone(&l.trace_notify));
+            let mut notified_fut = notify_arc.as_ref().map(|n| Box::pin(n.notified()));
+            if let Some(ref mut f) = notified_fut {
+                f.as_mut().enable();
+            }
+
+            if !send_instance_trace_batches(&tx, &task_state, &mid, &iid, &mut cursor_seq, as_jsonl)
+                .await
+            {
+                break;
+            }
+
+            match (live_opt, notified_fut) {
+                (Some(live), Some(notified)) => {
+                    if live.trace_closed.load(Ordering::SeqCst) {
+                        let _ = send_instance_trace_batches(
+                            &tx,
+                            &task_state,
+                            &mid,
+                            &iid,
+                            &mut cursor_seq,
+                            as_jsonl,
+                        )
+                        .await;
+                        break;
+                    }
+                    tokio::select! {
+                        _ = task_state.cancel.cancelled() => break,
+                        _ = tx.closed() => break,
+                        _ = notified => {}
+                        _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {
+                            if !as_jsonl
+                                && tx
+                                    .send(Ok(Frame::data(Bytes::from_static(b": keepalive\n\n"))))
+                                    .await
+                                    .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
                 }
-                tokio::select! {
-                    _ = state.shutdown.notified() => break,
-                    _ = parked_notified => {}
-                    _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {
-                        if !as_jsonl {
-                            writer.write_all(b": keepalive\n\n").await?;
-                            writer.flush().await?;
+                _ => {
+                    let is_non_terminal = task_state
+                        .store
+                        .get_instance(&mid, &iid)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|snap| !snap.status.is_terminal());
+                    if !is_non_terminal {
+                        let _ = send_instance_trace_batches(
+                            &tx,
+                            &task_state,
+                            &mid,
+                            &iid,
+                            &mut cursor_seq,
+                            as_jsonl,
+                        )
+                        .await;
+                        break;
+                    }
+                    tokio::select! {
+                        _ = task_state.cancel.cancelled() => break,
+                        _ = tx.closed() => break,
+                        _ = parked_notified => {}
+                        _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {
+                            if !as_jsonl
+                                && tx
+                                    .send(Ok(Frame::data(Bytes::from_static(b": keepalive\n\n"))))
+                                    .await
+                                    .is_err()
+                            {
+                                break;
+                            }
                         }
                     }
                 }
             }
         }
-    }
-    {
-        let mut map = state
+        let mut map = task_state
             .instance_notifies
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if map.get(&key).is_some_and(|n| Arc::strong_count(n) == 1) {
             map.remove(&key);
         }
-    }
+    });
 
-    let _ = writer.shutdown().await;
-    Ok(())
+    Ok(build_streaming_response(content_type, cors_origin, rx))
 }
 
-async fn stream_global_trace<W: AsyncWriteExt + Unpin>(
-    writer: &mut W,
+fn stream_global_trace(
     state: &Arc<ServerState>,
     mut cursor_rowid: i64,
     as_jsonl: bool,
     follow: bool,
     cors_origin: Option<&str>,
-) -> anyhow::Result<()> {
-    write_stream_headers(writer, as_jsonl, cors_origin).await?;
-
-    loop {
-        let notified = state.global_trace_notify.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
+) -> anyhow::Result<Response<ServeBody>> {
+    let content_type = trace_content_type(as_jsonl);
+    if !follow {
+        let mut out = String::new();
         loop {
             let batch = state.store.read_global_traces_after(cursor_rowid, 256)?;
             if batch.is_empty() {
@@ -2856,131 +2847,86 @@ async fn stream_global_trace<W: AsyncWriteExt + Unpin>(
             }
             for (rowid, _seq, json_line) in batch {
                 let sse_id = u64::try_from(rowid).unwrap_or(0);
-                write_raw_trace_frame(writer, sse_id, &json_line, as_jsonl).await?;
+                out.push_str(&format_trace_frame(sse_id, &json_line, as_jsonl));
                 cursor_rowid = rowid;
             }
         }
+        return Ok(build_bytes_response(
+            StatusCode::OK,
+            content_type,
+            &[("Cache-Control", "no-cache")],
+            Bytes::from(out),
+            cors_origin,
+            false,
+        ));
+    }
 
-        if !follow {
-            break;
-        }
+    let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, std::io::Error>>(64);
+    let task_state = Arc::clone(state);
+    tokio::spawn(async move {
+        loop {
+            let notified = task_state.global_trace_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            loop {
+                let Ok(batch) = task_state.store.read_global_traces_after(cursor_rowid, 256) else {
+                    return;
+                };
+                if batch.is_empty() {
+                    break;
+                }
+                for (rowid, _seq, json_line) in batch {
+                    let sse_id = u64::try_from(rowid).unwrap_or(0);
+                    let frame = format_trace_frame(sse_id, &json_line, as_jsonl);
+                    if tx
+                        .send(Ok(Frame::data(Bytes::from(frame))))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    cursor_rowid = rowid;
+                }
+            }
 
-        tokio::select! {
-            _ = state.shutdown.notified() => break,
-            _ = notified => {}
-            _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {
-                if !as_jsonl {
-                    writer.write_all(b": keepalive\n\n").await?;
-                    writer.flush().await?;
+            tokio::select! {
+                _ = task_state.cancel.cancelled() => break,
+                _ = tx.closed() => break,
+                _ = notified => {}
+                _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {
+                    if !as_jsonl
+                        && tx
+                            .send(Ok(Frame::data(Bytes::from_static(b": keepalive\n\n"))))
+                            .await
+                            .is_err()
+                    {
+                        break;
+                    }
                 }
             }
         }
-    }
+    });
 
-    let _ = writer.shutdown().await;
-    Ok(())
+    Ok(build_streaming_response(content_type, cors_origin, rx))
 }
 
-async fn write_stream_headers<W: AsyncWriteExt + Unpin>(
-    writer: &mut W,
-    as_jsonl: bool,
-    cors_origin: Option<&str>,
-) -> anyhow::Result<()> {
-    let content_type = if as_jsonl {
-        "application/x-ndjson; charset=utf-8"
-    } else {
-        "text/event-stream; charset=utf-8"
-    };
-    let mut header = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nCache-Control: no-cache\r\n"
-    );
-    if let Some(origin) = cors_origin {
-        push_cors_headers(&mut header, origin);
-    }
-    header.push_str("Connection: close\r\n\r\n");
-    writer.write_all(header.as_bytes()).await?;
-    writer.flush().await?;
-    Ok(())
-}
-
-async fn write_raw_trace_frame<W: AsyncWriteExt + Unpin>(
-    writer: &mut W,
-    id: u64,
-    json_line: &str,
-    as_jsonl: bool,
-) -> anyhow::Result<()> {
-    let frame = if as_jsonl {
-        format!("{json_line}\n")
-    } else {
-        format!("id: {id}\ndata: {json_line}\n\n")
-    };
-    writer.write_all(frame.as_bytes()).await?;
-    writer.flush().await?;
-    Ok(())
-}
-
-async fn write_json_response<W: AsyncWriteExt + Unpin>(
-    writer: &mut W,
-    status: &str,
-    body: &Value,
-    cors_origin: Option<&str>,
-) -> anyhow::Result<()> {
-    write_json_response_with_headers(writer, status, body, &[], cors_origin).await
-}
-
-async fn write_json_response_with_headers<W: AsyncWriteExt + Unpin>(
-    writer: &mut W,
-    status: &str,
-    body: &Value,
-    extra_headers: &[(&str, &str)],
-    cors_origin: Option<&str>,
-) -> anyhow::Result<()> {
-    let serialized = serde_json::to_string(body)?;
-    write_text_response_with_headers(
-        writer,
-        status,
-        "application/json; charset=utf-8",
-        extra_headers,
-        &serialized,
-        cors_origin,
-    )
-    .await
-}
-
-async fn write_text_response<W: AsyncWriteExt + Unpin>(
-    writer: &mut W,
-    status: &str,
+fn build_streaming_response(
     content_type: &str,
-    body: &str,
     cors_origin: Option<&str>,
-) -> anyhow::Result<()> {
-    write_text_response_with_headers(writer, status, content_type, &[], body, cors_origin).await
-}
-
-async fn write_text_response_with_headers<W: AsyncWriteExt + Unpin>(
-    writer: &mut W,
-    status: &str,
-    content_type: &str,
-    extra_headers: &[(&str, &str)],
-    body: &str,
-    cors_origin: Option<&str>,
-) -> anyhow::Result<()> {
-    let mut header = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n",
-        body.len()
-    );
-    for (name, val) in extra_headers {
-        header.push_str(&format!("{name}: {val}\r\n"));
-    }
+    rx: mpsc::Receiver<Result<Frame<Bytes>, std::io::Error>>,
+) -> Response<ServeBody> {
+    let stream = futures::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|frame| (frame, rx))
+    });
+    let body: ServeBody = StreamBody::new(stream).boxed();
+    let mut builder = Response::builder()
+        .status(StatusCode::OK)
+        .header(http::header::CONTENT_TYPE, content_type)
+        .header(http::header::CACHE_CONTROL, "no-cache");
     if let Some(origin) = cors_origin {
-        push_cors_headers(&mut header, origin);
+        builder = apply_cors_headers(builder, origin);
     }
-    header.push_str("Connection: close\r\n\r\n");
-    writer.write_all(header.as_bytes()).await?;
-    writer.write_all(body.as_bytes()).await?;
-    writer.flush().await?;
-    let _ = writer.shutdown().await;
-    Ok(())
+    builder.body(body).expect("valid streaming response")
 }
 
 fn parse_query_params(query: &str) -> HashMap<String, String> {
@@ -3222,115 +3168,71 @@ impl McpMachineBackend for ServeMcpBackend {
 }
 
 async fn handle_mcp_http_request(
-    writer: &mut tokio::net::tcp::OwnedWriteHalf,
     service: &HttpMcpService,
     method: &str,
     raw_target: &str,
     raw_headers: &[(String, String)],
-    body_bytes: Vec<u8>,
+    body_bytes: Bytes,
     cors_origin: Option<&str>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Response<ServeBody>> {
     let http_method = http::Method::from_bytes(method.as_bytes()).unwrap_or(http::Method::POST);
     let mut req_builder = http::Request::builder()
         .method(http_method)
         .uri(raw_target);
     for (k, v) in raw_headers {
         if let (Ok(name), Ok(val)) = (
-            http::header::HeaderName::from_bytes(k.as_bytes()),
-            http::header::HeaderValue::from_str(v),
+            HeaderName::from_bytes(k.as_bytes()),
+            HeaderValue::from_str(v),
         ) {
             req_builder = req_builder.header(name, val);
         }
     }
     let http_req = req_builder
-        .body(Full::new(Bytes::from(body_bytes)))
+        .body(Full::new(body_bytes))
         .context("failed constructing HTTP request for MCP service")?;
 
     let resp = service.handle(http_req).await;
-    let status = resp.status();
-    let status_line = format!(
-        "{} {}",
-        status.as_u16(),
-        status.canonical_reason().unwrap_or("OK")
-    );
     let is_sse = resp
         .headers()
         .get(http::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
 
+    let (mut parts, body) = resp.into_parts();
+    parts.headers.remove(http::header::CONNECTION);
     if is_sse {
-        let mut head = format!("HTTP/1.1 {status_line}\r\nCache-Control: no-cache\r\n");
-        if let Some(origin) = cors_origin {
-            push_cors_headers(&mut head, origin);
-            head.push_str("Access-Control-Expose-Headers: Mcp-Session-Id, Mcp-Protocol-Version\r\n");
-        }
-        head.push_str("Connection: close\r\n");
-        for (name, value) in resp.headers() {
-            if name == http::header::CONNECTION
-                || name == http::header::CONTENT_LENGTH
-                || name == http::header::TRANSFER_ENCODING
-            {
-                continue;
-            }
-            if let Ok(val_str) = value.to_str() {
-                head.push_str(&format!("{name}: {val_str}\r\n"));
-            }
-        }
-        head.push_str("\r\n");
-        writer.write_all(head.as_bytes()).await?;
-        writer.flush().await?;
-
-        let mut body = resp.into_body();
-        while let Some(frame_res) = body.frame().await {
-            if let Ok(frame) = frame_res
-                && let Some(data) = frame.data_ref()
-                && !data.is_empty()
-            {
-                if writer.write_all(data).await.is_err() {
-                    break;
-                }
-                let _ = writer.flush().await;
-            }
-        }
-    } else {
-        let (parts, body) = resp.into_parts();
-        let bytes = body
-            .collect()
-            .await
-            .map(|c| c.to_bytes())
-            .unwrap_or_default();
-        let mut head = format!("HTTP/1.1 {status_line}\r\nContent-Length: {}\r\n", bytes.len());
-        if let Some(origin) = cors_origin {
-            push_cors_headers(&mut head, origin);
-            head.push_str("Access-Control-Expose-Headers: Mcp-Session-Id, Mcp-Protocol-Version\r\n");
-        }
-        head.push_str("Connection: close\r\n");
-        for (name, value) in &parts.headers {
-            if name == http::header::CONNECTION
-                || name == http::header::CONTENT_LENGTH
-                || name == http::header::TRANSFER_ENCODING
-            {
-                continue;
-            }
-            if let Ok(val_str) = value.to_str() {
-                head.push_str(&format!("{name}: {val_str}\r\n"));
-            }
-        }
-        head.push_str("\r\n");
-        writer.write_all(head.as_bytes()).await?;
-        if !bytes.is_empty() {
-            writer.write_all(&bytes).await?;
-        }
-        writer.flush().await?;
+        parts.headers.insert(
+            http::header::CACHE_CONTROL,
+            HeaderValue::from_static("no-cache"),
+        );
     }
-
-    Ok(())
+    if let Some(origin) = cors_origin {
+        if let Ok(origin_val) = HeaderValue::from_str(origin) {
+            parts
+                .headers
+                .insert(http::header::ACCESS_CONTROL_ALLOW_ORIGIN, origin_val);
+        }
+        if origin != "*" {
+            parts
+                .headers
+                .insert(http::header::VARY, HeaderValue::from_static("Origin"));
+        }
+        parts.headers.insert(
+            http::header::ACCESS_CONTROL_EXPOSE_HEADERS,
+            HeaderValue::from_static("Mcp-Session-Id, Mcp-Protocol-Version"),
+        );
+    }
+    let mapped_body: ServeBody = body
+        .map_err(|err| match err {})
+        .boxed();
+    Ok(Response::from_parts(parts, mapped_body))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
 
     #[test]
     fn machine_summary_includes_context_schema_only_when_typed() {
@@ -4543,8 +4445,10 @@ chart = statechart(
             self.0.count_instances_by_status(machine_id)
         }
         fn list_resumable_instances(&self) -> anyhow::Result<Vec<InstanceSnapshot>> {
-            // Simulate scale-to-zero: do not eagerly rehydrate sleeping instances on boot.
             Ok(Vec::new())
+        }
+        fn earliest_next_wake_at_epoch_ms(&self) -> anyhow::Result<Option<i64>> {
+            self.0.earliest_next_wake_at_epoch_ms()
         }
         fn list_due_instances(
             &self,
@@ -5031,6 +4935,9 @@ chart = statechart(
             }
             fn list_resumable_instances(&self) -> anyhow::Result<Vec<InstanceSnapshot>> {
                 Ok(Vec::new())
+            }
+            fn earliest_next_wake_at_epoch_ms(&self) -> anyhow::Result<Option<i64>> {
+                self.inner.earliest_next_wake_at_epoch_ms()
             }
             fn list_due_instances(&self, now: i64, limit: usize) -> anyhow::Result<Vec<(String, String)>> {
                 self.inner.list_due_instances(now, limit)
@@ -6454,5 +6361,125 @@ chart = statechart(
         assert!(!is_loopback_host_header("evil.example"));
         assert!(!is_loopback_host_header("localhost.evil.example"));
         assert!(!is_loopback_host_header("[::1]evil"));
+    }
+
+    #[tokio::test]
+    async fn hyper_accepts_chunked_bodies_rejects_unauth_before_body_and_caps_at_16_mib() {
+        let (listener, addr) = bind_serve_listener("127.0.0.1:0").await.unwrap();
+        let shutdown = Arc::new(Notify::new());
+        let server_task = tokio::spawn(serve_charts_http(
+            vec![ServeDefinition {
+                chart: simple_wait_chart("chunk_m"),
+                callbacks: HostCallbacks::default(),
+                ui_sheet: None,
+            }],
+            listener,
+            ServeOptions {
+                bind_addr: addr.to_string(),
+                shutdown: Some(Arc::clone(&shutdown)),
+                authenticator: Some(Arc::new(crate::BearerTokenAuthenticator::new(
+                    secrecy::SecretString::from("tok-chunk".to_owned()),
+                ))),
+                ..ServeOptions::default()
+            },
+        ));
+
+        let mut unauth_stream = TcpStream::connect(addr).await.unwrap();
+        unauth_stream
+            .write_all(
+                b"POST /machines/chunk_m/instances HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut unauth_buf = vec![0_u8; 2048];
+        let n = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            unauth_stream.read(&mut unauth_buf),
+        )
+        .await
+        .expect("pre-body 401 should arrive before any chunk is sent")
+        .unwrap();
+        let unauth_resp = String::from_utf8_lossy(&unauth_buf[..n]);
+        assert!(
+            unauth_resp.starts_with("HTTP/1.1 401 "),
+            "expected pre-body 401, got: {unauth_resp:?}"
+        );
+        drop(unauth_stream);
+
+        let mut chunk_stream = TcpStream::connect(addr).await.unwrap();
+        let part1 = br#"{"id":"chunk-1","#;
+        let part2 = br#""context":{"count":7}}"#;
+        let raw_req = format!(
+            "POST /machines/chunk_m/instances HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer tok-chunk\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{}\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+            part1.len(),
+            std::str::from_utf8(part1).unwrap(),
+            part2.len(),
+            std::str::from_utf8(part2).unwrap(),
+        );
+        chunk_stream.write_all(raw_req.as_bytes()).await.unwrap();
+        let mut chunk_resp = String::new();
+        chunk_stream.read_to_string(&mut chunk_resp).await.unwrap();
+        assert!(
+            chunk_resp.starts_with("HTTP/1.1 201 "),
+            "expected 201 for chunked instance create, got: {chunk_resp:?}"
+        );
+        let (_, body_str) = chunk_resp.split_once("\r\n\r\n").unwrap();
+        let created: Value = serde_json::from_str(body_str).unwrap();
+        assert_eq!(created["id"], "chunk-1");
+        assert_eq!(created["context"]["count"], 7);
+
+        let mut blob_stream = TcpStream::connect(addr).await.unwrap();
+        blob_stream
+            .write_all(
+                b"POST /machines/chunk_m/instances/chunk-1/files HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer tok-chunk\r\nX-Filename: chunked.txt\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n6\r\n-world\r\n0\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut blob_resp = String::new();
+        blob_stream.read_to_string(&mut blob_resp).await.unwrap();
+        assert!(
+            blob_resp.starts_with("HTTP/1.1 201 "),
+            "expected 201 for chunked file upload, got: {blob_resp:?}"
+        );
+        let (_, blob_json_str) = blob_resp.split_once("\r\n\r\n").unwrap();
+        let blob_ref: crate::BlobRef = serde_json::from_str(blob_json_str).unwrap();
+        assert_eq!(blob_ref.size, 11);
+
+        let mut huge_stream = TcpStream::connect(addr).await.unwrap();
+        huge_stream
+            .write_all(
+                b"POST /machines/chunk_m/instances/chunk-1/files HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer tok-chunk\r\nX-Filename: huge.bin\r\nTransfer-Encoding: chunked\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let one_mib = vec![b'a'; 1024 * 1024];
+        let chunk_hdr = format!("{:x}\r\n", one_mib.len());
+        for _ in 0..17 {
+            if huge_stream.write_all(chunk_hdr.as_bytes()).await.is_err() {
+                break;
+            }
+            if huge_stream.write_all(&one_mib).await.is_err() {
+                break;
+            }
+            if huge_stream.write_all(b"\r\n").await.is_err() {
+                break;
+            }
+        }
+        let mut huge_buf = vec![0_u8; 4096];
+        let hn = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            huge_stream.read(&mut huge_buf),
+        )
+        .await
+        .expect("413 response should arrive once 16 MiB cap is exceeded")
+        .unwrap();
+        let huge_resp = String::from_utf8_lossy(&huge_buf[..hn]);
+        assert!(
+            huge_resp.starts_with("HTTP/1.1 413 "),
+            "expected 413 for >16 MiB chunked upload, got: {huge_resp:?}"
+        );
+
+        shutdown.notify_waiters();
+        server_task.await.unwrap().unwrap();
     }
 }

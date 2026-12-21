@@ -130,6 +130,9 @@ pub trait InstanceStore: Send + Sync + std::fmt::Debug {
     /// Lists all non-terminal (`active` or `waiting`) instances across all machines for startup rehydration.
     fn list_resumable_instances(&self) -> anyhow::Result<Vec<InstanceSnapshot>>;
 
+    /// Returns the earliest pending `next_wake_at_epoch_ms` across non-terminal instances, or `None`.
+    fn earliest_next_wake_at_epoch_ms(&self) -> anyhow::Result<Option<i64>>;
+
     /// Lists up to `limit` `(machine_id, instance_id)` pairs for non-terminal instances with a
     /// `next_wake_at_epoch_ms <= now_epoch_ms`, ordered earliest first.
     fn list_due_instances(
@@ -659,6 +662,19 @@ impl SqliteStore {
         Ok(out)
     }
 
+    /// Returns the earliest pending `next_wake_at_epoch_ms` across non-terminal instances, or `None`.
+    pub fn earliest_next_wake_at_epoch_ms(&self) -> anyhow::Result<Option<i64>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare_cached(
+            "SELECT MIN(next_wake_at_epoch_ms)
+               FROM instances
+              WHERE next_wake_at_epoch_ms IS NOT NULL
+                AND status IN ('active', 'waiting')",
+        )?;
+        let min_wake: Option<i64> = stmt.query_row([], |row| row.get(0))?;
+        Ok(min_wake)
+    }
+
     /// Lists up to `limit` `(machine_id, instance_id)` pairs for non-terminal instances whose
     /// persisted `next_wake_at_epoch_ms` is due (`<= now_epoch_ms`), ordered earliest first.
     pub fn list_due_instances(
@@ -1172,6 +1188,10 @@ impl InstanceStore for SqliteStore {
 
     fn list_resumable_instances(&self) -> anyhow::Result<Vec<InstanceSnapshot>> {
         Self::list_resumable_instances(self)
+    }
+
+    fn earliest_next_wake_at_epoch_ms(&self) -> anyhow::Result<Option<i64>> {
+        Self::earliest_next_wake_at_epoch_ms(self)
     }
 
     fn list_due_instances(
@@ -1906,5 +1926,61 @@ mod tests {
         );
         store.ack_pending_blob_delete("docs/i1/b2").unwrap();
         assert!(store.list_pending_blob_deletes(100).unwrap().is_empty());
+    }
+
+    #[test]
+    fn earliest_next_wake_returns_min_non_terminal_deadline() {
+        use crate::engine::{PersistedTimer, TimerDeadline};
+
+        let store = SqliteStore::open(":memory:").unwrap();
+        assert_eq!(store.earliest_next_wake_at_epoch_ms().unwrap(), None);
+
+        let mk = |id: &str, status: InstanceStatus, due: Option<i64>| InstanceSnapshot {
+            machine: "m_wake".to_owned(),
+            id: id.to_owned(),
+            status,
+            done: status == InstanceStatus::Completed,
+            active_states: vec!["s1".to_owned()],
+            history: HashMap::new(),
+            deep_history: HashMap::new(),
+            pending_timers: due
+                .map(|ms| {
+                    vec![PersistedTimer {
+                        owner_state: "s1".to_owned(),
+                        after_index: 0,
+                        deadline: TimerDeadline::WallEpochMs {
+                            due_at_epoch_ms: ms,
+                        },
+                    }]
+                })
+                .unwrap_or_default(),
+            pending_raises: Vec::new(),
+            next_wake_at_epoch_ms: due,
+            context: Value::Null,
+            output: Value::Null,
+            error: None,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+
+        store
+            .upsert_instance(&mk("i_none", InstanceStatus::Waiting, None))
+            .unwrap();
+        assert_eq!(store.earliest_next_wake_at_epoch_ms().unwrap(), None);
+
+        store
+            .upsert_instance(&mk("i_late", InstanceStatus::Active, Some(25_000)))
+            .unwrap();
+        store
+            .upsert_instance(&mk("i_early", InstanceStatus::Active, Some(12_500)))
+            .unwrap();
+        store
+            .upsert_instance(&mk("i_done", InstanceStatus::Completed, Some(5_000)))
+            .unwrap();
+
+        assert_eq!(
+            store.earliest_next_wake_at_epoch_ms().unwrap(),
+            Some(12_500)
+        );
     }
 }

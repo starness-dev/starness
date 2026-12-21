@@ -18,7 +18,10 @@ futures.workspace = true
 genai.workspace = true
 hex.workspace = true
 http.workspace = true
+http-body = "1"
 http-body-util.workspace = true
+hyper = { version = "1.12", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio", "http1", "server", "service"] }
 indexmap.workspace = true
 keyring.workspace = true
 mime.workspace = true
@@ -38,6 +41,7 @@ starness-starlark.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
+tower = { version = "0.5", features = ["util"] }
 uuid.workspace = true
 
 [dev-dependencies]
