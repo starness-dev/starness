@@ -4626,6 +4626,7 @@ dependencies = [
  "futures",
  "indexmap 2.14.2",
  "ratatui",
+ "reqwest",
  "secrecy",
  "serde",
  "serde_json",
