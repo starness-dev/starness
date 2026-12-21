@@ -63,15 +63,32 @@ fn constant_time_token_eq(expected: &str, provided: &str) -> bool {
     diff == 0
 }
 
+/// Environment variable selecting an opt-in custom HTTP header for [`BearerTokenAuthenticator`].
+///
+/// Reverse proxies and hosting gateways often consume or strip the standard `Authorization`
+/// header for their own edge authentication. Setting `STARNESS_SERVE_AUTH_HEADER` (for example,
+/// `x-starness-serve-token`) lets `starness serve` authenticate directly on a forwarded header
+/// without an extra proxy bridge.
+pub const SERVE_AUTH_HEADER_ENV: &str = "STARNESS_SERVE_AUTH_HEADER";
+
+/// Default HTTP header inspected by [`BearerTokenAuthenticator`].
+pub const DEFAULT_SERVE_AUTH_HEADER: &str = "authorization";
+
 /// Built-in static bearer token authenticator backed by [`SecretString`].
+///
+/// Reads `Authorization: Bearer <token>` by default, or an opt-in custom header configured via
+/// [`Self::with_header`] / [`Self::with_env_header`] (`STARNESS_SERVE_AUTH_HEADER`), stripping an
+/// optional `Bearer ` prefix on custom headers.
 pub struct BearerTokenAuthenticator {
     token: SecretString,
+    header_name: String,
 }
 
 impl std::fmt::Debug for BearerTokenAuthenticator {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BearerTokenAuthenticator")
             .field("token", &"[REDACTED]")
+            .field("header_name", &self.header_name)
             .finish()
     }
 }
@@ -79,30 +96,93 @@ impl std::fmt::Debug for BearerTokenAuthenticator {
 impl BearerTokenAuthenticator {
     /// Creates a new bearer token authenticator storing `token` in a [`SecretString`].
     pub fn new(token: SecretString) -> Self {
-        Self { token }
+        Self {
+            token,
+            header_name: DEFAULT_SERVE_AUTH_HEADER.to_owned(),
+        }
     }
 
     /// Creates a new bearer token authenticator from a string slice.
     pub fn from_str_secret(token: impl Into<String>) -> Self {
         Self::new(SecretString::from(token.into()))
     }
+
+    /// Configures the HTTP header name inspected for credentials (case-insensitive).
+    /// Empty or whitespace-only values fall back to `authorization`.
+    #[must_use]
+    pub fn with_header(mut self, header_name: impl AsRef<str>) -> Self {
+        let normalized = header_name.as_ref().trim().to_ascii_lowercase();
+        if !normalized.is_empty() {
+            self.header_name = normalized;
+        }
+        self
+    }
+
+    /// Applies `STARNESS_SERVE_AUTH_HEADER` from the process environment when set and non-empty.
+    #[must_use]
+    pub fn with_env_header(self) -> Self {
+        match std::env::var(SERVE_AUTH_HEADER_ENV) {
+            Ok(raw) if !raw.trim().is_empty() => self.with_header(raw),
+            _ => self,
+        }
+    }
+
+    /// Returns the lowercased HTTP header name inspected by this authenticator.
+    pub fn header_name(&self) -> &str {
+        &self.header_name
+    }
+}
+
+fn find_header_value<'a>(headers: &'a [(String, String)], lower_name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .rev()
+        .find(|(k, _)| k.eq_ignore_ascii_case(lower_name))
+        .map(|(_, v)| v.as_str())
 }
 
 impl ServeAuthenticator for BearerTokenAuthenticator {
     fn authenticate(&self, req: &AuthRequest<'_>) -> Result<AuthIdentity, AuthError> {
-        let Some(header) = req.authorization_header else {
-            return Err(AuthError::Unauthorized(
-                "missing Authorization header".to_owned(),
-            ));
+        let provided = if self.header_name == DEFAULT_SERVE_AUTH_HEADER {
+            let Some(header) = req
+                .authorization_header
+                .or_else(|| find_header_value(req.headers, DEFAULT_SERVE_AUTH_HEADER))
+            else {
+                return Err(AuthError::Unauthorized(
+                    "missing Authorization header".to_owned(),
+                ));
+            };
+            let mut parts = header.trim().splitn(2, char::is_whitespace);
+            let scheme = parts.next().unwrap_or("");
+            let token = parts.next().map(str::trim).unwrap_or("");
+            if !scheme.eq_ignore_ascii_case("bearer") || token.is_empty() {
+                return Err(AuthError::Unauthorized(
+                    "invalid Authorization scheme; expected Bearer token".to_owned(),
+                ));
+            }
+            token
+        } else {
+            let Some(header) = find_header_value(req.headers, &self.header_name) else {
+                return Err(AuthError::Unauthorized(format!(
+                    "missing {} header",
+                    self.header_name
+                )));
+            };
+            let trimmed = header.trim();
+            // Custom headers accept both raw `<token>` and `Bearer <token>`.
+            let token = match trimmed.split_once(char::is_whitespace) {
+                Some((scheme, rest)) if scheme.eq_ignore_ascii_case("bearer") => rest.trim(),
+                _ => trimmed,
+            };
+            if token.is_empty() {
+                return Err(AuthError::Unauthorized(format!(
+                    "empty {} header",
+                    self.header_name
+                )));
+            }
+            token
         };
-        let mut parts = header.trim().splitn(2, char::is_whitespace);
-        let scheme = parts.next().unwrap_or("");
-        let provided = parts.next().map(str::trim).unwrap_or("");
-        if !scheme.eq_ignore_ascii_case("bearer") || provided.is_empty() {
-            return Err(AuthError::Unauthorized(
-                "invalid Authorization scheme; expected Bearer token".to_owned(),
-            ));
-        }
+
         if !constant_time_token_eq(self.token.expose_secret(), provided) {
             return Err(AuthError::Unauthorized("invalid bearer token".to_owned()));
         }
@@ -185,6 +265,59 @@ mod tests {
             })
         );
         assert!(auth.authenticate(&sample_req(Some("bearer   s3cr3t-token-value"))).is_ok());
+    }
+
+    #[test]
+    fn custom_header_authenticator_accepts_raw_or_bearer_and_ignores_proxy_authorization() {
+        let auth = BearerTokenAuthenticator::from_str_secret("s3cr3t-token-value")
+            .with_header("X-Starness-Serve-Token");
+        assert_eq!(auth.header_name(), "x-starness-serve-token");
+
+        let proxy_only = AuthRequest {
+            method: "GET",
+            path: "/machines",
+            action: AuthAction::Read,
+            machine_id: None,
+            instance_id: None,
+            authorization_header: Some("Bearer proxy-edge-token"),
+            headers: &[("authorization".to_owned(), "Bearer proxy-edge-token".to_owned())],
+        };
+        assert_eq!(
+            auth.authenticate(&proxy_only),
+            Err(AuthError::Unauthorized(
+                "missing x-starness-serve-token header".to_owned()
+            ))
+        );
+
+        let raw_custom = AuthRequest {
+            headers: &[
+                ("authorization".to_owned(), "Bearer different-proxy-token".to_owned()),
+                (
+                    "x-starness-serve-token".to_owned(),
+                    "s3cr3t-token-value".to_owned(),
+                ),
+            ],
+            ..proxy_only
+        };
+        assert!(auth.authenticate(&raw_custom).is_ok());
+
+        let bearer_custom = AuthRequest {
+            headers: &[(
+                "x-starness-serve-token".to_owned(),
+                "Bearer s3cr3t-token-value".to_owned(),
+            )],
+            ..proxy_only
+        };
+        assert!(auth.authenticate(&bearer_custom).is_ok());
+
+        let wrong_custom = AuthRequest {
+            headers: &[("x-starness-serve-token".to_owned(), "wrong".to_owned())],
+            ..proxy_only
+        };
+        assert_eq!(
+            auth.authenticate(&wrong_custom),
+            Err(AuthError::Unauthorized("invalid bearer token".to_owned()))
+        );
     }
 
     #[test]

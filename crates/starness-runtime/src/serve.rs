@@ -150,10 +150,13 @@ pub struct ServeOptions {
     pub reload_ui_paths: Vec<PathBuf>,
     /// Optional exported Starlark symbol name used on `POST /reload`.
     pub reload_export: Option<String>,
-    /// Optional override binary path for `sprite-env keep-awake` lease management.
-    pub sprite_keep_awake_bin: Option<PathBuf>,
-    /// Optional override renewal interval for `sprite-env keep-awake` (defaults to `60 s`).
-    pub sprite_keep_awake_renew_interval: Option<Duration>,
+    /// Optional keep-awake lifecycle hook notified while `in_flight_invokes > 0`.
+    /// When `None`, activates [`CommandKeepAwake::from_env`] if `STARNESS_KEEP_AWAKE_CMD` is set,
+    /// otherwise defaults to [`NoopKeepAwake`].
+    pub keep_awake: Option<Arc<dyn KeepAwakeHook>>,
+    /// Optional renewal interval for [`KeepAwakeHook::acquire`] while invokes stay in flight
+    /// (defaults to `60 s`).
+    pub keep_awake_renew_interval: Option<Duration>,
 }
 
 impl std::fmt::Debug for ServeOptions {
@@ -174,11 +177,8 @@ impl std::fmt::Debug for ServeOptions {
             .field("reload_paths", &self.reload_paths)
             .field("reload_ui_paths", &self.reload_ui_paths)
             .field("reload_export", &self.reload_export)
-            .field("sprite_keep_awake_bin", &self.sprite_keep_awake_bin)
-            .field(
-                "sprite_keep_awake_renew_interval",
-                &self.sprite_keep_awake_renew_interval,
-            )
+            .field("has_keep_awake", &self.keep_awake.is_some())
+            .field("keep_awake_renew_interval", &self.keep_awake_renew_interval)
             .finish()
     }
 }
@@ -201,8 +201,8 @@ impl Default for ServeOptions {
             reload_paths: Vec::new(),
             reload_ui_paths: Vec::new(),
             reload_export: None,
-            sprite_keep_awake_bin: None,
-            sprite_keep_awake_renew_interval: None,
+            keep_awake: None,
+            keep_awake_renew_interval: None,
         }
     }
 }
@@ -576,9 +576,12 @@ pub async fn serve_charts_http(
         .unwrap_or_else(|| Arc::new(Notify::new()));
     let cancel = CancellationToken::new();
     let (invoke_tracker, invoke_active_rx) = InvokeActivityTracker::new();
-    let keep_awake_bin = resolve_sprite_keep_awake_bin(options.sprite_keep_awake_bin.as_deref());
+    let keep_awake: Arc<dyn KeepAwakeHook> = options
+        .keep_awake
+        .or_else(|| CommandKeepAwake::from_env().map(|h| Arc::new(h) as Arc<dyn KeepAwakeHook>))
+        .unwrap_or_else(|| Arc::new(NoopKeepAwake));
     let keep_awake_renew = options
-        .sprite_keep_awake_renew_interval
+        .keep_awake_renew_interval
         .unwrap_or(Duration::from_secs(60));
 
     let state = Arc::new(ServerState {
@@ -620,14 +623,12 @@ pub async fn serve_charts_http(
         });
     }
 
-    let keep_awake_handle = keep_awake_bin.map(|bin_path| {
-        tokio::spawn(run_sprite_keep_awake_loop(
-            bin_path,
-            keep_awake_renew,
-            invoke_active_rx,
-            cancel.clone(),
-        ))
-    });
+    let keep_awake_handle = tokio::spawn(run_keep_awake_loop(
+        keep_awake,
+        keep_awake_renew,
+        invoke_active_rx,
+        cancel.clone(),
+    ));
 
     if let Err(err) = state.blob_store.drain_pending_deletes().await {
         eprintln!("[serve] startup pending_blob_deletes sweep failed: {err:#}");
@@ -738,9 +739,7 @@ pub async fn serve_charts_http(
 
     while conn_tasks.join_next().await.is_some() {}
 
-    if let Some(handle) = keep_awake_handle {
-        let _ = handle.await;
-    }
+    let _ = keep_awake_handle.await;
 
     Ok(())
 }
@@ -1227,7 +1226,10 @@ async fn dispatch_http_request(
                 });
             }
             is_authenticated_caller = true;
-        } else if authorization_header.is_some() {
+        } else {
+            // Probe the configured authenticator even when `Authorization` is absent so custom
+            // header authenticators (such as `STARNESS_SERVE_AUTH_HEADER`) unlock authenticated
+            // telemetry on public routes like `GET /health`.
             let probe = AuthRequest {
                 method: &method,
                 path: raw_path,
@@ -3794,6 +3796,9 @@ async fn handle_reload_request(
         mcp: Some(new_mcp),
     });
 
+    // Atomically swap only the machine catalog (`RwLock<Arc<MachineCatalog>>`) without touching
+    // `live_instances` or `blob_store`: in-flight `StarnessActor` handles hold their own compiled
+    // chart snapshot and finish cleanly, while new instances and MCP routes see the updated catalog.
     let old_catalog = {
         let mut guard = state
             .catalog
@@ -4147,65 +4152,178 @@ fn compute_disk_used_bytes(db_target: &str) -> u64 {
     total.saturating_add(dir_len_recursive(&blob_root))
 }
 
-const DEFAULT_SPRITE_ENV_BIN: &str = "/.sprite/bin/sprite-env";
+/// Environment variable naming an executable invoked by [`CommandKeepAwake`].
+///
+/// Keep-awake command execution is strictly opt-in: when `STARNESS_KEEP_AWAKE_CMD` is unset or
+/// empty, [`serve_charts_http`] defaults to [`NoopKeepAwake`].
+pub const KEEP_AWAKE_CMD_ENV: &str = "STARNESS_KEEP_AWAKE_CMD";
 
-fn resolve_sprite_keep_awake_bin(override_bin: Option<&Path>) -> Option<PathBuf> {
-    if let Some(explicit) = override_bin {
-        return Some(explicit.to_path_buf());
-    }
-    if let Ok(raw) = std::env::var("STARNESS_SPRITE_KEEP_AWAKE_BIN") {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            return Some(PathBuf::from(trimmed));
-        }
-    }
-    let enabled_by_env = std::env::var("STARNESS_SPRITE_KEEP_AWAKE")
-        .ok()
-        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
-    if enabled_by_env || Path::new(DEFAULT_SPRITE_ENV_BIN).exists() {
-        return Some(PathBuf::from(DEFAULT_SPRITE_ENV_BIN));
-    }
-    None
+/// Optional whitespace-separated arguments passed to `STARNESS_KEEP_AWAKE_CMD` when acquiring or
+/// renewing a keep-awake lease (defaults to `["acquire"]`).
+pub const KEEP_AWAKE_ACQUIRE_ARGS_ENV: &str = "STARNESS_KEEP_AWAKE_ACQUIRE_ARGS";
+
+/// Optional whitespace-separated arguments passed to `STARNESS_KEEP_AWAKE_CMD` when releasing a
+/// keep-awake lease (defaults to `["release"]`).
+pub const KEEP_AWAKE_RELEASE_ARGS_ENV: &str = "STARNESS_KEEP_AWAKE_RELEASE_ARGS";
+
+/// Cloud-agnostic lifecycle hook notified while at least one statechart `invoke(...)` is running.
+///
+/// The serve loop watches `in_flight_invokes` rather than `active_instances` so scale-to-zero
+/// hosts can sleep while instances are parked on durable timers or waiting for external events,
+/// holding a lease only while active async invokes (LLM calls, HTTP requests, exec jobs) execute.
+pub trait KeepAwakeHook: Send + Sync + std::fmt::Debug {
+    /// Called when `in_flight_invokes` transitions from `0` to `> 0`, and periodically renewed
+    /// while invokes remain active.
+    fn acquire(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
+    /// Called when `in_flight_invokes` returns to `0` or on graceful daemon shutdown.
+    fn release(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
 }
 
-async fn invoke_sprite_keep_awake(bin: &Path, args: &[&str]) {
-    let fut = tokio::process::Command::new(bin)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output();
-    match tokio::time::timeout(Duration::from_secs(10), fut).await {
-        Ok(Ok(out)) if out.status.success() => {}
-        Ok(Ok(out)) => {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            eprintln!(
-                "[serve] WARN sprite keep-awake `{}` {:?} exited {}: {}",
-                bin.display(),
-                args,
-                out.status,
-                stderr.trim()
-            );
-        }
-        Ok(Err(err)) => {
-            eprintln!(
-                "[serve] WARN failed spawning sprite keep-awake `{}` {:?}: {err}",
-                bin.display(),
-                args
-            );
-        }
-        Err(_) => {
-            eprintln!(
-                "[serve] WARN sprite keep-awake `{}` {:?} timed out after 10s",
-                bin.display(),
-                args
-            );
-        }
+/// Default no-op [`KeepAwakeHook`] used when no host keep-awake integration is configured.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopKeepAwake;
+
+impl KeepAwakeHook for NoopKeepAwake {
+    fn acquire(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async {})
+    }
+
+    fn release(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async {})
     }
 }
 
-async fn run_sprite_keep_awake_loop(
-    bin: PathBuf,
+/// [`KeepAwakeHook`] implementation that invokes an external command configured via
+/// `STARNESS_KEEP_AWAKE_CMD` (and optional `STARNESS_KEEP_AWAKE_ACQUIRE_ARGS` /
+/// `STARNESS_KEEP_AWAKE_RELEASE_ARGS`).
+#[derive(Debug, Clone)]
+pub struct CommandKeepAwake {
+    pub program: PathBuf,
+    pub acquire_args: Vec<String>,
+    pub release_args: Vec<String>,
+    pub timeout: Duration,
+}
+
+impl CommandKeepAwake {
+    /// Creates a command-backed keep-awake hook with default `["acquire"]` / `["release"]` args
+    /// and a `10 s` per-invocation timeout.
+    pub fn new(program: impl Into<PathBuf>) -> Self {
+        Self {
+            program: program.into(),
+            acquire_args: vec!["acquire".to_owned()],
+            release_args: vec!["release".to_owned()],
+            timeout: Duration::from_secs(10),
+        }
+    }
+
+    /// Overrides the arguments passed on lease acquire and renewal.
+    #[must_use]
+    pub fn with_acquire_args<I, S>(mut self, args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.acquire_args = args.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Overrides the arguments passed on lease release.
+    #[must_use]
+    pub fn with_release_args<I, S>(mut self, args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.release_args = args.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Builds a [`CommandKeepAwake`] from `STARNESS_KEEP_AWAKE_CMD` when set and non-empty.
+    ///
+    /// Optional `STARNESS_KEEP_AWAKE_ACQUIRE_ARGS` and `STARNESS_KEEP_AWAKE_RELEASE_ARGS` are
+    /// split on ASCII whitespace when present and non-empty.
+    pub fn from_env() -> Option<Self> {
+        let raw_cmd = std::env::var(KEEP_AWAKE_CMD_ENV).ok()?;
+        let trimmed = raw_cmd.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let mut hook = Self::new(PathBuf::from(trimmed));
+        if let Ok(raw_acquire) = std::env::var(KEEP_AWAKE_ACQUIRE_ARGS_ENV) {
+            let parsed: Vec<String> = raw_acquire
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect();
+            if !parsed.is_empty() {
+                hook.acquire_args = parsed;
+            }
+        }
+        if let Ok(raw_release) = std::env::var(KEEP_AWAKE_RELEASE_ARGS_ENV) {
+            let parsed: Vec<String> = raw_release
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect();
+            if !parsed.is_empty() {
+                hook.release_args = parsed;
+            }
+        }
+        Some(hook)
+    }
+
+    async fn run_command(&self, args: &[String]) {
+        let fut = tokio::process::Command::new(&self.program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output();
+        match tokio::time::timeout(self.timeout, fut).await {
+            Ok(Ok(out)) if out.status.success() => {}
+            Ok(Ok(out)) => {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                eprintln!(
+                    "[serve] WARN keep-awake `{}` {:?} exited {}: {}",
+                    self.program.display(),
+                    args,
+                    out.status,
+                    stderr.trim()
+                );
+            }
+            Ok(Err(err)) => {
+                eprintln!(
+                    "[serve] WARN failed spawning keep-awake `{}` {:?}: {err}",
+                    self.program.display(),
+                    args
+                );
+            }
+            Err(_) => {
+                eprintln!(
+                    "[serve] WARN keep-awake `{}` {:?} timed out after {:?}",
+                    self.program.display(),
+                    args,
+                    self.timeout
+                );
+            }
+        }
+    }
+}
+
+impl KeepAwakeHook for CommandKeepAwake {
+    fn acquire(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            self.run_command(&self.acquire_args).await;
+        })
+    }
+
+    fn release(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            self.run_command(&self.release_args).await;
+        })
+    }
+}
+
+async fn run_keep_awake_loop(
+    hook: Arc<dyn KeepAwakeHook>,
     renew_interval: Duration,
     mut active_rx: watch::Receiver<bool>,
     cancel: CancellationToken,
@@ -4218,13 +4336,13 @@ async fn run_sprite_keep_awake_loop(
         }
         let want_awake = *active_rx.borrow_and_update();
         if want_awake && !lease_held {
-            invoke_sprite_keep_awake(&bin, &["keep-awake", "--for", "5m"]).await;
+            hook.acquire().await;
             lease_held = true;
             renew_deadline = tokio::time::Instant::now() + renew_interval;
             continue;
         }
         if !want_awake && lease_held {
-            invoke_sprite_keep_awake(&bin, &["keep-awake", "--release"]).await;
+            hook.release().await;
             lease_held = false;
             continue;
         }
@@ -4238,7 +4356,7 @@ async fn run_sprite_keep_awake_loop(
                 }
                 _ = tokio::time::sleep_until(renew_deadline) => {
                     if *active_rx.borrow() {
-                        invoke_sprite_keep_awake(&bin, &["keep-awake", "--for", "5m"]).await;
+                        hook.acquire().await;
                         renew_deadline = tokio::time::Instant::now() + renew_interval;
                     }
                 }
@@ -4255,7 +4373,7 @@ async fn run_sprite_keep_awake_loop(
         }
     }
     if lease_held {
-        invoke_sprite_keep_awake(&bin, &["keep-awake", "--release"]).await;
+        hook.release().await;
     }
 }
 
@@ -7724,7 +7842,7 @@ chart = statechart(id = "extra", initial = S.idle, states = {S.idle: state()})
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn sprite_keep_awake_acquires_renews_releases_and_tolerates_nonzero_exit() {
+    async fn keep_awake_hook_acquires_renews_releases_and_tolerates_nonzero_exit() {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = std::env::temp_dir().join(format!(
@@ -7735,7 +7853,7 @@ chart = statechart(id = "extra", initial = S.idle, states = {S.idle: state()})
         std::fs::create_dir_all(&dir).unwrap();
         let log_path = dir.join("keepawake.log");
         let fail_flag = dir.join("fail.flag");
-        let bin_path = dir.join("fake-sprite-env");
+        let bin_path = dir.join("fake-keep-awake");
         let script = format!(
             "#!/bin/sh\necho \"$*\" >> \"{}\"\nif [ -f \"{}\" ]; then\n  echo \"simulated failure\" >&2\n  exit 1\nfi\nexit 0\n",
             log_path.display(),
@@ -7792,8 +7910,8 @@ chart = statechart(
             ServeOptions {
                 bind_addr: addr.to_string(),
                 shutdown: Some(Arc::clone(&shutdown)),
-                sprite_keep_awake_bin: Some(bin_path.clone()),
-                sprite_keep_awake_renew_interval: Some(Duration::from_millis(60)),
+                keep_awake: Some(Arc::new(CommandKeepAwake::new(bin_path.clone()))),
+                keep_awake_renew_interval: Some(Duration::from_millis(60)),
                 ..ServeOptions::default()
             },
         ));
@@ -7828,7 +7946,7 @@ chart = statechart(
         let mut released_seen = false;
         for _ in 0..40 {
             if let Ok(contents) = std::fs::read_to_string(&log_path)
-                && contents.lines().any(|l| l.trim() == "keep-awake --release")
+                && contents.lines().any(|l| l.trim() == "release")
             {
                 released_seen = true;
                 break;
@@ -7837,7 +7955,7 @@ chart = statechart(
         }
         assert!(
             released_seen,
-            "expected keep-awake --release after invoke completed, log={:?}",
+            "expected release after invoke completed, log={:?}",
             std::fs::read_to_string(&log_path)
         );
 
@@ -7849,16 +7967,13 @@ chart = statechart(
             .collect();
         let hold_count = lines
             .iter()
-            .filter(|l| l.as_str() == "keep-awake --for 5m")
+            .filter(|l| l.as_str() == "acquire")
             .count();
         assert!(
             hold_count >= 2,
             "expected initial acquire plus at least one renewal, got lines: {lines:?}"
         );
-        assert_eq!(
-            lines.last().map(String::as_str),
-            Some("keep-awake --release")
-        );
+        assert_eq!(lines.last().map(String::as_str), Some("release"));
 
         let (h2_st, _, h2_body) = send_http_bytes(addr, "GET", "/health", &[], &[]).await;
         assert_eq!(h2_st, 200);

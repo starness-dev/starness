@@ -3600,8 +3600,9 @@ fn run_serve(
 
     let authenticator: Option<std::sync::Arc<dyn starness_runtime::ServeAuthenticator>> =
         auth_token.map(|tok| {
-            std::sync::Arc::new(starness_runtime::BearerTokenAuthenticator::new(tok))
-                as std::sync::Arc<dyn starness_runtime::ServeAuthenticator>
+            std::sync::Arc::new(
+                starness_runtime::BearerTokenAuthenticator::new(tok).with_env_header(),
+            ) as std::sync::Arc<dyn starness_runtime::ServeAuthenticator>
         });
     let options = ServeOptions {
         bind_addr: bind.to_owned(),

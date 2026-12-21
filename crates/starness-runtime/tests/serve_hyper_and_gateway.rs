@@ -792,17 +792,17 @@ chart = statechart(id = "added_machine", initial = S.ready, states = {S.ready: s
 
 #[cfg(unix)]
 #[tokio::test]
-async fn sprite_keep_awake_env_acquires_renews_and_releases_on_completion_failure_and_cancel() {
+async fn command_keep_awake_env_acquires_renews_and_releases_on_completion_failure_and_cancel() {
     use std::os::unix::fs::PermissionsExt;
 
     if std::env::var("STARNESS_SUBPROC_KEEP_AWAKE").as_deref() == Ok("1") {
-        run_sprite_keep_awake_subprocess_assertions().await;
+        run_command_keep_awake_subprocess_assertions().await;
         return;
     }
 
     let dir = TempTestDir::new("keep-awake-env");
     let log_path = dir.path().join("keepawake.log");
-    let script_path = dir.path().join("sprite-env-fake.sh");
+    let script_path = dir.path().join("keep-awake-fake.sh");
     std::fs::write(
         &script_path,
         format!(
@@ -817,10 +817,12 @@ async fn sprite_keep_awake_env_acquires_renews_and_releases_on_completion_failur
 
     let output = tokio::process::Command::new(std::env::current_exe().unwrap())
         .arg("--exact")
-        .arg("sprite_keep_awake_env_acquires_renews_and_releases_on_completion_failure_and_cancel")
+        .arg("command_keep_awake_env_acquires_renews_and_releases_on_completion_failure_and_cancel")
         .arg("--nocapture")
         .env("STARNESS_SUBPROC_KEEP_AWAKE", "1")
-        .env("STARNESS_SPRITE_KEEP_AWAKE_BIN", &script_path)
+        .env("STARNESS_KEEP_AWAKE_CMD", &script_path)
+        .env("STARNESS_KEEP_AWAKE_ACQUIRE_ARGS", "hold --ttl 5m")
+        .env("STARNESS_KEEP_AWAKE_RELEASE_ARGS", "drop --now")
         .env("STARNESS_SUBPROC_KEEP_AWAKE_LOG", &log_path)
         .output()
         .await
@@ -834,7 +836,7 @@ async fn sprite_keep_awake_env_acquires_renews_and_releases_on_completion_failur
 }
 
 #[cfg(unix)]
-async fn run_sprite_keep_awake_subprocess_assertions() {
+async fn run_command_keep_awake_subprocess_assertions() {
     let log_path = PathBuf::from(std::env::var("STARNESS_SUBPROC_KEEP_AWAKE_LOG").unwrap());
 
     let chart = compile_inline(
@@ -901,7 +903,7 @@ chart = statechart(
         ServeOptions {
             bind_addr: addr.to_string(),
             shutdown: Some(Arc::clone(&shutdown)),
-            sprite_keep_awake_renew_interval: Some(Duration::from_millis(50)),
+            keep_awake_renew_interval: Some(Duration::from_millis(50)),
             ..ServeOptions::default()
         },
     ));
@@ -922,7 +924,7 @@ chart = statechart(
             for _ in 0..60 {
                 let c = read_lines(&lp)
                     .iter()
-                    .filter(|l| l.as_str() == "keep-awake --release")
+                    .filter(|l| l.as_str() == "drop --now")
                     .count();
                 if c >= count {
                     return true;
@@ -949,7 +951,7 @@ chart = statechart(
     for _ in 0..100 {
         if read_lines(&log_path)
             .iter()
-            .filter(|l| l.as_str() == "keep-awake --for 5m")
+            .filter(|l| l.as_str() == "hold --ttl 5m")
             .count()
             >= 2
         {
@@ -963,12 +965,12 @@ chart = statechart(
     assert!(
         phase1
             .iter()
-            .filter(|l| l.as_str() == "keep-awake --for 5m")
+            .filter(|l| l.as_str() == "hold --ttl 5m")
             .count()
             >= 2,
         "expected acquire + renewal in phase 1, got: {phase1:?}"
     );
-    assert_eq!(phase1.last().map(String::as_str), Some("keep-awake --release"));
+    assert_eq!(phase1.last().map(String::as_str), Some("drop --now"));
 
     let w2 = job_started.notified();
     let (st, _, _) = http_request_close(
@@ -988,7 +990,7 @@ chart = statechart(
     assert!(wait_for_releases(2).await, "expected release #2 after invoke failure");
     assert_eq!(
         read_lines(&log_path).last().map(String::as_str),
-        Some("keep-awake --release")
+        Some("drop --now")
     );
 
     let w3 = job_started.notified();
@@ -1012,8 +1014,157 @@ chart = statechart(
     assert!(wait_for_releases(3).await, "expected release #3 after invoke cancel");
     assert_eq!(
         read_lines(&log_path).last().map(String::as_str),
-        Some("keep-awake --release")
+        Some("drop --now")
     );
+
+    shutdown.notify_waiters();
+    server_task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn custom_serve_auth_header_authenticates_without_authorization_and_rejects_pre_body() {
+    if std::env::var("STARNESS_SUBPROC_CUSTOM_AUTH").as_deref() == Ok("1") {
+        run_custom_serve_auth_header_assertions().await;
+        return;
+    }
+
+    let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .arg("--exact")
+        .arg("custom_serve_auth_header_authenticates_without_authorization_and_rejects_pre_body")
+        .arg("--nocapture")
+        .env("STARNESS_SUBPROC_CUSTOM_AUTH", "1")
+        .env("STARNESS_SERVE_AUTH_HEADER", "x-starness-serve-token")
+        .output()
+        .await
+        .expect("spawn isolated custom auth header subprocess");
+    assert!(
+        output.status.success(),
+        "custom auth header subprocess failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+async fn run_custom_serve_auth_header_assertions() {
+    let chart = compile_inline(
+        "custom_auth.star",
+        r#"
+S = state_space("idle")
+chart = statechart(id = "custom_auth", initial = S.idle, states = {S.idle: state()})
+"#,
+    );
+
+    let (listener, addr) = bind_serve_listener("127.0.0.1:0").await.unwrap();
+    let shutdown = Arc::new(Notify::new());
+    let auth = BearerTokenAuthenticator::from_str_secret("tok-custom-hdr").with_env_header();
+    assert_eq!(auth.header_name(), "x-starness-serve-token");
+
+    let server_task = tokio::spawn(serve_charts_http(
+        vec![ServeDefinition {
+            chart,
+            callbacks: HostCallbacks::default(),
+            ui_sheet: None,
+        }],
+        listener,
+        ServeOptions {
+            bind_addr: addr.to_string(),
+            shutdown: Some(Arc::clone(&shutdown)),
+            authenticator: Some(Arc::new(auth)),
+            ..ServeOptions::default()
+        },
+    ));
+
+    // Unauthenticated /health stays minimal even when an unrelated proxy Authorization header is present.
+    let (h_unauth_st, _, h_unauth_body) = http_request_close(
+        addr,
+        "GET",
+        "/health",
+        &[("Authorization", "Bearer upstream-proxy-token")],
+        &[],
+    )
+    .await;
+    assert_eq!(h_unauth_st, 200);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&h_unauth_body).unwrap(),
+        json!({"ok": true})
+    );
+
+    // Custom header (raw token, no Authorization header) unlocks full /health telemetry.
+    let (h_auth_st, _, h_auth_body) = http_request_close(
+        addr,
+        "GET",
+        "/health",
+        &[("X-Starness-Serve-Token", "tok-custom-hdr")],
+        &[],
+    )
+    .await;
+    assert_eq!(h_auth_st, 200);
+    let h_auth_json: Value = serde_json::from_slice(&h_auth_body).unwrap();
+    assert_eq!(h_auth_json["ok"], true);
+    assert!(h_auth_json.get("in_flight_invokes").is_some());
+
+    // Protected route succeeds with raw token even when Authorization holds a different proxy token.
+    let (c1_st, _, _) = http_request_close(
+        addr,
+        "POST",
+        "/machines/custom_auth/instances",
+        &[
+            ("Authorization", "Bearer proxy-edge-token"),
+            ("X-Starness-Serve-Token", "tok-custom-hdr"),
+            ("Content-Type", "application/json"),
+        ],
+        br#"{"id":"hdr-raw"}"#,
+    )
+    .await;
+    assert_eq!(c1_st, 201);
+
+    // Protected route also succeeds with `Bearer <token>` in the custom header and no Authorization.
+    let (c2_st, _, _) = http_request_close(
+        addr,
+        "POST",
+        "/machines/custom_auth/instances",
+        &[
+            ("X-Starness-Serve-Token", "Bearer tok-custom-hdr"),
+            ("Content-Type", "application/json"),
+        ],
+        br#"{"id":"hdr-bearer"}"#,
+    )
+    .await;
+    assert_eq!(c2_st, 201);
+
+    // Missing custom header rejects with 401 before reading a chunked body.
+    let mut s_missing = TcpStream::connect(addr).await.unwrap();
+    s_missing
+        .write_all(
+            b"POST /machines/custom_auth/instances HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer tok-custom-hdr\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    let mut buf_missing = vec![0_u8; 2048];
+    let n_missing = tokio::time::timeout(Duration::from_millis(500), s_missing.read(&mut buf_missing))
+        .await
+        .expect("401 returned before reading chunked body when custom header is missing")
+        .unwrap();
+    let (st_missing, _, _) = parse_raw_http_response(&buf_missing[..n_missing]);
+    assert_eq!(st_missing, 401);
+    drop(s_missing);
+
+    // Wrong custom header rejects with 401 before reading a chunked body.
+    let mut s_wrong = TcpStream::connect(addr).await.unwrap();
+    s_wrong
+        .write_all(
+            b"POST /machines/custom_auth/instances HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Starness-Serve-Token: wrong-token\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    let mut buf_wrong = vec![0_u8; 2048];
+    let n_wrong = tokio::time::timeout(Duration::from_millis(500), s_wrong.read(&mut buf_wrong))
+        .await
+        .expect("401 returned before reading chunked body when custom header is wrong")
+        .unwrap();
+    let (st_wrong, _, _) = parse_raw_http_response(&buf_wrong[..n_wrong]);
+    assert_eq!(st_wrong, 401);
+    drop(s_wrong);
 
     shutdown.notify_waiters();
     server_task.await.unwrap().unwrap();

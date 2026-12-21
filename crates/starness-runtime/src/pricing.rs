@@ -368,7 +368,7 @@ impl LoadedCatalog {
 
         if !norm_prov.is_empty()
             && let Some(models) = self.providers.get(norm_prov.as_str())
-            && let Some(e) = lookup_in_provider(models, &raw_model)
+            && let Some(e) = lookup_in_provider(norm_prov.as_str(), models, &raw_model)
         {
             return Some(e);
         }
@@ -377,7 +377,7 @@ impl LoadedCatalog {
             let ns_prov = ProviderId::parse(ns);
             if !ns_prov.is_empty()
                 && let Some(models) = self.providers.get(ns_prov.as_str())
-                && let Some(e) = lookup_in_provider(models, rest.trim())
+                && let Some(e) = lookup_in_provider(ns_prov.as_str(), models, rest.trim())
             {
                 return Some(e);
             }
@@ -385,14 +385,15 @@ impl LoadedCatalog {
 
         if let Some(prefix_prov) = &parsed.provider
             && let Some(models) = self.providers.get(prefix_prov.as_str())
-            && let Some(e) = lookup_in_provider(models, &parsed.name.to_ascii_lowercase())
+            && let Some(e) =
+                lookup_in_provider(prefix_prov.as_str(), models, &parsed.name.to_ascii_lowercase())
         {
             return Some(e);
         }
 
         for fallback_prov in ProviderId::PRIMARY {
             if let Some(models) = self.providers.get(fallback_prov.as_str())
-                && let Some(e) = lookup_in_provider(models, &raw_model)
+                && let Some(e) = lookup_in_provider(fallback_prov.as_str(), models, &raw_model)
             {
                 return Some(e);
             }
@@ -444,7 +445,7 @@ impl LoadedCatalog {
         }
 
         if let Some(models) = self.providers.get(norm_prov.as_str())
-            && let Some(entry) = lookup_in_provider(models, &raw_model)
+            && let Some(entry) = lookup_in_provider(norm_prov.as_str(), models, &raw_model)
         {
             if entry.is_decision() {
                 return DecisionModelCheck::Supported;
@@ -495,7 +496,7 @@ impl LoadedCatalog {
             let ns_prov = ProviderId::parse(ns);
             if !ns_prov.is_empty()
                 && let Some(models) = self.providers.get(ns_prov.as_str())
-                && let Some(entry) = lookup_in_provider(models, rest.trim())
+                && let Some(entry) = lookup_in_provider(ns_prov.as_str(), models, rest.trim())
             {
                 return llm_check_for_entry(entry);
             }
@@ -504,12 +505,13 @@ impl LoadedCatalog {
         if let Some(prefix_prov) = &parsed.provider {
             let rest_lower = parsed.name.to_ascii_lowercase();
             if let Some(models) = self.providers.get(prefix_prov.as_str())
-                && let Some(entry) = lookup_in_provider(models, &rest_lower)
+                && let Some(entry) = lookup_in_provider(prefix_prov.as_str(), models, &rest_lower)
             {
                 return llm_check_for_entry(entry);
             }
             if let Some(models) = self.providers.get(ProviderId::OpenRouter.as_str())
-                && let Some(entry) = lookup_in_provider(models, &raw_model)
+                && let Some(entry) =
+                    lookup_in_provider(ProviderId::OpenRouter.as_str(), models, &raw_model)
             {
                 return llm_check_for_entry(entry);
             }
@@ -517,7 +519,7 @@ impl LoadedCatalog {
 
         if let Some(prov) = ProviderId::infer_for_llm_model(&raw_model)
             && let Some(models) = self.providers.get(prov.as_str())
-            && let Some(entry) = lookup_in_provider(models, &raw_model)
+            && let Some(entry) = lookup_in_provider(prov.as_str(), models, &raw_model)
         {
             return llm_check_for_entry(entry);
         }
@@ -548,7 +550,16 @@ fn llm_check_for_entry(entry: &CatalogEntry) -> LlmModelCheck {
     }
 }
 
+/// Provider-scoped canonical model-ID prefixes tried when resolving short unqualified names.
+fn model_prefixes_for_provider(provider_slug: &str) -> &'static [&'static str] {
+    match provider_slug {
+        "fireworks-ai" => &["accounts/fireworks/models/"],
+        _ => &[],
+    }
+}
+
 fn lookup_in_provider<'a>(
+    provider_slug: &str,
     models: &'a HashMap<String, CatalogEntry>,
     raw_model: &str,
 ) -> Option<&'a CatalogEntry> {
@@ -556,14 +567,16 @@ fn lookup_in_provider<'a>(
         return Some(e);
     }
     if let Some((_, rest)) = raw_model.split_once("::")
-        && let Some(e) = lookup_in_provider(models, rest.trim())
+        && let Some(e) = lookup_in_provider(provider_slug, models, rest.trim())
     {
         return Some(e);
     }
-    if !raw_model.contains('/')
-        && let Some(e) = models.get(&format!("accounts/fireworks/models/{raw_model}"))
-    {
-        return Some(e);
+    if !raw_model.contains('/') {
+        for prefix in model_prefixes_for_provider(provider_slug) {
+            if let Some(e) = models.get(&format!("{prefix}{raw_model}")) {
+                return Some(e);
+            }
+        }
     }
     // Try stripping a `provider/` prefix if present (when querying the lab provider directly).
     if let Some((_, rest)) = raw_model.split_once('/')
@@ -951,7 +964,7 @@ impl PricingService {
             {
                 continue;
             }
-            if let Some(entry) = lookup_in_provider(models, &raw) {
+            if let Some(entry) = lookup_in_provider(prov, models, &raw) {
                 let key = (prov.clone(), entry.id.to_ascii_lowercase());
                 if seen.insert(key) {
                     let supports_decisions =

@@ -65,12 +65,13 @@ pub use timer_scheduler::{
     InMemoryTimerScheduler, NoopTimerScheduler, TimerScheduler, TimerSchedulerEvent,
 };
 pub use serve::{
-    PersistedChartState, ServeDefinition, ServeOptions, bind_serve_listener,
-    record_compound_history, serve_charts_http,
+    CommandKeepAwake, KEEP_AWAKE_ACQUIRE_ARGS_ENV, KEEP_AWAKE_CMD_ENV,
+    KEEP_AWAKE_RELEASE_ARGS_ENV, KeepAwakeHook, NoopKeepAwake, PersistedChartState,
+    ServeDefinition, ServeOptions, bind_serve_listener, record_compound_history, serve_charts_http,
 };
 pub use serve_auth::{
     AuthAction, AuthError, AuthIdentity, AuthRequest, BearerTokenAuthenticator,
-    ServeAuthenticator, is_loopback_bind_addr,
+    DEFAULT_SERVE_AUTH_HEADER, SERVE_AUTH_HEADER_ENV, ServeAuthenticator, is_loopback_bind_addr,
 };
 pub use blob_store::{
     BlobRef, ObjectBlobStore, StoredBlobMeta, default_blob_root_for_db, sanitize_upload_filename,

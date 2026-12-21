@@ -41,8 +41,61 @@ use starness_ir::{
 
 pub const AI_GATEWAY_URL_ENV: &str = "STARNESS_AI_GATEWAY_URL";
 pub const AI_GATEWAY_TOKEN_ENV: &str = "STARNESS_AI_GATEWAY_TOKEN";
-const FIREWORKS_DIRECT_ENDPOINT: &str = "https://api.fireworks.ai/inference/v1/";
-const FIREWORKS_API_KEY_ENV: &str = "FIREWORKS_API_KEY";
+
+/// Static routing metadata for providers whose wire protocol or canonical model-ID prefix needs
+/// explicit handling beyond `genai`'s built-in adapter defaults.
+#[derive(Debug)]
+struct ProviderEndpointSpec {
+    provider: ProviderId,
+    gateway_slug: &'static str,
+    /// Optional `genai` adapter override when `genai` lacks a built-in adapter or injects
+    /// incompatible defaults for this provider.
+    adapter_override: Option<AdapterKind>,
+    /// Direct upstream base URL used when neither an explicit `endpoint` nor AI gateway is set.
+    direct_endpoint: Option<&'static str>,
+    /// Environment variable holding the provider's direct API key when `adapter_override` applies.
+    api_key_env: Option<&'static str>,
+    /// Canonical model-ID prefix prepended to short model names that omit `/`.
+    default_model_prefix: Option<&'static str>,
+    /// Model-ID prefix that identifies this provider even without `provider/` or `provider::`.
+    inferred_model_prefix: Option<&'static str>,
+}
+
+const PROVIDER_ENDPOINT_SPECS: &[ProviderEndpointSpec] = &[ProviderEndpointSpec {
+    provider: ProviderId::FireworksAi,
+    gateway_slug: "fireworks-ai",
+    // `genai 0.7.5` lacks an OpenAI-compatible Fireworks adapter without incompatible defaults,
+    // so route Fireworks through `AdapterKind::OpenAI` against its inference endpoint.
+    adapter_override: Some(AdapterKind::OpenAI),
+    direct_endpoint: Some("https://api.fireworks.ai/inference/v1/"),
+    api_key_env: Some("FIREWORKS_API_KEY"),
+    default_model_prefix: Some("accounts/fireworks/models/"),
+    inferred_model_prefix: Some("accounts/fireworks/"),
+}];
+
+fn provider_endpoint_spec(provider: &ProviderId) -> Option<&'static ProviderEndpointSpec> {
+    PROVIDER_ENDPOINT_SPECS
+        .iter()
+        .find(|spec| &spec.provider == provider)
+}
+
+fn provider_endpoint_spec_for_model(raw: &str) -> Option<&'static ProviderEndpointSpec> {
+    let lower = raw.to_ascii_lowercase();
+    PROVIDER_ENDPOINT_SPECS.iter().find(|spec| {
+        spec.inferred_model_prefix
+            .is_some_and(|prefix| lower.starts_with(prefix))
+    })
+}
+
+fn format_model_for_spec(spec: &ProviderEndpointSpec, raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(prefix) = spec.default_model_prefix
+        && !trimmed.contains('/')
+    {
+        return format!("{prefix}{trimmed}");
+    }
+    trimmed.to_owned()
+}
 
 fn adapter_kind_to_wire(kind: AdapterKind) -> String {
     match kind {
@@ -273,21 +326,32 @@ impl GatewayEnvConfig {
 #[derive(Debug)]
 struct NormalizedLlmTarget {
     genai_arg: String,
-    fireworks_model: Option<String>,
+    endpoint_override: Option<(&'static ProviderEndpointSpec, String)>,
     explicit_gateway_slug: Option<String>,
     logical_provider: Option<String>,
 }
 
-fn format_fireworks_model_name(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.contains('/') {
-        trimmed.to_owned()
-    } else {
-        format!("accounts/fireworks/models/{trimmed}")
+fn normalized_target_for_spec(
+    spec: &'static ProviderEndpointSpec,
+    raw_model: &str,
+) -> NormalizedLlmTarget {
+    let canonical_model = format_model_for_spec(spec, raw_model);
+    let genai_arg = match spec.adapter_override {
+        Some(kind) => format!("{}::{canonical_model}", kind.as_lower_str()),
+        None => canonical_model.clone(),
+    };
+    NormalizedLlmTarget {
+        genai_arg,
+        endpoint_override: Some((spec, canonical_model)),
+        explicit_gateway_slug: Some(spec.gateway_slug.to_owned()),
+        logical_provider: Some(spec.gateway_slug.to_owned()),
     }
 }
 
 fn gateway_slug_for_provider(prov: &ProviderId) -> String {
+    if let Some(spec) = provider_endpoint_spec(prov) {
+        return spec.gateway_slug.to_owned();
+    }
     match prov {
         ProviderId::Anthropic => "anthropic".to_owned(),
         ProviderId::OpenAi => "openai".to_owned(),
@@ -320,14 +384,8 @@ fn normalize_llm_model_target(raw: &str) -> NormalizedLlmTarget {
         let rest_trimmed = rest.trim();
         if !ns_trimmed.is_empty() && !rest_trimmed.is_empty() {
             let parsed = ProviderId::parse(ns_trimmed);
-            if parsed == ProviderId::FireworksAi {
-                let fw_model = format_fireworks_model_name(rest_trimmed);
-                return NormalizedLlmTarget {
-                    genai_arg: format!("openai::{fw_model}"),
-                    fireworks_model: Some(fw_model),
-                    explicit_gateway_slug: Some("fireworks-ai".to_owned()),
-                    logical_provider: Some("fireworks-ai".to_owned()),
-                };
+            if let Some(spec) = provider_endpoint_spec(&parsed) {
+                return normalized_target_for_spec(spec, rest_trimmed);
             }
             let slug = if parsed.is_primary() {
                 gateway_slug_for_provider(&parsed)
@@ -336,20 +394,15 @@ fn normalize_llm_model_target(raw: &str) -> NormalizedLlmTarget {
             };
             return NormalizedLlmTarget {
                 genai_arg: trimmed.to_owned(),
-                fireworks_model: None,
+                endpoint_override: None,
                 explicit_gateway_slug: Some(slug),
                 logical_provider: None,
             };
         }
     }
 
-    if trimmed.to_ascii_lowercase().starts_with("accounts/fireworks/") {
-        return NormalizedLlmTarget {
-            genai_arg: format!("openai::{trimmed}"),
-            fireworks_model: Some(trimmed.to_owned()),
-            explicit_gateway_slug: Some("fireworks-ai".to_owned()),
-            logical_provider: Some("fireworks-ai".to_owned()),
-        };
+    if let Some(spec) = provider_endpoint_spec_for_model(trimmed) {
+        return normalized_target_for_spec(spec, trimmed);
     }
 
     if let Some((prefix, rest)) = trimmed.split_once('/') {
@@ -357,14 +410,8 @@ fn normalize_llm_model_target(raw: &str) -> NormalizedLlmTarget {
         let rest_trimmed = rest.trim();
         if !prefix_trimmed.is_empty() && !rest_trimmed.is_empty() {
             let parsed = ProviderId::parse(prefix_trimmed);
-            if parsed == ProviderId::FireworksAi {
-                let fw_model = format_fireworks_model_name(rest_trimmed);
-                return NormalizedLlmTarget {
-                    genai_arg: format!("openai::{fw_model}"),
-                    fireworks_model: Some(fw_model),
-                    explicit_gateway_slug: Some("fireworks-ai".to_owned()),
-                    logical_provider: Some("fireworks-ai".to_owned()),
-                };
+            if let Some(spec) = provider_endpoint_spec(&parsed) {
+                return normalized_target_for_spec(spec, rest_trimmed);
             }
             if parsed.is_primary() {
                 let genai_arg = match &parsed {
@@ -384,7 +431,7 @@ fn normalize_llm_model_target(raw: &str) -> NormalizedLlmTarget {
                 };
                 return NormalizedLlmTarget {
                     genai_arg,
-                    fireworks_model: None,
+                    endpoint_override: None,
                     explicit_gateway_slug: Some(gateway_slug_for_provider(&parsed)),
                     logical_provider: None,
                 };
@@ -394,7 +441,7 @@ fn normalize_llm_model_target(raw: &str) -> NormalizedLlmTarget {
 
     NormalizedLlmTarget {
         genai_arg: trimmed.to_owned(),
-        fireworks_model: None,
+        endpoint_override: None,
         explicit_gateway_slug: None,
         logical_provider: None,
     }
@@ -588,10 +635,16 @@ async fn execute_llm_inner(
         .await
         .with_context(|| format!("failed resolving LLM model `{}`", model_spec.model))?;
 
-    if let Some(fw_model) = &normalized_target.fireworks_model {
-        target.model = ModelIden::new(AdapterKind::OpenAI, fw_model.as_str());
-        target.endpoint = Endpoint::from_static(FIREWORKS_DIRECT_ENDPOINT);
-        target.auth = AuthData::from_env(FIREWORKS_API_KEY_ENV);
+    if let Some((spec, canonical_model)) = &normalized_target.endpoint_override {
+        if let Some(kind) = spec.adapter_override {
+            target.model = ModelIden::new(kind, canonical_model.as_str());
+        }
+        if let Some(direct_ep) = spec.direct_endpoint {
+            target.endpoint = Endpoint::from_static(direct_ep);
+        }
+        if let Some(env_var) = spec.api_key_env {
+            target.auth = AuthData::from_env(env_var);
+        }
     }
 
     let gateway_base = if model_spec.endpoint.is_none() {
