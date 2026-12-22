@@ -1878,4 +1878,53 @@ mod tests {
             assert!(req_oai_lower.contains("x-starness-state: score_ticket"));
         });
     }
+
+    #[test]
+    fn default_decision_models_build_hosted_clients() {
+        use starness_ir::model::{ProviderId, default_decision_model_for_provider};
+
+        let pool = shared_decision_http().expect("http pool").clone();
+        let cases = [
+            (ProviderId::OpenAi, DecisionProviderKind::OpenAi, "openai", None),
+            (ProviderId::Google, DecisionProviderKind::Gemini, "gemini", None),
+            (
+                ProviderId::TypeSafe,
+                DecisionProviderKind::TypeSafe,
+                "typesafe",
+                None,
+            ),
+            (
+                ProviderId::OpenRouter,
+                DecisionProviderKind::OpenRouter,
+                "openrouter",
+                None,
+            ),
+            (
+                ProviderId::CloudflareWorkersAi,
+                DecisionProviderKind::Cloudflare,
+                "cloudflare",
+                Some(SecretString::from(
+                    "0123456789abcdef0123456789abcdef".to_owned(),
+                )),
+            ),
+        ];
+
+        for (prov_id, kind, slug, account_id) in cases {
+            let model = default_decision_model_for_provider(&prov_id)
+                .unwrap_or_else(|| panic!("missing default model for `{}`", prov_id.as_str()));
+            build_decision_client(
+                kind,
+                slug,
+                model,
+                None,
+                Some(SecretString::from("test-api-key".to_owned())),
+                account_id,
+                pool.clone(),
+                Settings::default(),
+            )
+            .unwrap_or_else(|e| {
+                panic!("default model `{model}` for `{slug}` failed to build hosted client: {e:#}")
+            });
+        }
+    }
 }

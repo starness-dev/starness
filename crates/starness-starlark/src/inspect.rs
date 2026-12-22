@@ -862,7 +862,11 @@ fn walk_expr(expr: &AstExpr, ctx: &CallScanCtx, scan: &mut AstScan) {
                         has_custom_endpoint,
                     });
                 } else if expr_is_none(expr) {
-                    if let Some(default_model) = default_decision_model_for_provider(provider) {
+                    if let Some(default_model) =
+                        starness_ir::model::default_decision_model_for_provider(
+                            &ProviderId::parse(provider),
+                        )
+                    {
                         scan.decision_model_sites.insert(DecisionModelSite {
                             provider: provider.clone(),
                             model: default_model.to_owned(),
@@ -872,7 +876,9 @@ fn walk_expr(expr: &AstExpr, ctx: &CallScanCtx, scan: &mut AstScan) {
                 } else if expr_references_ctx_attr(expr, "decision_model") {
                     scan.uses_ctx_decision_model = true;
                 }
-            } else if let Some(default_model) = default_decision_model_for_provider(provider) {
+            } else if let Some(default_model) =
+                starness_ir::model::default_decision_model_for_provider(&ProviderId::parse(provider))
+            {
                 scan.decision_model_sites.insert(DecisionModelSite {
                     provider: provider.clone(),
                     model: default_model.to_owned(),
@@ -993,17 +999,6 @@ fn push_implicit_env_secret(scan: &mut AstScan, name: &str) {
 
 fn expr_is_none(expr: &AstExpr) -> bool {
     matches!(&expr.node, ExprP::Identifier(ident) if ident.node.ident.as_str() == "None")
-}
-
-fn default_decision_model_for_provider(provider: &str) -> Option<&'static str> {
-    match ProviderId::parse(provider) {
-        ProviderId::TypeSafe => Some("jev-1.14.0"),
-        ProviderId::Google => Some("gemini-decision-1"),
-        ProviderId::OpenAi => Some("gpt-6-luna"),
-        ProviderId::OpenRouter => Some("typesafe/jev-1.14"),
-        ProviderId::CloudflareWorkersAi => Some("clef"),
-        _ => None,
-    }
 }
 
 fn decide_provider_api_key_env(provider: &str) -> Option<&'static str> {

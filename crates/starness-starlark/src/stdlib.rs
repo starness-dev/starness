@@ -975,7 +975,7 @@ def jev(
     billing: BillingMode | str = "auto",
     pricing: ModelPricing | dict | None = None,
 ) -> DecisionProvider:
-    resolved_model = "jev-1.14.0" if model == None else model
+    resolved_model = __starness_default_decision_model__("typesafe") if model == None else model
     if resolved_model == "":
         fail("jev `model` must not be empty")
     return DecisionProvider(
@@ -995,7 +995,7 @@ def gemini_decision(
     billing: BillingMode | str = "auto",
     pricing: ModelPricing | dict | None = None,
 ) -> DecisionProvider:
-    resolved_model = "gemini-decision-1" if model == None else model
+    resolved_model = __starness_default_decision_model__("google") if model == None else model
     if resolved_model == "":
         fail("gemini_decision `model` must not be empty")
     return DecisionProvider(
@@ -1015,7 +1015,7 @@ def openai_decision(
     billing: BillingMode | str = "auto",
     pricing: ModelPricing | dict | None = None,
 ) -> DecisionProvider:
-    resolved_model = "gpt-6-luna" if model == None else model
+    resolved_model = __starness_default_decision_model__("openai") if model == None else model
     if resolved_model == "":
         fail("openai_decision `model` must not be empty")
     return DecisionProvider(
@@ -1035,7 +1035,7 @@ def openrouter_decision(
     billing: BillingMode | str = "auto",
     pricing: ModelPricing | dict | None = None,
 ) -> DecisionProvider:
-    resolved_model = "typesafe/jev-1.14" if model == None else model
+    resolved_model = __starness_default_decision_model__("openrouter") if model == None else model
     if resolved_model == "":
         fail("openrouter_decision `model` must not be empty")
     return DecisionProvider(
@@ -1056,7 +1056,7 @@ def cloudflare_decision(
     billing: BillingMode | str = "auto",
     pricing: ModelPricing | dict | None = None,
 ) -> DecisionProvider:
-    resolved_model = "clef" if model == None else model
+    resolved_model = __starness_default_decision_model__("cloudflare") if model == None else model
     if resolved_model == "":
         fail("cloudflare_decision `model` must not be empty")
     return DecisionProvider(

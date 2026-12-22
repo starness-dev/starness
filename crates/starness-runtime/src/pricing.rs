@@ -402,7 +402,36 @@ impl LoadedCatalog {
     }
 
     fn lookup(&self, provider: &str, model: &str) -> Option<ModelPricing> {
-        self.lookup_entry(provider, model).map(|e| e.pricing)
+        if let Some(entry) = self.lookup_entry(provider, model) {
+            return Some(entry.pricing);
+        }
+        let norm_prov = ProviderId::parse(provider);
+        let raw_model = model.trim().to_ascii_lowercase();
+        if raw_model.is_empty() {
+            return None;
+        }
+        for entry in BUILTIN_MODEL_OVERRIDES {
+            let matches = if norm_prov.is_empty() {
+                entry.matches_model_or_qualified(&raw_model)
+            } else {
+                entry.provider == norm_prov && entry.matches_model(&raw_model)
+            };
+            if !matches {
+                continue;
+            }
+            if let Some((src_prov, src_model)) = &entry.pricing_source
+                && let Some(src_entry) = self
+                    .providers
+                    .get(src_prov.as_str())
+                    .and_then(|m| m.get(&src_model.to_ascii_lowercase()))
+            {
+                return Some(src_entry.pricing);
+            }
+            if let Some(fallback) = entry.fallback_pricing {
+                return Some(ModelPricing::from(fallback));
+            }
+        }
+        None
     }
 
     fn supported_decision_examples(&self, provider: &ProviderId) -> Vec<String> {
@@ -554,6 +583,7 @@ fn llm_check_for_entry(entry: &CatalogEntry) -> LlmModelCheck {
 fn model_prefixes_for_provider(provider_slug: &str) -> &'static [&'static str] {
     match provider_slug {
         "fireworks-ai" => &["accounts/fireworks/models/"],
+        "cloudflare-workers-ai" => &["@cf/cloudflare/"],
         _ => &[],
     }
 }
@@ -1634,20 +1664,20 @@ mod tests {
         assert!(
             decision_rows
                 .iter()
-                .any(|r| r.provider == "openrouter" && r.model == "typesafe/jev-1.14"),
-            "expected openrouter/typesafe/jev-1.14 in decision models list"
+                .any(|r| r.provider == "openrouter" && r.model == "typesafe/jev-1.16"),
+            "expected openrouter/typesafe/jev-1.16 in decision models list"
         );
         assert!(
             decision_rows
                 .iter()
-                .any(|r| r.provider == "google" && r.model == "gemini-decision-1"),
-            "expected google/gemini-decision-1 synthetic row"
+                .any(|r| r.provider == "google" && r.model == "gemini-decision-2"),
+            "expected google/gemini-decision-2 synthetic row"
         );
         assert!(
             decision_rows
                 .iter()
-                .any(|r| r.provider == "typesafe" && r.model == "jev-1.14.0"),
-            "expected typesafe/jev-1.14.0 synthetic row"
+                .any(|r| r.provider == "typesafe" && r.model == "jev-1.16.0"),
+            "expected typesafe/jev-1.16.0 synthetic row"
         );
         assert!(
             decision_rows
@@ -1773,5 +1803,113 @@ mod tests {
         });
         assert!(!crusoe_rows.is_empty());
         assert!(crusoe_rows.iter().all(|r| r.provider == "crusoe"));
+    }
+
+    #[test]
+    fn default_decision_models_resolve_and_track_latest_catalog_releases() {
+        use starness_ir::model::default_decision_model_for_provider;
+
+        let vendored: CompactCatalogFile =
+            serde_json::from_str(VENDORED_PRICING_JSON).expect("parse vendored models.dev.json");
+        let svc = PricingService::global();
+
+        let decide_providers = [
+            ProviderId::OpenAi,
+            ProviderId::Google,
+            ProviderId::TypeSafe,
+            ProviderId::OpenRouter,
+            ProviderId::CloudflareWorkersAi,
+        ];
+
+        for prov in &decide_providers {
+            let default_model = default_decision_model_for_provider(prov)
+                .unwrap_or_else(|| panic!("missing default decision model for `{}`", prov.as_str()));
+            assert_eq!(
+                svc.check_decision_model(prov.as_str(), default_model),
+                DecisionModelCheck::Supported,
+                "default decision model `{}/{default_model}` must pass check_decision_model",
+                prov.as_str()
+            );
+            assert!(
+                svc.lookup(prov.as_str(), default_model).is_some(),
+                "default decision model `{}/{default_model}` must resolve pricing in models.dev.json",
+                prov.as_str()
+            );
+            assert!(
+                !svc.lookup_model(Some(prov.as_str()), default_model).is_empty(),
+                "default decision model `{}/{default_model}` must resolve metadata in lookup_model",
+                prov.as_str()
+            );
+        }
+
+        let latest_release_in_family = |provider_key: &str, prefix: &str| -> String {
+            let models = vendored
+                .providers
+                .get(provider_key)
+                .unwrap_or_else(|| panic!("missing provider `{provider_key}` in vendored models.dev.json"));
+            models
+                .iter()
+                .filter(|(id, entry)| {
+                    id.starts_with(prefix)
+                        && !id.starts_with('~')
+                        && !id.ends_with(":free")
+                        && entry.model_type.as_deref() == Some("decision")
+                        && !matches!(entry.status.as_deref(), Some("deprecated" | "beta"))
+                })
+                .max_by(|(id_a, a), (id_b, b)| {
+                    a.release_date
+                        .as_deref()
+                        .unwrap_or("")
+                        .cmp(b.release_date.as_deref().unwrap_or(""))
+                        .then_with(|| id_a.cmp(id_b))
+                })
+                .map(|(id, _)| id.clone())
+                .unwrap_or_else(|| {
+                    panic!("no non-deprecated decision model matching `{provider_key}/{prefix}*`")
+                })
+        };
+
+        let latest_google = latest_release_in_family("openrouter", "google/gemini-decision-");
+        let google_default = default_decision_model_for_provider(&ProviderId::Google).unwrap();
+        assert_eq!(
+            format!("google/{google_default}"),
+            latest_google,
+            "Google default decision model is behind latest models.dev.json release `{latest_google}`"
+        );
+
+        let latest_jev = latest_release_in_family("openrouter", "typesafe/jev-");
+        let openrouter_default =
+            default_decision_model_for_provider(&ProviderId::OpenRouter).unwrap();
+        assert_eq!(
+            openrouter_default, latest_jev,
+            "OpenRouter default decision model is behind latest models.dev.json release `{latest_jev}`"
+        );
+        let typesafe_default = default_decision_model_for_provider(&ProviderId::TypeSafe).unwrap();
+        let expected_ts = format!("{}.0", latest_jev.trim_start_matches("typesafe/"));
+        assert!(
+            typesafe_default == expected_ts
+                || typesafe_default == latest_jev.trim_start_matches("typesafe/"),
+            "TypeSafe default `{typesafe_default}` does not match latest models.dev.json release `{latest_jev}`"
+        );
+
+        let cf_default =
+            default_decision_model_for_provider(&ProviderId::CloudflareWorkersAi).unwrap();
+        assert!(
+            vendored
+                .providers
+                .get("cloudflare-workers-ai")
+                .is_some_and(|m| m.contains_key(&format!("@cf/cloudflare/{cf_default}"))),
+            "Cloudflare default `{cf_default}` must exist under `cloudflare-workers-ai` in models.dev.json"
+        );
+
+        let openai_default = default_decision_model_for_provider(&ProviderId::OpenAi).unwrap();
+        assert!(
+            vendored
+                .providers
+                .get("openai")
+                .and_then(|m| m.get(openai_default))
+                .is_some_and(|e| e.status.as_deref() != Some("deprecated")),
+            "OpenAI default `{openai_default}` must exist and not be deprecated in models.dev.json"
+        );
     }
 }

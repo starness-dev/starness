@@ -1142,7 +1142,11 @@ fn build_decide_grader_input(
     threshold: f64,
 ) -> Value {
     let provider_val = if provider.is_null() {
-        json!({"provider": "typesafe", "model": "jev-1.14.0"})
+        let default_model = starness_ir::model::default_decision_model_for_provider(
+            &starness_ir::model::ProviderId::TypeSafe,
+        )
+        .unwrap_or("jev-1.16.0");
+        json!({"provider": "typesafe", "model": default_model})
     } else {
         provider.clone()
     };
@@ -1780,7 +1784,7 @@ suite = eval_suite(
         let default_input =
             build_decide_grader_input(&Value::Null, json!({"output": "ok"}), "Is it valid?", 0.6);
         assert_eq!(default_input["provider"]["provider"], "typesafe");
-        assert_eq!(default_input["provider"]["model"], "jev-1.14.0");
+        assert_eq!(default_input["provider"]["model"], "jev-1.16.0");
         assert!(default_input["provider"].get("kind").is_none());
 
         let questions = default_input["questions"]
