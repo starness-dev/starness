@@ -1523,6 +1523,18 @@ async fn dispatch_http_request(
                 return Ok(res.json(status_code, &body));
             }
 
+            let inspection = starness_starlark::inspect_compiled_chart(&reg.chart);
+            if let Err(err) = crate::builtins::secrets::preflight_check_chart_secrets(
+                &inspection.secrets,
+                Some(machine_id),
+                crate::builtins::secrets::is_ai_gateway_configured(),
+            ) {
+                return Ok(res.json(
+                    StatusCode::PRECONDITION_FAILED,
+                    &json!({"error": format!("{err:#}")}),
+                ));
+            }
+
             let created = match spawn_or_rehydrate_instance(
                 state,
                 &reg,

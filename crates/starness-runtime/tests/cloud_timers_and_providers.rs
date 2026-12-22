@@ -612,3 +612,184 @@ chart = statechart(
     serve_task.await.unwrap().unwrap();
     cb_task.abort();
 }
+
+#[test]
+fn serve_instance_creation_preflights_implicit_and_explicit_secrets_before_entering_initial_state() {
+    use starness_runtime::builtins::llm::AI_GATEWAY_URL_ENV;
+    use starness_runtime::builtins::secrets::KEYCHAIN_MOCK_FILE_ENV;
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let mock_kc = std::env::temp_dir().join(format!(
+        "starness_serve_preflight_kc_{}_{nanos}.json",
+        std::process::id()
+    ));
+
+    let prev_kc = std::env::var(KEYCHAIN_MOCK_FILE_ENV).ok();
+    let prev_gw = std::env::var(AI_GATEWAY_URL_ENV).ok();
+    let prev_ts = std::env::var("TYPESAFE_API_KEY").ok();
+    let prev_lin = std::env::var("LINEAR_API_KEY").ok();
+
+    struct RestoreEnv {
+        entries: Vec<(&'static str, Option<String>)>,
+        mock_kc: std::path::PathBuf,
+    }
+    impl Drop for RestoreEnv {
+        fn drop(&mut self) {
+            unsafe {
+                for (k, v) in &self.entries {
+                    match v {
+                        Some(val) => std::env::set_var(k, val),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+            let _ = std::fs::remove_file(&self.mock_kc);
+        }
+    }
+    let _restore = RestoreEnv {
+        entries: vec![
+            (KEYCHAIN_MOCK_FILE_ENV, prev_kc),
+            (AI_GATEWAY_URL_ENV, prev_gw),
+            ("TYPESAFE_API_KEY", prev_ts),
+            ("LINEAR_API_KEY", prev_lin),
+        ],
+        mock_kc: mock_kc.clone(),
+    };
+
+    unsafe {
+        std::env::set_var(KEYCHAIN_MOCK_FILE_ENV, &mock_kc);
+        std::env::remove_var(AI_GATEWAY_URL_ENV);
+        std::env::remove_var("TYPESAFE_API_KEY");
+        std::env::remove_var("LINEAR_API_KEY");
+    }
+
+    let implicit_src = r#"
+load("@starness/decide", "jev", "invoke_decision", "noul")
+
+S = state_space("wait", "triage", "done")
+chart = statechart(
+    id = "preflight_implicit",
+    initial = S.wait,
+    states = {
+        S.wait: state(on = [transition(event = "GO", target = S.triage)]),
+        S.triage: state(
+            invoke = [invoke_decision(
+                provider = jev(),
+                evidence = "hello",
+                questions = {"ok": noul("ok?")},
+                on_done = S.done,
+            )],
+        ),
+        S.done: final_state(),
+    },
+)
+"#;
+    let explicit_src = r#"
+load("@starness/decide", "jev", "invoke_decision", "noul")
+load("@starness/secrets", "secret")
+
+S = state_space("wait", "triage", "done")
+chart = statechart(
+    id = "preflight_explicit",
+    initial = S.wait,
+    states = {
+        S.wait: state(on = [transition(event = "GO", target = S.triage)]),
+        S.triage: state(
+            invoke = [invoke_decision(
+                provider = jev(),
+                evidence = {"token": secret("LINEAR_API_KEY")},
+                questions = {"ok": noul("ok?")},
+                on_done = S.done,
+            )],
+        ),
+        S.done: final_state(),
+    },
+)
+"#;
+    let compiled_imp =
+        starness_starlark::compile_starlark_str("preflight_implicit.star", implicit_src, None)
+            .expect("compile implicit chart");
+    let compiled_exp =
+        starness_starlark::compile_starlark_str("preflight_explicit.star", explicit_src, None)
+            .expect("compile explicit chart");
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let shutdown = Arc::new(Notify::new());
+        let (listener, addr) = bind_serve_listener("127.0.0.1:0").await.unwrap();
+        let serve_task = tokio::spawn(serve_charts_http(
+            vec![
+                ServeDefinition {
+                    chart: compiled_imp,
+                    callbacks: HostCallbacks::with_builtins(),
+                    ui_sheet: None,
+                },
+                ServeDefinition {
+                    chart: compiled_exp,
+                    callbacks: HostCallbacks::with_builtins(),
+                    ui_sheet: None,
+                },
+            ],
+            listener,
+            ServeOptions {
+                bind_addr: addr.to_string(),
+                shutdown: Some(Arc::clone(&shutdown)),
+                ..ServeOptions::default()
+            },
+        ));
+
+        // 1. Direct mode: missing TYPESAFE_API_KEY fails fast before entering `wait`.
+        let (st_direct, body_direct) = send_http_json(
+            addr,
+            "POST",
+            "/machines/preflight_implicit/instances",
+            Some(&json!({"id": "inst-direct"})),
+        )
+        .await;
+        assert_eq!(st_direct, 412, "expected 412 in direct mode: {body_direct}");
+        let err_direct = body_direct["error"].as_str().unwrap_or("");
+        assert!(
+            err_direct.contains("TYPESAFE_API_KEY") && err_direct.contains("implicit provider key"),
+            "unexpected error: {err_direct}"
+        );
+
+        // 2. Gateway mode: implicit TYPESAFE_API_KEY passes pre-flight and enters `wait`.
+        unsafe {
+            std::env::set_var(AI_GATEWAY_URL_ENV, "http://127.0.0.1:1/gw");
+        }
+        let (st_gw_imp, body_gw_imp) = send_http_json(
+            addr,
+            "POST",
+            "/machines/preflight_implicit/instances",
+            Some(&json!({"id": "inst-gw-ok"})),
+        )
+        .await;
+        assert_eq!(st_gw_imp, 201, "expected 201 in gateway mode: {body_gw_imp}");
+
+        // 3. Gateway mode: explicit LINEAR_API_KEY still fails fast before entering `wait`.
+        let (st_gw_exp, body_gw_exp) = send_http_json(
+            addr,
+            "POST",
+            "/machines/preflight_explicit/instances",
+            Some(&json!({"id": "inst-gw-exp"})),
+        )
+        .await;
+        assert_eq!(st_gw_exp, 412, "expected 412 for missing explicit secret: {body_gw_exp}");
+        let err_gw_exp = body_gw_exp["error"].as_str().unwrap_or("");
+        assert!(
+            err_gw_exp.contains("LINEAR_API_KEY")
+                && err_gw_exp.contains("explicit secret")
+                && !err_gw_exp.contains("TYPESAFE_API_KEY"),
+            "unexpected gateway explicit error: {err_gw_exp}"
+        );
+
+        shutdown.notify_waiters();
+        serve_task.await.unwrap().unwrap();
+    });
+}
