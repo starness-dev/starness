@@ -12,6 +12,7 @@ pub enum ProviderId {
     Google,
     DeepSeek,
     XAi,
+    FireworksAi,
     OpenRouter,
     CloudflareWorkersAi,
     TypeSafe,
@@ -26,6 +27,7 @@ impl ProviderId {
         Self::Google,
         Self::DeepSeek,
         Self::XAi,
+        Self::FireworksAi,
         Self::OpenRouter,
         Self::CloudflareWorkersAi,
         Self::TypeSafe,
@@ -40,10 +42,10 @@ impl ProviderId {
             "google" | "gemini" => Self::Google,
             "deepseek" => Self::DeepSeek,
             "xai" | "x-ai" => Self::XAi,
+            "fireworks" | "fireworks-ai" | "fireworks_ai" => Self::FireworksAi,
             "openrouter" => Self::OpenRouter,
             "cloudflare" | "cloudflare-workers-ai" | "cf" => Self::CloudflareWorkersAi,
             "typesafe" | "jev" => Self::TypeSafe,
-            "fireworks" | "fireworks-ai" | "fireworks_ai" => Self::Other("fireworks-ai".to_owned()),
             "together" | "togetherai" | "together-ai" => Self::Other("togetherai".to_owned()),
             "bedrock" | "amazon-bedrock" => Self::Other("amazon-bedrock".to_owned()),
             "vertex" | "google-vertex" => Self::Other("google-vertex".to_owned()),
@@ -59,6 +61,7 @@ impl ProviderId {
             Self::Google => "google",
             Self::DeepSeek => "deepseek",
             Self::XAi => "xai",
+            Self::FireworksAi => "fireworks-ai",
             Self::OpenRouter => "openrouter",
             Self::CloudflareWorkersAi => "cloudflare-workers-ai",
             Self::TypeSafe => "typesafe",
@@ -74,6 +77,7 @@ impl ProviderId {
             Self::Google => Some("google"),
             Self::DeepSeek => Some("deepseek"),
             Self::XAi => Some("xai"),
+            Self::FireworksAi => Some("fireworks-ai"),
             Self::OpenRouter => Some("openrouter"),
             Self::CloudflareWorkersAi => Some("cloudflare-workers-ai"),
             Self::TypeSafe => Some("typesafe"),
@@ -118,6 +122,8 @@ impl ProviderId {
             Some(Self::DeepSeek)
         } else if lower.starts_with("grok") {
             Some(Self::XAi)
+        } else if lower.starts_with("accounts/fireworks/") {
+            Some(Self::FireworksAi)
         } else {
             None
         }
@@ -414,10 +420,13 @@ mod tests {
 
         assert_eq!(ProviderId::parse("claude"), ProviderId::Anthropic);
         assert_eq!(ProviderId::parse("x-ai"), ProviderId::XAi);
-        assert_eq!(
-            ProviderId::parse("fireworks_ai"),
-            ProviderId::Other("fireworks-ai".to_owned())
-        );
+        assert_eq!(ProviderId::parse("fireworks"), ProviderId::FireworksAi);
+        assert_eq!(ProviderId::parse("fireworks-ai"), ProviderId::FireworksAi);
+        assert_eq!(ProviderId::parse("fireworks_ai"), ProviderId::FireworksAi);
+        assert_eq!(ProviderId::FireworksAi.as_str(), "fireworks-ai");
+        assert_eq!(ProviderId::FireworksAi.as_static_str(), Some("fireworks-ai"));
+        assert!(ProviderId::FireworksAi.is_primary());
+        assert!(ProviderId::PRIMARY.contains(&ProviderId::FireworksAi));
         assert!(ProviderId::Google.is_primary());
         assert!(!ProviderId::parse("groq").is_primary());
     }
@@ -443,6 +452,10 @@ mod tests {
         assert_eq!(
             ProviderId::infer_for_llm_model("grok-4.6"),
             Some(ProviderId::XAi)
+        );
+        assert_eq!(
+            ProviderId::infer_for_llm_model("accounts/fireworks/models/qwen3p8-max"),
+            Some(ProviderId::FireworksAi)
         );
         assert_eq!(ProviderId::infer_for_llm_model("custom-llama"), None);
 

@@ -1941,6 +1941,7 @@ dependencies = [
  "http",
  "http-body",
  "httparse",
+ "httpdate",
  "itoa",
  "pin-project-lite",
  "smallvec",
@@ -4617,7 +4618,7 @@ dependencies = [
 
 [[package]]
 name = "starness-cli"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -4639,7 +4640,7 @@ dependencies = [
 
 [[package]]
 name = "starness-ir"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "content_inspector",
  "indexmap 2.14.2",
@@ -4654,7 +4655,7 @@ dependencies = [
 
 [[package]]
 name = "starness-runtime"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4666,7 +4667,10 @@ dependencies = [
  "genai",
  "hex",
  "http",
+ "http-body",
  "http-body-util",
+ "hyper",
+ "hyper-util",
  "indexmap 2.14.2",
  "keyring",
  "mime",
@@ -4687,12 +4691,13 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
+ "tower",
  "uuid",
 ]
 
 [[package]]
 name = "starness-starlark"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "allocative",
  "anyhow",

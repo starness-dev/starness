@@ -19,17 +19,27 @@
 //! - `DELETE /machines/:machine/instances/:id` — cancel instance (or delete from store & blob store with `?purge=true`)
 //! - `GET /machines/:machine/instances/:id/trace` — per-instance SSE (`text/event-stream`) or JSONL (`?format=jsonl`)
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::convert::Infallible;
 use std::future::Future;
 use std::net::SocketAddr;
+use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail};
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full};
+use http::{HeaderName, HeaderValue, Response, StatusCode};
+use http_body::Frame;
+use http_body_util::combinators::BoxBody;
+use http_body_util::{BodyExt, Full, Limited, StreamBody};
+use hyper::body::Incoming;
+use hyper::server::conn::http1;
+use hyper_util::rt::TokioIo;
+use hyper_util::service::TowerToHyperService;
 use indexmap::IndexMap;
 use rmcp::transport::streamable_http_server::StreamableHttpService;
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
@@ -37,9 +47,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use starness_ir::{MachineDef, StateId, UiViewSheet};
 use starness_starlark::CompiledChart;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Mutex as AsyncMutex, Notify};
+use tokio::net::TcpListener;
+use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use crate::engine::{
     EngineClock, EngineLifecycle, EngineSnapshot, MachineStatus as Status, RealClock,
@@ -135,6 +144,19 @@ pub struct ServeOptions {
     pub cors_allowed_origins: Vec<String>,
     /// Allow `DELETE /machines/:machine/instances/:id?purge=true` on terminal instances.
     pub allow_purge: bool,
+    /// Optional `.star` file or directory paths re-compiled on `POST /reload`.
+    pub reload_paths: Vec<PathBuf>,
+    /// Optional `*.ui.json` file or directory paths reloaded on `POST /reload`.
+    pub reload_ui_paths: Vec<PathBuf>,
+    /// Optional exported Starlark symbol name used on `POST /reload`.
+    pub reload_export: Option<String>,
+    /// Optional keep-awake lifecycle hook notified while `in_flight_invokes > 0`.
+    /// When `None`, activates [`CommandKeepAwake::from_env`] if `STARNESS_KEEP_AWAKE_CMD` is set,
+    /// otherwise defaults to [`NoopKeepAwake`].
+    pub keep_awake: Option<Arc<dyn KeepAwakeHook>>,
+    /// Optional renewal interval for [`KeepAwakeHook::acquire`] while invokes stay in flight
+    /// (defaults to `60 s`).
+    pub keep_awake_renew_interval: Option<Duration>,
 }
 
 impl std::fmt::Debug for ServeOptions {
@@ -152,6 +174,11 @@ impl std::fmt::Debug for ServeOptions {
             .field("allow_unauthenticated_remote", &self.allow_unauthenticated_remote)
             .field("cors_allowed_origins", &self.cors_allowed_origins)
             .field("allow_purge", &self.allow_purge)
+            .field("reload_paths", &self.reload_paths)
+            .field("reload_ui_paths", &self.reload_ui_paths)
+            .field("reload_export", &self.reload_export)
+            .field("has_keep_awake", &self.keep_awake.is_some())
+            .field("keep_awake_renew_interval", &self.keep_awake_renew_interval)
             .finish()
     }
 }
@@ -171,6 +198,11 @@ impl Default for ServeOptions {
             allow_unauthenticated_remote: false,
             cors_allowed_origins: Vec::new(),
             allow_purge: false,
+            reload_paths: Vec::new(),
+            reload_ui_paths: Vec::new(),
+            reload_export: None,
+            keep_awake: None,
+            keep_awake_renew_interval: None,
         }
     }
 }
@@ -181,6 +213,96 @@ struct RegisteredMachine {
     ui_sheet: Option<UiViewSheet>,
     diagram: String,
     completable: bool,
+}
+
+struct MachineCatalog {
+    machines: IndexMap<String, Arc<RegisteredMachine>>,
+    mcp: Option<Arc<McpEndpoints>>,
+}
+
+#[derive(Clone, Default)]
+struct ReloadSource {
+    paths: Vec<PathBuf>,
+    ui_paths: Vec<PathBuf>,
+    export: Option<String>,
+}
+
+struct InvokeActivityTracker {
+    inner: Mutex<(usize, watch::Sender<bool>)>,
+}
+
+impl InvokeActivityTracker {
+    fn new() -> (Arc<Self>, watch::Receiver<bool>) {
+        let (tx, rx) = watch::channel(false);
+        (
+            Arc::new(Self {
+                inner: Mutex::new((0, tx)),
+            }),
+            rx,
+        )
+    }
+
+    fn adjust(&self, prev: usize, next: usize) {
+        if prev == next {
+            return;
+        }
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.0 = guard.0.saturating_sub(prev).saturating_add(next);
+        let active = guard.0 > 0;
+        guard.1.send_if_modified(|cur| {
+            if *cur == active {
+                false
+            } else {
+                *cur = active;
+                true
+            }
+        });
+    }
+
+    fn total(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .0
+    }
+}
+
+struct ActorInvokeSlot {
+    tracker: Arc<InvokeActivityTracker>,
+    current: usize,
+}
+
+impl ActorInvokeSlot {
+    fn new(tracker: Arc<InvokeActivityTracker>, initial: usize) -> Self {
+        if initial > 0 {
+            tracker.adjust(0, initial);
+        }
+        Self {
+            tracker,
+            current: initial,
+        }
+    }
+
+    fn update(&mut self, next: usize) {
+        if self.current != next {
+            let prev = self.current;
+            self.current = next;
+            self.tracker.adjust(prev, next);
+        }
+    }
+}
+
+impl Drop for ActorInvokeSlot {
+    fn drop(&mut self) {
+        if self.current > 0 {
+            let prev = self.current;
+            self.current = 0;
+            self.tracker.adjust(prev, 0);
+        }
+    }
 }
 
 struct LiveInstance {
@@ -206,8 +328,15 @@ struct McpEndpoints {
     cancel: CancellationToken,
 }
 
+type ServeBody = BoxBody<Bytes, std::io::Error>;
+const MAX_REQUEST_BODY_BYTES: usize = 16 * 1024 * 1024;
+
 struct ServerState {
-    machines: IndexMap<String, Arc<RegisteredMachine>>,
+    catalog: RwLock<Arc<MachineCatalog>>,
+    reload_source: ReloadSource,
+    reload_lock: AsyncMutex<()>,
+    default_budget: Option<starness_ir::BudgetOverride>,
+    invoke_tracker: Arc<InvokeActivityTracker>,
     store: Arc<dyn InstanceStore>,
     blob_store: Arc<ObjectBlobStore>,
     timer_scheduler: Arc<dyn TimerScheduler>,
@@ -218,8 +347,7 @@ struct ServerState {
     create_lock: AsyncMutex<()>,
     next_id_counter: AtomicU64,
     global_trace_notify: Notify,
-    shutdown: Arc<Notify>,
-    mcp: Mutex<Option<Arc<McpEndpoints>>>,
+    cancel: CancellationToken,
     authenticator: Option<Arc<dyn ServeAuthenticator>>,
     allow_unauthenticated_remote: bool,
     bound_loopback: bool,
@@ -306,6 +434,27 @@ impl LiveInstance {
 }
 
 impl ServerState {
+    fn catalog(&self) -> Arc<MachineCatalog> {
+        Arc::clone(
+            &self
+                .catalog
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
+    fn in_flight_invokes(&self) -> usize {
+        let live_sum: usize = self
+            .live_instances
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .filter(|inst| !inst.finalized.load(Ordering::Relaxed))
+            .map(|inst| inst.actor.subscribe().borrow().in_flight_invokes)
+            .sum();
+        live_sum.max(self.invoke_tracker.total())
+    }
+
     fn get_live(&self, machine_id: &str, instance_id: &str) -> Option<Arc<LiveInstance>> {
         let guard = self
             .live_instances
@@ -398,40 +547,9 @@ pub async fn serve_charts_http(
         );
     }
 
-    let mut machines = IndexMap::with_capacity(definitions.len());
-    for def in definitions {
-        let id = def.chart.ir.id.clone();
-        if machines.contains_key(&id) {
-            bail!("duplicate machine id `{id}` registered in starness serve");
-        }
-        if let Some(sheet) = &def.ui_sheet
-            && let Err(errs) = sheet.validate_against(&def.chart.ir)
-        {
-            let joined = errs
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join("\n  ");
-            bail!("invalid UI view-sheet for machine `{id}`:\n  {joined}");
-        }
-        let diagram = render_mermaid(&def.chart)
-            .with_context(|| format!("failed rendering Mermaid diagram for `{id}`"))?;
-        let completable = machine_is_completable(&def.chart.ir);
-        let callbacks = match &options.default_budget {
-            Some(b) => def.callbacks.with_budget_override(b.clone()),
-            None => def.callbacks,
-        };
-        machines.insert(
-            id,
-            Arc::new(RegisteredMachine {
-                chart: def.chart,
-                callbacks,
-                ui_sheet: def.ui_sheet,
-                diagram,
-                completable,
-            }),
-        );
-    }
+    let reload_source = resolve_reload_source(&definitions, &options);
+    let initial_machines =
+        build_registered_machines(definitions, options.default_budget.as_ref())?;
 
     let store: Arc<dyn InstanceStore> = match options.instance_store {
         Some(custom) => custom,
@@ -456,9 +574,25 @@ pub async fn serve_charts_http(
     let shutdown = options
         .shutdown
         .unwrap_or_else(|| Arc::new(Notify::new()));
+    let cancel = CancellationToken::new();
+    let (invoke_tracker, invoke_active_rx) = InvokeActivityTracker::new();
+    let keep_awake: Arc<dyn KeepAwakeHook> = options
+        .keep_awake
+        .or_else(|| CommandKeepAwake::from_env().map(|h| Arc::new(h) as Arc<dyn KeepAwakeHook>))
+        .unwrap_or_else(|| Arc::new(NoopKeepAwake));
+    let keep_awake_renew = options
+        .keep_awake_renew_interval
+        .unwrap_or(Duration::from_secs(60));
 
     let state = Arc::new(ServerState {
-        machines,
+        catalog: RwLock::new(Arc::new(MachineCatalog {
+            machines: initial_machines,
+            mcp: None,
+        })),
+        reload_source,
+        reload_lock: AsyncMutex::new(()),
+        default_budget: options.default_budget,
+        invoke_tracker,
         store,
         blob_store,
         timer_scheduler,
@@ -469,8 +603,7 @@ pub async fn serve_charts_http(
         create_lock: AsyncMutex::new(()),
         next_id_counter: AtomicU64::new(0),
         global_trace_notify: Notify::new(),
-        shutdown: Arc::clone(&shutdown),
-        mcp: Mutex::new(None),
+        cancel: cancel.clone(),
         authenticator: options.authenticator,
         allow_unauthenticated_remote: options.allow_unauthenticated_remote,
         bound_loopback,
@@ -478,17 +611,35 @@ pub async fn serve_charts_http(
         allow_purge: options.allow_purge,
     });
 
-    // Reclaim any raw objects left stranded in the outbox by a prior crash or storage blip.
+    {
+        let current_machines = state.catalog().machines.clone();
+        let mcp = build_mcp_endpoints(&current_machines, &Arc::downgrade(&state));
+        *state
+            .catalog
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(MachineCatalog {
+            machines: current_machines,
+            mcp: Some(mcp),
+        });
+    }
+
+    let keep_awake_handle = tokio::spawn(run_keep_awake_loop(
+        keep_awake,
+        keep_awake_renew,
+        invoke_active_rx,
+        cancel.clone(),
+    ));
+
     if let Err(err) = state.blob_store.drain_pending_deletes().await {
         eprintln!("[serve] startup pending_blob_deletes sweep failed: {err:#}");
     }
     let drain_state = Arc::clone(&state);
     tokio::spawn(async move {
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+        let mut interval = tokio::time::interval(Duration::from_secs(60));
         interval.tick().await;
         loop {
             tokio::select! {
-                _ = drain_state.shutdown.notified() => break,
+                _ = drain_state.cancel.cancelled() => break,
                 _ = interval.tick() => {
                     if let Err(err) = drain_state.blob_store.drain_pending_deletes().await {
                         eprintln!("[serve] periodic pending_blob_deletes drain failed: {err:#}");
@@ -498,81 +649,57 @@ pub async fn serve_charts_http(
         }
     });
 
-    // Build stateless (2026-07-28) Streamable HTTP MCP endpoints for `/mcp` and `/machines/:m/mcp`.
-    {
-        let mcp_cancel = CancellationToken::new();
-        let all_entries: Vec<McpMachineEntry> = state
-            .machines
-            .iter()
-            .map(|(id, reg)| McpMachineEntry {
-                machine_id: id.clone(),
-                chart: reg.chart.clone(),
-                diagram: reg.diagram.clone(),
-            })
-            .collect();
-        let root_backend: Arc<dyn McpMachineBackend> = Arc::new(ServeMcpBackend {
-            server: Arc::downgrade(&state),
-            machines: all_entries.clone(),
-        });
-        let root_svc = Arc::new(build_stateless_http_mcp_service(
-            root_backend,
-            mcp_cancel.child_token(),
-        ));
-        let mut per_machine = HashMap::with_capacity(all_entries.len());
-        for entry in all_entries {
-            let mid = entry.machine_id.clone();
-            let backend: Arc<dyn McpMachineBackend> = Arc::new(ServeMcpBackend {
-                server: Arc::downgrade(&state),
-                machines: vec![entry],
-            });
-            per_machine.insert(
-                mid,
-                Arc::new(build_stateless_http_mcp_service(
-                    backend,
-                    mcp_cancel.child_token(),
-                )),
-            );
-        }
-        *state
-            .mcp
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(McpEndpoints {
-            root: root_svc,
-            per_machine,
-            cancel: mcp_cancel,
-        }));
-    }
-
-    // Rehydrate any `active` or `waiting` instances stored in SQLite across restarts.
+    let startup_catalog = state.catalog();
     let resumable = state.store.list_resumable_instances()?;
     for saved in resumable {
-        if let Some(reg) = state.machines.get(&saved.machine).cloned() {
+        if let Some(reg) = startup_catalog.machines.get(&saved.machine).cloned() {
             let _ = spawn_or_rehydrate_instance(&state, &reg, saved.id.clone(), None, Some(&saved))
                 .await?;
         }
     }
+    drop(startup_catalog);
 
+    let mut conn_tasks = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
             _ = shutdown.notified() => {
-                if let Some(mcp) = state
-                    .mcp
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .as_ref()
-                {
+                cancel.cancel();
+                if let Some(ref mcp) = state.catalog().mcp {
                     mcp.cancel.cancel();
                 }
                 break;
             }
+            Some(_) = conn_tasks.join_next(), if !conn_tasks.is_empty() => {}
             accept_res = listener.accept() => {
                 let (stream, _peer) = match accept_res {
                     Ok(pair) => pair,
                     Err(_) => continue,
                 };
+                let _ = stream.set_nodelay(true);
                 let conn_state = Arc::clone(&state);
-                tokio::spawn(async move {
-                    let _ = handle_http_connection(stream, conn_state).await;
+                let conn_cancel = cancel.clone();
+                conn_tasks.spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let svc = tower::service_fn(move |req: http::Request<Incoming>| {
+                        let st = Arc::clone(&conn_state);
+                        async move { Ok::<_, Infallible>(handle_http_request(req, st).await) }
+                    });
+                    let hyper_svc = TowerToHyperService::new(svc);
+                    let conn = http1::Builder::new()
+                        .keep_alive(true)
+                        .serve_connection(io, hyper_svc);
+                    tokio::pin!(conn);
+                    tokio::select! {
+                        _ = conn.as_mut() => {}
+                        _ = conn_cancel.cancelled() => {
+                            conn.as_mut().graceful_shutdown();
+                            let _ = tokio::time::timeout(
+                                Duration::from_millis(250),
+                                conn,
+                            )
+                            .await;
+                        }
+                    }
                 });
             }
         }
@@ -609,6 +736,10 @@ pub async fn serve_charts_http(
         live.actor.stop().await;
         live.actor.trace_hub().close();
     }
+
+    while conn_tasks.join_next().await.is_some() {}
+
+    let _ = keep_awake_handle.await;
 
     Ok(())
 }
@@ -716,6 +847,11 @@ async fn spawn_or_rehydrate_instance(
         }
     };
     let mut trace_rx = actor.subscribe_traces();
+    let mut view_rx = actor.subscribe();
+    let mut invoke_slot = ActorInvokeSlot::new(
+        Arc::clone(&server.invoke_tracker),
+        view_rx.borrow().in_flight_invokes,
+    );
 
     let live = Arc::new(LiveInstance {
         machine_id: machine_id.clone(),
@@ -831,19 +967,18 @@ async fn spawn_or_rehydrate_instance(
         trace_server.global_trace_notify.notify_waiters();
     });
 
-    // Background task 2: persist autonomous state transitions (`invoke` / `after`) and drop
-    // completed/failed actors from RAM as soon as they reach a terminal state.
     let watch_server = Arc::clone(server);
     let watch_live = Arc::clone(&live);
     tokio::spawn(async move {
-        let mut rx = watch_live.actor.subscribe();
+        invoke_slot.update(view_rx.borrow().in_flight_invokes);
         if !watch_live.finalized.load(Ordering::SeqCst)
             && let Ok(snap) = sync_and_maybe_finalize(&watch_server, &watch_live, None).await
             && snap.status.is_terminal()
         {
             return;
         }
-        while rx.changed().await.is_ok() {
+        while view_rx.changed().await.is_ok() {
+            invoke_slot.update(view_rx.borrow().in_flight_invokes);
             if watch_live.finalized.load(Ordering::SeqCst) {
                 break;
             }
@@ -909,92 +1044,88 @@ struct CreateInstanceBody {
     idempotent: Option<bool>,
 }
 
-async fn handle_http_connection(
-    stream: TcpStream,
+async fn handle_http_request(
+    req: http::Request<Incoming>,
     state: Arc<ServerState>,
-) -> anyhow::Result<()> {
-    let (read_half, mut write_half) = stream.into_split();
-    let mut reader = BufReader::new(read_half);
-
-    let mut request_line = String::new();
-    if reader.read_line(&mut request_line).await? == 0 {
-        return Ok(());
+) -> Response<ServeBody> {
+    match dispatch_http_request(req, &state).await {
+        Ok(resp) => resp,
+        Err(err) => {
+            eprintln!("[serve] unhandled internal error: {err:#}");
+            build_json_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &json!({ "error": "internal server error" }),
+                &[],
+                None,
+                false,
+            )
+        }
     }
-    let parts: Vec<&str> = request_line.split_whitespace().collect();
-    if parts.len() < 2 {
-        write_json_response(
-            &mut write_half,
-            "400 Bad Request",
-            &json!({"error": "malformed request line"}),
-            None,
-        )
-        .await?;
-        return Ok(());
-    }
-    let method = parts[0].to_ascii_uppercase();
-    let raw_target = parts[1];
-    let (raw_path, query) = match raw_target.split_once('?') {
-        Some((p, q)) => (p, q),
-        None => (raw_target, ""),
-    };
+}
 
-    let mut content_length: usize = 0;
+async fn dispatch_http_request(
+    req: http::Request<Incoming>,
+    state: &Arc<ServerState>,
+) -> anyhow::Result<Response<ServeBody>> {
+    let (parts, incoming) = req.into_parts();
+    let method = parts.method.as_str().to_ascii_uppercase();
+    let raw_path = parts.uri.path();
+    let query = parts.uri.query().unwrap_or("");
+    let raw_target = parts
+        .uri
+        .path_and_query()
+        .map(http::uri::PathAndQuery::as_str)
+        .unwrap_or(raw_path);
+
+    let mut content_length: Option<usize> = None;
     let mut accept_header = String::new();
     let mut last_event_id: Option<u64> = None;
     let mut last_event_id_invalid = false;
-    let mut raw_headers: Vec<(String, String)> = Vec::new();
-    let mut line = String::new();
-    loop {
-        line.clear();
-        if reader.read_line(&mut line).await? == 0 {
-            break;
-        }
-        let trimmed = line.trim_end_matches(['\r', '\n']);
-        if trimmed.contains(['\r', '\n', '\0']) {
-            return write_json_response(
-                &mut write_half,
-                "400 Bad Request",
-                &json!({ "error": "malformed HTTP header containing control characters" }),
+    let mut raw_headers: Vec<(String, String)> = Vec::with_capacity(parts.headers.len());
+    for (name, value) in &parts.headers {
+        let bytes = value.as_bytes();
+        if bytes
+            .iter()
+            .any(|&b| b == b'\r' || b == b'\n' || b == b'\0' || (b < 0x20 && b != b'\t'))
+        {
+            return Ok(build_json_response(
+                StatusCode::BAD_REQUEST,
+                &json!({ "error": "malformed HTTP header value" }),
+                &[],
                 None,
-            )
-            .await;
+                true,
+            ));
         }
-        if trimmed.is_empty() {
-            break;
-        }
-        if let Some((k, v)) = trimmed.split_once(':') {
-            let key = k.trim().to_ascii_lowercase();
-            let val = v.trim();
-            if val.contains(['\r', '\n', '\0']) {
-                return write_json_response(
-                    &mut write_half,
-                    "400 Bad Request",
-                    &json!({ "error": "malformed HTTP header value" }),
-                    None,
-                )
-                .await;
+        let Ok(val_str) = std::str::from_utf8(bytes) else {
+            return Ok(build_json_response(
+                StatusCode::BAD_REQUEST,
+                &json!({ "error": "malformed HTTP header value" }),
+                &[],
+                None,
+                true,
+            ));
+        };
+        let key = name.as_str().to_ascii_lowercase();
+        let val = val_str.trim();
+        raw_headers.push((key.clone(), val.to_owned()));
+        match key.as_str() {
+            "content-length" => {
+                content_length = val.parse::<usize>().ok();
             }
-            raw_headers.push((key.clone(), val.to_owned()));
-            match key.as_str() {
-                "content-length" => content_length = val.parse::<usize>().unwrap_or(0),
-                "accept" => accept_header = val.to_ascii_lowercase(),
-                "last-event-id" => {
-                    let trimmed_id = val.trim();
-                    if !trimmed_id.is_empty() {
-                        match trimmed_id.parse::<u64>() {
-                            Ok(n) => {
-                                last_event_id = Some(n);
-                                last_event_id_invalid = false;
-                            }
-                            Err(_) => last_event_id_invalid = true,
-                        }
-                    }
+            "accept" => accept_header = val.to_ascii_lowercase(),
+            "last-event-id" if !val.is_empty() => match val.parse::<u64>() {
+                Ok(n) => {
+                    last_event_id = Some(n);
+                    last_event_id_invalid = false;
                 }
-                _ => {}
-            }
+                Err(_) => last_event_id_invalid = true,
+            },
+            _ => {}
         }
     }
 
+    let has_unread_body = content_length.unwrap_or(0) > 0
+        || parts.headers.contains_key(http::header::TRANSFER_ENCODING);
     let cors_origin = resolve_cors_origin(&state.cors_allowed_origins, &raw_headers);
 
     if state.authenticator.is_none()
@@ -1007,31 +1138,43 @@ async fn handle_http_connection(
             .map(|(_, v)| v.as_str())
         && !is_loopback_host_header(host)
     {
-        return write_json_response(
-            &mut write_half,
-            "403 Forbidden",
+        let close = drain_small_rejected_body(incoming, content_length, has_unread_body).await;
+        return Ok(build_json_response(
+            StatusCode::FORBIDDEN,
             &json!({ "error": "non-loopback Host header rejected on unauthenticated loopback bind" }),
+            &[],
             cors_origin,
-        )
-        .await;
+            close,
+        ));
     }
 
     if method == "OPTIONS" {
-        let mut resp = "HTTP/1.1 204 No Content\r\n".to_owned();
+        let mut builder = Response::builder().status(StatusCode::NO_CONTENT);
         if let Some(origin) = cors_origin {
-            push_cors_headers(&mut resp, origin);
-            resp.push_str("Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n");
-            resp.push_str("Access-Control-Allow-Headers: Authorization, Content-Type, Accept, Last-Event-ID, X-Filename, Mcp-Session-Id, Mcp-Protocol-Version, Mcp-Method, Mcp-Name\r\n");
-            resp.push_str("Access-Control-Expose-Headers: Mcp-Session-Id, Mcp-Protocol-Version, Content-Disposition, ETag\r\n");
+            builder = apply_cors_headers(builder, origin)
+                .header(
+                    "Access-Control-Allow-Methods",
+                    "GET, POST, DELETE, OPTIONS",
+                )
+                .header(
+                    "Access-Control-Allow-Headers",
+                    "Authorization, Content-Type, Accept, Last-Event-ID, X-Filename, Mcp-Session-Id, Mcp-Protocol-Version, Mcp-Method, Mcp-Name",
+                )
+                .header(
+                    "Access-Control-Expose-Headers",
+                    "Mcp-Session-Id, Mcp-Protocol-Version, Content-Disposition, ETag",
+                );
         } else if !state.cors_allowed_origins.is_empty()
             && !state.cors_allowed_origins.iter().any(|o| o == "*")
         {
-            resp.push_str("Vary: Origin\r\n");
+            builder = builder.header(http::header::VARY, "Origin");
         }
-        resp.push_str("Content-Length: 0\r\nConnection: close\r\n\r\n");
-        write_half.write_all(resp.as_bytes()).await?;
-        write_half.flush().await?;
-        return Ok(());
+        if has_unread_body {
+            builder = builder.header(http::header::CONNECTION, "close");
+        }
+        return Ok(builder
+            .body(full_body(Bytes::new()))
+            .expect("valid OPTIONS response"));
     }
 
     let query_params = parse_query_params(query);
@@ -1063,30 +1206,30 @@ async fn handle_http_connection(
                 headers: &raw_headers,
             };
             if let Err(auth_err) = authenticator.authenticate(&auth_req) {
-                match auth_err {
-                    AuthError::Unauthorized(msg) => {
-                        return write_json_response_with_headers(
-                            &mut write_half,
-                            "401 Unauthorized",
-                            &json!({ "error": msg }),
-                            &[("WWW-Authenticate", "Bearer realm=\"starness\"")],
-                            cors_origin,
-                        )
-                        .await;
-                    }
-                    AuthError::Forbidden(msg) => {
-                        return write_json_response(
-                            &mut write_half,
-                            "403 Forbidden",
-                            &json!({ "error": msg }),
-                            cors_origin,
-                        )
-                        .await;
-                    }
-                }
+                let close =
+                    drain_small_rejected_body(incoming, content_length, has_unread_body).await;
+                return Ok(match auth_err {
+                    AuthError::Unauthorized(msg) => build_json_response(
+                        StatusCode::UNAUTHORIZED,
+                        &json!({ "error": msg }),
+                        &[("WWW-Authenticate", "Bearer realm=\"starness\"")],
+                        cors_origin,
+                        close,
+                    ),
+                    AuthError::Forbidden(msg) => build_json_response(
+                        StatusCode::FORBIDDEN,
+                        &json!({ "error": msg }),
+                        &[],
+                        cors_origin,
+                        close,
+                    ),
+                });
             }
             is_authenticated_caller = true;
-        } else if authorization_header.is_some() {
+        } else {
+            // Probe the configured authenticator even when `Authorization` is absent so custom
+            // header authenticators (such as `STARNESS_SERVE_AUTH_HEADER`) unlock authenticated
+            // telemetry on public routes like `GET /health`.
             let probe = AuthRequest {
                 method: &method,
                 path: raw_path,
@@ -1100,39 +1243,51 @@ async fn handle_http_connection(
         }
     }
 
-    if content_length > 16 * 1024 * 1024 {
-        write_json_response(
-            &mut write_half,
-            "413 Payload Too Large",
+    if content_length.is_some_and(|len| len > MAX_REQUEST_BODY_BYTES) {
+        return Ok(build_json_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
             &json!({"error": "request body exceeds 16 MiB"}),
+            &[],
             cors_origin,
-        )
-        .await?;
-        return Ok(());
+            true,
+        ));
     }
 
-    let mut body_bytes = vec![0_u8; content_length];
-    if content_length > 0 {
-        reader.read_exact(&mut body_bytes).await?;
-    }
-
-    let mut res = HttpResponder {
-        writer: &mut write_half,
-        cors_origin,
+    let body_bytes = match Limited::new(incoming, MAX_REQUEST_BODY_BYTES).collect().await {
+        Ok(collected) => collected.to_bytes(),
+        Err(err) => {
+            if err
+                .downcast_ref::<http_body_util::LengthLimitError>()
+                .is_some()
+            {
+                return Ok(build_json_response(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    &json!({"error": "request body exceeds 16 MiB"}),
+                    &[],
+                    cors_origin,
+                    true,
+                ));
+            }
+            return Ok(build_json_response(
+                StatusCode::BAD_REQUEST,
+                &json!({"error": format!("malformed request body: {err}")}),
+                &[],
+                cors_origin,
+                true,
+            ));
+        }
     };
 
+    let res = HttpResponder { cors_origin };
+    let catalog = state.catalog();
+
     match (method.as_str(), seg_refs.as_slice()) {
-        // Stateless (2026-07-28) Streamable HTTP MCP endpoints
+        ("POST", ["reload"]) => Ok(handle_reload_request(state, &body_bytes, res.cors_origin).await),
+
         (_, ["mcp"]) => {
-            let svc = state
-                .mcp
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .as_ref()
-                .map(|m| Arc::clone(&m.root));
+            let svc = catalog.mcp.as_ref().map(|m| Arc::clone(&m.root));
             if let Some(svc) = svc {
                 handle_mcp_http_request(
-                    res.writer,
                     &svc,
                     &method,
                     raw_target,
@@ -1140,22 +1295,18 @@ async fn handle_http_connection(
                     body_bytes,
                     res.cors_origin,
                 )
-                .await?;
+                .await
             } else {
-                res.not_found("MCP service is not initialized".to_owned())
-                    .await?;
+                Ok(res.not_found("MCP service is not initialized".to_owned()))
             }
         }
         (_, ["machines", machine_id, "mcp"]) => {
-            let svc = state
+            let svc = catalog
                 .mcp
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .as_ref()
                 .and_then(|m| m.per_machine.get(*machine_id).cloned());
             if let Some(svc) = svc {
                 handle_mcp_http_request(
-                    res.writer,
                     &svc,
                     &method,
                     raw_target,
@@ -1163,47 +1314,45 @@ async fn handle_http_connection(
                     body_bytes,
                     res.cors_origin,
                 )
-                .await?;
+                .await
             } else {
-                res.not_found(format!("machine `{machine_id}` is not registered"))
-                    .await?;
+                Ok(res.not_found(format!("machine `{machine_id}` is not registered")))
             }
         }
 
-        // GET /ui or GET /ui/* — embedded / static Web Studio
-        ("GET", ["ui"]) => {
-            serve_web_ui(res.writer, "", res.cors_origin).await?;
-        }
+        ("GET", ["ui"]) => Ok(serve_web_ui("", res.cors_origin).await),
         ("GET", ["ui", rest @ ..]) => {
             let sub = rest.join("/");
-            serve_web_ui(res.writer, &sub, res.cors_origin).await?;
+            Ok(serve_web_ui(&sub, res.cors_origin).await)
         }
 
-        // GET / (HTML browsers get Web Studio; API clients get JSON health)
         ("GET", []) if accept_header.contains("text/html") => {
-            serve_web_ui(res.writer, "", res.cors_origin).await?;
+            Ok(serve_web_ui("", res.cors_origin).await)
         }
 
-        // GET / or GET /health
         ("GET", [] | ["health"]) => {
             if is_authenticated_caller {
-                let machine_ids: Vec<&String> = state.machines.keys().collect();
-                res.json(
-                    "200 OK",
+                let machine_ids: Vec<&String> = catalog.machines.keys().collect();
+                let target = state.store.target();
+                let next_wake_at_epoch_ms =
+                    state.store.earliest_next_wake_at_epoch_ms().ok().flatten();
+                Ok(res.json(
+                    StatusCode::OK,
                     &json!({
                         "ok": true,
-                        "db": state.store.target(),
+                        "db": target,
                         "machines": machine_ids,
                         "live_instances": state.live_count(),
+                        "in_flight_invokes": state.in_flight_invokes(),
+                        "disk_used_bytes": compute_disk_used_bytes(target),
+                        "next_wake_at_epoch_ms": next_wake_at_epoch_ms,
                     }),
-                )
-                .await?;
+                ))
             } else {
-                res.json("200 OK", &json!({ "ok": true })).await?;
+                Ok(res.json(StatusCode::OK, &json!({ "ok": true })))
             }
         }
 
-        // GET /trace — server-wide firehose across all machines and instances
         ("GET", ["trace"]) => {
             let wants_jsonl = query_params.get("format").is_some_and(|v| v == "jsonl")
                 || accept_header.contains("application/x-ndjson");
@@ -1211,21 +1360,17 @@ async fn handle_http_connection(
                 Some(raw) => match raw.trim().parse::<u64>() {
                     Ok(n) => i64::try_from(n).unwrap_or(i64::MAX),
                     Err(_) => {
-                        return res
-                            .json(
-                                "400 Bad Request",
-                                &json!({ "error": format!("invalid `after` query parameter `{raw}`: expected non-negative integer") }),
-                            )
-                            .await;
+                        return Ok(res.json(
+                            StatusCode::BAD_REQUEST,
+                            &json!({ "error": format!("invalid `after` query parameter `{raw}`: expected non-negative integer") }),
+                        ));
                     }
                 },
                 None if last_event_id_invalid => {
-                    return res
-                        .json(
-                            "400 Bad Request",
-                            &json!({ "error": "invalid `Last-Event-ID` header: expected non-negative integer" }),
-                        )
-                        .await;
+                    return Ok(res.json(
+                        StatusCode::BAD_REQUEST,
+                        &json!({ "error": "invalid `Last-Event-ID` header: expected non-negative integer" }),
+                    ));
                 }
                 None => last_event_id.and_then(|n| i64::try_from(n).ok()).unwrap_or(0),
             };
@@ -1233,62 +1378,42 @@ async fn handle_http_connection(
                 .get("follow")
                 .map(|v| v != "false" && v != "0")
                 .unwrap_or(true);
-            stream_global_trace(
-                res.writer,
-                &state,
-                after_rowid,
-                wants_jsonl,
-                follow,
-                res.cors_origin,
-            )
-            .await?;
+            stream_global_trace(state, after_rowid, wants_jsonl, follow, res.cors_origin)
         }
 
-        // GET /machines — list registered machine definitions
         ("GET", ["machines"]) => {
-            let mut list = Vec::with_capacity(state.machines.len());
-            for (id, reg) in &state.machines {
+            let mut list = Vec::with_capacity(catalog.machines.len());
+            for (id, reg) in &catalog.machines {
                 let counts = state
                     .store
                     .count_instances_by_status(id)
                     .unwrap_or_default();
                 list.push(machine_summary_json(reg, &counts));
             }
-            res.json("200 OK", &json!({ "machines": list })).await?;
+            Ok(res.json(StatusCode::OK, &json!({ "machines": list })))
         }
 
-        // GET /machines/:machine
         ("GET", ["machines", machine_id]) => {
-            let Some(reg) = state.machines.get(*machine_id) else {
-                return res
-                    .not_found(format!("machine `{machine_id}` is not registered"))
-                    .await;
+            let Some(reg) = catalog.machines.get(*machine_id) else {
+                return Ok(res.not_found(format!("machine `{machine_id}` is not registered")));
             };
             let counts = state
                 .store
                 .count_instances_by_status(machine_id)
                 .unwrap_or_default();
-            res.json("200 OK", &machine_summary_json(reg, &counts))
-                .await?;
+            Ok(res.json(StatusCode::OK, &machine_summary_json(reg, &counts)))
         }
 
-        // GET /machines/:machine/diagram
         ("GET", ["machines", machine_id, "diagram"]) => {
-            let Some(reg) = state.machines.get(*machine_id) else {
-                return res
-                    .not_found(format!("machine `{machine_id}` is not registered"))
-                    .await;
+            let Some(reg) = catalog.machines.get(*machine_id) else {
+                return Ok(res.not_found(format!("machine `{machine_id}` is not registered")));
             };
-            res.text("200 OK", "text/plain; charset=utf-8", &reg.diagram)
-                .await?;
+            Ok(res.text(StatusCode::OK, "text/plain; charset=utf-8", &reg.diagram))
         }
 
-        // POST /machines/:machine/instances — spawn a new instance
         ("POST", ["machines", machine_id, "instances"]) => {
-            let Some(reg) = state.machines.get(*machine_id).cloned() else {
-                return res
-                    .not_found(format!("machine `{machine_id}` is not registered"))
-                    .await;
+            let Some(reg) = catalog.machines.get(*machine_id).cloned() else {
+                return Ok(res.not_found(format!("machine `{machine_id}` is not registered")));
             };
 
             let req_body: CreateInstanceBody = if body_bytes.iter().all(u8::is_ascii_whitespace) {
@@ -1297,42 +1422,34 @@ async fn handle_http_connection(
                 match serde_json::from_slice(&body_bytes) {
                     Ok(parsed) => parsed,
                     Err(err) => {
-                        return res
-                            .json(
-                                "400 Bad Request",
-                                &json!({"error": format!("invalid JSON body: {err}")}),
-                            )
-                            .await;
+                        return Ok(res.json(
+                            StatusCode::BAD_REQUEST,
+                            &json!({"error": format!("invalid JSON body: {err}")}),
+                        ));
                     }
                 }
             };
 
             let context_patch = match (&req_body.input, &req_body.context) {
                 (Some(inp), Some(ctx)) if !inp.is_null() && !ctx.is_null() => {
-                    return res
-                        .json(
-                            "400 Bad Request",
-                            &json!({"error": "specify either `input` or `context`, not both"}),
-                        )
-                        .await;
+                    return Ok(res.json(
+                        StatusCode::BAD_REQUEST,
+                        &json!({"error": "specify either `input` or `context`, not both"}),
+                    ));
                 }
                 (Some(Value::Object(map)), _) => Some(map),
                 (Some(v), _) if !v.is_null() => {
-                    return res
-                        .json(
-                            "400 Bad Request",
-                            &json!({"error": "`input` must be a JSON object"}),
-                        )
-                        .await;
+                    return Ok(res.json(
+                        StatusCode::BAD_REQUEST,
+                        &json!({"error": "`input` must be a JSON object"}),
+                    ));
                 }
                 (_, Some(Value::Object(map))) => Some(map),
                 (_, Some(v)) if !v.is_null() => {
-                    return res
-                        .json(
-                            "400 Bad Request",
-                            &json!({"error": "`context` override must be a JSON object"}),
-                        )
-                        .await;
+                    return Ok(res.json(
+                        StatusCode::BAD_REQUEST,
+                        &json!({"error": "`context` override must be a JSON object"}),
+                    ));
                 }
                 _ => None,
             };
@@ -1344,12 +1461,10 @@ async fn handle_http_connection(
                         || trimmed.contains('/')
                         || trimmed.chars().any(char::is_whitespace)
                     {
-                        return res
-                            .json(
-                                "400 Bad Request",
-                                &json!({"error": "instance `id` must be non-empty and must not contain `/` or whitespace"}),
-                            )
-                            .await;
+                        return Ok(res.json(
+                            StatusCode::BAD_REQUEST,
+                            &json!({"error": "instance `id` must be non-empty and must not contain `/` or whitespace"}),
+                        ));
                     }
                     trimmed
                 }
@@ -1363,10 +1478,10 @@ async fn handle_http_connection(
 
             let _create_guard = state.create_lock.lock().await;
             if let Some(existing) = state.store.get_instance(machine_id, &instance_id)? {
-                let status_line = if idempotent {
-                    "200 OK"
+                let status_code = if idempotent {
+                    StatusCode::OK
                 } else {
-                    "409 Conflict"
+                    StatusCode::CONFLICT
                 };
                 let body = if idempotent {
                     enriched_instance_json(&reg, &existing)?
@@ -1378,11 +1493,11 @@ async fn handle_http_connection(
                         "instance": enriched_instance_json(&reg, &existing)?,
                     })
                 };
-                return res.json(status_line, &body).await;
+                return Ok(res.json(status_code, &body));
             }
 
             let created = match spawn_or_rehydrate_instance(
-                &state,
+                state,
                 &reg,
                 instance_id,
                 context_patch,
@@ -1393,36 +1508,30 @@ async fn handle_http_connection(
                 Ok(snap) => snap,
                 Err(err) => {
                     let status = if err.downcast_ref::<InvalidLaunchInputError>().is_some() {
-                        "400 Bad Request"
+                        StatusCode::BAD_REQUEST
                     } else {
-                        "500 Internal Server Error"
+                        StatusCode::INTERNAL_SERVER_ERROR
                     };
-                    return res.json(status, &json!({"error": format!("{err:#}")})).await;
+                    return Ok(res.json(status, &json!({"error": format!("{err:#}")})));
                 }
             };
 
-            res.json("201 Created", &enriched_instance_json(&reg, &created)?)
-                .await?;
+            Ok(res.json(StatusCode::CREATED, &enriched_instance_json(&reg, &created)?))
         }
 
-        // GET /machines/:machine/instances — list instances
         ("GET", ["machines", machine_id, "instances"]) => {
-            if !state.machines.contains_key(*machine_id) {
-                return res
-                    .not_found(format!("machine `{machine_id}` is not registered"))
-                    .await;
-            };
+            if !catalog.machines.contains_key(*machine_id) {
+                return Ok(res.not_found(format!("machine `{machine_id}` is not registered")));
+            }
 
             let status_filter = match query_params.get("status") {
                 Some(raw_status) => match InstanceStatus::parse_str(raw_status) {
                     Some(st) => Some(st),
                     None => {
-                        return res
-                            .json(
-                                "400 Bad Request",
-                                &json!({"error": format!("unknown instance status filter `{raw_status}`")}),
-                            )
-                            .await;
+                        return Ok(res.json(
+                            StatusCode::BAD_REQUEST,
+                            &json!({"error": format!("unknown instance status filter `{raw_status}`")}),
+                        ));
                     }
                 },
                 None => None,
@@ -1434,55 +1543,46 @@ async fn handle_http_connection(
             let instances = state
                 .store
                 .list_instances(machine_id, status_filter, limit)?;
-            res.json(
-                "200 OK",
+            Ok(res.json(
+                StatusCode::OK,
                 &json!({
                     "machine": machine_id,
                     "instances": instances,
                 }),
-            )
-            .await?;
+            ))
         }
 
-        // GET /machines/:machine/instances/:id — inspect instance snapshot
         ("GET", ["machines", machine_id, "instances", instance_id]) => {
-            let Some(reg) = state.machines.get(*machine_id).cloned() else {
-                return res
-                    .not_found(format!("machine `{machine_id}` is not registered"))
-                    .await;
+            let Some(reg) = catalog.machines.get(*machine_id).cloned() else {
+                if let Some(live) = state.get_live(machine_id, instance_id)
+                    && !live.finalized.load(Ordering::SeqCst)
+                {
+                    let snap = sync_and_maybe_finalize(state, &live, None).await?;
+                    return Ok(res.json(StatusCode::OK, &serde_json::to_value(&snap)?));
+                }
+                return Ok(res.not_found(format!("machine `{machine_id}` is not registered")));
             };
             if let Some(live) = state.get_live(machine_id, instance_id)
                 && !live.finalized.load(Ordering::SeqCst)
             {
-                let snap = sync_and_maybe_finalize(&state, &live, None).await?;
-                return res
-                    .json("200 OK", &enriched_instance_json(&reg, &snap)?)
-                    .await;
+                let snap = sync_and_maybe_finalize(state, &live, None).await?;
+                return Ok(res.json(StatusCode::OK, &enriched_instance_json(&reg, &snap)?));
             }
             match state.store.get_instance(machine_id, instance_id)? {
-                Some(snap) => {
-                    res.json("200 OK", &enriched_instance_json(&reg, &snap)?)
-                        .await?;
-                }
-                None => {
-                    res.not_found(format!(
-                        "instance `{instance_id}` not found for machine `{machine_id}`"
-                    ))
-                    .await?;
-                }
+                Some(snap) => Ok(res.json(StatusCode::OK, &enriched_instance_json(&reg, &snap)?)),
+                None => Ok(res.not_found(format!(
+                    "instance `{instance_id}` not found for machine `{machine_id}`"
+                ))),
             }
         }
 
-        // POST /machines/:machine/instances/:id/events[/:event]
         (
             "POST",
             ["machines", machine_id, "instances", instance_id, "events" | "event"]
             | ["machines", machine_id, "instances", instance_id, "events", _],
         ) => {
-            let Some(reg) = state.machines.get(*machine_id).cloned() else {
-                return res
-                    .not_found(format!("machine `{machine_id}` is not registered"))
-                    .await;
+            let Some(reg) = catalog.machines.get(*machine_id).cloned() else {
+                return Ok(res.not_found(format!("machine `{machine_id}` is not registered")));
             };
 
             let path_event = if seg_refs.len() == 6 {
@@ -1493,34 +1593,31 @@ async fn handle_http_connection(
             let (event_type, payload) = match parse_http_event(path_event, &body_bytes) {
                 Ok(pair) => pair,
                 Err(err) => {
-                    return res
-                        .json("400 Bad Request", &json!({ "error": format!("{err:#}") }))
-                        .await;
+                    return Ok(res.json(
+                        StatusCode::BAD_REQUEST,
+                        &json!({ "error": format!("{err:#}") }),
+                    ));
                 }
             };
 
-            let live = match ensure_live_instance(&state, &reg, machine_id, instance_id).await? {
+            let live = match ensure_live_instance(state, &reg, machine_id, instance_id).await? {
                 EnsureLiveResult::Live(l) => l,
                 EnsureLiveResult::Terminal(snap) => {
-                    return res
-                        .json(
-                            "409 Conflict",
-                            &json!({
-                                "error": format!(
-                                    "instance `{instance_id}` is `{}` and no longer accepts events",
-                                    snap.status.as_str()
-                                ),
-                                "instance": snap,
-                            }),
-                        )
-                        .await;
+                    return Ok(res.json(
+                        StatusCode::CONFLICT,
+                        &json!({
+                            "error": format!(
+                                "instance `{instance_id}` is `{}` and no longer accepts events",
+                                snap.status.as_str()
+                            ),
+                            "instance": snap,
+                        }),
+                    ));
                 }
                 EnsureLiveResult::NotFound => {
-                    return res
-                        .not_found(format!(
-                            "instance `{instance_id}` not found for machine `{machine_id}`"
-                        ))
-                        .await;
+                    return Ok(res.not_found(format!(
+                        "instance `{instance_id}` not found for machine `{machine_id}`"
+                    )));
                 }
             };
 
@@ -1531,22 +1628,21 @@ async fn handle_http_connection(
                 live.actor.send_with_payload(&event_type, payload).await
             };
             if let Err(err) = send_res {
-                return res
-                    .json("500 Internal Server Error", &json!({ "error": err.to_string() }))
-                    .await;
+                return Ok(res.json(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &json!({ "error": err.to_string() }),
+                ));
             }
 
-            let snap = sync_and_maybe_finalize(&state, &live, None).await?;
-            res.json("200 OK", &enriched_instance_json(&reg, &snap)?)
-                .await?;
+            let snap = sync_and_maybe_finalize(state, &live, None).await?;
+            Ok(res.json(StatusCode::OK, &enriched_instance_json(&reg, &snap)?))
         }
 
-        // POST /machines/:machine/instances/:id/files — upload an attachment to scoped BlobStore
         ("POST", ["machines", machine_id, "instances", instance_id, "files"]) => {
-            if !state.machines.contains_key(*machine_id) {
-                return res
-                    .not_found(format!("machine `{machine_id}` is not registered"))
-                    .await;
+            if !catalog.machines.contains_key(*machine_id)
+                && state.get_live(machine_id, instance_id).is_none()
+            {
+                return Ok(res.not_found(format!("machine `{machine_id}` is not registered")));
             }
             let live_opt = state.get_live(machine_id, instance_id);
             let stored_opt = if live_opt.is_none() {
@@ -1555,30 +1651,27 @@ async fn handle_http_connection(
                 None
             };
             if live_opt.is_none() && stored_opt.is_none() {
-                return res
-                    .not_found(format!(
-                        "instance `{instance_id}` not found for machine `{machine_id}`"
-                    ))
-                    .await;
+                return Ok(res.not_found(format!(
+                    "instance `{instance_id}` not found for machine `{machine_id}`"
+                )));
             }
             if stored_opt.as_ref().is_some_and(|s| s.status.is_terminal())
                 || live_opt
                     .as_ref()
                     .is_some_and(|l| l.finalized.load(Ordering::SeqCst))
             {
-                return res
-                    .json(
-                        "409 Conflict",
-                        &json!({
-                            "error": "cannot upload files to a terminal instance"
-                        }),
-                    )
-                    .await;
+                return Ok(res.json(
+                    StatusCode::CONFLICT,
+                    &json!({
+                        "error": "cannot upload files to a terminal instance"
+                    }),
+                ));
             }
             if body_bytes.is_empty() {
-                return res
-                    .json("400 Bad Request", &json!({ "error": "uploaded file body is empty" }))
-                    .await;
+                return Ok(res.json(
+                    StatusCode::BAD_REQUEST,
+                    &json!({ "error": "uploaded file body is empty" }),
+                ));
             }
 
             let raw_name = raw_headers
@@ -1601,25 +1694,21 @@ async fn handle_http_connection(
                 Ok(b) => b,
                 Err(err) => {
                     eprintln!("blob put failed for `{machine_id}/{instance_id}`: {err:#}");
-                    return res
-                        .json(
-                            "500 Internal Server Error",
-                            &json!({ "error": "failed storing uploaded file" }),
-                        )
-                        .await;
+                    return Ok(res.json(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        &json!({ "error": "failed storing uploaded file" }),
+                    ));
                 }
             };
 
-            res.json("201 Created", &serde_json::to_value(&blob_ref)?)
-                .await?;
+            Ok(res.json(StatusCode::CREATED, &serde_json::to_value(&blob_ref)?))
         }
 
-        // GET /machines/:machine/instances/:id/files — list stored BlobRef handles for an instance
         ("GET", ["machines", machine_id, "instances", instance_id, "files"]) => {
-            if !state.machines.contains_key(*machine_id) {
-                return res
-                    .not_found(format!("machine `{machine_id}` is not registered"))
-                    .await;
+            if !catalog.machines.contains_key(*machine_id)
+                && state.get_live(machine_id, instance_id).is_none()
+            {
+                return Ok(res.not_found(format!("machine `{machine_id}` is not registered")));
             }
             let exists = state.get_live(machine_id, instance_id).is_some()
                 || state
@@ -1627,33 +1716,28 @@ async fn handle_http_connection(
                     .get_instance(machine_id, instance_id)?
                     .is_some();
             if !exists {
-                return res
-                    .not_found(format!(
-                        "instance `{instance_id}` not found for machine `{machine_id}`"
-                    ))
-                    .await;
+                return Ok(res.not_found(format!(
+                    "instance `{instance_id}` not found for machine `{machine_id}`"
+                )));
             }
             let blobs = match state.blob_store.list(machine_id, instance_id).await {
                 Ok(list) => list,
                 Err(err) => {
                     eprintln!("blob list failed for `{machine_id}/{instance_id}`: {err:#}");
-                    return res
-                        .json(
-                            "500 Internal Server Error",
-                            &json!({ "error": "failed listing stored files" }),
-                        )
-                        .await;
+                    return Ok(res.json(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        &json!({ "error": "failed listing stored files" }),
+                    ));
                 }
             };
-            res.json("200 OK", &serde_json::to_value(&blobs)?).await?;
+            Ok(res.json(StatusCode::OK, &serde_json::to_value(&blobs)?))
         }
 
-        // GET /machines/:machine/instances/:id/files/:blob_id — fetch raw bytes for a stored blob
         ("GET", ["machines", machine_id, "instances", instance_id, "files", blob_id]) => {
-            if !state.machines.contains_key(*machine_id) {
-                return res
-                    .not_found(format!("machine `{machine_id}` is not registered"))
-                    .await;
+            if !catalog.machines.contains_key(*machine_id)
+                && state.get_live(machine_id, instance_id).is_none()
+            {
+                return Ok(res.not_found(format!("machine `{machine_id}` is not registered")));
             }
             let exists = state.get_live(machine_id, instance_id).is_some()
                 || state
@@ -1661,11 +1745,9 @@ async fn handle_http_connection(
                     .get_instance(machine_id, instance_id)?
                     .is_some();
             if !exists {
-                return res
-                    .not_found(format!(
-                        "instance `{instance_id}` not found for machine `{machine_id}`"
-                    ))
-                    .await;
+                return Ok(res.not_found(format!(
+                    "instance `{instance_id}` not found for machine `{machine_id}`"
+                )));
             }
             let (meta, bytes) = match state
                 .blob_store
@@ -1674,29 +1756,24 @@ async fn handle_http_connection(
             {
                 Ok(Some(pair)) => pair,
                 Ok(None) => {
-                    return res
-                        .not_found(format!(
-                            "blob `{blob_id}` not found for `{machine_id}/{instance_id}`"
-                        ))
-                        .await;
+                    return Ok(res.not_found(format!(
+                        "blob `{blob_id}` not found for `{machine_id}/{instance_id}`"
+                    )));
                 }
                 Err(err) => {
                     eprintln!(
                         "[serve] blob read error for `{machine_id}/{instance_id}/{blob_id}`: {err:#}"
                     );
-                    return res
-                        .json(
-                            "500 Internal Server Error",
-                            &json!({ "error": "blob integrity or storage error" }),
-                        )
-                        .await;
+                    return Ok(res.json(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        &json!({ "error": "blob integrity or storage error" }),
+                    ));
                 }
             };
             let disposition = format_content_disposition(&meta.name);
             let etag = format!("\"{}\"", meta.sha256);
-            write_bytes_response_with_headers(
-                res.writer,
-                "200 OK",
+            Ok(build_bytes_response(
+                StatusCode::OK,
                 &meta.mime,
                 &[
                     ("Content-Disposition", disposition.as_str()),
@@ -1706,13 +1783,12 @@ async fn handle_http_connection(
                     ("Cache-Control", "private, no-store"),
                     ("Access-Control-Expose-Headers", "Content-Disposition, ETag"),
                 ],
-                &bytes,
+                Bytes::from(bytes),
                 res.cors_origin,
-            )
-            .await?;
+                false,
+            ))
         }
 
-        // POST /internal/timers/tick — wake up to `limit` due sleeping instances using the server clock
         ("POST", ["internal", "timers", "tick"]) => {
             #[derive(Default, Deserialize)]
             #[serde(deny_unknown_fields)]
@@ -1728,24 +1804,19 @@ async fn handle_http_connection(
                 match serde_json::from_slice::<TimerTickBody>(&body_bytes) {
                     Ok(parsed) => parsed,
                     Err(err) => {
-                        return res
-                            .json(
-                                "400 Bad Request",
-                                &json!({ "error": format!("invalid JSON body: {err}") }),
-                            )
-                            .await;
+                        return Ok(res.json(
+                            StatusCode::BAD_REQUEST,
+                            &json!({ "error": format!("invalid JSON body: {err}") }),
+                        ));
                     }
                 }
             };
             let limit = match body.limit {
                 Some(0) => {
-                    return write_json_response(
-                        &mut write_half,
-                        "400 Bad Request",
+                    return Ok(res.json(
+                        StatusCode::BAD_REQUEST,
                         &json!({ "error": "`limit` must be at least 1" }),
-                        cors_origin,
-                    )
-                    .await;
+                    ));
                 }
                 Some(n) => n.min(MAX_TICK_LIMIT),
                 None => DEFAULT_TICK_LIMIT,
@@ -1754,7 +1825,7 @@ async fn handle_http_connection(
                 .clock
                 .wall_epoch_ms()
                 .unwrap_or_else(|| i64::try_from(now_epoch_ms()).unwrap_or(i64::MAX));
-            let machine_ids: Vec<String> = state.machines.keys().cloned().collect();
+            let machine_ids: Vec<String> = catalog.machines.keys().cloned().collect();
             let mut checked = 0_usize;
             let mut woken = 0_usize;
             let mut failed = 0_usize;
@@ -1774,10 +1845,10 @@ async fn handle_http_connection(
                 for (machine_id, instance_id, due_ms) in due {
                     checked += 1;
                     after_cursor = Some((due_ms, machine_id.clone(), instance_id.clone()));
-                    let Some(reg) = state.machines.get(&machine_id).cloned() else {
+                    let Some(reg) = catalog.machines.get(&machine_id).cloned() else {
                         continue;
                     };
-                    match wake_instance(&state, &reg, &machine_id, &instance_id).await {
+                    match wake_instance(state, &reg, &machine_id, &instance_id).await {
                         Ok(WakeOutcome::Checked { woke: true, .. }) => woken += 1,
                         Ok(_) => {}
                         Err(err) => {
@@ -1792,65 +1863,53 @@ async fn handle_http_connection(
                     break;
                 }
             }
-            res.json(
-                "200 OK",
+            Ok(res.json(
+                StatusCode::OK,
                 &json!({
                     "checked": checked,
                     "woken": woken,
                     "failed": failed,
                 }),
-            )
-            .await?;
+            ))
         }
 
-        // POST /machines/:machine/instances/:id/wake — idempotent on-demand timer wakeup
         ("POST", ["machines", machine_id, "instances", instance_id, "wake"]) => {
-            let Some(reg) = state.machines.get(*machine_id).cloned() else {
-                return res
-                    .not_found(format!("machine `{machine_id}` is not registered"))
-                    .await;
+            let Some(reg) = catalog.machines.get(*machine_id).cloned() else {
+                return Ok(res.not_found(format!("machine `{machine_id}` is not registered")));
             };
-            match wake_instance(&state, &reg, machine_id, instance_id).await? {
-                WakeOutcome::NotFound => {
-                    res.not_found(format!(
-                        "instance `{instance_id}` not found for machine `{machine_id}`"
-                    ))
-                    .await?;
-                }
-                WakeOutcome::Terminal(snap) => {
-                    res.json(
-                        "200 OK",
-                        &json!({
-                            "woke": false,
-                            "status": snap.status.as_str(),
-                            "next_wake_at_epoch_ms": Value::Null,
-                        }),
-                    )
-                    .await?;
-                }
+            match wake_instance(state, &reg, machine_id, instance_id).await? {
+                WakeOutcome::NotFound => Ok(res.not_found(format!(
+                    "instance `{instance_id}` not found for machine `{machine_id}`"
+                ))),
+                WakeOutcome::Terminal(snap) => Ok(res.json(
+                    StatusCode::OK,
+                    &json!({
+                        "woke": false,
+                        "status": snap.status.as_str(),
+                        "next_wake_at_epoch_ms": Value::Null,
+                    }),
+                )),
                 WakeOutcome::Checked { woke, instance } => {
                     let next_wake = instance.next_wake_at_epoch_ms;
-                    res.json(
-                        "200 OK",
+                    Ok(res.json(
+                        StatusCode::OK,
                         &json!({
                             "woke": woke,
                             "status": instance.status.as_str(),
                             "instance": enriched_instance_json(&reg, &instance)?,
                             "next_wake_at_epoch_ms": next_wake,
                         }),
-                    )
-                    .await?;
+                    ))
                 }
             }
         }
 
-        // DELETE /machines/:machine/instances/:id (or POST .../cancel)
         ("DELETE", ["machines", machine_id, "instances", instance_id])
         | ("POST", ["machines", machine_id, "instances", instance_id, "cancel"]) => {
-            if !state.machines.contains_key(*machine_id) {
-                return res
-                    .not_found(format!("machine `{machine_id}` is not registered"))
-                    .await;
+            if !catalog.machines.contains_key(*machine_id)
+                && state.get_live(machine_id, instance_id).is_none()
+            {
+                return Ok(res.not_found(format!("machine `{machine_id}` is not registered")));
             }
             let purge = method == "DELETE"
                 && query_params
@@ -1859,77 +1918,65 @@ async fn handle_http_connection(
 
             if purge {
                 if !state.allow_purge {
-                    return res
-                        .json(
-                            "403 Forbidden",
-                            &json!({
-                                "error": "instance purge is disabled (start server with --allow-purge)"
-                            }),
-                        )
-                        .await;
+                    return Ok(res.json(
+                        StatusCode::FORBIDDEN,
+                        &json!({
+                            "error": "instance purge is disabled (start server with --allow-purge)"
+                        }),
+                    ));
                 }
                 let _lifecycle_guard = state.create_lock.lock().await;
                 if state
                     .get_live(machine_id, instance_id)
                     .is_some_and(|l| !l.finalized.load(Ordering::SeqCst))
                 {
-                    return res
-                        .json(
-                            "409 Conflict",
-                            &json!({
-                                "error": "instance must be in a terminal state (cancelled, completed, or failed) before purging; cancel it first"
-                            }),
-                        )
-                        .await;
+                    return Ok(res.json(
+                        StatusCode::CONFLICT,
+                        &json!({
+                            "error": "instance must be in a terminal state (cancelled, completed, or failed) before purging; cancel it first"
+                        }),
+                    ));
                 }
                 let Some(existing) = state.store.get_instance(machine_id, instance_id)? else {
-                    return res
-                        .not_found(format!(
-                            "instance `{instance_id}` not found for machine `{machine_id}`"
-                        ))
-                        .await;
+                    return Ok(res.not_found(format!(
+                        "instance `{instance_id}` not found for machine `{machine_id}`"
+                    )));
                 };
                 match state
                     .store
                     .purge_instance_and_queue_blob_deletes(machine_id, instance_id)?
                 {
                     crate::store::PurgeOutcome::NotFound => {
-                        return res
-                            .not_found(format!(
-                                "instance `{instance_id}` not found for machine `{machine_id}`"
-                            ))
-                            .await;
+                        return Ok(res.not_found(format!(
+                            "instance `{instance_id}` not found for machine `{machine_id}`"
+                        )));
                     }
                     crate::store::PurgeOutcome::NotTerminal => {
-                        return res
-                            .json(
-                                "409 Conflict",
-                                &json!({
-                                    "error": "instance must be in a terminal state (cancelled, completed, or failed) before purging; cancel it first"
-                                }),
-                            )
-                            .await;
+                        return Ok(res.json(
+                            StatusCode::CONFLICT,
+                            &json!({
+                                "error": "instance must be in a terminal state (cancelled, completed, or failed) before purging; cancel it first"
+                            }),
+                        ));
                     }
                     crate::store::PurgeOutcome::Purged(_) => {}
                 }
                 let _ = state.remove_live(machine_id, instance_id);
-                cancel_all_timers(&state, machine_id, instance_id, Some(&existing));
+                cancel_all_timers(state, machine_id, instance_id, Some(&existing));
                 drop(_lifecycle_guard);
                 if let Err(err) = state.blob_store.drain_pending_deletes().await {
                     eprintln!("[serve] post-purge pending_blob_deletes drain failed: {err:#}");
                 }
                 state.notify_instance_waiters(machine_id, instance_id);
                 state.global_trace_notify.notify_waiters();
-                return res
-                    .json(
-                        "200 OK",
-                        &json!({
-                            "deleted": true,
-                            "machine": machine_id,
-                            "id": instance_id,
-                        }),
-                    )
-                    .await;
+                return Ok(res.json(
+                    StatusCode::OK,
+                    &json!({
+                        "deleted": true,
+                        "machine": machine_id,
+                        "id": instance_id,
+                    }),
+                ));
             }
 
             let _lifecycle_guard = state.create_lock.lock().await;
@@ -1946,7 +1993,7 @@ async fn handle_http_connection(
                         let mut snap = live
                             .capture_snapshot(Some(InstanceStatus::Cancelled))
                             .await;
-                        cancel_all_timers(&state, machine_id, instance_id, Some(&snap));
+                        cancel_all_timers(state, machine_id, instance_id, Some(&snap));
                         snap.status = InstanceStatus::Cancelled;
                         snap.done = false;
                         snap.next_wake_at_epoch_ms = None;
@@ -1960,21 +2007,17 @@ async fn handle_http_connection(
                 live.actor.trace_hub().close();
                 state.notify_instance_waiters(machine_id, instance_id);
                 state.global_trace_notify.notify_waiters();
-                return res
-                    .json("200 OK", &serde_json::to_value(&cancelled_snap)?)
-                    .await;
+                return Ok(res.json(StatusCode::OK, &serde_json::to_value(&cancelled_snap)?));
             }
 
             let Some(mut existing) = state.store.get_instance(machine_id, instance_id)? else {
-                return res
-                    .not_found(format!(
-                        "instance `{instance_id}` not found for machine `{machine_id}`"
-                    ))
-                    .await;
+                return Ok(res.not_found(format!(
+                    "instance `{instance_id}` not found for machine `{machine_id}`"
+                )));
             };
 
             if !existing.status.is_terminal() {
-                cancel_all_timers(&state, machine_id, instance_id, Some(&existing));
+                cancel_all_timers(state, machine_id, instance_id, Some(&existing));
                 existing.status = InstanceStatus::Cancelled;
                 existing.done = false;
                 existing.next_wake_at_epoch_ms = None;
@@ -1984,26 +2027,23 @@ async fn handle_http_connection(
                 state.global_trace_notify.notify_waiters();
             }
             drop(_lifecycle_guard);
-            res.json("200 OK", &serde_json::to_value(&existing)?).await?;
+            Ok(res.json(StatusCode::OK, &serde_json::to_value(&existing)?))
         }
 
-        // GET /machines/:machine/instances/:id/trace — per-instance SSE or JSONL stream
         ("GET", ["machines", machine_id, "instances", instance_id, "trace"]) => {
-            if !state.machines.contains_key(*machine_id) {
-                return res
-                    .not_found(format!("machine `{machine_id}` is not registered"))
-                    .await;
+            if !catalog.machines.contains_key(*machine_id)
+                && state.get_live(machine_id, instance_id).is_none()
+            {
+                return Ok(res.not_found(format!("machine `{machine_id}` is not registered")));
             }
             if state
                 .store
                 .get_instance(machine_id, instance_id)?
                 .is_none()
             {
-                return res
-                    .not_found(format!(
-                        "instance `{instance_id}` not found for machine `{machine_id}`"
-                    ))
-                    .await;
+                return Ok(res.not_found(format!(
+                    "instance `{instance_id}` not found for machine `{machine_id}`"
+                )));
             }
 
             let wants_jsonl = query_params.get("format").is_some_and(|v| v == "jsonl")
@@ -2012,25 +2052,21 @@ async fn handle_http_connection(
                 Some(raw) => match raw.parse::<u64>() {
                     Ok(seq) => seq,
                     Err(_) => {
-                        return res
-                            .json(
-                                "400 Bad Request",
-                                &json!({
-                                    "error": format!(
-                                        "invalid `after` query parameter `{raw}`: expected a non-negative integer"
-                                    )
-                                }),
-                            )
-                            .await;
+                        return Ok(res.json(
+                            StatusCode::BAD_REQUEST,
+                            &json!({
+                                "error": format!(
+                                    "invalid `after` query parameter `{raw}`: expected a non-negative integer"
+                                )
+                            }),
+                        ));
                     }
                 },
                 None if last_event_id_invalid => {
-                    return res
-                        .json(
-                            "400 Bad Request",
-                            &json!({ "error": "invalid `Last-Event-ID` header: expected non-negative integer" }),
-                        )
-                        .await;
+                    return Ok(res.json(
+                        StatusCode::BAD_REQUEST,
+                        &json!({ "error": "invalid `Last-Event-ID` header: expected non-negative integer" }),
+                    ));
                 }
                 None => last_event_id.unwrap_or(0),
             };
@@ -2040,8 +2076,7 @@ async fn handle_http_connection(
                 .unwrap_or(true);
 
             stream_instance_trace(
-                res.writer,
-                &state,
+                state,
                 machine_id,
                 instance_id,
                 after_seq,
@@ -2049,42 +2084,34 @@ async fn handle_http_connection(
                 follow,
                 res.cors_origin,
             )
-            .await?;
+            .await
         }
 
-        // GET /machines/:machine/instances/:id/usage — token & cost usage report
         ("GET", ["machines", machine_id, "instances", instance_id, "usage"]) => {
-            if !state.machines.contains_key(*machine_id) {
-                return res
-                    .not_found(format!("machine `{machine_id}` is not registered"))
-                    .await;
+            if !catalog.machines.contains_key(*machine_id)
+                && state.get_live(machine_id, instance_id).is_none()
+            {
+                return Ok(res.not_found(format!("machine `{machine_id}` is not registered")));
             }
             if state
                 .store
                 .get_instance(machine_id, instance_id)?
                 .is_none()
             {
-                return res
-                    .not_found(format!(
-                        "instance `{instance_id}` not found for machine `{machine_id}`"
-                    ))
-                    .await;
+                return Ok(res.not_found(format!(
+                    "instance `{instance_id}` not found for machine `{machine_id}`"
+                )));
             }
             let report = if let Some(live) = state.get_live(machine_id, instance_id) {
                 live.actor.usage_report()
             } else {
                 state.store.load_instance_usage(machine_id, instance_id)?
             };
-            res.json("200 OK", &serde_json::to_value(&report)?).await?;
+            Ok(res.json(StatusCode::OK, &serde_json::to_value(&report)?))
         }
 
-        _ => {
-            res.not_found(format!("route `{method} {raw_path}` not found"))
-                .await?;
-        }
+        _ => Ok(res.not_found(format!("route `{method} {raw_path}` not found"))),
     }
-
-    Ok(())
 }
 
 enum WakeOutcome {
@@ -2291,12 +2318,7 @@ async fn ensure_live_instance(
 #[folder = "ui_dist/"]
 struct EmbeddedUiAssets;
 
-/// Serves a static UI asset from `STARNESS_UI_DIR` (if set) or falls back to the embedded Web Studio.
-async fn serve_web_ui<W: AsyncWriteExt + Unpin>(
-    writer: &mut W,
-    sub_path: &str,
-    cors_origin: Option<&str>,
-) -> anyhow::Result<()> {
+async fn serve_web_ui(sub_path: &str, cors_origin: Option<&str>) -> Response<ServeBody> {
     let rel = sub_path.trim_start_matches('/');
     let rel = if rel.is_empty() { "index.html" } else { rel };
 
@@ -2312,7 +2334,14 @@ async fn serve_web_ui<W: AsyncWriteExt + Unpin>(
         };
         if let Ok(bytes) = tokio::fs::read(&target).await {
             let ct = guess_content_type(&target);
-            return write_bytes_response(writer, "200 OK", ct, &bytes, cors_origin).await;
+            return build_bytes_response(
+                StatusCode::OK,
+                ct,
+                &[],
+                Bytes::from(bytes),
+                cors_origin,
+                false,
+            );
         }
     }
 
@@ -2320,28 +2349,35 @@ async fn serve_web_ui<W: AsyncWriteExt + Unpin>(
         && let Some(file) = EmbeddedUiAssets::get(rel)
     {
         let ct = guess_content_type(std::path::Path::new(rel));
-        return write_bytes_response(writer, "200 OK", ct, file.data.as_ref(), cors_origin).await;
+        return build_bytes_response(
+            StatusCode::OK,
+            ct,
+            &[],
+            Bytes::copy_from_slice(file.data.as_ref()),
+            cors_origin,
+            false,
+        );
     }
 
     if let Some(index) = EmbeddedUiAssets::get("index.html") {
-        return write_bytes_response(
-            writer,
-            "200 OK",
+        return build_bytes_response(
+            StatusCode::OK,
             "text/html; charset=utf-8",
-            index.data.as_ref(),
+            &[],
+            Bytes::copy_from_slice(index.data.as_ref()),
             cors_origin,
-        )
-        .await;
+            false,
+        );
     }
 
-    write_text_response(
-        writer,
-        "404 Not Found",
+    build_text_response(
+        StatusCode::NOT_FOUND,
         "text/plain; charset=utf-8",
+        &[],
         "Embedded Web Studio assets not found (run `cd ui && npm run build`).",
         cors_origin,
+        false,
     )
-    .await
 }
 
 fn guess_content_type(path: &std::path::Path) -> &'static str {
@@ -2402,11 +2438,15 @@ fn resolve_cors_origin<'a>(
     None
 }
 
-fn push_cors_headers(header: &mut String, origin: &str) {
-    header.push_str(&format!("Access-Control-Allow-Origin: {origin}\r\n"));
+fn apply_cors_headers(
+    mut builder: http::response::Builder,
+    origin: &str,
+) -> http::response::Builder {
+    builder = builder.header(http::header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
     if origin != "*" {
-        header.push_str("Vary: Origin\r\n");
+        builder = builder.header(http::header::VARY, "Origin");
     }
+    builder
 }
 
 fn classify_auth_route<'a>(
@@ -2415,8 +2455,8 @@ fn classify_auth_route<'a>(
     query_params: &HashMap<String, String>,
 ) -> Option<(AuthAction, Option<&'a str>, Option<&'a str>)> {
     match (method, seg_refs) {
-        // Public allowlist: health, root, and Web Studio static assets.
         ("GET", [] | ["health"] | ["ui"] | ["ui", ..]) => None,
+        ("POST", ["reload"]) => Some((AuthAction::Reload, None, None)),
         (_, ["mcp"]) => Some((AuthAction::Mcp, None, None)),
         (_, ["machines", m, "mcp"]) => Some((AuthAction::Mcp, Some(m), None)),
         ("POST", ["machines", m, "instances", id, "files"]) => {
@@ -2461,64 +2501,117 @@ fn classify_auth_route<'a>(
     }
 }
 
-struct HttpResponder<'a, W> {
-    writer: &'a mut W,
+struct HttpResponder<'a> {
     cors_origin: Option<&'a str>,
 }
 
-impl<W: AsyncWriteExt + Unpin> HttpResponder<'_, W> {
-    async fn json(&mut self, status: &str, body: &Value) -> anyhow::Result<()> {
-        write_json_response(self.writer, status, body, self.cors_origin).await
+impl HttpResponder<'_> {
+    fn json(&self, status: StatusCode, body: &Value) -> Response<ServeBody> {
+        build_json_response(status, body, &[], self.cors_origin, false)
     }
 
-    async fn text(&mut self, status: &str, content_type: &str, body: &str) -> anyhow::Result<()> {
-        write_text_response(self.writer, status, content_type, body, self.cors_origin).await
+    fn text(&self, status: StatusCode, content_type: &str, body: &str) -> Response<ServeBody> {
+        build_text_response(status, content_type, &[], body, self.cors_origin, false)
     }
 
-    async fn not_found(&mut self, msg: String) -> anyhow::Result<()> {
-        write_json_response(
-            self.writer,
-            "404 Not Found",
+    fn not_found(&self, msg: String) -> Response<ServeBody> {
+        build_json_response(
+            StatusCode::NOT_FOUND,
             &json!({ "error": msg }),
+            &[],
             self.cors_origin,
+            false,
+        )
+    }
+}
+
+fn full_body(bytes: Bytes) -> ServeBody {
+    Full::new(bytes)
+        .map_err(|never: Infallible| match never {})
+        .boxed()
+}
+
+async fn drain_small_rejected_body(
+    incoming: Incoming,
+    content_length: Option<usize>,
+    has_unread_body: bool,
+) -> bool {
+    const MAX_DRAIN_BYTES: usize = 16 * 1024;
+    if let Some(len) = content_length
+        && len > 0
+        && len <= MAX_DRAIN_BYTES
+        && tokio::time::timeout(
+            Duration::from_millis(25),
+            Limited::new(incoming, MAX_DRAIN_BYTES).collect(),
         )
         .await
+        .is_ok_and(|res| res.is_ok())
+    {
+        return false;
     }
+    has_unread_body
 }
 
-async fn write_bytes_response<W: AsyncWriteExt + Unpin>(
-    writer: &mut W,
-    status: &str,
-    content_type: &str,
-    body: &[u8],
-    cors_origin: Option<&str>,
-) -> anyhow::Result<()> {
-    write_bytes_response_with_headers(writer, status, content_type, &[], body, cors_origin).await
-}
-
-async fn write_bytes_response_with_headers<W: AsyncWriteExt + Unpin>(
-    writer: &mut W,
-    status: &str,
+fn build_bytes_response(
+    status: StatusCode,
     content_type: &str,
     extra_headers: &[(&str, &str)],
-    body: &[u8],
+    body: Bytes,
     cors_origin: Option<&str>,
-) -> anyhow::Result<()> {
-    let mut header = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n",
-        body.len()
-    );
+    close_connection: bool,
+) -> Response<ServeBody> {
+    let mut builder = Response::builder()
+        .status(status)
+        .header(http::header::CONTENT_TYPE, content_type)
+        .header(http::header::CONTENT_LENGTH, body.len());
     for (name, val) in extra_headers {
-        header.push_str(&format!("{name}: {val}\r\n"));
+        builder = builder.header(*name, *val);
     }
     if let Some(origin) = cors_origin {
-        push_cors_headers(&mut header, origin);
+        builder = apply_cors_headers(builder, origin);
     }
-    header.push_str("Connection: close\r\n\r\n");
-    writer.write_all(header.as_bytes()).await?;
-    writer.write_all(body).await?;
-    writer.flush().await?;
-    Ok(())
+    if close_connection {
+        builder = builder.header(http::header::CONNECTION, "close");
+    }
+    builder
+        .body(full_body(body))
+        .expect("valid HTTP response")
+}
+
+fn build_text_response(
+    status: StatusCode,
+    content_type: &str,
+    extra_headers: &[(&str, &str)],
+    body: &str,
+    cors_origin: Option<&str>,
+    close_connection: bool,
+) -> Response<ServeBody> {
+    build_bytes_response(
+        status,
+        content_type,
+        extra_headers,
+        Bytes::copy_from_slice(body.as_bytes()),
+        cors_origin,
+        close_connection,
+    )
+}
+
+fn build_json_response(
+    status: StatusCode,
+    body: &Value,
+    extra_headers: &[(&str, &str)],
+    cors_origin: Option<&str>,
+    close_connection: bool,
+) -> Response<ServeBody> {
+    let serialized = serde_json::to_vec(body).unwrap_or_else(|_| b"{}".to_vec());
+    build_bytes_response(
+        status,
+        "application/json; charset=utf-8",
+        extra_headers,
+        Bytes::from(serialized),
+        cors_origin,
+        close_connection,
+    )
 }
 
 fn format_content_disposition(filename: &str) -> String {
@@ -2694,32 +2787,55 @@ fn parse_http_event(path_event: Option<&str>, body: &[u8]) -> anyhow::Result<(St
     }
 }
 
-async fn drain_instance_traces<W: AsyncWriteExt + Unpin>(
-    writer: &mut W,
+fn format_trace_frame(id: u64, json_line: &str, as_jsonl: bool) -> String {
+    if as_jsonl {
+        format!("{json_line}\n")
+    } else {
+        format!("id: {id}\ndata: {json_line}\n\n")
+    }
+}
+
+fn trace_content_type(as_jsonl: bool) -> &'static str {
+    if as_jsonl {
+        "application/x-ndjson; charset=utf-8"
+    } else {
+        "text/event-stream; charset=utf-8"
+    }
+}
+
+async fn send_instance_trace_batches(
+    tx: &mpsc::Sender<Result<Frame<Bytes>, std::io::Error>>,
     state: &Arc<ServerState>,
     machine_id: &str,
     instance_id: &str,
     cursor_seq: &mut u64,
     as_jsonl: bool,
-) -> anyhow::Result<()> {
+) -> bool {
     loop {
-        let batch = state
+        let Ok(batch) = state
             .store
-            .read_instance_traces_after(machine_id, instance_id, *cursor_seq, 256)?;
+            .read_instance_traces_after(machine_id, instance_id, *cursor_seq, 256)
+        else {
+            return false;
+        };
         if batch.is_empty() {
-            break;
+            return true;
         }
         for (seq, json_line) in batch {
-            write_raw_trace_frame(writer, seq, &json_line, as_jsonl).await?;
+            let frame = format_trace_frame(seq, &json_line, as_jsonl);
+            if tx
+                .send(Ok(Frame::data(Bytes::from(frame))))
+                .await
+                .is_err()
+            {
+                return false;
+            }
             *cursor_seq = seq;
         }
     }
-    Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn stream_instance_trace<W: AsyncWriteExt + Unpin>(
-    writer: &mut W,
+async fn stream_instance_trace(
     state: &Arc<ServerState>,
     machine_id: &str,
     instance_id: &str,
@@ -2727,128 +2843,178 @@ async fn stream_instance_trace<W: AsyncWriteExt + Unpin>(
     as_jsonl: bool,
     follow: bool,
     cors_origin: Option<&str>,
-) -> anyhow::Result<()> {
-    write_stream_headers(writer, as_jsonl, cors_origin).await?;
-
-    let key = (machine_id.to_owned(), instance_id.to_owned());
-    loop {
-        // Register and enable notification futures BEFORE reading SQLite so we never miss a wakeup
-        // while `drain_instance_traces` awaits socket I/O or `get_instance` checks SQLite.
-        let parked_notify = {
-            let mut map = state
-                .instance_notifies
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            Arc::clone(map.entry(key.clone()).or_insert_with(|| Arc::new(Notify::new())))
-        };
-        let parked_notified = parked_notify.notified();
-        tokio::pin!(parked_notified);
-        parked_notified.as_mut().enable();
-
-        let live_opt = state.get_live(machine_id, instance_id);
-        let notify_arc = live_opt.as_ref().map(|l| Arc::clone(&l.trace_notify));
-        let mut notified_fut = notify_arc.as_ref().map(|n| Box::pin(n.notified()));
-        if let Some(ref mut f) = notified_fut {
-            f.as_mut().enable();
-        }
-
-        drain_instance_traces(
-            writer,
-            state,
-            machine_id,
-            instance_id,
-            &mut cursor_seq,
-            as_jsonl,
-        )
-        .await?;
-
-        if !follow {
-            break;
-        }
-
-        match (live_opt, notified_fut) {
-            (Some(live), Some(notified)) => {
-                if live.trace_closed.load(Ordering::SeqCst) {
-                    drain_instance_traces(
-                        writer,
-                        state,
-                        machine_id,
-                        instance_id,
-                        &mut cursor_seq,
-                        as_jsonl,
-                    )
-                    .await?;
-                    break;
-                }
-                tokio::select! {
-                    _ = state.shutdown.notified() => break,
-                    _ = notified => {}
-                    _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {
-                        if !as_jsonl {
-                            writer.write_all(b": keepalive\n\n").await?;
-                            writer.flush().await?;
-                        }
-                    }
-                }
+) -> anyhow::Result<Response<ServeBody>> {
+    let content_type = trace_content_type(as_jsonl);
+    if let Some(live) = state.get_live(machine_id, instance_id)
+        && live.finalized.load(Ordering::SeqCst)
+    {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !live.trace_closed.load(Ordering::SeqCst) {
+            let notified = live.trace_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if live.trace_closed.load(Ordering::SeqCst) {
+                break;
             }
-            _ => {
-                let is_non_terminal = state
-                    .store
-                    .get_instance(machine_id, instance_id)?
-                    .is_some_and(|snap| !snap.status.is_terminal());
-                if !is_non_terminal {
-                    drain_instance_traces(
-                        writer,
-                        state,
-                        machine_id,
-                        instance_id,
-                        &mut cursor_seq,
-                        as_jsonl,
-                    )
-                    .await?;
-                    break;
-                }
-                tokio::select! {
-                    _ = state.shutdown.notified() => break,
-                    _ = parked_notified => {}
-                    _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {
-                        if !as_jsonl {
-                            writer.write_all(b": keepalive\n\n").await?;
-                            writer.flush().await?;
-                        }
-                    }
-                }
+            tokio::select! {
+                _ = state.cancel.cancelled() => break,
+                _ = tokio::time::sleep_until(deadline) => break,
+                _ = notified => {}
             }
         }
     }
-    {
-        let mut map = state
+    let is_settled_terminal = state
+        .get_live(machine_id, instance_id)
+        .is_none_or(|l| l.trace_closed.load(Ordering::SeqCst))
+        && state
+            .store
+            .get_instance(machine_id, instance_id)?
+            .is_some_and(|snap| snap.status.is_terminal());
+    if !follow || is_settled_terminal {
+        let mut out = String::new();
+        loop {
+            let batch =
+                state
+                    .store
+                    .read_instance_traces_after(machine_id, instance_id, cursor_seq, 256)?;
+            if batch.is_empty() {
+                break;
+            }
+            for (seq, json_line) in batch {
+                out.push_str(&format_trace_frame(seq, &json_line, as_jsonl));
+                cursor_seq = seq;
+            }
+        }
+        return Ok(build_bytes_response(
+            StatusCode::OK,
+            content_type,
+            &[("Cache-Control", "no-cache")],
+            Bytes::from(out),
+            cors_origin,
+            follow,
+        ));
+    }
+
+    let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, std::io::Error>>(64);
+    let task_state = Arc::clone(state);
+    let mid = machine_id.to_owned();
+    let iid = instance_id.to_owned();
+    tokio::spawn(async move {
+        let key = (mid.clone(), iid.clone());
+        loop {
+            let parked_notify = {
+                let mut map = task_state
+                    .instance_notifies
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                Arc::clone(map.entry(key.clone()).or_insert_with(|| Arc::new(Notify::new())))
+            };
+            let parked_notified = parked_notify.notified();
+            tokio::pin!(parked_notified);
+            parked_notified.as_mut().enable();
+
+            let live_opt = task_state.get_live(&mid, &iid);
+            let notify_arc = live_opt.as_ref().map(|l| Arc::clone(&l.trace_notify));
+            let mut notified_fut = notify_arc.as_ref().map(|n| Box::pin(n.notified()));
+            if let Some(ref mut f) = notified_fut {
+                f.as_mut().enable();
+            }
+
+            if !send_instance_trace_batches(&tx, &task_state, &mid, &iid, &mut cursor_seq, as_jsonl)
+                .await
+            {
+                break;
+            }
+
+            match (live_opt, notified_fut) {
+                (Some(live), Some(notified)) => {
+                    if live.trace_closed.load(Ordering::SeqCst) {
+                        let _ = send_instance_trace_batches(
+                            &tx,
+                            &task_state,
+                            &mid,
+                            &iid,
+                            &mut cursor_seq,
+                            as_jsonl,
+                        )
+                        .await;
+                        break;
+                    }
+                    tokio::select! {
+                        _ = task_state.cancel.cancelled() => break,
+                        _ = tx.closed() => break,
+                        _ = notified => {}
+                        _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {
+                            if !as_jsonl
+                                && tx
+                                    .send(Ok(Frame::data(Bytes::from_static(b": keepalive\n\n"))))
+                                    .await
+                                    .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    let is_non_terminal = task_state
+                        .store
+                        .get_instance(&mid, &iid)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|snap| !snap.status.is_terminal());
+                    if !is_non_terminal {
+                        let _ = send_instance_trace_batches(
+                            &tx,
+                            &task_state,
+                            &mid,
+                            &iid,
+                            &mut cursor_seq,
+                            as_jsonl,
+                        )
+                        .await;
+                        break;
+                    }
+                    tokio::select! {
+                        _ = task_state.cancel.cancelled() => break,
+                        _ = tx.closed() => break,
+                        _ = parked_notified => {}
+                        _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {
+                            if !as_jsonl
+                                && tx
+                                    .send(Ok(Frame::data(Bytes::from_static(b": keepalive\n\n"))))
+                                    .await
+                                    .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut map = task_state
             .instance_notifies
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if map.get(&key).is_some_and(|n| Arc::strong_count(n) == 1) {
             map.remove(&key);
         }
-    }
+    });
 
-    let _ = writer.shutdown().await;
-    Ok(())
+    Ok(build_streaming_response(content_type, cors_origin, rx))
 }
 
-async fn stream_global_trace<W: AsyncWriteExt + Unpin>(
-    writer: &mut W,
+fn stream_global_trace(
     state: &Arc<ServerState>,
     mut cursor_rowid: i64,
     as_jsonl: bool,
     follow: bool,
     cors_origin: Option<&str>,
-) -> anyhow::Result<()> {
-    write_stream_headers(writer, as_jsonl, cors_origin).await?;
-
-    loop {
-        let notified = state.global_trace_notify.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
+) -> anyhow::Result<Response<ServeBody>> {
+    let content_type = trace_content_type(as_jsonl);
+    if !follow {
+        let mut out = String::new();
         loop {
             let batch = state.store.read_global_traces_after(cursor_rowid, 256)?;
             if batch.is_empty() {
@@ -2856,131 +3022,87 @@ async fn stream_global_trace<W: AsyncWriteExt + Unpin>(
             }
             for (rowid, _seq, json_line) in batch {
                 let sse_id = u64::try_from(rowid).unwrap_or(0);
-                write_raw_trace_frame(writer, sse_id, &json_line, as_jsonl).await?;
+                out.push_str(&format_trace_frame(sse_id, &json_line, as_jsonl));
                 cursor_rowid = rowid;
             }
         }
+        return Ok(build_bytes_response(
+            StatusCode::OK,
+            content_type,
+            &[("Cache-Control", "no-cache")],
+            Bytes::from(out),
+            cors_origin,
+            false,
+        ));
+    }
 
-        if !follow {
-            break;
-        }
+    let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, std::io::Error>>(64);
+    let task_state = Arc::clone(state);
+    tokio::spawn(async move {
+        loop {
+            let notified = task_state.global_trace_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            loop {
+                let Ok(batch) = task_state.store.read_global_traces_after(cursor_rowid, 256) else {
+                    return;
+                };
+                if batch.is_empty() {
+                    break;
+                }
+                for (rowid, _seq, json_line) in batch {
+                    let sse_id = u64::try_from(rowid).unwrap_or(0);
+                    let frame = format_trace_frame(sse_id, &json_line, as_jsonl);
+                    if tx
+                        .send(Ok(Frame::data(Bytes::from(frame))))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    cursor_rowid = rowid;
+                }
+            }
 
-        tokio::select! {
-            _ = state.shutdown.notified() => break,
-            _ = notified => {}
-            _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {
-                if !as_jsonl {
-                    writer.write_all(b": keepalive\n\n").await?;
-                    writer.flush().await?;
+            tokio::select! {
+                _ = task_state.cancel.cancelled() => break,
+                _ = tx.closed() => break,
+                _ = notified => {}
+                _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {
+                    if !as_jsonl
+                        && tx
+                            .send(Ok(Frame::data(Bytes::from_static(b": keepalive\n\n"))))
+                            .await
+                            .is_err()
+                    {
+                        break;
+                    }
                 }
             }
         }
-    }
+    });
 
-    let _ = writer.shutdown().await;
-    Ok(())
+    Ok(build_streaming_response(content_type, cors_origin, rx))
 }
 
-async fn write_stream_headers<W: AsyncWriteExt + Unpin>(
-    writer: &mut W,
-    as_jsonl: bool,
-    cors_origin: Option<&str>,
-) -> anyhow::Result<()> {
-    let content_type = if as_jsonl {
-        "application/x-ndjson; charset=utf-8"
-    } else {
-        "text/event-stream; charset=utf-8"
-    };
-    let mut header = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nCache-Control: no-cache\r\n"
-    );
-    if let Some(origin) = cors_origin {
-        push_cors_headers(&mut header, origin);
-    }
-    header.push_str("Connection: close\r\n\r\n");
-    writer.write_all(header.as_bytes()).await?;
-    writer.flush().await?;
-    Ok(())
-}
-
-async fn write_raw_trace_frame<W: AsyncWriteExt + Unpin>(
-    writer: &mut W,
-    id: u64,
-    json_line: &str,
-    as_jsonl: bool,
-) -> anyhow::Result<()> {
-    let frame = if as_jsonl {
-        format!("{json_line}\n")
-    } else {
-        format!("id: {id}\ndata: {json_line}\n\n")
-    };
-    writer.write_all(frame.as_bytes()).await?;
-    writer.flush().await?;
-    Ok(())
-}
-
-async fn write_json_response<W: AsyncWriteExt + Unpin>(
-    writer: &mut W,
-    status: &str,
-    body: &Value,
-    cors_origin: Option<&str>,
-) -> anyhow::Result<()> {
-    write_json_response_with_headers(writer, status, body, &[], cors_origin).await
-}
-
-async fn write_json_response_with_headers<W: AsyncWriteExt + Unpin>(
-    writer: &mut W,
-    status: &str,
-    body: &Value,
-    extra_headers: &[(&str, &str)],
-    cors_origin: Option<&str>,
-) -> anyhow::Result<()> {
-    let serialized = serde_json::to_string(body)?;
-    write_text_response_with_headers(
-        writer,
-        status,
-        "application/json; charset=utf-8",
-        extra_headers,
-        &serialized,
-        cors_origin,
-    )
-    .await
-}
-
-async fn write_text_response<W: AsyncWriteExt + Unpin>(
-    writer: &mut W,
-    status: &str,
+fn build_streaming_response(
     content_type: &str,
-    body: &str,
     cors_origin: Option<&str>,
-) -> anyhow::Result<()> {
-    write_text_response_with_headers(writer, status, content_type, &[], body, cors_origin).await
-}
-
-async fn write_text_response_with_headers<W: AsyncWriteExt + Unpin>(
-    writer: &mut W,
-    status: &str,
-    content_type: &str,
-    extra_headers: &[(&str, &str)],
-    body: &str,
-    cors_origin: Option<&str>,
-) -> anyhow::Result<()> {
-    let mut header = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n",
-        body.len()
-    );
-    for (name, val) in extra_headers {
-        header.push_str(&format!("{name}: {val}\r\n"));
-    }
+    rx: mpsc::Receiver<Result<Frame<Bytes>, std::io::Error>>,
+) -> Response<ServeBody> {
+    let stream = futures::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|frame| (frame, rx))
+    });
+    let body: ServeBody = StreamBody::new(stream).boxed();
+    let mut builder = Response::builder()
+        .status(StatusCode::OK)
+        .header(http::header::CONTENT_TYPE, content_type)
+        .header(http::header::CACHE_CONTROL, "no-cache")
+        .header(http::header::CONNECTION, "close");
     if let Some(origin) = cors_origin {
-        push_cors_headers(&mut header, origin);
+        builder = apply_cors_headers(builder, origin);
     }
-    header.push_str("Connection: close\r\n\r\n");
-    writer.write_all(header.as_bytes()).await?;
-    writer.write_all(body.as_bytes()).await?;
-    writer.flush().await?;
-    let _ = writer.shutdown().await;
-    Ok(())
+    builder.body(body).expect("valid streaming response")
 }
 
 fn parse_query_params(query: &str) -> HashMap<String, String> {
@@ -3081,6 +3203,7 @@ impl McpMachineBackend for ServeMcpBackend {
         Box::pin(async move {
             let server = self.upgrade_server()?;
             let reg = server
+                .catalog()
                 .machines
                 .get(machine_id)
                 .cloned()
@@ -3116,6 +3239,7 @@ impl McpMachineBackend for ServeMcpBackend {
         Box::pin(async move {
             let server = self.upgrade_server()?;
             let reg = server
+                .catalog()
                 .machines
                 .get(machine_id)
                 .cloned()
@@ -3159,6 +3283,7 @@ impl McpMachineBackend for ServeMcpBackend {
         Box::pin(async move {
             let server = self.upgrade_server()?;
             let reg = server
+                .catalog()
                 .machines
                 .get(machine_id)
                 .cloned()
@@ -3222,115 +3347,1041 @@ impl McpMachineBackend for ServeMcpBackend {
 }
 
 async fn handle_mcp_http_request(
-    writer: &mut tokio::net::tcp::OwnedWriteHalf,
     service: &HttpMcpService,
     method: &str,
     raw_target: &str,
     raw_headers: &[(String, String)],
-    body_bytes: Vec<u8>,
+    body_bytes: Bytes,
     cors_origin: Option<&str>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Response<ServeBody>> {
     let http_method = http::Method::from_bytes(method.as_bytes()).unwrap_or(http::Method::POST);
     let mut req_builder = http::Request::builder()
         .method(http_method)
         .uri(raw_target);
     for (k, v) in raw_headers {
         if let (Ok(name), Ok(val)) = (
-            http::header::HeaderName::from_bytes(k.as_bytes()),
-            http::header::HeaderValue::from_str(v),
+            HeaderName::from_bytes(k.as_bytes()),
+            HeaderValue::from_str(v),
         ) {
             req_builder = req_builder.header(name, val);
         }
     }
     let http_req = req_builder
-        .body(Full::new(Bytes::from(body_bytes)))
+        .body(Full::new(body_bytes))
         .context("failed constructing HTTP request for MCP service")?;
 
     let resp = service.handle(http_req).await;
-    let status = resp.status();
-    let status_line = format!(
-        "{} {}",
-        status.as_u16(),
-        status.canonical_reason().unwrap_or("OK")
-    );
     let is_sse = resp
         .headers()
         .get(http::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
 
+    let (mut parts, body) = resp.into_parts();
+    parts.headers.remove(http::header::CONNECTION);
     if is_sse {
-        let mut head = format!("HTTP/1.1 {status_line}\r\nCache-Control: no-cache\r\n");
-        if let Some(origin) = cors_origin {
-            push_cors_headers(&mut head, origin);
-            head.push_str("Access-Control-Expose-Headers: Mcp-Session-Id, Mcp-Protocol-Version\r\n");
+        parts.headers.insert(
+            http::header::CACHE_CONTROL,
+            HeaderValue::from_static("no-cache"),
+        );
+    }
+    if let Some(origin) = cors_origin {
+        if let Ok(origin_val) = HeaderValue::from_str(origin) {
+            parts
+                .headers
+                .insert(http::header::ACCESS_CONTROL_ALLOW_ORIGIN, origin_val);
         }
-        head.push_str("Connection: close\r\n");
-        for (name, value) in resp.headers() {
-            if name == http::header::CONNECTION
-                || name == http::header::CONTENT_LENGTH
-                || name == http::header::TRANSFER_ENCODING
+        if origin != "*" {
+            parts
+                .headers
+                .insert(http::header::VARY, HeaderValue::from_static("Origin"));
+        }
+        parts.headers.insert(
+            http::header::ACCESS_CONTROL_EXPOSE_HEADERS,
+            HeaderValue::from_static("Mcp-Session-Id, Mcp-Protocol-Version"),
+        );
+    }
+    let mapped_body: ServeBody = body
+        .map_err(|err| match err {})
+        .boxed();
+    Ok(Response::from_parts(parts, mapped_body))
+}
+
+fn build_registered_machines(
+    definitions: Vec<ServeDefinition>,
+    default_budget: Option<&starness_ir::BudgetOverride>,
+) -> anyhow::Result<IndexMap<String, Arc<RegisteredMachine>>> {
+    let mut machines = IndexMap::with_capacity(definitions.len());
+    for def in definitions {
+        let id = def.chart.ir.id.clone();
+        if machines.contains_key(&id) {
+            bail!("duplicate machine id `{id}` registered in starness serve");
+        }
+        if let Some(sheet) = &def.ui_sheet
+            && let Err(errs) = sheet.validate_against(&def.chart.ir)
+        {
+            let joined = errs
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n  ");
+            bail!("invalid UI view-sheet for machine `{id}`:\n  {joined}");
+        }
+        let diagram = render_mermaid(&def.chart)
+            .with_context(|| format!("failed rendering Mermaid diagram for `{id}`"))?;
+        let completable = machine_is_completable(&def.chart.ir);
+        let callbacks = match default_budget {
+            Some(b) => def.callbacks.with_budget_override(b.clone()),
+            None => def.callbacks,
+        };
+        machines.insert(
+            id,
+            Arc::new(RegisteredMachine {
+                chart: def.chart,
+                callbacks,
+                ui_sheet: def.ui_sheet,
+                diagram,
+                completable,
+            }),
+        );
+    }
+    Ok(machines)
+}
+
+fn build_mcp_endpoints(
+    machines: &IndexMap<String, Arc<RegisteredMachine>>,
+    server: &Weak<ServerState>,
+) -> Arc<McpEndpoints> {
+    let mcp_cancel = CancellationToken::new();
+    let all_entries: Vec<McpMachineEntry> = machines
+        .iter()
+        .map(|(id, reg)| McpMachineEntry {
+            machine_id: id.clone(),
+            chart: reg.chart.clone(),
+            diagram: reg.diagram.clone(),
+        })
+        .collect();
+    let root_backend: Arc<dyn McpMachineBackend> = Arc::new(ServeMcpBackend {
+        server: Weak::clone(server),
+        machines: all_entries.clone(),
+    });
+    let root_svc = Arc::new(build_stateless_http_mcp_service(
+        root_backend,
+        mcp_cancel.child_token(),
+    ));
+    let mut per_machine = HashMap::with_capacity(all_entries.len());
+    for entry in all_entries {
+        let mid = entry.machine_id.clone();
+        let backend: Arc<dyn McpMachineBackend> = Arc::new(ServeMcpBackend {
+            server: Weak::clone(server),
+            machines: vec![entry],
+        });
+        per_machine.insert(
+            mid,
+            Arc::new(build_stateless_http_mcp_service(
+                backend,
+                mcp_cancel.child_token(),
+            )),
+        );
+    }
+    Arc::new(McpEndpoints {
+        root: root_svc,
+        per_machine,
+        cancel: mcp_cancel,
+    })
+}
+
+fn resolve_reload_source(definitions: &[ServeDefinition], options: &ServeOptions) -> ReloadSource {
+    if !options.reload_paths.is_empty() {
+        return ReloadSource {
+            paths: options.reload_paths.clone(),
+            ui_paths: options.reload_ui_paths.clone(),
+            export: options.reload_export.clone(),
+        };
+    }
+    if let Some(cli_src) = infer_cli_serve_reload_sources() {
+        return cli_src;
+    }
+    let mut span_paths = Vec::new();
+    let mut seen = HashSet::new();
+    for def in definitions {
+        let Some(ref span) = def.chart.ir.span else {
+            return ReloadSource::default();
+        };
+        let p = PathBuf::from(&span.file);
+        if !p.is_file() {
+            return ReloadSource::default();
+        }
+        if seen.insert(p.clone()) {
+            span_paths.push(p);
+        }
+    }
+    ReloadSource {
+        paths: span_paths,
+        ui_paths: options.reload_ui_paths.clone(),
+        export: options.reload_export.clone(),
+    }
+}
+
+fn infer_cli_serve_reload_sources() -> Option<ReloadSource> {
+    let args: Vec<String> = std::env::args_os()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    if args.get(1).map(String::as_str) != Some("serve") {
+        return None;
+    }
+    let mut paths = Vec::new();
+    let mut ui_paths = Vec::new();
+    let mut export = None;
+    let mut positional_only = false;
+    let mut idx = 2;
+    while idx < args.len() {
+        let arg = &args[idx];
+        if !positional_only && arg == "--" {
+            positional_only = true;
+            idx += 1;
+            continue;
+        }
+        if !positional_only && let Some(flag_rest) = arg.strip_prefix("--") {
+            let (name, inline_val) = match flag_rest.split_once('=') {
+                Some((n, v)) => (n, Some(v)),
+                None => (flag_rest, None),
+            };
+            match name {
+                "ui" => {
+                    let val = match inline_val {
+                        Some(v) => v,
+                        None => {
+                            idx += 1;
+                            args.get(idx)?.as_str()
+                        }
+                    };
+                    ui_paths.push(PathBuf::from(val));
+                }
+                "export" => {
+                    let val = match inline_val {
+                        Some(v) => v,
+                        None => {
+                            idx += 1;
+                            args.get(idx)?.as_str()
+                        }
+                    };
+                    export = Some(val.to_owned());
+                }
+                "bind" | "db" | "max-tokens" | "max-cost-usd" | "auth-token" | "cors-origin" => {
+                    if inline_val.is_none() {
+                        idx += 1;
+                    }
+                }
+                "require-pricing" | "insecure-no-auth" | "allow-purge" => {}
+                _ => return None,
+            }
+            idx += 1;
+            continue;
+        }
+        if !positional_only && arg.starts_with('-') {
+            return None;
+        }
+        paths.push(PathBuf::from(arg));
+        idx += 1;
+    }
+    if paths.is_empty() || !paths.iter().all(|p| p.exists()) {
+        return None;
+    }
+    Some(ReloadSource {
+        paths,
+        ui_paths,
+        export,
+    })
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReloadRequestBody {
+    #[serde(default)]
+    files: Option<IndexMap<String, String>>,
+    #[serde(default)]
+    entrypoints: Option<Vec<String>>,
+    #[serde(default)]
+    export: Option<String>,
+}
+
+enum ReloadError {
+    Unprocessable(String),
+}
+
+struct TempReloadDir(PathBuf);
+
+impl TempReloadDir {
+    fn create() -> std::io::Result<Self> {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed) + 1;
+        let dir = std::env::temp_dir().join(format!(
+            "starness-reload-{}-{}-{seq}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        std::fs::create_dir_all(&dir)?;
+        Ok(Self(dir))
+    }
+}
+
+impl Drop for TempReloadDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn validate_safe_relative_path(raw: &str) -> Result<&Path, String> {
+    if raw.is_empty() || raw.contains('\0') {
+        return Err(format!("invalid file path `{raw}`"));
+    }
+    let path = Path::new(raw);
+    if path.is_absolute() {
+        return Err(format!("file path `{raw}` must be relative"));
+    }
+    let mut saw_normal = false;
+    for comp in path.components() {
+        match comp {
+            Component::Normal(_) => saw_normal = true,
+            Component::CurDir => {}
+            _ => {
+                return Err(format!(
+                    "file path `{raw}` must not traverse parent directories"
+                ));
+            }
+        }
+    }
+    if !saw_normal {
+        return Err(format!("invalid file path `{raw}`"));
+    }
+    Ok(path)
+}
+
+async fn handle_reload_request(
+    state: &Arc<ServerState>,
+    body_bytes: &[u8],
+    cors_origin: Option<&str>,
+) -> Response<ServeBody> {
+    let res = HttpResponder { cors_origin };
+    let _reload_guard = state.reload_lock.lock().await;
+
+    let req_body: ReloadRequestBody = if body_bytes.iter().all(u8::is_ascii_whitespace) {
+        ReloadRequestBody::default()
+    } else {
+        match serde_json::from_slice(body_bytes) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                return res.json(
+                    StatusCode::BAD_REQUEST,
+                    &json!({ "ok": false, "error": format!("invalid JSON body: {err}") }),
+                );
+            }
+        }
+    };
+
+    let prev_catalog = state.catalog();
+    let export_override = req_body
+        .export
+        .as_deref()
+        .or(state.reload_source.export.as_deref());
+
+    let compiled_defs = if let Some(ref files_map) = req_body.files {
+        if files_map.is_empty() {
+            return res.json(
+                StatusCode::BAD_REQUEST,
+                &json!({ "ok": false, "error": "`files` map must not be empty" }),
+            );
+        }
+        let temp_dir = match TempReloadDir::create() {
+            Ok(d) => d,
+            Err(err) => {
+                return res.json(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &json!({ "ok": false, "error": format!("failed creating reload scratch dir: {err}") }),
+                );
+            }
+        };
+        for (rel_raw, content) in files_map {
+            let rel = match validate_safe_relative_path(rel_raw) {
+                Ok(p) => p,
+                Err(msg) => {
+                    return res.json(StatusCode::BAD_REQUEST, &json!({ "ok": false, "error": msg }));
+                }
+            };
+            let full = temp_dir.0.join(rel);
+            if let Some(parent) = full.parent()
+                && let Err(err) = std::fs::create_dir_all(parent)
             {
+                return res.json(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &json!({ "ok": false, "error": format!("failed preparing `{rel_raw}`: {err}") }),
+                );
+            }
+            if let Err(err) = std::fs::write(&full, content) {
+                return res.json(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &json!({ "ok": false, "error": format!("failed writing `{rel_raw}`: {err}") }),
+                );
+            }
+        }
+        let reload_paths = match resolve_entrypoint_paths(&temp_dir.0, req_body.entrypoints.as_deref()) {
+            Ok(p) => p,
+            Err(msg) => {
+                return res.json(StatusCode::BAD_REQUEST, &json!({ "ok": false, "error": msg }));
+            }
+        };
+        compile_reload_definitions(
+            &reload_paths,
+            &[],
+            export_override,
+            &prev_catalog.machines,
+            state.default_budget.as_ref(),
+        )
+    } else {
+        if state.reload_source.paths.is_empty() {
+            return res.json(
+                StatusCode::BAD_REQUEST,
+                &json!({ "ok": false, "error": "no reload source paths configured on server" }),
+            );
+        }
+        let reload_paths = if let Some(ref entries) = req_body.entrypoints {
+            let Some(base_dir) = state.reload_source.paths.iter().find(|p| p.is_dir()) else {
+                return res.json(
+                    StatusCode::BAD_REQUEST,
+                    &json!({ "ok": false, "error": "`entrypoints` requires a directory reload source" }),
+                );
+            };
+            match resolve_entrypoint_paths(base_dir, Some(entries.as_slice())) {
+                Ok(p) => p,
+                Err(msg) => {
+                    return res.json(StatusCode::BAD_REQUEST, &json!({ "ok": false, "error": msg }));
+                }
+            }
+        } else {
+            state.reload_source.paths.clone()
+        };
+        compile_reload_definitions(
+            &reload_paths,
+            &state.reload_source.ui_paths,
+            export_override,
+            &prev_catalog.machines,
+            state.default_budget.as_ref(),
+        )
+    };
+
+    let definitions = match compiled_defs {
+        Ok(defs) => defs,
+        Err(ReloadError::Unprocessable(msg)) => {
+            return res.json(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                &json!({ "ok": false, "error": msg }),
+            );
+        }
+    };
+
+    let new_machines = match build_registered_machines(definitions, state.default_budget.as_ref()) {
+        Ok(m) => m,
+        Err(err) => {
+            return res.json(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                &json!({ "ok": false, "error": format!("{err:#}") }),
+            );
+        }
+    };
+    let machine_ids: Vec<String> = new_machines.keys().cloned().collect();
+    let new_mcp = build_mcp_endpoints(&new_machines, &Arc::downgrade(state));
+    let new_catalog = Arc::new(MachineCatalog {
+        machines: new_machines,
+        mcp: Some(new_mcp),
+    });
+
+    // Atomically swap only the machine catalog (`RwLock<Arc<MachineCatalog>>`) without touching
+    // `live_instances` or `blob_store`: in-flight `StarnessActor` handles hold their own compiled
+    // chart snapshot and finish cleanly, while new instances and MCP routes see the updated catalog.
+    let old_catalog = {
+        let mut guard = state
+            .catalog
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::mem::replace(&mut *guard, new_catalog)
+    };
+    if let Some(ref old_mcp) = old_catalog.mcp {
+        old_mcp.cancel.cancel();
+    }
+
+    res.json(
+        StatusCode::OK,
+        &json!({
+            "ok": true,
+            "machines": machine_ids,
+        }),
+    )
+}
+
+fn resolve_entrypoint_paths(
+    base_dir: &Path,
+    entrypoints: Option<&[String]>,
+) -> Result<Vec<PathBuf>, String> {
+    let Some(entries) = entrypoints else {
+        return Ok(vec![base_dir.to_path_buf()]);
+    };
+    if entries.is_empty() {
+        return Err("`entrypoints` list must not be empty".to_owned());
+    }
+    let mut out = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let rel = validate_safe_relative_path(entry)?;
+        out.push(base_dir.join(rel));
+    }
+    Ok(out)
+}
+
+fn collect_reload_star_candidates(
+    paths: &[PathBuf],
+) -> Result<Vec<(PathBuf, bool)>, ReloadError> {
+    fn walk_star_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), ReloadError> {
+        let entries = std::fs::read_dir(dir).map_err(|err| {
+            ReloadError::Unprocessable(format!(
+                "failed reading directory `{}`: {err}",
+                dir.display()
+            ))
+        })?;
+        let mut children: Vec<PathBuf> = entries
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .collect();
+        children.sort();
+        for child in children {
+            let Some(name) = child.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name.starts_with('.') {
                 continue;
             }
-            if let Ok(val_str) = value.to_str() {
-                head.push_str(&format!("{name}: {val_str}\r\n"));
+            if child.is_dir() {
+                walk_star_dir(&child, out)?;
+            } else if child.is_file()
+                && child.extension().and_then(|s| s.to_str()) == Some("star")
+                && !name.ends_with("_test.star")
+                && !name.ends_with("_eval.star")
+            {
+                out.push(child);
             }
         }
-        head.push_str("\r\n");
-        writer.write_all(head.as_bytes()).await?;
-        writer.flush().await?;
+        Ok(())
+    }
 
-        let mut body = resp.into_body();
-        while let Some(frame_res) = body.frame().await {
-            if let Ok(frame) = frame_res
-                && let Some(data) = frame.data_ref()
-                && !data.is_empty()
-            {
-                if writer.write_all(data).await.is_err() {
-                    break;
+    let mut out = Vec::new();
+    for path in paths {
+        if path.is_dir() {
+            let mut dir_files = Vec::new();
+            walk_star_dir(path, &mut dir_files)?;
+            if dir_files.is_empty() {
+                return Err(ReloadError::Unprocessable(format!(
+                    "no `.star` files found in directory `{}`",
+                    path.display()
+                )));
+            }
+            for f in dir_files {
+                out.push((f, false));
+            }
+        } else if path.is_file() {
+            out.push((path.clone(), true));
+        } else {
+            return Err(ReloadError::Unprocessable(format!(
+                "reload source path `{}` does not exist",
+                path.display()
+            )));
+        }
+    }
+    Ok(out)
+}
+
+type LoadedUiSheets = HashMap<String, (PathBuf, UiViewSheet)>;
+
+fn load_reload_ui_sheets(
+    reload_paths: &[PathBuf],
+    explicit_ui_paths: &[PathBuf],
+) -> Result<(LoadedUiSheets, bool), ReloadError> {
+    fn walk_ui_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), ReloadError> {
+        let entries = std::fs::read_dir(dir).map_err(|err| {
+            ReloadError::Unprocessable(format!(
+                "failed reading directory `{}`: {err}",
+                dir.display()
+            ))
+        })?;
+        let mut children: Vec<PathBuf> = entries
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .collect();
+        children.sort();
+        for child in children {
+            let Some(name) = child.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name.starts_with('.') {
+                continue;
+            }
+            if child.is_dir() {
+                walk_ui_dir(&child, out)?;
+            } else if child.is_file() && name.ends_with(".ui.json") {
+                out.push(child);
+            }
+        }
+        Ok(())
+    }
+
+    let strict_unmatched = !explicit_ui_paths.is_empty();
+    let mut ui_files = Vec::new();
+    let mut seen_files = HashSet::new();
+    if strict_unmatched {
+        for path in explicit_ui_paths {
+            if path.is_dir() {
+                let mut found = Vec::new();
+                walk_ui_dir(path, &mut found)?;
+                for f in found {
+                    if seen_files.insert(f.clone()) {
+                        ui_files.push(f);
+                    }
                 }
-                let _ = writer.flush().await;
+            } else if path.is_file() {
+                if seen_files.insert(path.clone()) {
+                    ui_files.push(path.clone());
+                }
+            } else {
+                return Err(ReloadError::Unprocessable(format!(
+                    "UI view-sheet path `{}` does not exist",
+                    path.display()
+                )));
             }
         }
     } else {
-        let (parts, body) = resp.into_parts();
-        let bytes = body
-            .collect()
-            .await
-            .map(|c| c.to_bytes())
-            .unwrap_or_default();
-        let mut head = format!("HTTP/1.1 {status_line}\r\nContent-Length: {}\r\n", bytes.len());
-        if let Some(origin) = cors_origin {
-            push_cors_headers(&mut head, origin);
-            head.push_str("Access-Control-Expose-Headers: Mcp-Session-Id, Mcp-Protocol-Version\r\n");
+        for path in reload_paths {
+            if path.is_dir() {
+                let mut found = Vec::new();
+                walk_ui_dir(path, &mut found)?;
+                for f in found {
+                    if seen_files.insert(f.clone()) {
+                        ui_files.push(f);
+                    }
+                }
+            } else if path.is_file() {
+                let companion = path.with_extension("ui.json");
+                if companion.is_file() && seen_files.insert(companion.clone()) {
+                    ui_files.push(companion);
+                }
+            }
         }
-        head.push_str("Connection: close\r\n");
-        for (name, value) in &parts.headers {
-            if name == http::header::CONNECTION
-                || name == http::header::CONTENT_LENGTH
-                || name == http::header::TRANSFER_ENCODING
+    }
+
+    let mut map = HashMap::new();
+    for file in ui_files {
+        let raw = std::fs::read_to_string(&file).map_err(|err| {
+            ReloadError::Unprocessable(format!("failed reading `{}`: {err}", file.display()))
+        })?;
+        let sheet = UiViewSheet::from_json_str(&raw).map_err(|err| {
+            ReloadError::Unprocessable(format!(
+                "invalid UI view-sheet JSON in `{}`: {err}",
+                file.display()
+            ))
+        })?;
+        if sheet.machine.trim().is_empty() {
+            return Err(ReloadError::Unprocessable(format!(
+                "UI view-sheet `{}` is missing a non-empty `machine` id",
+                file.display()
+            )));
+        }
+        let machine_id = sheet.machine.clone();
+        if let Some((prev, _)) = map.insert(machine_id.clone(), (file.clone(), sheet)) {
+            return Err(ReloadError::Unprocessable(format!(
+                "duplicate UI view-sheet for machine `{machine_id}` in `{}` and `{}`",
+                prev.display(),
+                file.display()
+            )));
+        }
+    }
+    Ok((map, strict_unmatched))
+}
+
+fn collect_custom_services(
+    states: &IndexMap<StateId, starness_ir::StateNodeDef>,
+    services: &mut HashSet<String>,
+) {
+    for node in states.values() {
+        for inv in node.invoke() {
+            let svc_ref = inv.service_ref();
+            let svc = svc_ref.as_service_name();
+            if !starness_starlark::is_builtin_service(svc) {
+                services.insert(svc.to_owned());
+            }
+        }
+        if let Some(children) = node.children() {
+            collect_custom_services(children, services);
+        }
+    }
+}
+
+fn build_reloaded_callbacks(
+    chart: &CompiledChart,
+    prev_machines: &IndexMap<String, Arc<RegisteredMachine>>,
+    default_budget: Option<&starness_ir::BudgetOverride>,
+) -> HostCallbacks {
+    let mut callbacks = match prev_machines.get(&chart.ir.id) {
+        Some(prev) => prev.callbacks.clone(),
+        None => {
+            let base = HostCallbacks::with_builtins();
+            match default_budget {
+                Some(b) => base.with_budget_override(b.clone()),
+                None => base,
+            }
+        }
+    };
+    let mut custom_services = HashSet::new();
+    collect_custom_services(&chart.ir.states, &mut custom_services);
+    let mut sorted: Vec<String> = custom_services.into_iter().collect();
+    sorted.sort();
+    for svc in sorted {
+        if !callbacks.sync_services.contains_key(&svc)
+            && !callbacks.async_services.contains_key(&svc)
+        {
+            callbacks = callbacks.on_sync_service(svc, |_exec, _ctx, _input| Ok(json!({})));
+        }
+    }
+    callbacks
+}
+
+fn compile_reload_definitions(
+    reload_paths: &[PathBuf],
+    explicit_ui_paths: &[PathBuf],
+    export: Option<&str>,
+    prev_machines: &IndexMap<String, Arc<RegisteredMachine>>,
+    default_budget: Option<&starness_ir::BudgetOverride>,
+) -> Result<Vec<ServeDefinition>, ReloadError> {
+    let star_candidates = collect_reload_star_candidates(reload_paths)?;
+    let (mut ui_sheets, strict_unmatched_ui) =
+        load_reload_ui_sheets(reload_paths, explicit_ui_paths)?;
+
+    let mut definitions = Vec::with_capacity(star_candidates.len());
+    let mut seen_ids = HashSet::new();
+    for (file, explicit_file) in star_candidates {
+        let compiled = match starness_starlark::compile_starlark_file(&file, export) {
+            Ok(c) => c,
+            Err(starness_starlark::ChartCompileError::NoStateChartExport { .. })
+                if !explicit_file =>
             {
                 continue;
             }
-            if let Ok(val_str) = value.to_str() {
-                head.push_str(&format!("{name}: {val_str}\r\n"));
+            Err(err) => {
+                return Err(ReloadError::Unprocessable(format!(
+                    "{}:\n{err}",
+                    file.display()
+                )));
             }
+        };
+        if !seen_ids.insert(compiled.ir.id.clone()) {
+            return Err(ReloadError::Unprocessable(format!(
+                "duplicate machine id `{}` in `{}`",
+                compiled.ir.id,
+                file.display()
+            )));
         }
-        head.push_str("\r\n");
-        writer.write_all(head.as_bytes()).await?;
-        if !bytes.is_empty() {
-            writer.write_all(&bytes).await?;
-        }
-        writer.flush().await?;
+        let ui_sheet = ui_sheets.remove(&compiled.ir.id).map(|(_, s)| s);
+        let callbacks = build_reloaded_callbacks(&compiled, prev_machines, default_budget);
+        definitions.push(ServeDefinition {
+            chart: compiled,
+            callbacks,
+            ui_sheet,
+        });
     }
 
-    Ok(())
+    if definitions.is_empty() {
+        return Err(ReloadError::Unprocessable(
+            "no exported `statechart(...)` definitions found in reload sources".to_owned(),
+        ));
+    }
+    if strict_unmatched_ui
+        && let Some((machine_id, (ui_path, _))) = ui_sheets.into_iter().next()
+    {
+        return Err(ReloadError::Unprocessable(format!(
+            "UI view-sheet `{}` targets machine `{machine_id}`, which was not among the reloaded `.star` files",
+            ui_path.display()
+        )));
+    }
+    Ok(definitions)
+}
+
+fn compute_disk_used_bytes(db_target: &str) -> u64 {
+    if db_target.is_empty() || db_target == ":memory:" {
+        return 0;
+    }
+    fn file_len(path: &Path) -> u64 {
+        std::fs::symlink_metadata(path)
+            .ok()
+            .filter(|m| m.is_file())
+            .map(|m| m.len())
+            .unwrap_or(0)
+    }
+    fn dir_len_recursive(dir: &Path) -> u64 {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return 0;
+        };
+        let mut total = 0_u64;
+        for entry in entries.flatten() {
+            let Ok(meta) = entry.file_type() else {
+                continue;
+            };
+            if meta.is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                total = total.saturating_add(dir_len_recursive(&entry.path()));
+            } else if meta.is_file() {
+                total = total.saturating_add(entry.metadata().map(|m| m.len()).unwrap_or(0));
+            }
+        }
+        total
+    }
+
+    let mut total = file_len(Path::new(db_target));
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let sidecar = format!("{db_target}{suffix}");
+        total = total.saturating_add(file_len(Path::new(&sidecar)));
+    }
+    let blob_root = default_blob_root_for_db(db_target);
+    total.saturating_add(dir_len_recursive(&blob_root))
+}
+
+/// Environment variable naming an executable invoked by [`CommandKeepAwake`].
+///
+/// Keep-awake command execution is strictly opt-in: when `STARNESS_KEEP_AWAKE_CMD` is unset or
+/// empty, [`serve_charts_http`] defaults to [`NoopKeepAwake`].
+pub const KEEP_AWAKE_CMD_ENV: &str = "STARNESS_KEEP_AWAKE_CMD";
+
+/// Optional whitespace-separated arguments passed to `STARNESS_KEEP_AWAKE_CMD` when acquiring or
+/// renewing a keep-awake lease (defaults to `["acquire"]`).
+pub const KEEP_AWAKE_ACQUIRE_ARGS_ENV: &str = "STARNESS_KEEP_AWAKE_ACQUIRE_ARGS";
+
+/// Optional whitespace-separated arguments passed to `STARNESS_KEEP_AWAKE_CMD` when releasing a
+/// keep-awake lease (defaults to `["release"]`).
+pub const KEEP_AWAKE_RELEASE_ARGS_ENV: &str = "STARNESS_KEEP_AWAKE_RELEASE_ARGS";
+
+/// Cloud-agnostic lifecycle hook notified while at least one statechart `invoke(...)` is running.
+///
+/// The serve loop watches `in_flight_invokes` rather than `active_instances` so scale-to-zero
+/// hosts can sleep while instances are parked on durable timers or waiting for external events,
+/// holding a lease only while active async invokes (LLM calls, HTTP requests, exec jobs) execute.
+pub trait KeepAwakeHook: Send + Sync + std::fmt::Debug {
+    /// Called when `in_flight_invokes` transitions from `0` to `> 0`, and periodically renewed
+    /// while invokes remain active.
+    fn acquire(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
+    /// Called when `in_flight_invokes` returns to `0` or on graceful daemon shutdown.
+    fn release(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
+}
+
+/// Default no-op [`KeepAwakeHook`] used when no host keep-awake integration is configured.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopKeepAwake;
+
+impl KeepAwakeHook for NoopKeepAwake {
+    fn acquire(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async {})
+    }
+
+    fn release(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async {})
+    }
+}
+
+/// [`KeepAwakeHook`] implementation that invokes an external command configured via
+/// `STARNESS_KEEP_AWAKE_CMD` (and optional `STARNESS_KEEP_AWAKE_ACQUIRE_ARGS` /
+/// `STARNESS_KEEP_AWAKE_RELEASE_ARGS`).
+#[derive(Debug, Clone)]
+pub struct CommandKeepAwake {
+    pub program: PathBuf,
+    pub acquire_args: Vec<String>,
+    pub release_args: Vec<String>,
+    pub timeout: Duration,
+}
+
+impl CommandKeepAwake {
+    /// Creates a command-backed keep-awake hook with default `["acquire"]` / `["release"]` args
+    /// and a `10 s` per-invocation timeout.
+    pub fn new(program: impl Into<PathBuf>) -> Self {
+        Self {
+            program: program.into(),
+            acquire_args: vec!["acquire".to_owned()],
+            release_args: vec!["release".to_owned()],
+            timeout: Duration::from_secs(10),
+        }
+    }
+
+    /// Overrides the arguments passed on lease acquire and renewal.
+    #[must_use]
+    pub fn with_acquire_args<I, S>(mut self, args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.acquire_args = args.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Overrides the arguments passed on lease release.
+    #[must_use]
+    pub fn with_release_args<I, S>(mut self, args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.release_args = args.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Builds a [`CommandKeepAwake`] from `STARNESS_KEEP_AWAKE_CMD` when set and non-empty.
+    ///
+    /// Optional `STARNESS_KEEP_AWAKE_ACQUIRE_ARGS` and `STARNESS_KEEP_AWAKE_RELEASE_ARGS` are
+    /// split on ASCII whitespace when present and non-empty.
+    pub fn from_env() -> Option<Self> {
+        let raw_cmd = std::env::var(KEEP_AWAKE_CMD_ENV).ok()?;
+        let trimmed = raw_cmd.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let mut hook = Self::new(PathBuf::from(trimmed));
+        if let Ok(raw_acquire) = std::env::var(KEEP_AWAKE_ACQUIRE_ARGS_ENV) {
+            let parsed: Vec<String> = raw_acquire
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect();
+            if !parsed.is_empty() {
+                hook.acquire_args = parsed;
+            }
+        }
+        if let Ok(raw_release) = std::env::var(KEEP_AWAKE_RELEASE_ARGS_ENV) {
+            let parsed: Vec<String> = raw_release
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect();
+            if !parsed.is_empty() {
+                hook.release_args = parsed;
+            }
+        }
+        Some(hook)
+    }
+
+    async fn run_command(&self, args: &[String]) {
+        let fut = tokio::process::Command::new(&self.program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output();
+        match tokio::time::timeout(self.timeout, fut).await {
+            Ok(Ok(out)) if out.status.success() => {}
+            Ok(Ok(out)) => {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                eprintln!(
+                    "[serve] WARN keep-awake `{}` {:?} exited {}: {}",
+                    self.program.display(),
+                    args,
+                    out.status,
+                    stderr.trim()
+                );
+            }
+            Ok(Err(err)) => {
+                eprintln!(
+                    "[serve] WARN failed spawning keep-awake `{}` {:?}: {err}",
+                    self.program.display(),
+                    args
+                );
+            }
+            Err(_) => {
+                eprintln!(
+                    "[serve] WARN keep-awake `{}` {:?} timed out after {:?}",
+                    self.program.display(),
+                    args,
+                    self.timeout
+                );
+            }
+        }
+    }
+}
+
+impl KeepAwakeHook for CommandKeepAwake {
+    fn acquire(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            self.run_command(&self.acquire_args).await;
+        })
+    }
+
+    fn release(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            self.run_command(&self.release_args).await;
+        })
+    }
+}
+
+async fn run_keep_awake_loop(
+    hook: Arc<dyn KeepAwakeHook>,
+    renew_interval: Duration,
+    mut active_rx: watch::Receiver<bool>,
+    cancel: CancellationToken,
+) {
+    let mut lease_held = false;
+    let mut renew_deadline = tokio::time::Instant::now() + renew_interval;
+    loop {
+        if cancel.is_cancelled() {
+            break;
+        }
+        let want_awake = *active_rx.borrow_and_update();
+        if want_awake && !lease_held {
+            hook.acquire().await;
+            lease_held = true;
+            renew_deadline = tokio::time::Instant::now() + renew_interval;
+            continue;
+        }
+        if !want_awake && lease_held {
+            hook.release().await;
+            lease_held = false;
+            continue;
+        }
+        if lease_held {
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                changed = active_rx.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                }
+                _ = tokio::time::sleep_until(renew_deadline) => {
+                    if *active_rx.borrow() {
+                        hook.acquire().await;
+                        renew_deadline = tokio::time::Instant::now() + renew_interval;
+                    }
+                }
+            }
+        } else {
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                changed = active_rx.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if lease_held {
+        hook.release().await;
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
 
     #[test]
     fn machine_summary_includes_context_schema_only_when_typed() {
@@ -4543,8 +5594,10 @@ chart = statechart(
             self.0.count_instances_by_status(machine_id)
         }
         fn list_resumable_instances(&self) -> anyhow::Result<Vec<InstanceSnapshot>> {
-            // Simulate scale-to-zero: do not eagerly rehydrate sleeping instances on boot.
             Ok(Vec::new())
+        }
+        fn earliest_next_wake_at_epoch_ms(&self) -> anyhow::Result<Option<i64>> {
+            self.0.earliest_next_wake_at_epoch_ms()
         }
         fn list_due_instances(
             &self,
@@ -5031,6 +6084,9 @@ chart = statechart(
             }
             fn list_resumable_instances(&self) -> anyhow::Result<Vec<InstanceSnapshot>> {
                 Ok(Vec::new())
+            }
+            fn earliest_next_wake_at_epoch_ms(&self) -> anyhow::Result<Option<i64>> {
+                self.inner.earliest_next_wake_at_epoch_ms()
             }
             fn list_due_instances(&self, now: i64, limit: usize) -> anyhow::Result<Vec<(String, String)>> {
                 self.inner.list_due_instances(now, limit)
@@ -6454,5 +7510,478 @@ chart = statechart(
         assert!(!is_loopback_host_header("evil.example"));
         assert!(!is_loopback_host_header("localhost.evil.example"));
         assert!(!is_loopback_host_header("[::1]evil"));
+    }
+
+    #[tokio::test]
+    async fn hyper_accepts_chunked_bodies_rejects_unauth_before_body_and_caps_at_16_mib() {
+        let (listener, addr) = bind_serve_listener("127.0.0.1:0").await.unwrap();
+        let shutdown = Arc::new(Notify::new());
+        let server_task = tokio::spawn(serve_charts_http(
+            vec![ServeDefinition {
+                chart: simple_wait_chart("chunk_m"),
+                callbacks: HostCallbacks::default(),
+                ui_sheet: None,
+            }],
+            listener,
+            ServeOptions {
+                bind_addr: addr.to_string(),
+                shutdown: Some(Arc::clone(&shutdown)),
+                authenticator: Some(Arc::new(crate::BearerTokenAuthenticator::new(
+                    secrecy::SecretString::from("tok-chunk".to_owned()),
+                ))),
+                ..ServeOptions::default()
+            },
+        ));
+
+        let mut unauth_stream = TcpStream::connect(addr).await.unwrap();
+        unauth_stream
+            .write_all(
+                b"POST /machines/chunk_m/instances HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut unauth_buf = vec![0_u8; 2048];
+        let n = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            unauth_stream.read(&mut unauth_buf),
+        )
+        .await
+        .expect("pre-body 401 should arrive before any chunk is sent")
+        .unwrap();
+        let unauth_resp = String::from_utf8_lossy(&unauth_buf[..n]);
+        assert!(
+            unauth_resp.starts_with("HTTP/1.1 401 "),
+            "expected pre-body 401, got: {unauth_resp:?}"
+        );
+        drop(unauth_stream);
+
+        let mut chunk_stream = TcpStream::connect(addr).await.unwrap();
+        let part1 = br#"{"id":"chunk-1","#;
+        let part2 = br#""context":{"count":7}}"#;
+        let raw_req = format!(
+            "POST /machines/chunk_m/instances HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer tok-chunk\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{}\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+            part1.len(),
+            std::str::from_utf8(part1).unwrap(),
+            part2.len(),
+            std::str::from_utf8(part2).unwrap(),
+        );
+        chunk_stream.write_all(raw_req.as_bytes()).await.unwrap();
+        let mut chunk_resp = String::new();
+        chunk_stream.read_to_string(&mut chunk_resp).await.unwrap();
+        assert!(
+            chunk_resp.starts_with("HTTP/1.1 201 "),
+            "expected 201 for chunked instance create, got: {chunk_resp:?}"
+        );
+        let (_, body_str) = chunk_resp.split_once("\r\n\r\n").unwrap();
+        let created: Value = serde_json::from_str(body_str).unwrap();
+        assert_eq!(created["id"], "chunk-1");
+        assert_eq!(created["context"]["count"], 7);
+
+        let mut blob_stream = TcpStream::connect(addr).await.unwrap();
+        blob_stream
+            .write_all(
+                b"POST /machines/chunk_m/instances/chunk-1/files HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer tok-chunk\r\nX-Filename: chunked.txt\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n6\r\n-world\r\n0\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut blob_resp = String::new();
+        blob_stream.read_to_string(&mut blob_resp).await.unwrap();
+        assert!(
+            blob_resp.starts_with("HTTP/1.1 201 "),
+            "expected 201 for chunked file upload, got: {blob_resp:?}"
+        );
+        let (_, blob_json_str) = blob_resp.split_once("\r\n\r\n").unwrap();
+        let blob_ref: crate::BlobRef = serde_json::from_str(blob_json_str).unwrap();
+        assert_eq!(blob_ref.size, 11);
+
+        let mut huge_stream = TcpStream::connect(addr).await.unwrap();
+        huge_stream
+            .write_all(
+                b"POST /machines/chunk_m/instances/chunk-1/files HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer tok-chunk\r\nX-Filename: huge.bin\r\nTransfer-Encoding: chunked\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let one_mib = vec![b'a'; 1024 * 1024];
+        let chunk_hdr = format!("{:x}\r\n", one_mib.len());
+        for _ in 0..17 {
+            if huge_stream.write_all(chunk_hdr.as_bytes()).await.is_err() {
+                break;
+            }
+            if huge_stream.write_all(&one_mib).await.is_err() {
+                break;
+            }
+            if huge_stream.write_all(b"\r\n").await.is_err() {
+                break;
+            }
+        }
+        let mut huge_buf = vec![0_u8; 4096];
+        let hn = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            huge_stream.read(&mut huge_buf),
+        )
+        .await
+        .expect("413 response should arrive once 16 MiB cap is exceeded")
+        .unwrap();
+        let huge_resp = String::from_utf8_lossy(&huge_buf[..hn]);
+        assert!(
+            huge_resp.starts_with("HTTP/1.1 413 "),
+            "expected 413 for >16 MiB chunked upload, got: {huge_resp:?}"
+        );
+
+        shutdown.notify_waiters();
+        server_task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn reload_swaps_catalog_atomically_preserves_live_actors_blobs_and_rejects_bad_star() {
+        let dir = std::env::temp_dir().join(format!(
+            "starness-test-reload-{}-{}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("reload.db");
+        let star_path = dir.join("flow.star");
+        let ui_path = dir.join("flow.ui.json");
+
+        let v1_star = r#"
+S = state_space("review", "done")
+chart = statechart(
+    id = "flow",
+    initial = S.review,
+    context = {"version": 1},
+    states = {
+        S.review: state(on = [transition(event = "APPROVE", target = S.done)]),
+        S.done: final_state(),
+    },
+)
+"#;
+        let v1_ui = r#"{
+  "machine": "flow",
+  "views": {
+    "review": {
+      "root": "card",
+      "elements": {
+        "card": { "type": "Card", "props": { "title": "Review v1" } }
+      }
+    }
+  }
+}"#;
+        std::fs::write(&star_path, v1_star).unwrap();
+        std::fs::write(&ui_path, v1_ui).unwrap();
+
+        let compiled_v1 = starness_starlark::compile_starlark_file(&star_path, None).unwrap();
+        let sheet_v1 = UiViewSheet::from_json_str(v1_ui).unwrap();
+
+        let (listener, addr) = bind_serve_listener("127.0.0.1:0").await.unwrap();
+        let shutdown = Arc::new(Notify::new());
+        let server_task = tokio::spawn(serve_charts_http(
+            vec![ServeDefinition {
+                chart: compiled_v1,
+                callbacks: HostCallbacks::with_builtins(),
+                ui_sheet: Some(sheet_v1),
+            }],
+            listener,
+            ServeOptions {
+                bind_addr: addr.to_string(),
+                db: db_path.to_string_lossy().into_owned(),
+                shutdown: Some(Arc::clone(&shutdown)),
+                reload_paths: vec![dir.clone()],
+                authenticator: Some(Arc::new(crate::BearerTokenAuthenticator::new(
+                    secrecy::SecretString::from("tok-reload".to_owned()),
+                ))),
+                ..ServeOptions::default()
+            },
+        ));
+
+        let auth_hdr = ("Authorization", "Bearer tok-reload");
+
+        let (unauth_rel_st, _, _) = send_http_bytes(addr, "POST", "/reload", &[], &[]).await;
+        assert_eq!(unauth_rel_st, 401);
+
+        let (c1_st, _, _) = send_http_bytes(
+            addr,
+            "POST",
+            "/machines/flow/instances",
+            &[auth_hdr, ("Content-Type", "application/json")],
+            br#"{"id":"live-1"}"#,
+        )
+        .await;
+        assert_eq!(c1_st, 201);
+
+        let (up_st, _, up_body) = send_http_bytes(
+            addr,
+            "POST",
+            "/machines/flow/instances/live-1/files",
+            &[auth_hdr, ("X-Filename", "artifact.txt")],
+            b"persisted-across-reload",
+        )
+        .await;
+        assert_eq!(up_st, 201);
+        let blob: crate::BlobRef = serde_json::from_slice(&up_body).unwrap();
+
+        let (h1_st, _, h1_body) =
+            send_http_bytes(addr, "GET", "/health", &[auth_hdr], &[]).await;
+        assert_eq!(h1_st, 200);
+        let h1: Value = serde_json::from_slice(&h1_body).unwrap();
+        assert_eq!(h1["in_flight_invokes"], 0);
+        assert!(
+            h1["disk_used_bytes"].as_u64().unwrap_or(0) >= 23,
+            "expected disk_used_bytes > 0 for SQLite + blob dir, got: {h1}"
+        );
+        assert_eq!(h1["next_wake_at_epoch_ms"], Value::Null);
+
+        std::fs::write(&star_path, "this is not valid starlark ((((").unwrap();
+        let (bad_st, _, bad_body) =
+            send_http_bytes(addr, "POST", "/reload", &[auth_hdr], &[]).await;
+        assert_eq!(bad_st, 422);
+        let bad_json: Value = serde_json::from_slice(&bad_body).unwrap();
+        assert_eq!(bad_json["ok"], false);
+
+        let (still_st, _, still_body) =
+            send_http_bytes(addr, "GET", "/machines/flow", &[auth_hdr], &[]).await;
+        assert_eq!(still_st, 200);
+        let still_m: Value = serde_json::from_slice(&still_body).unwrap();
+        assert_eq!(still_m["default_context"]["version"], 1);
+
+        let v2_star = r#"
+load("helper.star", "VERSION")
+S = state_space("triage", "done")
+chart = statechart(
+    id = "flow",
+    initial = S.triage,
+    context = {"version": VERSION},
+    states = {
+        S.triage: state(on = [transition(event = "SHIP", target = S.done)]),
+        S.done: final_state(),
+    },
+)
+"#;
+        let v2_ui = r#"{
+  "machine": "flow",
+  "views": {
+    "triage": {
+      "root": "card",
+      "elements": {
+        "card": { "type": "Card", "props": { "title": "Triage v2" } }
+      }
+    }
+  }
+}"#;
+        std::fs::write(dir.join("helper.star"), "VERSION = 2\n").unwrap();
+        std::fs::write(&star_path, v2_star).unwrap();
+        std::fs::write(&ui_path, v2_ui).unwrap();
+        std::fs::write(
+            dir.join("extra.star"),
+            r#"
+S = state_space("idle")
+chart = statechart(id = "extra", initial = S.idle, states = {S.idle: state()})
+"#,
+        )
+        .unwrap();
+
+        let (ok_st, _, ok_body) =
+            send_http_bytes(addr, "POST", "/reload", &[auth_hdr], &[]).await;
+        assert_eq!(ok_st, 200, "reload failed: {}", String::from_utf8_lossy(&ok_body));
+        let ok_json: Value = serde_json::from_slice(&ok_body).unwrap();
+        assert_eq!(ok_json["ok"], true);
+        let reloaded_machines = ok_json["machines"].as_array().unwrap();
+        assert!(reloaded_machines.contains(&json!("flow")));
+        assert!(reloaded_machines.contains(&json!("extra")));
+
+        let (m2_st, _, m2_body) =
+            send_http_bytes(addr, "GET", "/machines/flow", &[auth_hdr], &[]).await;
+        assert_eq!(m2_st, 200);
+        let m2: Value = serde_json::from_slice(&m2_body).unwrap();
+        assert_eq!(m2["initial"], "triage");
+        assert_eq!(m2["default_context"]["version"], 2);
+        assert_eq!(
+            m2["initial_ui"]["elements"]["card"]["props"]["title"],
+            "Triage v2"
+        );
+
+        let (c2_st, _, c2_body) = send_http_bytes(
+            addr,
+            "POST",
+            "/machines/flow/instances",
+            &[auth_hdr, ("Content-Type", "application/json")],
+            br#"{"id":"live-2"}"#,
+        )
+        .await;
+        assert_eq!(c2_st, 201);
+        let c2: Value = serde_json::from_slice(&c2_body).unwrap();
+        assert_eq!(c2["active_states"], json!(["triage"]));
+
+        let (dl_st, _, dl_bytes) = send_http_bytes(
+            addr,
+            "GET",
+            &format!("/machines/flow/instances/live-1/files/{}", blob.blob_id),
+            &[auth_hdr],
+            &[],
+        )
+        .await;
+        assert_eq!(dl_st, 200);
+        assert_eq!(dl_bytes, b"persisted-across-reload");
+
+        let (ev_st, _, ev_body) = send_http_bytes(
+            addr,
+            "POST",
+            "/machines/flow/instances/live-1/events/APPROVE",
+            &[auth_hdr],
+            &[],
+        )
+        .await;
+        assert_eq!(ev_st, 200);
+        let ev_snap: Value = serde_json::from_slice(&ev_body).unwrap();
+        assert_eq!(ev_snap["status"], "completed");
+
+        shutdown.notify_waiters();
+        server_task.await.unwrap().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn keep_awake_hook_acquires_renews_releases_and_tolerates_nonzero_exit() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "starness-test-keepawake-{}-{}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("keepawake.log");
+        let fail_flag = dir.join("fail.flag");
+        let bin_path = dir.join("fake-keep-awake");
+        let script = format!(
+            "#!/bin/sh\necho \"$*\" >> \"{}\"\nif [ -f \"{}\" ]; then\n  echo \"simulated failure\" >&2\n  exit 1\nfi\nexit 0\n",
+            log_path.display(),
+            fail_flag.display(),
+        );
+        std::fs::write(&bin_path, script).unwrap();
+        let mut perms = std::fs::metadata(&bin_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&bin_path, perms).unwrap();
+
+        let chart_src = r#"
+S = state_space("working", "done")
+chart = statechart(
+    id = "work_m",
+    initial = S.working,
+    states = {
+        S.working: state(
+            invoke = invoke(
+                src = "slow_job",
+                on_done = [outcome(target = S.done)],
+            ),
+        ),
+        S.done: final_state(),
+    },
+)
+"#;
+        let compiled = starness_starlark::compile_starlark_str("work.star", chart_src, None).unwrap();
+        let release_job = Arc::new(Notify::new());
+        let job_started = Arc::new(Notify::new());
+        let rel_clone = Arc::clone(&release_job);
+        let started_clone = Arc::clone(&job_started);
+        let callbacks = HostCallbacks::new().on_async_service(
+            "slow_job",
+            move |_exec, _ctx, _input| {
+                let rel = Arc::clone(&rel_clone);
+                let st = Arc::clone(&started_clone);
+                Box::pin(async move {
+                    st.notify_waiters();
+                    rel.notified().await;
+                    Ok(json!({"ok": true}))
+                })
+            },
+        );
+
+        let (listener, addr) = bind_serve_listener("127.0.0.1:0").await.unwrap();
+        let shutdown = Arc::new(Notify::new());
+        let server_task = tokio::spawn(serve_charts_http(
+            vec![ServeDefinition {
+                chart: compiled,
+                callbacks,
+                ui_sheet: None,
+            }],
+            listener,
+            ServeOptions {
+                bind_addr: addr.to_string(),
+                shutdown: Some(Arc::clone(&shutdown)),
+                keep_awake: Some(Arc::new(CommandKeepAwake::new(bin_path.clone()))),
+                keep_awake_renew_interval: Some(Duration::from_millis(60)),
+                ..ServeOptions::default()
+            },
+        ));
+
+        let started_fut = job_started.notified();
+        let (c_st, _, _) = send_http_bytes(
+            addr,
+            "POST",
+            "/machines/work_m/instances",
+            &[("Content-Type", "application/json")],
+            br#"{"id":"job-1"}"#,
+        )
+        .await;
+        assert_eq!(c_st, 201);
+        tokio::time::timeout(Duration::from_secs(2), started_fut)
+            .await
+            .expect("slow_job should start");
+
+        let (h_st, _, h_body) = send_http_bytes(addr, "GET", "/health", &[], &[]).await;
+        assert_eq!(h_st, 200);
+        let h_json: Value = serde_json::from_slice(&h_body).unwrap();
+        assert_eq!(h_json["in_flight_invokes"], 1);
+        assert_eq!(h_json["disk_used_bytes"], 0);
+
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        std::fs::write(&fail_flag, "1").unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let _ = std::fs::remove_file(&fail_flag);
+
+        release_job.notify_waiters();
+
+        let mut released_seen = false;
+        for _ in 0..40 {
+            if let Ok(contents) = std::fs::read_to_string(&log_path)
+                && contents.lines().any(|l| l.trim() == "release")
+            {
+                released_seen = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            released_seen,
+            "expected release after invoke completed, log={:?}",
+            std::fs::read_to_string(&log_path)
+        );
+
+        let lines: Vec<String> = std::fs::read_to_string(&log_path)
+            .unwrap()
+            .lines()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let hold_count = lines
+            .iter()
+            .filter(|l| l.as_str() == "acquire")
+            .count();
+        assert!(
+            hold_count >= 2,
+            "expected initial acquire plus at least one renewal, got lines: {lines:?}"
+        );
+        assert_eq!(lines.last().map(String::as_str), Some("release"));
+
+        let (h2_st, _, h2_body) = send_http_bytes(addr, "GET", "/health", &[], &[]).await;
+        assert_eq!(h2_st, 200);
+        let h2_json: Value = serde_json::from_slice(&h2_body).unwrap();
+        assert_eq!(h2_json["in_flight_invokes"], 0);
+
+        shutdown.notify_waiters();
+        server_task.await.unwrap().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
