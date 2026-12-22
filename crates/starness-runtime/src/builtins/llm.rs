@@ -340,9 +340,29 @@ impl GatewayEnvConfig {
             .filter(|v| !v.is_empty());
         let token = std::env::var(AI_GATEWAY_TOKEN_ENV)
             .ok()
-            .filter(|v| !v.trim().is_empty())
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
             .map(SecretString::from);
         Self { base_url, token }
+    }
+
+    pub(crate) fn endpoint_url(
+        &self,
+        explicit_endpoint: Option<&str>,
+        route: &str,
+        slug: &str,
+    ) -> Option<String> {
+        if explicit_endpoint.is_some() {
+            return None;
+        }
+        let gw_base = self.base_url.as_deref()?.trim_end_matches('/');
+        Some(format!("{gw_base}/{route}/{slug}/"))
+    }
+
+    pub(crate) fn fallback_token(&self, scrubber: &mut SecretScrubber) -> Option<SecretString> {
+        let token = self.token.as_ref()?;
+        scrubber.register(AI_GATEWAY_TOKEN_ENV, token);
+        Some(token.clone())
     }
 }
 
@@ -672,28 +692,24 @@ async fn execute_llm_inner(
         }
     }
 
-    let gateway_base = if model_spec.endpoint.is_none() {
-        gateway.base_url.as_deref()
-    } else {
-        None
-    };
+    let provider_slug = normalized_target
+        .explicit_gateway_slug
+        .clone()
+        .unwrap_or_else(|| gateway_slug_for_adapter(target.model.adapter_kind));
+    let gateway_endpoint =
+        gateway.endpoint_url(model_spec.endpoint.as_deref(), "llm", &provider_slug);
+    let using_gateway = gateway_endpoint.is_some();
 
     if let Some(ep) = &model_spec.endpoint {
         target.endpoint = Endpoint::from_owned(normalize_base_endpoint(ep));
-    } else if let Some(gw_url) = gateway_base {
-        let provider_slug = normalized_target
-            .explicit_gateway_slug
-            .clone()
-            .unwrap_or_else(|| gateway_slug_for_adapter(target.model.adapter_kind));
-        let gw_base = gw_url.trim_end_matches('/');
-        target.endpoint = Endpoint::from_owned(format!("{gw_base}/llm/{provider_slug}/"));
+    } else if let Some(gw_endpoint) = gateway_endpoint {
+        target.endpoint = Endpoint::from_owned(gw_endpoint);
     }
 
     if let Some(api_key) = &model_spec.api_key {
         target.auth = AuthData::from_single(api_key.expose_secret());
-    } else if gateway_base.is_some() {
-        if let Some(gw_token) = &gateway.token {
-            scrubber.register(AI_GATEWAY_TOKEN_ENV, gw_token);
+    } else if using_gateway {
+        if let Some(gw_token) = gateway.fallback_token(scrubber) {
             target.auth = AuthData::from_single(gw_token.expose_secret());
         } else if let AuthData::FromEnv(env_name) = &target.auth {
             if let Some(val) = std::env::var(env_name).ok().filter(|v| !v.is_empty()) {
@@ -733,7 +749,7 @@ async fn execute_llm_inner(
         .with_capture_content(true)
         .with_capture_reasoning_content(true)
         .with_capture_tool_calls(true);
-    if gateway_base.is_some() {
+    if using_gateway {
         let attribution = build_gateway_attribution_headers(exec);
         if !attribution.is_empty() {
             options = options.with_extra_headers(attribution);

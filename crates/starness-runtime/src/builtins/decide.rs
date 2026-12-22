@@ -5,7 +5,7 @@
 //! custom/self-hosted HTTP endpoints, with `@starness/secrets` resolution and trace redaction.
 
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Context, bail};
 use base64::Engine as _;
@@ -17,9 +17,7 @@ use indexmap::IndexMap;
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Map, Value, json};
 
-use crate::builtins::llm::{
-    AI_GATEWAY_TOKEN_ENV, GatewayEnvConfig, build_gateway_attribution_headers,
-};
+use crate::builtins::llm::{GatewayEnvConfig, build_gateway_attribution_headers};
 use crate::builtins::secrets::{
     SecretScrubber, resolve_optional_secret_value, resolve_secrets_in_value,
 };
@@ -67,26 +65,83 @@ async fn execute_decision_with_gateway(
     scrubber.scrub_outcome(res)
 }
 
-fn decide_gateway_slug(provider_str: &str) -> String {
-    match provider_str.trim().to_ascii_lowercase().as_str() {
-        "typesafe" | "jev" => "typesafe".to_owned(),
-        "gemini" | "google" => "gemini".to_owned(),
-        "openai" => "openai".to_owned(),
-        "openrouter" => "openrouter".to_owned(),
-        "cloudflare" => "cloudflare".to_owned(),
-        other => other.to_owned(),
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DecisionProviderKind {
+    TypeSafe,
+    Gemini,
+    OpenAi,
+    OpenRouter,
+    Cloudflare,
+}
+
+impl DecisionProviderKind {
+    fn parse(raw: &str) -> anyhow::Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "typesafe" | "jev" => Ok(Self::TypeSafe),
+            "gemini" | "google" => Ok(Self::Gemini),
+            "openai" => Ok(Self::OpenAi),
+            "openrouter" => Ok(Self::OpenRouter),
+            "cloudflare" => Ok(Self::Cloudflare),
+            other => bail!("unsupported decision provider `{other}`"),
+        }
+    }
+
+    fn gateway_slug(self) -> &'static str {
+        match self {
+            Self::TypeSafe => "typesafe",
+            Self::Gemini => "gemini",
+            Self::OpenAi => "openai",
+            Self::OpenRouter => "openrouter",
+            Self::Cloudflare => "cloudflare",
+        }
+    }
+
+    fn api_hint(self) -> &'static str {
+        match self {
+            Self::TypeSafe => "TypeSafe System One Decisions API",
+            Self::Gemini => "Google Gemini Decisions API",
+            Self::OpenAi => "OpenAI Decisions API (/v1/decisions)",
+            Self::OpenRouter => "OpenRouter Decisions API",
+            Self::Cloudflare => "Cloudflare Decisions API",
+        }
+    }
+
+    fn decision_rs_provider(self) -> Provider {
+        match self {
+            Self::TypeSafe => Provider::TypeSafe,
+            Self::Gemini => Provider::Gemini,
+            Self::OpenAi => Provider::OpenAi,
+            Self::OpenRouter => Provider::OpenRouter,
+            Self::Cloudflare => Provider::Cloudflare,
+        }
+    }
+
+    fn custom_endpoint(self, endpoint_url: &str) -> anyhow::Result<Endpoint> {
+        let ep = match self {
+            Self::TypeSafe => Endpoint::system_one(endpoint_url),
+            Self::Gemini => Endpoint::gemini_decisions(endpoint_url),
+            Self::OpenAi => Endpoint::openai_decisions(endpoint_url),
+            Self::OpenRouter => Endpoint::jev_decisions(endpoint_url),
+            Self::Cloudflare => Endpoint::clef_system_one(endpoint_url),
+        };
+        ep.with_context(|| format!("invalid custom decision endpoint `{endpoint_url}`"))
     }
 }
 
-/// Drop guard aborting the ephemeral loopback header-injection proxy once a single
-/// `decision-rs` call completes.
+/// Drop guard aborting the ephemeral loopback header-injection proxy and all of its active
+/// connection tasks once a single `decision-rs` call completes.
 struct GatewayHeaderProxyGuard {
     handle: tokio::task::JoinHandle<()>,
+    conns: Arc<Mutex<tokio::task::JoinSet<()>>>,
 }
 
 impl Drop for GatewayHeaderProxyGuard {
     fn drop(&mut self) {
         self.handle.abort();
+        self.conns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .abort_all();
     }
 }
 
@@ -109,7 +164,6 @@ async fn spawn_gateway_header_proxy(
     use hyper_util::rt::TokioIo;
     use hyper_util::service::TowerToHyperService;
     use std::convert::Infallible;
-    use std::sync::Arc;
     use std::time::Duration;
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -120,6 +174,8 @@ async fn spawn_gateway_header_proxy(
 
     let upstream = Arc::new(upstream_url);
     let headers = Arc::new(extra_headers);
+    let conns = Arc::new(Mutex::new(tokio::task::JoinSet::new()));
+    let conns_bg = Arc::clone(&conns);
     let handle = tokio::spawn(async move {
         loop {
             let Ok((stream, _)) = listener.accept().await else {
@@ -129,7 +185,11 @@ async fn spawn_gateway_header_proxy(
             let http = http.clone();
             let upstream = Arc::clone(&upstream);
             let headers = Arc::clone(&headers);
-            tokio::spawn(async move {
+            let mut set = conns_bg
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            while set.try_join_next().is_some() {}
+            set.spawn(async move {
                 let io = TokioIo::new(stream);
                 let svc = tower::service_fn(move |req: http::Request<Incoming>| {
                     let http = http.clone();
@@ -187,13 +247,14 @@ async fn spawn_gateway_header_proxy(
                     }
                 });
                 let _ = http1::Builder::new()
+                    .keep_alive(false)
                     .serve_connection(io, TowerToHyperService::new(svc))
                     .await;
             });
         }
     });
 
-    Ok((proxy_url, GatewayHeaderProxyGuard { handle }))
+    Ok((proxy_url, GatewayHeaderProxyGuard { handle, conns }))
 }
 
 async fn execute_decision_inner(
@@ -217,6 +278,7 @@ async fn execute_decision_inner(
         .get("provider")
         .and_then(Value::as_str)
         .unwrap_or("typesafe");
+    let provider_kind = DecisionProviderKind::parse(provider_str)?;
     let model_str = provider_obj
         .get("model")
         .and_then(Value::as_str)
@@ -235,14 +297,7 @@ async fn execute_decision_inner(
             supported_examples,
         } = PricingService::global().check_decision_model(provider_str, model_str)
     {
-        let api_hint = match provider_str.trim().to_ascii_lowercase().as_str() {
-            "openai" => "OpenAI Decisions API (/v1/decisions)",
-            "gemini" | "google" => "Google Gemini Decisions API",
-            "openrouter" => "OpenRouter Decisions API",
-            "cloudflare" => "Cloudflare Decisions API",
-            "typesafe" | "jev" => "TypeSafe System One Decisions API",
-            _ => "Decisions API",
-        };
+        let api_hint = provider_kind.api_hint();
         if supported_examples.is_empty() {
             bail!(
                 "model `{model_str}` ({detected_type}) does not support {api_hint} (pass a custom `endpoint` to override)"
@@ -263,24 +318,17 @@ async fn execute_decision_inner(
     let resolved_account_id =
         resolve_optional_secret_value(provider_obj.get("account_id"), "account_id", scrubber)?;
 
-    let gateway_base = if endpoint_opt.is_none() {
-        gateway.base_url.as_deref()
-    } else {
-        None
-    };
+    let gateway_endpoint_owned =
+        gateway.endpoint_url(endpoint_opt, "decide", provider_kind.gateway_slug());
+    let using_gateway = gateway_endpoint_owned.is_some();
 
-    let effective_api_key = if let Some(key) = resolved_api_key {
-        Some(key)
-    } else if gateway_base.is_some() {
-        if let Some(gw_token) = &gateway.token {
-            scrubber.register(AI_GATEWAY_TOKEN_ENV, gw_token);
-            Some(gw_token.clone())
+    let effective_api_key = resolved_api_key.or_else(|| {
+        if using_gateway {
+            gateway.fallback_token(scrubber)
         } else {
             None
         }
-    } else {
-        None
-    };
+    });
     let has_api_key = effective_api_key.is_some();
 
     let timeout_ms = obj
@@ -295,22 +343,17 @@ async fn execute_decision_inner(
     settings.timeout_ms = timeout_ms;
     let pool = shared_decision_http()?.clone();
 
-    let attribution_headers = if gateway_base.is_some() {
+    let attribution_headers = if using_gateway {
         build_gateway_attribution_headers(exec)
     } else {
         Vec::new()
     };
 
-    let gateway_endpoint_owned = gateway_base.map(|gw_url| {
-        let gw_base = gw_url.trim_end_matches('/');
-        let slug = decide_gateway_slug(provider_str);
-        format!("{gw_base}/decide/{slug}/")
-    });
     let effective_endpoint = endpoint_opt.or(gateway_endpoint_owned.as_deref());
 
     let mut _header_proxy_guard: Option<GatewayHeaderProxyGuard> = None;
-    let client_endpoint_owned: Option<String> = if !provider_str.eq_ignore_ascii_case("openai")
-        && gateway_base.is_some()
+    let client_endpoint_owned: Option<String> = if provider_kind != DecisionProviderKind::OpenAi
+        && using_gateway
         && !attribution_headers.is_empty()
     {
         if let Some(upstream_url) = effective_endpoint {
@@ -333,6 +376,7 @@ async fn execute_decision_inner(
 
     let openai_key_clone = effective_api_key.clone();
     let client = build_decision_client(
+        provider_kind,
         provider_str,
         model_str,
         client_endpoint,
@@ -377,7 +421,7 @@ async fn execute_decision_inner(
         ),
     );
 
-    if provider_str.eq_ignore_ascii_case("openai") {
+    if provider_kind == DecisionProviderKind::OpenAi {
         // Note: `starlark` enables `serde_json/arbitrary_precision`, which triggers serde#505 on
         // `#[serde(flatten)]` inside `decision-rs`'s OpenAI `NamedAnswer` decoder. We validate
         // configuration, inputs, images, and schema with `decision-rs` above, then execute and
@@ -597,7 +641,9 @@ async fn execute_decision_inner(
     }))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_decision_client(
+    provider_kind: DecisionProviderKind,
     provider_str: &str,
     model_str: &str,
     endpoint_opt: Option<&str>,
@@ -606,17 +652,8 @@ fn build_decision_client(
     pool: HttpClient,
     settings: Settings,
 ) -> anyhow::Result<Client> {
-    let norm = provider_str.trim().to_ascii_lowercase();
     if let Some(endpoint_url) = endpoint_opt {
-        let endpoint = match norm.as_str() {
-            "typesafe" | "jev" => Endpoint::system_one(endpoint_url),
-            "openrouter" => Endpoint::jev_decisions(endpoint_url),
-            "openai" => Endpoint::openai_decisions(endpoint_url),
-            "gemini" => Endpoint::gemini_decisions(endpoint_url),
-            "cloudflare" => Endpoint::clef_system_one(endpoint_url),
-            other => bail!("unsupported decision provider `{other}`"),
-        }
-        .with_context(|| format!("invalid custom decision endpoint `{endpoint_url}`"))?;
+        let endpoint = provider_kind.custom_endpoint(endpoint_url)?;
 
         let auth = match api_key_opt {
             Some(secret) => Auth::ApiKey(secret),
@@ -643,14 +680,7 @@ fn build_decision_client(
             .context("failed constructing custom-endpoint decision client");
     }
 
-    let provider = match norm.as_str() {
-        "typesafe" | "jev" => Provider::TypeSafe,
-        "gemini" => Provider::Gemini,
-        "openai" => Provider::OpenAi,
-        "openrouter" => Provider::OpenRouter,
-        "cloudflare" => Provider::Cloudflare,
-        other => bail!("unsupported decision provider `{other}`"),
-    };
+    let provider = provider_kind.decision_rs_provider();
 
     let api_key = api_key_opt.ok_or_else(|| {
         anyhow::anyhow!("missing API key for hosted decision provider `{provider_str}`")

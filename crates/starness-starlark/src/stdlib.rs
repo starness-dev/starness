@@ -1049,7 +1049,7 @@ def openrouter_decision(
         fail("openrouter_decision `model` must not be empty")
     resolved_key = api_key
     if resolved_key == None and endpoint == None:
-        resolved_key = __starness_secret__("OPENROUTER_API_KEY")
+        resolved_key = __starness_secret__("OPENROUTER_API_KEY", optional = True)
     return DecisionProvider(
         provider = "openrouter",
         model = resolved_model,
@@ -1075,9 +1075,9 @@ def cloudflare_decision(
     resolved_key = api_key
     if endpoint == None:
         if resolved_acct == None:
-            resolved_acct = __starness_secret__("CLOUDFLARE_ACCOUNT_ID")
+            resolved_acct = __starness_secret__("CLOUDFLARE_ACCOUNT_ID", optional = True)
         if resolved_key == None:
-            resolved_key = __starness_secret__("CLOUDFLARE_API_TOKEN")
+            resolved_key = __starness_secret__("CLOUDFLARE_API_TOKEN", optional = True)
     return DecisionProvider(
         provider = "cloudflare",
         model = resolved_model,

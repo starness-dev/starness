@@ -898,6 +898,7 @@ async fn spawn_or_rehydrate_instance(
         }
         snap
     };
+    server.timer_scheduler.flush().await;
 
     let initial_traces = trace_rx.drain();
     if !initial_traces.is_empty() {
@@ -981,12 +982,10 @@ async fn spawn_or_rehydrate_instance(
         }
         if !watch_live.finalized.load(Ordering::SeqCst)
             && let Ok(snap) = sync_and_maybe_finalize(&watch_server, &watch_live, None).await
+            && snap.status.is_terminal()
         {
-            watch_server.timer_scheduler.flush().await;
-            if snap.status.is_terminal() {
-                invoke_slot.update(0);
-                return;
-            }
+            invoke_slot.update(0);
+            return;
         }
         invoke_slot.update(initial_in_flight);
 
@@ -1007,7 +1006,6 @@ async fn spawn_or_rehydrate_instance(
                 invoke_slot.update(next_in_flight);
                 continue;
             };
-            watch_server.timer_scheduler.flush().await;
             if snap.status.is_terminal() {
                 invoke_slot.update(0);
                 break;
@@ -1032,6 +1030,8 @@ async fn sync_and_maybe_finalize(
                 .store
                 .get_instance(&live.machine_id, &live.instance_id)?
         {
+            drop(_p_guard);
+            server.timer_scheduler.flush().await;
             return Ok(existing);
         }
         let snap = live.capture_snapshot(forced_status).await;
@@ -1053,6 +1053,8 @@ async fn sync_and_maybe_finalize(
         live.actor.stop().await;
         live.actor.trace_hub().close();
     }
+
+    server.timer_scheduler.flush().await;
 
     Ok(snap)
 }
@@ -1991,6 +1993,7 @@ async fn dispatch_http_request(
                 let _ = state.remove_live(machine_id, instance_id);
                 cancel_all_timers(state, machine_id, instance_id, Some(&existing));
                 drop(_lifecycle_guard);
+                state.timer_scheduler.flush().await;
                 if let Err(err) = state.blob_store.drain_pending_deletes().await {
                     eprintln!("[serve] post-purge pending_blob_deletes drain failed: {err:#}");
                 }
@@ -2032,6 +2035,7 @@ async fn dispatch_http_request(
                 drop(_lifecycle_guard);
                 live.actor.stop().await;
                 live.actor.trace_hub().close();
+                state.timer_scheduler.flush().await;
                 state.notify_instance_waiters(machine_id, instance_id);
                 state.global_trace_notify.notify_waiters();
                 return Ok(res.json(StatusCode::OK, &serde_json::to_value(&cancelled_snap)?));
@@ -2054,6 +2058,7 @@ async fn dispatch_http_request(
                 state.global_trace_notify.notify_waiters();
             }
             drop(_lifecycle_guard);
+            state.timer_scheduler.flush().await;
             Ok(res.json(StatusCode::OK, &serde_json::to_value(&existing)?))
         }
 

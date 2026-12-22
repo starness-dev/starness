@@ -288,3 +288,327 @@ chart = statechart(
     serve_task.await.unwrap().unwrap();
     cb_task.abort();
 }
+
+#[derive(Clone, Copy)]
+enum FailingCallbackMode {
+    Http500,
+    StallBeyondTimeout,
+}
+
+async fn run_failing_callback_release_scenario(mode: FailingCallbackMode) {
+    let timeline: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let released = Arc::new(Notify::new());
+    let cb_hit = Arc::new(Notify::new());
+
+    let cb_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cb_addr = cb_listener.local_addr().unwrap();
+    let cb_hit_srv = Arc::clone(&cb_hit);
+    let cb_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = cb_listener.accept().await else {
+                break;
+            };
+            let mut buf = vec![0u8; 16384];
+            let Ok(n) = sock.read(&mut buf).await else {
+                continue;
+            };
+            if n == 0 {
+                continue;
+            }
+            cb_hit_srv.notify_waiters();
+            match mode {
+                FailingCallbackMode::Http500 => {
+                    let resp =
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                }
+                FailingCallbackMode::StallBeyondTimeout => {
+                    tokio::spawn(async move {
+                        let _keep_open = sock;
+                        tokio::time::sleep(Duration::from_secs(10)).await;
+                    });
+                }
+            }
+        }
+    });
+
+    let star_src = r#"
+S = state_space("working", "cooldown", "done")
+chart = statechart(
+    id = "failing_cb_timer",
+    initial = S.working,
+    states = {
+        S.working: state(
+            invoke = [invoke(
+                id = "job",
+                src = "slow_job",
+                on_done = S.cooldown,
+            )],
+        ),
+        S.cooldown: state(
+            after = [after(delay = 30000, target = S.done)],
+        ),
+        S.done: final_state(),
+    },
+)
+"#;
+    let compiled =
+        starness_starlark::compile_starlark_str("failing_cb_timer.star", star_src, None)
+            .expect("compile chart");
+
+    let job_gate = Arc::new(Notify::new());
+    let job_started = Arc::new(Notify::new());
+    let gate_clone = Arc::clone(&job_gate);
+    let started_clone = Arc::clone(&job_started);
+    let callbacks = HostCallbacks::with_builtins().on_async_service(
+        "slow_job",
+        move |_exec, _ctx, _input| {
+            let gate = Arc::clone(&gate_clone);
+            let started = Arc::clone(&started_clone);
+            async move {
+                started.notify_waiters();
+                gate.notified().await;
+                Ok(json!({"ok": true}))
+            }
+        },
+    );
+
+    let sim_clock = Arc::new(SimulatedClock::with_wall_epoch_ms(2_000_000));
+    let scheduler = Arc::new(
+        CloudTimerScheduler::new(format!("http://{cb_addr}/v1/internal/timers"), None)
+            .with_timeout(Duration::from_millis(120)),
+    );
+    let keep_awake = Arc::new(RecordingKeepAwake {
+        timeline: Arc::clone(&timeline),
+        released: Arc::clone(&released),
+    });
+
+    let shutdown = Arc::new(Notify::new());
+    let (listener, addr) = bind_serve_listener("127.0.0.1:0").await.unwrap();
+
+    let serve_task = tokio::spawn(serve_charts_http(
+        vec![ServeDefinition {
+            chart: compiled,
+            callbacks,
+            ui_sheet: None,
+        }],
+        listener,
+        ServeOptions {
+            bind_addr: addr.to_string(),
+            shutdown: Some(Arc::clone(&shutdown)),
+            clock: Some(Arc::clone(&sim_clock) as Arc<dyn starness_runtime::EngineClock>),
+            timer_scheduler: Some(Arc::clone(&scheduler) as Arc<dyn TimerScheduler>),
+            keep_awake: Some(keep_awake),
+            keep_awake_renew_interval: Some(Duration::from_secs(30)),
+            ..ServeOptions::default()
+        },
+    ));
+
+    let started_fut = job_started.notified();
+    let (st_create, created) = send_http_json(
+        addr,
+        "POST",
+        "/machines/failing_cb_timer/instances",
+        Some(&json!({"id": "inst-fail"})),
+    )
+    .await;
+    assert_eq!(st_create, 201, "create failed: {created}");
+    tokio::time::timeout(Duration::from_secs(5), started_fut)
+        .await
+        .expect("invoke should start");
+
+    let cb_hit_fut = cb_hit.notified();
+    let released_fut = released.notified();
+    job_gate.notify_waiters();
+
+    tokio::time::timeout(Duration::from_secs(2), cb_hit_fut)
+        .await
+        .expect("callback server should receive PUT");
+    tokio::time::timeout(Duration::from_secs(2), released_fut)
+        .await
+        .expect("keep-awake must still release after callback failure or timeout");
+
+    let events = timeline.lock().unwrap().clone();
+    assert!(
+        events.iter().any(|e| e == "keep_awake:acquire")
+            && events.iter().any(|e| e == "keep_awake:release"),
+        "expected acquire and release events, got {events:?}"
+    );
+
+    shutdown.notify_waiters();
+    serve_task.await.unwrap().unwrap();
+    cb_task.abort();
+}
+
+#[tokio::test]
+async fn cloud_timer_callback_http_500_releases_keep_awake_cleanly() {
+    run_failing_callback_release_scenario(FailingCallbackMode::Http500).await;
+}
+
+#[tokio::test]
+async fn cloud_timer_callback_timeout_releases_keep_awake_cleanly() {
+    run_failing_callback_release_scenario(FailingCallbackMode::StallBeyondTimeout).await;
+}
+
+#[tokio::test]
+async fn multi_instance_next_wake_at_epoch_ms_tracks_earliest_and_advances() {
+    let cb_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cb_addr = cb_listener.local_addr().unwrap();
+    let cb_payloads: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let cb_payloads_srv = Arc::clone(&cb_payloads);
+    let cb_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = cb_listener.accept().await else {
+                break;
+            };
+            let mut buf = vec![0u8; 16384];
+            let Ok(n) = sock.read(&mut buf).await else {
+                continue;
+            };
+            if n == 0 {
+                continue;
+            }
+            let raw = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let (_, body_str) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+            let parsed: Value = serde_json::from_str(body_str).unwrap_or(Value::Null);
+            // Brief delay verifies synchronous HTTP paths await `timer_scheduler.flush()`.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            cb_payloads_srv.lock().unwrap().push(parsed);
+            let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        }
+    });
+
+    let star_src = r#"
+S = state_space("waiting", "done")
+chart = statechart(
+    id = "multi_timer",
+    initial = S.waiting,
+    states = {
+        S.waiting: state(
+            after = [after(delay = 30000, target = S.done)],
+        ),
+        S.done: final_state(),
+    },
+)
+"#;
+    let compiled =
+        starness_starlark::compile_starlark_str("multi_timer.star", star_src, None)
+            .expect("compile chart");
+
+    let sim_clock = Arc::new(SimulatedClock::with_wall_epoch_ms(1_000_000));
+    let scheduler = Arc::new(CloudTimerScheduler::new(
+        format!("http://{cb_addr}/v1/internal/timers"),
+        None,
+    ));
+
+    let shutdown = Arc::new(Notify::new());
+    let (listener, addr) = bind_serve_listener("127.0.0.1:0").await.unwrap();
+
+    let serve_task = tokio::spawn(serve_charts_http(
+        vec![ServeDefinition {
+            chart: compiled,
+            callbacks: HostCallbacks::with_builtins(),
+            ui_sheet: None,
+        }],
+        listener,
+        ServeOptions {
+            bind_addr: addr.to_string(),
+            shutdown: Some(Arc::clone(&shutdown)),
+            clock: Some(Arc::clone(&sim_clock) as Arc<dyn starness_runtime::EngineClock>),
+            timer_scheduler: Some(Arc::clone(&scheduler) as Arc<dyn TimerScheduler>),
+            ..ServeOptions::default()
+        },
+    ));
+
+    // Instance 1 created at t=1_000_000 -> due at 1_030_000.
+    let (st1, _) = send_http_json(
+        addr,
+        "POST",
+        "/machines/multi_timer/instances",
+        Some(&json!({"id": "inst-early"})),
+    )
+    .await;
+    assert_eq!(st1, 201);
+    {
+        let payloads = cb_payloads.lock().unwrap();
+        assert_eq!(payloads.len(), 1, "initial create must flush timer callback");
+        assert_eq!(payloads[0]["action"], "schedule");
+        assert_eq!(payloads[0]["instance_id"], "inst-early");
+        assert_eq!(payloads[0]["due_at_epoch_ms"], 1_030_000);
+        assert_eq!(payloads[0]["next_wake_at_epoch_ms"], 1_030_000);
+    }
+
+    // Advance clock to t=1_010_000 and create Instance 2 -> due at 1_040_000.
+    sim_clock.advance_ms(10_000.0);
+    let (st2, _) = send_http_json(
+        addr,
+        "POST",
+        "/machines/multi_timer/instances",
+        Some(&json!({"id": "inst-late"})),
+    )
+    .await;
+    assert_eq!(st2, 201);
+    {
+        let payloads = cb_payloads.lock().unwrap();
+        assert_eq!(payloads.len(), 2, "second create must flush timer callback");
+        assert_eq!(payloads[1]["action"], "schedule");
+        assert_eq!(payloads[1]["instance_id"], "inst-late");
+        assert_eq!(payloads[1]["due_at_epoch_ms"], 1_040_000);
+        // Earliest deadline across both instances remains 1_030_000.
+        assert_eq!(payloads[1]["next_wake_at_epoch_ms"], 1_030_000);
+    }
+
+    // Tick before either is due returns the earliest deadline (1_030_000).
+    let (st_early, early_tick) = send_http_json(addr, "POST", "/internal/timers/tick", None).await;
+    assert_eq!(st_early, 200);
+    assert_eq!(early_tick["checked"], 0);
+    assert_eq!(early_tick["woken"], 0);
+    assert_eq!(early_tick["next_wake_at_epoch_ms"], 1_030_000);
+
+    // Advance past inst-early (1_035_000) and tick -> wakes inst-early, advances next wake to 1_040_000.
+    sim_clock.advance_ms(25_000.0);
+    let (st_mid, mid_tick) = send_http_json(addr, "POST", "/internal/timers/tick", None).await;
+    assert_eq!(st_mid, 200);
+    assert_eq!(mid_tick["checked"], 1);
+    assert_eq!(mid_tick["woken"], 1);
+    assert_eq!(mid_tick["next_wake_at_epoch_ms"], 1_040_000);
+    {
+        let payloads = cb_payloads.lock().unwrap();
+        let cancel_early = payloads
+            .iter()
+            .find(|p| p["action"] == "cancel" && p["instance_id"] == "inst-early")
+            .expect("expected cancel callback for inst-early");
+        assert_eq!(cancel_early["next_wake_at_epoch_ms"], 1_040_000);
+    }
+
+    // Cancel inst-late -> callback and tick both advance next_wake_at_epoch_ms to null.
+    let (st_del, _) = send_http_json(
+        addr,
+        "DELETE",
+        "/machines/multi_timer/instances/inst-late",
+        None,
+    )
+    .await;
+    assert_eq!(st_del, 200);
+    {
+        let payloads = cb_payloads.lock().unwrap();
+        let cancel_late = payloads
+            .iter()
+            .find(|p| p["action"] == "cancel" && p["instance_id"] == "inst-late")
+            .expect("expected cancel callback for inst-late after DELETE");
+        assert_eq!(cancel_late["next_wake_at_epoch_ms"], Value::Null);
+    }
+
+    let (st_empty, empty_tick) = send_http_json(addr, "POST", "/internal/timers/tick", None).await;
+    assert_eq!(st_empty, 200);
+    assert_eq!(empty_tick["checked"], 0);
+    assert_eq!(empty_tick["woken"], 0);
+    assert_eq!(empty_tick["next_wake_at_epoch_ms"], Value::Null);
+
+    shutdown.notify_waiters();
+    serve_task.await.unwrap().unwrap();
+    cb_task.abort();
+}

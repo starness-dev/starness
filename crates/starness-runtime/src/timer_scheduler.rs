@@ -145,7 +145,7 @@ impl TimerScheduler for InMemoryTimerScheduler {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct CloudTimerState {
     pending: BTreeMap<(String, String, String), i64>,
     outbox: VecDeque<Value>,
@@ -201,41 +201,69 @@ impl CloudTimerScheduler {
     /// Default per-callback HTTP timeout (`5 s`).
     pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 
-    /// Creates a new [`CloudTimerScheduler`] targeting `callback_url` with an optional bearer
-    /// token stored in [`SecretString`].
-    pub fn new(callback_url: impl Into<String>, bearer_token: Option<SecretString>) -> Self {
-        let client = reqwest::Client::builder()
-            .timeout(Self::DEFAULT_TIMEOUT)
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+    fn from_parts(
+        callback_url: String,
+        bearer_token: Option<SecretString>,
+        timeout: Duration,
+        client: reqwest::Client,
+        state: CloudTimerState,
+    ) -> Self {
         Self {
             inner: Arc::new(CloudTimerInner {
-                callback_url: callback_url.into(),
+                callback_url,
                 bearer_token,
-                timeout: Self::DEFAULT_TIMEOUT,
+                timeout,
                 client,
-                state: Mutex::new(CloudTimerState::default()),
+                state: Mutex::new(state),
                 drain_lock: AsyncMutex::new(()),
             }),
         }
     }
 
-    /// Overrides the per-request HTTP timeout.
+    /// Creates a new [`CloudTimerScheduler`] targeting `callback_url` with an optional bearer
+    /// token stored in [`SecretString`].
+    pub fn new(callback_url: impl Into<String>, bearer_token: Option<SecretString>) -> Self {
+        Self::from_parts(
+            callback_url.into(),
+            bearer_token,
+            Self::DEFAULT_TIMEOUT,
+            reqwest::Client::new(),
+            CloudTimerState::default(),
+        )
+    }
+
+    /// Overrides the per-request HTTP timeout while preserving any pending timer state and
+    /// queued callbacks.
     #[must_use]
     pub fn with_timeout(self, timeout: Duration) -> Self {
-        let client = reqwest::Client::builder()
-            .timeout(timeout)
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
-        Self {
-            inner: Arc::new(CloudTimerInner {
-                callback_url: self.inner.callback_url.clone(),
-                bearer_token: self.inner.bearer_token.clone(),
-                timeout,
-                client,
-                state: Mutex::new(CloudTimerState::default()),
-                drain_lock: AsyncMutex::new(()),
-            }),
+        match Arc::try_unwrap(self.inner) {
+            Ok(inner) => {
+                let state = inner
+                    .state
+                    .into_inner()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                Self::from_parts(
+                    inner.callback_url,
+                    inner.bearer_token,
+                    timeout,
+                    inner.client,
+                    state,
+                )
+            }
+            Err(shared) => {
+                let state = shared
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                Self::from_parts(
+                    shared.callback_url.clone(),
+                    shared.bearer_token.clone(),
+                    timeout,
+                    shared.client.clone(),
+                    state,
+                )
+            }
         }
     }
 
@@ -252,11 +280,13 @@ impl CloudTimerScheduler {
         }
         let token = std::env::var(TIMER_CALLBACK_TOKEN_ENV)
             .ok()
-            .filter(|v| !v.trim().is_empty())
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
             .or_else(|| {
                 std::env::var(crate::builtins::llm::AI_GATEWAY_TOKEN_ENV)
                     .ok()
-                    .filter(|v| !v.trim().is_empty())
+                    .map(|v| v.trim().to_owned())
+                    .filter(|v| !v.is_empty())
             })
             .map(SecretString::from);
         Some(Self::new(url.to_owned(), token))
@@ -399,5 +429,75 @@ impl TimerScheduler for CloudTimerScheduler {
         Box::pin(async move {
             drain_outbox(&self.inner).await;
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Instant;
+
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+    use tokio::sync::Notify;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn with_timeout_preserves_state_and_enforces_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let received_put = Arc::new(AtomicBool::new(false));
+        let received_notify = Arc::new(Notify::new());
+        let received_put_srv = Arc::clone(&received_put);
+        let received_notify_srv = Arc::clone(&received_notify);
+
+        // Accept the callback PUT and stall without responding so the timeout must fire.
+        let server = tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buf = vec![0u8; 4096];
+            if let Ok(n) = sock.read(&mut buf).await
+                && n > 0
+            {
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("PUT /timers ") {
+                    received_put_srv.store(true, Ordering::SeqCst);
+                    received_notify_srv.notify_waiters();
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        });
+
+        // Enqueue a timer on a plain OS thread (no Tokio runtime) so the callback stays in the
+        // outbox until `with_timeout` runs and `flush()` drains it.
+        let url = format!("http://{addr}/timers");
+        let scheduler = std::thread::spawn(move || {
+            let sched = CloudTimerScheduler::new(url, None);
+            sched.schedule("orders", "inst-1", "after:wait:0", 1_500_000);
+            sched.with_timeout(Duration::from_millis(100))
+        })
+        .join()
+        .expect("builder thread");
+
+        // Pending timer state must survive `with_timeout`.
+        assert_eq!(scheduler.next_wake_at_epoch_ms(), Some(1_500_000));
+
+        // Queued outbox payload must be delivered and bounded by the 100ms timeout (not 5s).
+        let started = Instant::now();
+        scheduler.flush().await;
+        let elapsed = started.elapsed();
+
+        assert!(
+            received_put.load(Ordering::SeqCst),
+            "queued outbox callback should be preserved across with_timeout and sent on flush"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "flush should obey with_timeout(100ms), took {elapsed:?}"
+        );
+
+        server.abort();
     }
 }

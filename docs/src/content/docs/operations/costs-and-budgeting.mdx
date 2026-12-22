@@ -73,7 +73,7 @@ Starness resolves per-call costs using a strict waterfall:
 1. **`BillingMode`**: `local` models record `$0.00` (`local_zero`) and are never flagged as unpriced; `subscription` agents record tokens and `equivalent_cost_usd` separately without adding to metered spend.
 2. **Provider-reported cost**: Direct cost fields from providers (e.g. OpenRouter `usage.cost`, `decision-rs` `reported_cost_usd`, Claude CLI `total_cost_usd`, ACP `usage_update.cost`).
 3. **Per-model override**: `pricing = model_pricing(...)` on `llm_model(...)`, `acp_agent(...)`, or `@starness/decide` providers.
-4. **User overrides file**: `~/.config/starness/pricing.json` (or `STARNESS_PRICING_OVERRIDES`) for org-wide custom rates (Crusoe, Fireworks, enterprise discounts, BYO hardware).
+4. **User overrides file**: `~/.config/starness/pricing.json` (or `STARNESS_PRICING_OVERRIDES`) for org-wide custom rates (Crusoe, Mistral, Fireworks, enterprise discounts, BYO hardware). Primary providers such as `crusoe/*` and `mistral/*` also resolve through `STARNESS_AI_GATEWAY_URL` when no explicit `endpoint` is set.
 5. **`models.dev` catalog**: Starness ships with a compact vendored snapshot of [`models.dev/api.json?type=all`](https://models.dev) (covering both chat and specialized `decision` models, pricing, and capabilities) for instant offline lookups, and automatically refreshes a local cache every 24 hours in the background (with ETag conditional requests and graceful offline fallback). This same catalog powers `starness pricing`, `starness models`, and `starness check` model validation.
 
 ### Managing the Pricing Cache
@@ -103,8 +103,8 @@ Override pricing per model in Starlark:
 load("@starness/llm", "llm_model", "model_pricing")
 
 CUSTOM_MODEL = llm_model(
-    model = "deepseek-v4",
-    endpoint = "https://api.crusoe.ai/v1",
+    model = "crusoe/deepseek-v4",
+    endpoint = "https://api.inference.crusoecloud.com/v1/",
     pricing = model_pricing(
         input_per_million = 0.50,
         output_per_million = 1.50,

@@ -47,12 +47,14 @@ For programmatic embedding in Rust, `ServeOptions` exposes:
 | `GET /machines/:machine/instances/:id/trace` | Per-instance SSE stream (`text/event-stream`, or `?format=jsonl`). Supports `?after=<seq>` (precedence over `Last-Event-ID`; returns `400` on invalid integer) and stays open for parked non-terminal instances until woken, completed, cancelled, or purged. |
 | `GET /machines/:machine/instances/:id/usage` | Token counts, USD cost breakdown, and remaining budget for the instance |
 | `POST /machines/:machine/instances/:id/wake` | Idempotently rehydrate a sleeping instance and fire due `WallEpochMs` timers; returns `{woke, instance?, status?, next_wake_at_epoch_ms}` |
-| `POST /internal/timers/tick` | Bounded sweep waking due sleeping instances using the server clock (`{"limit"?: 1..=1000}`, default `100`); returns `{checked, woken, failed}` |
+| `POST /internal/timers/tick` | Bounded sweep waking due sleeping instances using the server clock (`{"limit"?: 1..=1000}`, default `100`); returns `{checked, woken, failed, next_wake_at_epoch_ms}` |
 | `DELETE /machines/:machine/instances/:id` | Cancel an instance. With `?purge=true` (requires `--allow-purge` and a terminal status), atomically queues blob object keys in `pending_blob_deletes`, deletes DB rows, and drains raw objects via `object_store` (retried automatically on restart) |
 
 ## Scale-to-Zero Timers
 
-Non-terminal `InstanceSnapshot` responses include `next_wake_at_epoch_ms` (derived strictly from persisted `WallEpochMs` deadlines in `pending_timers` and `pending_raises`, ignoring simulated `RelativeMs` entries). Embedders can attach a custom `TimerScheduler` via `ServeOptions::timer_scheduler` to schedule and cancel external wakeups (Cloud Tasks, SQS, Redis delayed queues), and inject an `EngineClock` via `ServeOptions::clock` for deterministic tests. `POST /internal/timers/tick` rejects unknown fields (including client-supplied timestamps) and `limit: 0` with `400 Bad Request`, and isolates per-instance wakeup errors so one failing instance does not abort the sweep.
+Non-terminal `InstanceSnapshot` responses include `next_wake_at_epoch_ms`, computed strictly from persisted `WallEpochMs` deadlines in `pending_timers` and `pending_raises` (ignoring simulated `RelativeMs` entries). `POST /internal/timers/tick` also returns `next_wake_at_epoch_ms` with the earliest remaining deadline across all active instances (or `null` when none remain), rejects unknown fields and `limit: 0` with `400 Bad Request`, and isolates per-instance wakeup errors so one failing instance does not abort the sweep.
+
+To push schedule updates to an external scheduler, set `STARNESS_TIMER_CALLBACK_URL`. When set, `starness serve` sends idempotent HTTP `PUT` JSON callbacks (`action`, `machine`, `instance_id`, `timer_id`, `due_at_epoch_ms`, and `next_wake_at_epoch_ms`) and flushes queued callbacks before returning from synchronous HTTP routes or releasing a keep-awake lease. Set `STARNESS_TIMER_CALLBACK_TOKEN` to authenticate those callbacks with `Authorization: Bearer <token>` (if unset, `starness serve` falls back to `STARNESS_AI_GATEWAY_TOKEN`). Embedders can also attach a custom `TimerScheduler` via `ServeOptions::timer_scheduler` or inject an `EngineClock` via `ServeOptions::clock` for deterministic tests.
 
 ## Example `curl` Session
 

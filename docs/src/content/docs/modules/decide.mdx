@@ -111,6 +111,10 @@ All providers accept `model` (omit or pass `None` to use the provider default), 
 | `openrouter_decision(model=None, *, api_key=None, endpoint=None)` | `"typesafe/jev-1.14"` | `OPENROUTER_API_KEY` |
 | `cloudflare_decision(model=None, *, account_id=None, api_key=None, endpoint=None)` | `"clef"` | `CLOUDFLARE_ACCOUNT_ID` + `CLOUDFLARE_API_TOKEN` |
 
+### AI gateway routing
+
+Set `STARNESS_AI_GATEWAY_URL` to route `@starness/decide` calls that omit an explicit `endpoint` through `<STARNESS_AI_GATEWAY_URL>/decide/<provider>/` (`typesafe`, `openai`, `gemini`, `openrouter`, or `cloudflare`). Starness attaches `X-Starness-Machine`, `X-Starness-Run-Id`, and `X-Starness-State` attribution headers on every gateway request. When a provider constructor uses its default secret and that secret is unset, Starness falls back to `STARNESS_AI_GATEWAY_TOKEN`. Passing an explicit `endpoint` bypasses the gateway.
+
 ### Model Validation & Discovery
 
 Hosted Decisions API endpoints (such as OpenAI's `POST /v1/decisions`) only accept dedicated decision-capable models (e.g. `gpt-6-luna`), not general chat models like `gpt-5.4-mini`.
