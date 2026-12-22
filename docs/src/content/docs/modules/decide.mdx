@@ -101,9 +101,9 @@ Provide exactly one of `path` or `base64`.
 
 ## Decision Providers
 
-All providers accept `model` (omit or pass `None` to use the provider default), `api_key` (defaults to the provider's `@starness/secrets` env/keychain secret when `endpoint` is omitted), and optional custom `endpoint`:
+All providers accept `model` (omit or pass `None` to use the provider default), `api_key` (when omitted and `endpoint` is not set, Starness reads the provider's default environment variable at runtime, matching `@starness/llm`, and scrubs it from traces; pass `api_key = secret("...")` to declare a required secret in `starness inspect` or load from OS keychain/file), and optional custom `endpoint`:
 
-| Constructor | Default Model | Default Secret |
+| Constructor | Default Model | Default Env Var |
 | :--- | :--- | :--- |
 | `jev(model=None, *, api_key=None, endpoint=None)` | `"jev-1.14.0"` | `TYPESAFE_API_KEY` |
 | `openai_decision(model=None, *, api_key=None, endpoint=None)` | `"gpt-6-luna"` | `OPENAI_API_KEY` |
@@ -113,7 +113,7 @@ All providers accept `model` (omit or pass `None` to use the provider default), 
 
 ### AI gateway routing
 
-Set `STARNESS_AI_GATEWAY_URL` to route `@starness/decide` calls that omit an explicit `endpoint` through `<STARNESS_AI_GATEWAY_URL>/decide/<provider>/` (`typesafe`, `openai`, `gemini`, `openrouter`, or `cloudflare`). Starness attaches `X-Starness-Machine`, `X-Starness-Run-Id`, and `X-Starness-State` attribution headers on every gateway request. When a provider constructor uses its default secret and that secret is unset, Starness falls back to `STARNESS_AI_GATEWAY_TOKEN`. Passing an explicit `endpoint` bypasses the gateway.
+Set `STARNESS_AI_GATEWAY_URL` to route `@starness/decide` calls that omit an explicit `endpoint` through `<STARNESS_AI_GATEWAY_URL>/decide/<provider>/` (`typesafe`, `openai`, `gemini`, `openrouter`, or `cloudflare`). Starness attaches `X-Starness-Machine`, `X-Starness-Run-Id`, and `X-Starness-State` attribution headers on every gateway request. When `api_key` is omitted and the provider's default environment variable is unset, Starness falls back to `STARNESS_AI_GATEWAY_TOKEN`. If neither the default environment variable nor `STARNESS_AI_GATEWAY_TOKEN` is set, the call fails with an error naming the required environment variable. Explicit `api_key = secret(...)` declarations remain required in `starness inspect` and fail immediately if missing. Passing an explicit `endpoint` bypasses the gateway.
 
 ### Model Validation & Discovery
 

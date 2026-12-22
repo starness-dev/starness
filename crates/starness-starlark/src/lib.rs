@@ -716,10 +716,9 @@ chart = machine(
         else {
             panic!("expected Decide effect");
         };
-        assert_eq!(
-            provider.as_literal().unwrap()["api_key"]["$starness_secret"]["name"],
-            "TYPESAFE_API_KEY"
-        );
+        let prov = provider.as_literal().unwrap();
+        assert_eq!(prov["provider"], "typesafe");
+        assert!(prov["api_key"].is_null());
         let q = questions.as_literal().unwrap();
         assert_eq!(q["refund"]["kind"], "noul");
         assert_eq!(q["team"]["options"][0][0], "BILLING");

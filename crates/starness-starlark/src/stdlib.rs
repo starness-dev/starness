@@ -978,13 +978,10 @@ def jev(
     resolved_model = "jev-1.14.0" if model == None else model
     if resolved_model == "":
         fail("jev `model` must not be empty")
-    resolved_key = api_key
-    if resolved_key == None and endpoint == None:
-        resolved_key = __starness_secret__("TYPESAFE_API_KEY", optional = True)
     return DecisionProvider(
         provider = "typesafe",
         model = resolved_model,
-        api_key = resolved_key,
+        api_key = api_key,
         endpoint = endpoint,
         billing = _normalize_billing(billing),
         pricing = pricing,
@@ -1001,13 +998,10 @@ def gemini_decision(
     resolved_model = "gemini-decision-1" if model == None else model
     if resolved_model == "":
         fail("gemini_decision `model` must not be empty")
-    resolved_key = api_key
-    if resolved_key == None and endpoint == None:
-        resolved_key = __starness_secret__("GEMINI_API_KEY", optional = True)
     return DecisionProvider(
         provider = "gemini",
         model = resolved_model,
-        api_key = resolved_key,
+        api_key = api_key,
         endpoint = endpoint,
         billing = _normalize_billing(billing),
         pricing = pricing,
@@ -1024,13 +1018,10 @@ def openai_decision(
     resolved_model = "gpt-6-luna" if model == None else model
     if resolved_model == "":
         fail("openai_decision `model` must not be empty")
-    resolved_key = api_key
-    if resolved_key == None and endpoint == None:
-        resolved_key = __starness_secret__("OPENAI_API_KEY", optional = True)
     return DecisionProvider(
         provider = "openai",
         model = resolved_model,
-        api_key = resolved_key,
+        api_key = api_key,
         endpoint = endpoint,
         billing = _normalize_billing(billing),
         pricing = pricing,
@@ -1047,13 +1038,10 @@ def openrouter_decision(
     resolved_model = "typesafe/jev-1.14" if model == None else model
     if resolved_model == "":
         fail("openrouter_decision `model` must not be empty")
-    resolved_key = api_key
-    if resolved_key == None and endpoint == None:
-        resolved_key = __starness_secret__("OPENROUTER_API_KEY", optional = True)
     return DecisionProvider(
         provider = "openrouter",
         model = resolved_model,
-        api_key = resolved_key,
+        api_key = api_key,
         endpoint = endpoint,
         billing = _normalize_billing(billing),
         pricing = pricing,
@@ -1071,18 +1059,11 @@ def cloudflare_decision(
     resolved_model = "clef" if model == None else model
     if resolved_model == "":
         fail("cloudflare_decision `model` must not be empty")
-    resolved_acct = account_id
-    resolved_key = api_key
-    if endpoint == None:
-        if resolved_acct == None:
-            resolved_acct = __starness_secret__("CLOUDFLARE_ACCOUNT_ID", optional = True)
-        if resolved_key == None:
-            resolved_key = __starness_secret__("CLOUDFLARE_API_TOKEN", optional = True)
     return DecisionProvider(
         provider = "cloudflare",
         model = resolved_model,
-        api_key = resolved_key,
-        account_id = resolved_acct,
+        api_key = api_key,
+        account_id = account_id,
         endpoint = endpoint,
         billing = _normalize_billing(billing),
         pricing = pricing,

@@ -1854,7 +1854,7 @@ chart = statechart(
     }
 
     #[test]
-    fn default_decide_secrets_are_optional_while_explicit_secrets_stay_required() {
+    fn default_decide_omits_implicit_secrets_while_explicit_secrets_stay_required() {
         let zero_secret_src = r#"
 load("@starness/decide", "jev", "gemini_decision", "openai_decision", "invoke_decision", "noul")
 
@@ -1899,17 +1899,10 @@ chart = statechart(
                 .expect("compile zero-secret decide chart");
         let report = inspect_compiled_chart(&compiled);
         assert!(
-            report.secrets.iter().all(|s| s.optional),
-            "default jev/gemini_decision/openai_decision secrets must all be optional: {:?}",
+            report.secrets.is_empty(),
+            "bare jev/gemini_decision/openai_decision must emit 0 entries in report.secrets (matching invoke_llm): {:?}",
             report.secrets
         );
-        for name in ["TYPESAFE_API_KEY", "GEMINI_API_KEY", "OPENAI_API_KEY"] {
-            assert!(
-                report.secrets.iter().any(|s| s.name == name && s.optional),
-                "expected optional secret `{name}` in {:?}",
-                report.secrets
-            );
-        }
 
         let explicit_src = r#"
 load("@starness/decide", "jev", "invoke_decision", "noul")

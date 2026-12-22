@@ -96,6 +96,16 @@ impl DecisionProviderKind {
         }
     }
 
+    fn api_key_env(self) -> &'static str {
+        match self {
+            Self::TypeSafe => "TYPESAFE_API_KEY",
+            Self::Gemini => "GEMINI_API_KEY",
+            Self::OpenAi => "OPENAI_API_KEY",
+            Self::OpenRouter => "OPENROUTER_API_KEY",
+            Self::Cloudflare => "CLOUDFLARE_API_TOKEN",
+        }
+    }
+
     fn api_hint(self) -> &'static str {
         match self {
             Self::TypeSafe => "TypeSafe System One Decisions API",
@@ -313,22 +323,48 @@ async fn execute_decision_inner(
         );
     }
 
-    let resolved_api_key =
+    let explicit_api_key =
         resolve_optional_secret_value(provider_obj.get("api_key"), "api_key", scrubber)?;
-    let resolved_account_id =
+    let explicit_account_id =
         resolve_optional_secret_value(provider_obj.get("account_id"), "account_id", scrubber)?;
 
     let gateway_endpoint_owned =
         gateway.endpoint_url(endpoint_opt, "decide", provider_kind.gateway_slug());
     let using_gateway = gateway_endpoint_owned.is_some();
 
-    let effective_api_key = resolved_api_key.or_else(|| {
+    let default_env_var = provider_kind.api_key_env();
+    let effective_api_key = if let Some(key) = explicit_api_key {
+        Some(key)
+    } else if endpoint_opt.is_some() {
+        None
+    } else if let Some(env_key) = resolve_env_secret(default_env_var, scrubber) {
+        Some(env_key)
+    } else if using_gateway {
+        gateway.fallback_token(scrubber)
+    } else {
+        None
+    };
+
+    if endpoint_opt.is_none() && effective_api_key.is_none() {
         if using_gateway {
-            gateway.fallback_token(scrubber)
-        } else {
-            None
+            bail!(
+                "missing API key for decision provider `{provider_str}`: set `{default_env_var}` or `{}`",
+                crate::builtins::llm::AI_GATEWAY_TOKEN_ENV,
+            );
         }
-    });
+        bail!(
+            "missing API key for decision provider `{provider_str}`: set `{default_env_var}` or pass `api_key = secret(\"{default_env_var}\")`"
+        );
+    }
+
+    let resolved_account_id = if let Some(acct) = explicit_account_id {
+        Some(acct)
+    } else if endpoint_opt.is_none() && provider_kind == DecisionProviderKind::Cloudflare {
+        resolve_env_secret("CLOUDFLARE_ACCOUNT_ID", scrubber)
+    } else {
+        None
+    };
+
     let has_api_key = effective_api_key.is_some();
 
     let timeout_ms = obj
@@ -683,7 +719,10 @@ fn build_decision_client(
     let provider = provider_kind.decision_rs_provider();
 
     let api_key = api_key_opt.ok_or_else(|| {
-        anyhow::anyhow!("missing API key for hosted decision provider `{provider_str}`")
+        anyhow::anyhow!(
+            "missing API key for hosted decision provider `{provider_str}`: set `{}`",
+            provider_kind.api_key_env()
+        )
     })?;
     let parsed_model = model_str
         .parse::<Model>()
@@ -709,6 +748,16 @@ fn build_decision_client(
     builder
         .build()
         .with_context(|| format!("failed building `{provider_str}` decision client"))
+}
+
+fn resolve_env_secret(env_var: &str, scrubber: &mut SecretScrubber) -> Option<SecretString> {
+    let val = std::env::var(env_var).ok()?;
+    if val.trim().is_empty() {
+        return None;
+    }
+    let secret = SecretString::from(val);
+    scrubber.register(env_var, &secret);
+    Some(secret)
 }
 
 fn build_evidence_input(raw: &Value, scrubber: &mut SecretScrubber) -> anyhow::Result<Input> {
@@ -1455,169 +1504,378 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn gateway_routing_attaches_attribution_headers_and_falls_back_to_gateway_token() {
+    struct ScopedEnvVar {
+        key: &'static str,
+        prev: Option<String>,
+    }
+
+    impl ScopedEnvVar {
+        fn set(key: &'static str, value: Option<&str>) -> Self {
+            let prev = std::env::var(key).ok();
+            // SAFETY: callers hold `crate::builtins::secrets::TEST_ENV_LOCK`.
+            unsafe {
+                match value {
+                    Some(v) => std::env::set_var(key, v),
+                    None => std::env::remove_var(key),
+                }
+            }
+            Self { key, prev }
+        }
+    }
+
+    impl Drop for ScopedEnvVar {
+        fn drop(&mut self) {
+            // SAFETY: callers hold `crate::builtins::secrets::TEST_ENV_LOCK`.
+            unsafe {
+                match &self.prev {
+                    Some(v) => std::env::set_var(self.key, v),
+                    None => std::env::remove_var(self.key),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bare_jev_uses_env_key_when_set() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
+        let _env_lock = crate::builtins::secrets::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _env_guard = ScopedEnvVar::set("TYPESAFE_API_KEY", Some("ts_env_secret_123"));
 
-        let server = tokio::spawn(async move {
-            let mut captured = Vec::new();
-            for idx in 0..2 {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            let server = tokio::spawn(async move {
                 let (mut sock, _) = listener.accept().await.unwrap();
                 let mut buf = vec![0u8; 32768];
                 let n = sock.read(&mut buf).await.unwrap();
                 let req_str = String::from_utf8_lossy(&buf[..n]).into_owned();
-                captured.push(req_str);
-
-                let body = if idx == 0 {
-                    // TypeSafe System One response format
-                    json!({
-                        "model": "jev-1.14.0",
-                        "answers": {
-                            "urgent": { "type": "noul", "noul": 0.91 }
-                        },
-                        "usage": {
-                            "input_tokens": 12,
-                            "output_tokens": 0,
-                            "total_tokens": 12
-                        }
-                    })
-                    .to_string()
-                } else {
-                    // OpenAI Decisions response format
-                    json!({
-                        "id": "dec-oai-1",
-                        "model": "gpt-6-luna",
-                        "answers": [
-                            { "name": "urgent", "type": "predicate", "probability": 0.87 }
-                        ],
-                        "usage": {
-                            "input_tokens": 15,
-                            "output_tokens": 0,
-                            "total_tokens": 15
-                        }
-                    })
-                    .to_string()
-                };
+                let body = json!({
+                    "model": "jev-1.14.0",
+                    "answers": {
+                        "urgent": { "type": "noul", "noul": 0.92 }
+                    },
+                    "usage": {
+                        "input_tokens": 10,
+                        "output_tokens": 0,
+                        "total_tokens": 10
+                    }
+                })
+                .to_string();
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
                 sock.write_all(resp.as_bytes()).await.unwrap();
                 let _ = sock.shutdown().await;
-            }
-            captured
+                req_str
+            });
+
+            let hub = crate::trace::TraceHub::with_instance_context(
+                "env_decide",
+                Some("run-env-1".to_owned()),
+                0,
+                std::collections::HashMap::new(),
+                64,
+            );
+            let exec = ExecCtx::new(Some(Arc::clone(&hub)), None);
+            let gw = GatewayEnvConfig {
+                base_url: Some(format!("http://{addr}/gw")),
+                token: Some(SecretString::from("unused_gateway_token".to_owned())),
+            };
+
+            let out = execute_decision_with_gateway(
+                &exec,
+                Value::Null,
+                json!({
+                    "provider": {
+                        "provider": "typesafe",
+                        "model": "jev-1.14.0",
+                        "api_key": null
+                    },
+                    "evidence": "Database is down",
+                    "questions": {
+                        "urgent": { "kind": "noul", "instructions": "Is this urgent?" }
+                    }
+                }),
+                gw,
+            )
+            .await
+            .expect("bare jev() should succeed with TYPESAFE_API_KEY env var");
+            assert_eq!(out["answers"]["urgent"]["value"], true);
+            assert!(
+                exec.scrub_text("leaked ts_env_secret_123")
+                    .contains("<secret:TYPESAFE_API_KEY>")
+            );
+
+            let req = server.await.unwrap();
+            let req_lower = req.to_ascii_lowercase();
+            assert!(
+                req_lower.contains("authorization: bearer ts_env_secret_123"),
+                "expected TYPESAFE_API_KEY to be sent, got:\n{req}"
+            );
+            assert!(
+                !req_lower.contains("unused_gateway_token"),
+                "env key must take precedence over gateway fallback token"
+            );
         });
+    }
 
-        let hub = crate::trace::TraceHub::with_instance_context(
-            "triage_decide",
-            Some("run-dec-42".to_owned()),
-            0,
-            std::collections::HashMap::new(),
-            64,
-        );
-        let meta = crate::exec_ctx::InvokeMeta {
-            invoke_id: "inv-dec-1".to_owned(),
-            state: "score_ticket".to_owned(),
-            src: "decide".to_owned(),
-            ordinal: 0,
-            branch_name: None,
-        };
-        let exec = ExecCtx::new(Some(std::sync::Arc::clone(&hub)), Some(meta));
-        let gw = GatewayEnvConfig {
-            base_url: Some(format!("http://{addr}/gw")),
-            token: Some(SecretString::from("st_sp_decide_gw_secret".to_owned())),
-        };
+    #[test]
+    fn bare_jev_fails_hard_when_neither_env_nor_gateway_is_set() {
+        let _env_lock = crate::builtins::secrets::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _env_guard = ScopedEnvVar::set("TYPESAFE_API_KEY", None);
 
-        // 1. TypeSafe `jev()` with optional missing key falls back to gateway token and sends
-        // attribution headers through the loopback proxy.
-        let out_jev = execute_decision_with_gateway(
-            &exec,
-            Value::Null,
-            json!({
-                "provider": {
-                    "provider": "typesafe",
-                    "model": "jev-1.14.0",
-                    "api_key": {
-                        "$starness_secret": {
-                            "name": "STARNESS_TEST_UNSET_TYPESAFE_KEY",
-                            "source": "env",
-                            "service": "starness",
-                            "prefix": "",
-                            "optional": true
-                        }
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let err = execute_decision_with_gateway(
+                &ExecCtx::empty(),
+                Value::Null,
+                json!({
+                    "provider": {
+                        "provider": "typesafe",
+                        "model": "jev-1.14.0",
+                        "api_key": null
+                    },
+                    "evidence": "test",
+                    "questions": {
+                        "urgent": { "kind": "noul", "instructions": "Is this urgent?" }
                     }
-                },
-                "evidence": "Production database is down",
-                "questions": {
-                    "urgent": { "kind": "noul", "instructions": "Is this urgent?" }
-                }
-            }),
-            gw.clone(),
-        )
-        .await
-        .expect("jev gateway call should succeed");
-        assert_eq!(out_jev["answers"]["urgent"]["value"], true);
+                }),
+                GatewayEnvConfig::default(),
+            )
+            .await
+            .expect_err("bare jev() without TYPESAFE_API_KEY or gateway must fail hard");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("TYPESAFE_API_KEY"),
+                "error must name TYPESAFE_API_KEY, got: {msg}"
+            );
+        });
+    }
 
-        // 2. OpenAI `openai_decision()` with optional missing key falls back to gateway token
-        // and sends attribution headers directly.
-        let out_oai = execute_decision_with_gateway(
-            &exec,
-            Value::Null,
-            json!({
-                "provider": {
-                    "provider": "openai",
-                    "model": "gpt-6-luna",
-                    "api_key": {
-                        "$starness_secret": {
-                            "name": "STARNESS_TEST_UNSET_OPENAI_KEY",
-                            "source": "env",
-                            "service": "starness",
-                            "prefix": "",
-                            "optional": true
+    #[test]
+    fn explicit_secret_fails_hard_when_missing_even_with_gateway() {
+        let _env_lock = crate::builtins::secrets::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _env_guard = ScopedEnvVar::set("STARNESS_TEST_UNSET_EXPLICIT_TYPESAFE_KEY", None);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let gw = GatewayEnvConfig {
+                base_url: Some("http://127.0.0.1:1/gw".to_owned()),
+                token: Some(SecretString::from("st_sp_gw_token".to_owned())),
+            };
+            let err = execute_decision_with_gateway(
+                &ExecCtx::empty(),
+                Value::Null,
+                json!({
+                    "provider": {
+                        "provider": "typesafe",
+                        "model": "jev-1.14.0",
+                        "api_key": {
+                            "$starness_secret": {
+                                "name": "STARNESS_TEST_UNSET_EXPLICIT_TYPESAFE_KEY",
+                                "source": "env",
+                                "service": "starness",
+                                "prefix": "",
+                                "optional": false
+                            }
                         }
+                    },
+                    "evidence": "test",
+                    "questions": {
+                        "urgent": { "kind": "noul", "instructions": "Is this urgent?" }
                     }
-                },
-                "evidence": "Production database is down",
-                "questions": {
-                    "urgent": { "kind": "noul", "instructions": "Is this urgent?" }
+                }),
+                gw,
+            )
+            .await
+            .expect_err("explicit required secret must fail hard when missing");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("STARNESS_TEST_UNSET_EXPLICIT_TYPESAFE_KEY"),
+                "error must name missing explicit secret, got: {msg}"
+            );
+        });
+    }
+
+    #[test]
+    fn gateway_routing_attaches_attribution_headers_and_falls_back_to_gateway_token() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let _env_lock = crate::builtins::secrets::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ts_guard = ScopedEnvVar::set("TYPESAFE_API_KEY", None);
+        let _oai_guard = ScopedEnvVar::set("OPENAI_API_KEY", None);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            let server = tokio::spawn(async move {
+                let mut captured = Vec::new();
+                for idx in 0..2 {
+                    let (mut sock, _) = listener.accept().await.unwrap();
+                    let mut buf = vec![0u8; 32768];
+                    let n = sock.read(&mut buf).await.unwrap();
+                    let req_str = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    captured.push(req_str);
+
+                    let body = if idx == 0 {
+                        // TypeSafe System One response format
+                        json!({
+                            "model": "jev-1.14.0",
+                            "answers": {
+                                "urgent": { "type": "noul", "noul": 0.91 }
+                            },
+                            "usage": {
+                                "input_tokens": 12,
+                                "output_tokens": 0,
+                                "total_tokens": 12
+                            }
+                        })
+                        .to_string()
+                    } else {
+                        // OpenAI Decisions response format
+                        json!({
+                            "id": "dec-oai-1",
+                            "model": "gpt-6-luna",
+                            "answers": [
+                                { "name": "urgent", "type": "predicate", "probability": 0.87 }
+                            ],
+                            "usage": {
+                                "input_tokens": 15,
+                                "output_tokens": 0,
+                                "total_tokens": 15
+                            }
+                        })
+                        .to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                    let _ = sock.shutdown().await;
                 }
-            }),
-            gw,
-        )
-        .await
-        .expect("openai gateway call should succeed");
-        assert_eq!(out_oai["answers"]["urgent"]["value"], true);
+                captured
+            });
 
-        assert!(
-            exec.scrub_text("leaked st_sp_decide_gw_secret")
-                .contains("<secret:STARNESS_AI_GATEWAY_TOKEN>")
-        );
+            let hub = crate::trace::TraceHub::with_instance_context(
+                "triage_decide",
+                Some("run-dec-42".to_owned()),
+                0,
+                std::collections::HashMap::new(),
+                64,
+            );
+            let meta = crate::exec_ctx::InvokeMeta {
+                invoke_id: "inv-dec-1".to_owned(),
+                state: "score_ticket".to_owned(),
+                src: "decide".to_owned(),
+                ordinal: 0,
+                branch_name: None,
+            };
+            let exec = ExecCtx::new(Some(std::sync::Arc::clone(&hub)), Some(meta));
+            let gw = GatewayEnvConfig {
+                base_url: Some(format!("http://{addr}/gw")),
+                token: Some(SecretString::from("st_sp_decide_gw_secret".to_owned())),
+            };
 
-        let captured = server.await.unwrap();
-        let req_jev = &captured[0];
-        let req_jev_lower = req_jev.to_ascii_lowercase();
-        assert!(
-            req_jev.starts_with("POST /gw/decide/typesafe/ "),
-            "unexpected typesafe decide path:\n{req_jev}"
-        );
-        assert!(req_jev_lower.contains("authorization: bearer st_sp_decide_gw_secret"));
-        assert!(req_jev_lower.contains("x-starness-machine: triage_decide"));
-        assert!(req_jev_lower.contains("x-starness-run-id: run-dec-42"));
-        assert!(req_jev_lower.contains("x-starness-state: score_ticket"));
+            // 1. Bare `jev()` with unset TYPESAFE_API_KEY falls back to gateway token and sends
+            // attribution headers through the loopback proxy.
+            let out_jev = execute_decision_with_gateway(
+                &exec,
+                Value::Null,
+                json!({
+                    "provider": {
+                        "provider": "typesafe",
+                        "model": "jev-1.14.0",
+                        "api_key": null
+                    },
+                    "evidence": "Production database is down",
+                    "questions": {
+                        "urgent": { "kind": "noul", "instructions": "Is this urgent?" }
+                    }
+                }),
+                gw.clone(),
+            )
+            .await
+            .expect("jev gateway call should succeed");
+            assert_eq!(out_jev["answers"]["urgent"]["value"], true);
 
-        let req_oai = &captured[1];
-        let req_oai_lower = req_oai.to_ascii_lowercase();
-        assert!(
-            req_oai.starts_with("POST /gw/decide/openai/ "),
-            "unexpected openai decide path:\n{req_oai}"
-        );
-        assert!(req_oai_lower.contains("authorization: bearer st_sp_decide_gw_secret"));
-        assert!(req_oai_lower.contains("x-starness-machine: triage_decide"));
-        assert!(req_oai_lower.contains("x-starness-run-id: run-dec-42"));
-        assert!(req_oai_lower.contains("x-starness-state: score_ticket"));
+            // 2. Bare `openai_decision()` with unset OPENAI_API_KEY falls back to gateway token
+            // and sends attribution headers directly.
+            let out_oai = execute_decision_with_gateway(
+                &exec,
+                Value::Null,
+                json!({
+                    "provider": {
+                        "provider": "openai",
+                        "model": "gpt-6-luna",
+                        "api_key": null
+                    },
+                    "evidence": "Production database is down",
+                    "questions": {
+                        "urgent": { "kind": "noul", "instructions": "Is this urgent?" }
+                    }
+                }),
+                gw,
+            )
+            .await
+            .expect("openai gateway call should succeed");
+            assert_eq!(out_oai["answers"]["urgent"]["value"], true);
+
+            assert!(
+                exec.scrub_text("leaked st_sp_decide_gw_secret")
+                    .contains("<secret:STARNESS_AI_GATEWAY_TOKEN>")
+            );
+
+            let captured = server.await.unwrap();
+            let req_jev = &captured[0];
+            let req_jev_lower = req_jev.to_ascii_lowercase();
+            assert!(
+                req_jev.starts_with("POST /gw/decide/typesafe/ "),
+                "unexpected typesafe decide path:\n{req_jev}"
+            );
+            assert!(req_jev_lower.contains("authorization: bearer st_sp_decide_gw_secret"));
+            assert!(req_jev_lower.contains("x-starness-machine: triage_decide"));
+            assert!(req_jev_lower.contains("x-starness-run-id: run-dec-42"));
+            assert!(req_jev_lower.contains("x-starness-state: score_ticket"));
+
+            let req_oai = &captured[1];
+            let req_oai_lower = req_oai.to_ascii_lowercase();
+            assert!(
+                req_oai.starts_with("POST /gw/decide/openai/ "),
+                "unexpected openai decide path:\n{req_oai}"
+            );
+            assert!(req_oai_lower.contains("authorization: bearer st_sp_decide_gw_secret"));
+            assert!(req_oai_lower.contains("x-starness-machine: triage_decide"));
+            assert!(req_oai_lower.contains("x-starness-run-id: run-dec-42"));
+            assert!(req_oai_lower.contains("x-starness-state: score_ticket"));
+        });
     }
 }
