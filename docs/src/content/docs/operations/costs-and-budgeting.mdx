@@ -97,7 +97,7 @@ Set `STARNESS_PRICING_OFFLINE=1` to disable automatic background refreshes in ai
 
 ### Custom Rates & BYO Hardware
 
-Override pricing per model in Starlark:
+Override pricing per model in Starlark. `pricing = model_pricing(...)` only controls local `UsageReport` cost estimates and local `max_cost_usd` budget guards inside the runtime. It is never sent upstream and does not change billing enforced by a provider or an AI gateway configured via `STARNESS_AI_GATEWAY_URL`.
 
 ```python
 load("@starness/llm", "llm_model", "model_pricing")
