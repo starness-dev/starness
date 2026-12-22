@@ -13,13 +13,17 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::{Context, bail};
-use secrecy::ExposeSecret;
+use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
 use starness_starlark::CompiledChart;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStdin, ChildStdout, Command};
 use crate::engine::MachineStatus as Status;
 
+use crate::builtins::exec::{
+    ChildPrivilegeConfig, apply_child_isolation, register_daemon_token_redactions,
+};
+use crate::builtins::llm::{AI_GATEWAY_TOKEN_ENV, AI_GATEWAY_URL_ENV};
 use crate::builtins::mcp::{BridgeLaunchSpec, TurnMcpServer};
 use crate::builtins::render_state_context_block;
 use crate::pricing::{
@@ -82,6 +86,198 @@ impl AcpPermissionPolicy {
     }
 }
 
+/// Recognized coding-agent CLI families whose provider base URLs and gateway auth flags can be
+/// injected automatically when `STARNESS_AI_GATEWAY_URL` is configured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AcpAgentKind {
+    Claude,
+    Codex,
+    Gemini,
+}
+
+/// Host AI gateway settings read from `STARNESS_AI_GATEWAY_URL` and `STARNESS_AI_GATEWAY_TOKEN`.
+#[derive(Debug, Clone, Default)]
+pub struct AcpGatewayEnvConfig {
+    pub base_url: Option<String>,
+    pub token: Option<SecretString>,
+}
+
+impl AcpGatewayEnvConfig {
+    /// Reads AI gateway settings from the current process environment.
+    pub fn from_process_env() -> Self {
+        Self::from_lookup(|k| std::env::var(k).ok())
+    }
+
+    /// Reads AI gateway settings from a caller-provided env lookup.
+    pub fn from_lookup<F>(mut lookup: F) -> Self
+    where
+        F: FnMut(&str) -> Option<String>,
+    {
+        let base_url = lookup(AI_GATEWAY_URL_ENV)
+            .map(|v| v.trim().trim_end_matches('/').to_owned())
+            .filter(|v| !v.is_empty());
+        let token = lookup(AI_GATEWAY_TOKEN_ENV)
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+            .map(SecretString::from);
+        Self { base_url, token }
+    }
+}
+
+/// Provider-specific env vars and CLI config flags injected into a coding-agent child process
+/// when routing through `STARNESS_AI_GATEWAY_URL`.
+#[derive(Debug, Default)]
+pub struct AcpGatewayInjection {
+    pub env: Vec<(String, SecretString)>,
+    pub extra_args: Vec<String>,
+}
+
+/// Identifies the coding-agent family from its Starness `protocol`, executable path, and args.
+pub fn detect_acp_agent_kind(
+    protocol: &str,
+    command_prog: &str,
+    args: &[String],
+) -> Option<AcpAgentKind> {
+    match protocol {
+        "CLAUDE_CLI" => return Some(AcpAgentKind::Claude),
+        "CODEX_CLI" => return Some(AcpAgentKind::Codex),
+        "AGY_CLI" => return None,
+        _ => {}
+    }
+
+    let basename = Path::new(command_prog)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(command_prog)
+        .to_ascii_lowercase();
+
+    if let Some(kind) = classify_agent_token(&basename) {
+        return Some(kind);
+    }
+
+    // Handle wrapper launchers such as `npx @google/gemini-cli --acp` or `env claude-agent-acp`.
+    if matches!(
+        basename.as_str(),
+        "env" | "npx" | "bunx" | "node" | "pnpx" | "pnpm"
+    ) {
+        for arg in args {
+            if arg.starts_with('-') {
+                continue;
+            }
+            if let Some(kind) = classify_agent_token(&arg.to_ascii_lowercase()) {
+                return Some(kind);
+            }
+            break;
+        }
+    }
+
+    None
+}
+
+fn classify_agent_token(token: &str) -> Option<AcpAgentKind> {
+    if token.contains("claude") {
+        Some(AcpAgentKind::Claude)
+    } else if token.contains("codex") {
+        Some(AcpAgentKind::Codex)
+    } else if token.contains("gemini") {
+        Some(AcpAgentKind::Gemini)
+    } else {
+        None
+    }
+}
+
+/// Builds provider-specific gateway env vars and CLI flags for `kind` when
+/// `STARNESS_AI_GATEWAY_URL` is configured and `explicit_env` supplies no BYOK provider key.
+///
+/// Explicit keys in `explicit_env` always take precedence and are never overwritten.
+pub fn build_acp_gateway_injection(
+    kind: AcpAgentKind,
+    gateway: &AcpGatewayEnvConfig,
+    explicit_env: &indexmap::IndexMap<String, SecretString>,
+    existing_args: &[String],
+) -> AcpGatewayInjection {
+    let Some(base_url) = gateway.base_url.as_deref() else {
+        return AcpGatewayInjection::default();
+    };
+    let trimmed_base = base_url.trim().trim_end_matches('/');
+    if trimmed_base.is_empty() {
+        return AcpGatewayInjection::default();
+    }
+
+    let mut out = AcpGatewayInjection::default();
+    match kind {
+        AcpAgentKind::Claude => {
+            if explicit_env.contains_key("ANTHROPIC_API_KEY") {
+                return out;
+            }
+            if !explicit_env.contains_key("ANTHROPIC_BASE_URL") {
+                out.env.push((
+                    "ANTHROPIC_BASE_URL".to_owned(),
+                    SecretString::from(format!("{trimmed_base}/acp/anthropic")),
+                ));
+            }
+            if let Some(token) = &gateway.token {
+                out.env.push(("ANTHROPIC_API_KEY".to_owned(), token.clone()));
+            }
+        }
+        AcpAgentKind::Codex => {
+            if explicit_env.contains_key("OPENAI_API_KEY") {
+                return out;
+            }
+            if let Some(token) = &gateway.token {
+                out.env.push(("OPENAI_API_KEY".to_owned(), token.clone()));
+            }
+            let has_explicit_provider = existing_args
+                .iter()
+                .any(|arg| arg.trim_start().starts_with("model_provider="));
+            if !has_explicit_provider {
+                let openai_base = format!("{trimmed_base}/acp/openai");
+                let base_url_lit = serde_json::to_string(&openai_base).unwrap_or_default();
+                // Route Codex over HTTP Responses API via a custom `starness` provider profile
+                // so it does not attempt an unsupported WebSocket connection on the built-in
+                // `openai` provider.
+                out.extra_args = vec![
+                    "-c".to_owned(),
+                    r#"model_provider="starness""#.to_owned(),
+                    "-c".to_owned(),
+                    r#"model_providers.starness.name="starness""#.to_owned(),
+                    "-c".to_owned(),
+                    format!("model_providers.starness.base_url={base_url_lit}"),
+                    "-c".to_owned(),
+                    r#"model_providers.starness.env_key="OPENAI_API_KEY""#.to_owned(),
+                    "-c".to_owned(),
+                    r#"model_providers.starness.wire_api="responses""#.to_owned(),
+                ];
+            }
+        }
+        AcpAgentKind::Gemini => {
+            if explicit_env.contains_key("GEMINI_API_KEY")
+                || explicit_env.contains_key("GOOGLE_API_KEY")
+            {
+                return out;
+            }
+            if !explicit_env.contains_key("GOOGLE_GEMINI_BASE_URL") {
+                out.env.push((
+                    "GOOGLE_GEMINI_BASE_URL".to_owned(),
+                    SecretString::from(format!("{trimmed_base}/acp/gemini")),
+                ));
+            }
+            if let Some(token) = &gateway.token {
+                out.env.push(("GEMINI_API_KEY".to_owned(), token.clone()));
+            }
+            if !explicit_env.contains_key("GEMINI_CLI_TRUST_WORKSPACE") {
+                // Gemini CLI exits with code 55 in untrusted headless directories unless workspace
+                // trust is explicitly enabled.
+                out.env.push((
+                    "GEMINI_CLI_TRUST_WORKSPACE".to_owned(),
+                    SecretString::from("true".to_owned()),
+                ));
+            }
+        }
+    }
+    out
+}
+
 /// Executes a single ACP prompt turn against a configured `AcpAgent` subprocess over `stdio`.
 pub async fn execute_acp_turn(
     exec: &ExecCtx,
@@ -99,6 +295,13 @@ async fn execute_acp_turn_inner(
     input: Value,
     scrubber: &mut crate::builtins::secrets::SecretScrubber,
 ) -> anyhow::Result<Value> {
+    register_daemon_token_redactions(scrubber);
+    let privileges = ChildPrivilegeConfig::from_process_env()?;
+    let gateway_cfg = AcpGatewayEnvConfig::from_process_env();
+    if let Some(tok) = &gateway_cfg.token {
+        scrubber.register(AI_GATEWAY_TOKEN_ENV, tok);
+    }
+
     let obj = input
         .as_object()
         .ok_or_else(|| anyhow::anyhow!("`@starness/acp` input must be an object"))?;
@@ -167,6 +370,9 @@ async fn execute_acp_turn_inner(
     let config_map = agent.get("config").and_then(Value::as_object);
     let mcp_server = TurnMcpServer::start_if_configured(exec, &input).await?;
     let bridge_spec = mcp_server.as_ref().map(|s| s.launch_spec().clone());
+    let gateway_injection = detect_acp_agent_kind(protocol, command_prog, &args)
+        .map(|kind| build_acp_gateway_injection(kind, &gateway_cfg, &resolved_envs, &args))
+        .unwrap_or_default();
 
     match protocol {
         "CLAUDE_CLI" | "CODEX_CLI" | "AGY_CLI" => {
@@ -185,6 +391,7 @@ async fn execute_acp_turn_inner(
                     &resolved_envs,
                     config_map,
                     mcp_server.as_ref(),
+                    privileges,
                     timeout_ms,
                     &combined_prompt,
                 )
@@ -196,8 +403,10 @@ async fn execute_acp_turn_inner(
                     &canonical_cwd,
                     model,
                     &resolved_envs,
+                    &gateway_injection,
                     config_map,
                     bridge_spec.as_ref(),
+                    privileges,
                     timeout_ms,
                     &combined_prompt,
                 )
@@ -209,8 +418,10 @@ async fn execute_acp_turn_inner(
                     &canonical_cwd,
                     model,
                     &resolved_envs,
+                    &gateway_injection,
                     config_map,
                     bridge_spec.as_ref(),
+                    privileges,
                     timeout_ms,
                     &combined_prompt,
                 )
@@ -245,13 +456,18 @@ async fn execute_acp_turn_inner(
 
     let permission_policy = AcpPermissionPolicy::from_agent_spec(agent)?;
     let mut cmd = Command::new(command_prog);
-    cmd.args(&args)
+    apply_child_isolation(&mut cmd, privileges)?;
+    cmd.args(&gateway_injection.extra_args)
+        .args(&args)
         .current_dir(&canonical_cwd)
         .kill_on_drop(true)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
 
+    for (k, val_str) in &gateway_injection.env {
+        cmd.env(k, val_str.expose_secret());
+    }
     for (k, val_str) in &resolved_envs {
         cmd.env(k, val_str.expose_secret());
     }
@@ -316,12 +532,15 @@ async fn execute_claude_cli_turn(
     cwd: &Path,
     model: &str,
     env_map: &indexmap::IndexMap<String, secrecy::SecretString>,
+    gateway_injection: &AcpGatewayInjection,
     config_map: Option<&serde_json::Map<String, Value>>,
     bridge_spec: Option<&BridgeLaunchSpec>,
+    privileges: ChildPrivilegeConfig,
     timeout_ms: u64,
     prompt_text: &str,
 ) -> anyhow::Result<Value> {
     let mut cmd = Command::new(command_prog);
+    apply_child_isolation(&mut cmd, privileges)?;
     cmd.arg("-p")
         .arg("--output-format=json")
         .arg("--permission-prompts=none")
@@ -373,6 +592,9 @@ async fn execute_claude_cli_turn(
         cmd.arg("--tools=");
     } else if !perm_mode.is_empty() {
         cmd.arg("--permission-mode").arg(perm_mode);
+    }
+    for (k, val_str) in &gateway_injection.env {
+        cmd.env(k, val_str.expose_secret());
     }
     for (k, val_str) in env_map {
         cmd.env(k, val_str.expose_secret());
@@ -445,8 +667,10 @@ async fn execute_codex_cli_turn(
     cwd: &Path,
     model: &str,
     env_map: &indexmap::IndexMap<String, secrecy::SecretString>,
+    gateway_injection: &AcpGatewayInjection,
     config_map: Option<&serde_json::Map<String, Value>>,
     bridge_spec: Option<&BridgeLaunchSpec>,
+    privileges: ChildPrivilegeConfig,
     timeout_ms: u64,
     prompt_text: &str,
 ) -> anyhow::Result<Value> {
@@ -461,12 +685,14 @@ async fn execute_codex_cli_turn(
     ));
 
     let mut cmd = Command::new(command_prog);
+    apply_child_isolation(&mut cmd, privileges)?;
     cmd.arg("exec");
     if !extra_args.iter().any(|a| a == "--json") {
         cmd.arg("--json");
     }
     cmd.arg("-o")
         .arg(&last_msg_file)
+        .args(&gateway_injection.extra_args)
         .args(extra_args)
         .current_dir(cwd)
         .kill_on_drop(true)
@@ -508,6 +734,9 @@ async fn execute_codex_cli_turn(
     }
     cmd.arg("-");
 
+    for (k, val_str) in &gateway_injection.env {
+        cmd.env(k, val_str.expose_secret());
+    }
     for (k, val_str) in env_map {
         cmd.env(k, val_str.expose_secret());
     }
@@ -576,12 +805,14 @@ async fn execute_agy_cli_turn(
     env_map: &indexmap::IndexMap<String, secrecy::SecretString>,
     config_map: Option<&serde_json::Map<String, Value>>,
     mcp_server: Option<&TurnMcpServer>,
+    privileges: ChildPrivilegeConfig,
     timeout_ms: u64,
     prompt_text: &str,
 ) -> anyhow::Result<Value> {
     let artifact_tool = mcp_server.map(TurnMcpServer::structured_output_tool).transpose()?;
 
     let mut cmd = Command::new(command_prog);
+    apply_child_isolation(&mut cmd, privileges)?;
     let sandbox = config_map
         .and_then(|cfg| cfg.get("sandbox"))
         .and_then(Value::as_str)
