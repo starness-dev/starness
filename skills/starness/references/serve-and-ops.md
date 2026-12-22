@@ -91,6 +91,10 @@ curl -s -X DELETE "http://127.0.0.1:8080/machines/coding_session_llm/instances/$
 - `--cors-origin <ORIGIN>` *(repeatable)* — Allowlist CORS origins (empty by default = same-origin only, no `Access-Control-Allow-Origin: *`).
 - `--allow-purge` — Enable `DELETE ...?purge=true` on **terminal** instances (`cancelled`, `completed`, `failed`). Atomically queues blob object keys in `pending_blob_deletes` and drains raw bytes from `<db_stem>.blobs/` (or configured `object_store`).
 
+### Child process isolation
+- **Daemon env stripping.** Every `@starness/exec`, `@starness/acp`, and stdio `@starness/mcp` child process drops `STARNESS_SERVE_TOKEN`, `STARNESS_AI_GATEWAY_TOKEN`, `STARNESS_TIMER_CALLBACK_URL`, `STARNESS_SERVE_AUTH_HEADER`, `STARNESS_KEEP_AWAKE_CMD`, `STARNESS_KEEP_AWAKE_ACQUIRE_ARGS`, and `STARNESS_KEEP_AWAKE_RELEASE_ARGS`. The runtime keeps `STARNESS_MCP_BRIDGE_TOKEN` for turn-scoped MCP bridges and scrubs `STARNESS_SERVE_TOKEN` and `STARNESS_AI_GATEWAY_TOKEN` from output and traces.
+- **Unix privilege drop.** Set `STARNESS_CHILD_UID` and `STARNESS_CHILD_GID` to unsigned 32-bit integers to run workflow child processes under an unprivileged UID and GID. The runtime applies the GID before the UID and returns an error before spawning if either value is invalid or set on a non-Unix host.
+
 ### All HTTP Routes
 - `GET /ui` (or `GET /` with `Accept: text/html`) — Embedded Starness Studio (`@json-render/react` + `<MarkdownReview>` + Mermaid diagram + live SSE trace + bearer token unlock prompt). Set `STARNESS_UI_DIR` to serve a custom local build.
 - `GET /health` — Liveness, loaded machines, live actor count, DB target (public).

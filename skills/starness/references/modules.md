@@ -162,6 +162,12 @@ invoke_agent(
 )
 ```
 
+**AI gateway routing and BYOK precedence.** When `STARNESS_AI_GATEWAY_URL` is set on the host, `@starness/acp` routes Claude, Codex, and Gemini child processes through `<gateway>/acp/anthropic`, `<gateway>/acp/openai`, or `<gateway>/acp/gemini` and injects `STARNESS_AI_GATEWAY_TOKEN` as the provider API key.
+- Claude receives `ANTHROPIC_BASE_URL` and `ANTHROPIC_API_KEY`.
+- Codex receives `OPENAI_API_KEY` and `-c model_provider="starness"` HTTP Responses flags unless `args` already sets `model_provider=`.
+- Gemini receives `GOOGLE_GEMINI_BASE_URL`, `GEMINI_API_KEY`, and `GEMINI_CLI_TRUST_WORKSPACE=true`.
+- Explicit BYOK keys in `agent.env` (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, or `GOOGLE_API_KEY`) disable gateway injection for that turn, and any other explicit `agent.env` entries are never overwritten.
+
 ---
 
 ## 4. `@starness/mcp` — Deterministic MCP Client Calls

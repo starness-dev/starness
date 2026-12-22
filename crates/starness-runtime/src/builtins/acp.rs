@@ -20,7 +20,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader
 use tokio::process::{ChildStdin, ChildStdout, Command};
 use crate::engine::MachineStatus as Status;
 
-use crate::builtins::exec::{
+use crate::builtins::child_isolation::{
     ChildPrivilegeConfig, apply_child_isolation, register_daemon_token_redactions,
 };
 use crate::builtins::llm::{AI_GATEWAY_TOKEN_ENV, AI_GATEWAY_URL_ENV};
@@ -186,6 +186,79 @@ fn classify_agent_token(token: &str) -> Option<AcpAgentKind> {
     }
 }
 
+struct AcpGatewayProfile {
+    route_segment: &'static str,
+    base_url_env: Option<&'static str>,
+    api_key_env: &'static str,
+    byok_env_keys: &'static [&'static str],
+    extra_env: &'static [(&'static str, &'static str)],
+}
+
+impl AcpAgentKind {
+    const fn gateway_profile(self) -> AcpGatewayProfile {
+        match self {
+            Self::Claude => AcpGatewayProfile {
+                route_segment: "anthropic",
+                base_url_env: Some("ANTHROPIC_BASE_URL"),
+                api_key_env: "ANTHROPIC_API_KEY",
+                byok_env_keys: &["ANTHROPIC_API_KEY"],
+                extra_env: &[],
+            },
+            Self::Codex => AcpGatewayProfile {
+                route_segment: "openai",
+                base_url_env: None,
+                api_key_env: "OPENAI_API_KEY",
+                byok_env_keys: &["OPENAI_API_KEY"],
+                extra_env: &[],
+            },
+            Self::Gemini => AcpGatewayProfile {
+                route_segment: "gemini",
+                base_url_env: Some("GOOGLE_GEMINI_BASE_URL"),
+                api_key_env: "GEMINI_API_KEY",
+                byok_env_keys: &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+                // Gemini CLI exits with code 55 in untrusted headless directories unless workspace
+                // trust is explicitly enabled.
+                extra_env: &[("GEMINI_CLI_TRUST_WORKSPACE", "true")],
+            },
+        }
+    }
+}
+
+fn has_codex_model_provider_override(args: &[String]) -> bool {
+    args.iter().any(|arg| {
+        let trimmed = arg.trim();
+        let entry = if let Some(rest) = trimmed.strip_prefix("--config=") {
+            rest
+        } else if let Some(rest) = trimmed.strip_prefix("-c") {
+            rest.strip_prefix('=').unwrap_or(rest)
+        } else {
+            trimmed
+        };
+        entry
+            .split_once('=')
+            .is_some_and(|(key, _)| key.trim() == "model_provider")
+    })
+}
+
+fn codex_gateway_config_args(openai_base: &str) -> Vec<String> {
+    let base_url_lit = serde_json::to_string(openai_base).unwrap_or_default();
+    // Route Codex over HTTP Responses API via a custom `starness` provider profile
+    // so it does not attempt an unsupported WebSocket connection on the built-in
+    // `openai` provider.
+    vec![
+        "-c".to_owned(),
+        r#"model_provider="starness""#.to_owned(),
+        "-c".to_owned(),
+        r#"model_providers.starness.name="starness""#.to_owned(),
+        "-c".to_owned(),
+        format!("model_providers.starness.base_url={base_url_lit}"),
+        "-c".to_owned(),
+        r#"model_providers.starness.env_key="OPENAI_API_KEY""#.to_owned(),
+        "-c".to_owned(),
+        r#"model_providers.starness.wire_api="responses""#.to_owned(),
+    ]
+}
+
 /// Builds provider-specific gateway env vars and CLI flags for `kind` when
 /// `STARNESS_AI_GATEWAY_URL` is configured and `explicit_env` supplies no BYOK provider key.
 ///
@@ -204,76 +277,36 @@ pub fn build_acp_gateway_injection(
         return AcpGatewayInjection::default();
     }
 
+    let profile = kind.gateway_profile();
+    if profile
+        .byok_env_keys
+        .iter()
+        .any(|key| explicit_env.contains_key(*key))
+    {
+        return AcpGatewayInjection::default();
+    }
+
+    let route_url = format!("{trimmed_base}/acp/{}", profile.route_segment);
     let mut out = AcpGatewayInjection::default();
-    match kind {
-        AcpAgentKind::Claude => {
-            if explicit_env.contains_key("ANTHROPIC_API_KEY") {
-                return out;
-            }
-            if !explicit_env.contains_key("ANTHROPIC_BASE_URL") {
-                out.env.push((
-                    "ANTHROPIC_BASE_URL".to_owned(),
-                    SecretString::from(format!("{trimmed_base}/acp/anthropic")),
-                ));
-            }
-            if let Some(token) = &gateway.token {
-                out.env.push(("ANTHROPIC_API_KEY".to_owned(), token.clone()));
-            }
+
+    if let Some(base_url_env) = profile.base_url_env
+        && !explicit_env.contains_key(base_url_env)
+    {
+        out.env
+            .push((base_url_env.to_owned(), SecretString::from(route_url.clone())));
+    }
+    if let Some(token) = &gateway.token {
+        out.env
+            .push((profile.api_key_env.to_owned(), token.clone()));
+    }
+    for &(key, val) in profile.extra_env {
+        if !explicit_env.contains_key(key) {
+            out.env
+                .push((key.to_owned(), SecretString::from(val.to_owned())));
         }
-        AcpAgentKind::Codex => {
-            if explicit_env.contains_key("OPENAI_API_KEY") {
-                return out;
-            }
-            if let Some(token) = &gateway.token {
-                out.env.push(("OPENAI_API_KEY".to_owned(), token.clone()));
-            }
-            let has_explicit_provider = existing_args
-                .iter()
-                .any(|arg| arg.trim_start().starts_with("model_provider="));
-            if !has_explicit_provider {
-                let openai_base = format!("{trimmed_base}/acp/openai");
-                let base_url_lit = serde_json::to_string(&openai_base).unwrap_or_default();
-                // Route Codex over HTTP Responses API via a custom `starness` provider profile
-                // so it does not attempt an unsupported WebSocket connection on the built-in
-                // `openai` provider.
-                out.extra_args = vec![
-                    "-c".to_owned(),
-                    r#"model_provider="starness""#.to_owned(),
-                    "-c".to_owned(),
-                    r#"model_providers.starness.name="starness""#.to_owned(),
-                    "-c".to_owned(),
-                    format!("model_providers.starness.base_url={base_url_lit}"),
-                    "-c".to_owned(),
-                    r#"model_providers.starness.env_key="OPENAI_API_KEY""#.to_owned(),
-                    "-c".to_owned(),
-                    r#"model_providers.starness.wire_api="responses""#.to_owned(),
-                ];
-            }
-        }
-        AcpAgentKind::Gemini => {
-            if explicit_env.contains_key("GEMINI_API_KEY")
-                || explicit_env.contains_key("GOOGLE_API_KEY")
-            {
-                return out;
-            }
-            if !explicit_env.contains_key("GOOGLE_GEMINI_BASE_URL") {
-                out.env.push((
-                    "GOOGLE_GEMINI_BASE_URL".to_owned(),
-                    SecretString::from(format!("{trimmed_base}/acp/gemini")),
-                ));
-            }
-            if let Some(token) = &gateway.token {
-                out.env.push(("GEMINI_API_KEY".to_owned(), token.clone()));
-            }
-            if !explicit_env.contains_key("GEMINI_CLI_TRUST_WORKSPACE") {
-                // Gemini CLI exits with code 55 in untrusted headless directories unless workspace
-                // trust is explicitly enabled.
-                out.env.push((
-                    "GEMINI_CLI_TRUST_WORKSPACE".to_owned(),
-                    SecretString::from("true".to_owned()),
-                ));
-            }
-        }
+    }
+    if kind == AcpAgentKind::Codex && !has_codex_model_provider_override(existing_args) {
+        out.extra_args = codex_gateway_config_args(&route_url);
     }
     out
 }
@@ -298,9 +331,6 @@ async fn execute_acp_turn_inner(
     register_daemon_token_redactions(scrubber);
     let privileges = ChildPrivilegeConfig::from_process_env()?;
     let gateway_cfg = AcpGatewayEnvConfig::from_process_env();
-    if let Some(tok) = &gateway_cfg.token {
-        scrubber.register(AI_GATEWAY_TOKEN_ENV, tok);
-    }
 
     let obj = input
         .as_object()

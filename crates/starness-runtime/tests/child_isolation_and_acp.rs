@@ -9,10 +9,11 @@ use starness_runtime::builtins::acp::{
     AcpAgentKind, AcpGatewayEnvConfig, build_acp_gateway_injection, detect_acp_agent_kind,
     execute_acp_turn,
 };
-use starness_runtime::builtins::exec::{
+use starness_runtime::builtins::child_isolation::{
     CHILD_GID_ENV, CHILD_UID_ENV, ChildPrivilegeConfig, DAEMON_ONLY_ENV_VARS, SERVE_TOKEN_ENV,
-    execute_command, register_daemon_token_redactions_from,
+    register_daemon_token_redactions_from,
 };
+use starness_runtime::builtins::exec::execute_command;
 use starness_runtime::builtins::llm::{AI_GATEWAY_TOKEN_ENV, AI_GATEWAY_URL_ENV};
 use starness_runtime::builtins::mcp::{MCP_BRIDGE_TOKEN_ENV, execute_mcp_client_call};
 use starness_runtime::builtins::secrets::SecretScrubber;
@@ -60,8 +61,8 @@ impl Drop for EnvGuard {
 #[test]
 fn acp_gateway_builder_claude_codex_gemini_defaults() {
     let gw = AcpGatewayEnvConfig {
-        base_url: Some("https://ai.starness.cloud/".to_owned()),
-        token: Some(SecretString::from("st_sp_test_gateway_token_123".to_owned())),
+        base_url: Some("https://gateway.example.com/".to_owned()),
+        token: Some(SecretString::from("gw_test_token_123".to_owned())),
     };
     let empty_env = IndexMap::new();
 
@@ -73,11 +74,11 @@ fn acp_gateway_builder_claude_codex_gemini_defaults() {
         .collect();
     assert_eq!(
         claude_env.get("ANTHROPIC_BASE_URL").copied(),
-        Some("https://ai.starness.cloud/acp/anthropic")
+        Some("https://gateway.example.com/acp/anthropic")
     );
     assert_eq!(
         claude_env.get("ANTHROPIC_API_KEY").copied(),
-        Some("st_sp_test_gateway_token_123")
+        Some("gw_test_token_123")
     );
     assert!(claude.extra_args.is_empty());
 
@@ -89,7 +90,7 @@ fn acp_gateway_builder_claude_codex_gemini_defaults() {
         .collect();
     assert_eq!(
         codex_env.get("OPENAI_API_KEY").copied(),
-        Some("st_sp_test_gateway_token_123")
+        Some("gw_test_token_123")
     );
     assert_eq!(
         codex.extra_args,
@@ -99,7 +100,7 @@ fn acp_gateway_builder_claude_codex_gemini_defaults() {
             "-c",
             r#"model_providers.starness.name="starness""#,
             "-c",
-            r#"model_providers.starness.base_url="https://ai.starness.cloud/acp/openai""#,
+            r#"model_providers.starness.base_url="https://gateway.example.com/acp/openai""#,
             "-c",
             r#"model_providers.starness.env_key="OPENAI_API_KEY""#,
             "-c",
@@ -115,11 +116,11 @@ fn acp_gateway_builder_claude_codex_gemini_defaults() {
         .collect();
     assert_eq!(
         gemini_env.get("GOOGLE_GEMINI_BASE_URL").copied(),
-        Some("https://ai.starness.cloud/acp/gemini")
+        Some("https://gateway.example.com/acp/gemini")
     );
     assert_eq!(
         gemini_env.get("GEMINI_API_KEY").copied(),
-        Some("st_sp_test_gateway_token_123")
+        Some("gw_test_token_123")
     );
     assert_eq!(
         gemini_env.get("GEMINI_CLI_TRUST_WORKSPACE").copied(),
@@ -131,8 +132,8 @@ fn acp_gateway_builder_claude_codex_gemini_defaults() {
 #[test]
 fn acp_gateway_builder_respects_explicit_agent_env_overrides() {
     let gw = AcpGatewayEnvConfig {
-        base_url: Some("https://ai.starness.cloud".to_owned()),
-        token: Some(SecretString::from("st_sp_gw_tok".to_owned())),
+        base_url: Some("https://gateway.example.com".to_owned()),
+        token: Some(SecretString::from("gw_test_token_override".to_owned())),
     };
 
     // Explicit provider API keys suppress gateway injection entirely.
@@ -170,13 +171,25 @@ fn acp_gateway_builder_respects_explicit_agent_env_overrides() {
     assert_eq!(partial.env.len(), 1);
     assert_eq!(partial.env[0].0, "ANTHROPIC_API_KEY");
 
-    // Explicit Codex `model_provider=` arg suppresses `-c model_provider="starness"`.
-    let existing = vec!["-c".to_owned(), r#"model_provider="custom""#.to_owned()];
-    let codex_custom_provider =
-        build_acp_gateway_injection(AcpAgentKind::Codex, &gw, &IndexMap::new(), &existing);
-    assert_eq!(codex_custom_provider.env.len(), 1);
-    assert_eq!(codex_custom_provider.env[0].0, "OPENAI_API_KEY");
-    assert!(codex_custom_provider.extra_args.is_empty());
+    // Explicit Codex `model_provider` args suppress `-c model_provider="starness"` across
+    // separate, fused `-c`, `--config=`, and spaced `=` forms.
+    for existing in [
+        vec!["-c".to_owned(), r#"model_provider="custom""#.to_owned()],
+        vec![r#"-cmodel_provider="custom""#.to_owned()],
+        vec![r#"-c=model_provider="custom""#.to_owned()],
+        vec![r#"--config=model_provider="custom""#.to_owned()],
+        vec!["-c".to_owned(), r#"model_provider = "custom""#.to_owned()],
+        vec![r#"--config= model_provider = "custom""#.to_owned()],
+    ] {
+        let codex_custom_provider =
+            build_acp_gateway_injection(AcpAgentKind::Codex, &gw, &IndexMap::new(), &existing);
+        assert_eq!(codex_custom_provider.env.len(), 1, "args={existing:?}");
+        assert_eq!(codex_custom_provider.env[0].0, "OPENAI_API_KEY");
+        assert!(
+            codex_custom_provider.extra_args.is_empty(),
+            "expected extra_args suppressed for args={existing:?}"
+        );
+    }
 
     // Unset gateway URL yields no injection.
     let no_gw = AcpGatewayEnvConfig::default();
@@ -307,7 +320,7 @@ fn daemon_token_scrubber_redacts_gateway_and_serve_tokens() {
         }),
     );
     let mut scrubber = SecretScrubber::with_exec(&exec);
-    let gw_tok = "st_sp_secret_gateway_999888";
+    let gw_tok = "gw_test_token_secret_999888";
     let serve_tok = "serve_secret_bearer_777666";
 
     register_daemon_token_redactions_from(&mut scrubber, |k| match k {
@@ -353,7 +366,7 @@ fn daemon_token_scrubber_redacts_gateway_and_serve_tokens() {
 #[tokio::test]
 async fn exec_strips_all_daemon_env_vars_and_scrubs_output() {
     let _lock = ENV_LOCK.lock().await;
-    let gw_tok = "st_sp_exec_isolation_token_4242";
+    let gw_tok = "gw_test_token_exec_isolation_4242";
     let serve_tok = "serve_exec_isolation_token_9191";
     let _guard = EnvGuard::set(&[
         (SERVE_TOKEN_ENV, Some(serve_tok)),
@@ -482,7 +495,7 @@ chart = statechart(
 #[tokio::test]
 async fn acp_cli_and_acp_turns_strip_daemon_env_inject_gateway_and_preserve_mcp_bridge() {
     let _lock = ENV_LOCK.lock().await;
-    let gw_tok = "st_sp_acp_turn_secret_555";
+    let gw_tok = "gw_test_token_acp_turn_555";
     let serve_tok = "serve_acp_turn_secret_888";
     let _guard = EnvGuard::set(&[
         (AI_GATEWAY_URL_ENV, Some("http://127.0.0.1:19999")),
@@ -498,7 +511,7 @@ async fn acp_cli_and_acp_turns_strip_daemon_env_inject_gateway_and_preserve_mcp_
     ]);
 
     let tmp_dir = std::env::temp_dir().join(format!(
-        "starness_tb05_acp_test_{}",
+        "starness_acp_isolation_test_{}",
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -686,9 +699,107 @@ done
 
 #[cfg(unix)]
 #[tokio::test]
+async fn acp_turn_scrubs_gateway_token_from_result_error_and_trace() {
+    let _lock = ENV_LOCK.lock().await;
+    let gw_tok = "gw_test_token_acp_scrub_777";
+    let serve_tok = "serve_acp_scrub_secret_888";
+    let _guard = EnvGuard::set(&[
+        (AI_GATEWAY_URL_ENV, Some("http://127.0.0.1:19999")),
+        (AI_GATEWAY_TOKEN_ENV, Some(gw_tok)),
+        (SERVE_TOKEN_ENV, Some(serve_tok)),
+        (CHILD_UID_ENV, None),
+        (CHILD_GID_ENV, None),
+    ]);
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "starness_acp_scrub_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    // 1. Mock agent echoes injected gateway token in stdout/result text.
+    let mock_echo = write_executable_script(
+        &tmp_dir,
+        "mock_claude_echo.sh",
+        "#!/bin/sh\nprintf '{\"result\":\"leaked %s\",\"session_id\":\"s1\",\"is_error\":false}\\n' \"$ANTHROPIC_API_KEY\"\n",
+    );
+    let hub = TraceHub::new("acp_scrub", HashMap::new());
+    let exec = ExecCtx::new(
+        Some(Arc::clone(&hub)),
+        Some(InvokeMeta {
+            invoke_id: "inv_acp_scrub".to_owned(),
+            state: "work".to_owned(),
+            src: "__starness_builtin_acp__".to_owned(),
+            ordinal: 0,
+            branch_name: None,
+        }),
+    );
+    let res = execute_acp_turn(
+        &exec,
+        json!({}),
+        json!({
+            "agent": {
+                "id": "claude_echo",
+                "protocol": "CLAUDE_CLI",
+                "command": mock_echo.to_string_lossy(),
+                "args": [],
+                "cwd": tmp_dir.to_string_lossy(),
+            },
+            "prompt": "hello",
+        }),
+    )
+    .await
+    .expect("echoing mock CLAUDE_CLI turn should succeed");
+    let text = res["text"].as_str().unwrap();
+    assert!(!text.contains(gw_tok), "gateway token leaked in result text: {text}");
+    assert!(
+        text.contains("<secret:STARNESS_AI_GATEWAY_TOKEN>"),
+        "expected redaction placeholder in result text: {text}"
+    );
+    for rec in hub.history() {
+        if let TraceEvent::ServiceProgress { chunk, .. } = rec.event {
+            assert!(!chunk.contains(gw_tok), "gateway token leaked in trace: {chunk}");
+        }
+    }
+
+    // 2. Mock agent echoes injected gateway token to stderr and exits non-zero.
+    let mock_fail = write_executable_script(
+        &tmp_dir,
+        "mock_claude_fail.sh",
+        "#!/bin/sh\nprintf 'auth failed for %s\\n' \"$ANTHROPIC_API_KEY\" >&2\nexit 1\n",
+    );
+    let err = execute_acp_turn(
+        &exec,
+        json!({}),
+        json!({
+            "agent": {
+                "id": "claude_fail",
+                "protocol": "CLAUDE_CLI",
+                "command": mock_fail.to_string_lossy(),
+                "args": [],
+                "cwd": tmp_dir.to_string_lossy(),
+            },
+            "prompt": "hello",
+        }),
+    )
+    .await
+    .expect_err("failing mock CLAUDE_CLI turn should return Err");
+    let err_msg = err.to_string();
+    assert!(!err_msg.contains(gw_tok), "gateway token leaked in error: {err_msg}");
+    assert!(
+        err_msg.contains("<secret:STARNESS_AI_GATEWAY_TOKEN>"),
+        "expected redaction placeholder in error: {err_msg}"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn mcp_stdio_strips_daemon_env_vars() {
     let _lock = ENV_LOCK.lock().await;
-    let gw_tok = "st_sp_mcp_stdio_secret_333";
+    let gw_tok = "gw_test_token_mcp_stdio_333";
     let serve_tok = "serve_mcp_stdio_secret_444";
     let _guard = EnvGuard::set(&[
         (SERVE_TOKEN_ENV, Some(serve_tok)),
@@ -703,7 +814,7 @@ async fn mcp_stdio_strips_daemon_env_vars() {
     ]);
 
     let tmp_dir = std::env::temp_dir().join(format!(
-        "starness_tb05_mcp_test_{}",
+        "starness_mcp_isolation_test_{}",
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -783,7 +894,7 @@ async fn live_local_clis_hit_mock_http_gateway() {
     use tokio::net::TcpListener;
 
     let _lock = ENV_LOCK.lock().await;
-    let gw_tok = "st_sp_live_mock_gateway_token_2026";
+    let gw_tok = "gw_test_token_live_mock_2026";
     let serve_tok = "serve_live_mock_secret_2026";
 
     type CapturedRequests = Arc<Mutex<Vec<(String, Option<String>)>>>;
@@ -945,18 +1056,18 @@ async fn live_local_clis_hit_mock_http_gateway() {
     let seen = captured_paths.lock().unwrap().clone();
     eprintln!("captured gateway requests: {seen:?}");
 
-    assert!(
-        seen.iter().any(|(p, _)| p.starts_with("/acp/anthropic/")),
-        "expected claude to hit /acp/anthropic/*, got {seen:?}"
-    );
-    assert!(
-        seen.iter().any(|(p, _)| p.starts_with("/acp/openai/")),
-        "expected codex to hit /acp/openai/*, got {seen:?}"
-    );
-    assert!(
-        seen.iter().any(|(p, _)| p.starts_with("/acp/gemini/")),
-        "expected gemini to hit /acp/gemini/*, got {seen:?}"
-    );
+    for (label, prefix) in [
+        ("claude", "/acp/anthropic/"),
+        ("codex", "/acp/openai/"),
+        ("gemini", "/acp/gemini/"),
+    ] {
+        assert!(
+            seen.iter().any(|(p, auth)| {
+                p.starts_with(prefix) && auth.as_deref().is_some_and(|h| h.contains(gw_tok))
+            }),
+            "expected {label} to hit {prefix}* with gateway token in auth header, got {seen:?}"
+        );
+    }
 
     srv_handle.abort();
     let _ = std::fs::remove_dir_all(&tmp_dir);

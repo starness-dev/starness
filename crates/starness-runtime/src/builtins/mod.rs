@@ -2,6 +2,7 @@
 
 pub mod acp;
 pub mod batch;
+pub mod child_isolation;
 pub mod clock;
 pub mod decide;
 pub mod exec;

@@ -58,6 +58,20 @@ invoke_agent(
 
 ---
 
+## AI gateway routing and BYOK precedence
+
+When `STARNESS_AI_GATEWAY_URL` is set in the host environment, `@starness/acp` routes recognized Claude, Codex, and Gemini child processes through that gateway. If `STARNESS_AI_GATEWAY_TOKEN` is also set, the runtime injects it as the provider API key and scrubs it from turn output, errors, and trace events.
+
+| Agent family | Gateway route | Injected environment and flags | BYOK override keys |
+| :--- | :--- | :--- | :--- |
+| Claude (`CLAUDE_CLI` or `claude*`) | `<gateway>/acp/anthropic` | `ANTHROPIC_BASE_URL`, `ANTHROPIC_API_KEY` | `ANTHROPIC_API_KEY` |
+| Codex (`CODEX_CLI` or `codex*`) | `<gateway>/acp/openai` | `OPENAI_API_KEY`, `-c model_provider="starness"` HTTP Responses profile | `OPENAI_API_KEY` |
+| Gemini (`gemini*` ACP) | `<gateway>/acp/gemini` | `GOOGLE_GEMINI_BASE_URL`, `GEMINI_API_KEY`, `GEMINI_CLI_TRUST_WORKSPACE=true` | `GEMINI_API_KEY`, `GOOGLE_API_KEY` |
+
+Explicit entries in `agent.env` always take precedence over gateway defaults. If `agent.env` provides any BYOK key listed for that agent family, the runtime skips gateway injection for that turn. Explicit non-key variables such as `ANTHROPIC_BASE_URL`, `GOOGLE_GEMINI_BASE_URL`, or `GEMINI_CLI_TRUST_WORKSPACE` are preserved. For Codex, passing a `model_provider=` override via `-c` or `--config=` skips the injected `starness` provider flags.
+
+---
+
 ## Turn-Scoped MCP Tools & Artifact Extraction
 
 ### `artifact_tool` — Enforced Structured Output
