@@ -1626,6 +1626,17 @@ fn register_builtin_hooks(builder: &mut GlobalsBuilder) {
     ) -> anyhow::Result<Value<'v>> {
         extract_llm_structured(event, schema.into_option(), eval)
     }
+
+    fn __starness_default_decision_model__(
+        #[starlark(require = pos)] provider: &str,
+    ) -> anyhow::Result<String> {
+        let prov = starness_ir::model::ProviderId::parse(provider);
+        starness_ir::model::default_decision_model_for_provider(&prov)
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                anyhow::anyhow!("no default decision model registered for provider `{provider}`")
+            })
+    }
 }
 
 fn extract_statechart_id<'v>(chart: Value<'v>, fn_label: &str) -> anyhow::Result<String> {

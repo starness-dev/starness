@@ -20,7 +20,8 @@ use starness_ir::{
 };
 use starness_runtime::builtins::acp::serve_chart_as_acp_agent;
 use starness_runtime::builtins::secrets::{
-    SecretAvailability, check_required_secrets, check_secret_availability,
+    SecretAvailability, check_secret_availability, is_ai_gateway_configured,
+    preflight_check_chart_secrets,
 };
 use starness_runtime::{
     AtifExportMeta, CheckFileReport, CheckSuiteReport, EvalRunOptions, EvalSuiteReport,
@@ -2520,15 +2521,12 @@ fn run_execute(
 
     if !skip_preflight {
         let inspection = inspect_compiled_chart(&compiled);
-        let missing = check_required_secrets(&inspection.secrets, Some(&compiled.ir.id));
-        if !missing.is_empty() {
-            let mut details = format!(
-                "missing required secret(s) for machine `{}`:",
-                compiled.ir.id
-            );
-            for sec in &missing {
-                details.push_str(&format!("\n  - {} ({}): {}", sec.name, sec.source, sec.hint));
-            }
+        if let Err(err) = preflight_check_chart_secrets(
+            &inspection.secrets,
+            Some(&compiled.ir.id),
+            is_ai_gateway_configured(),
+        ) {
+            let mut details = format!("{err:#}");
             details.push_str(
                 "\nPass `--skip-preflight` to bypass this check if the secret is only used in an untaken branch.",
             );

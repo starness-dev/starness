@@ -1681,9 +1681,12 @@ fn decide_support_triage_example_auto_refund_and_refusal_escalation() {
     .to_string();
 
     // Case 1: High-confidence billing refund -> auto-remediates via `issuing_refund` -> `resolved`!
+    // `--skip-preflight` skips the untaken default `jev()` branch's implicit `TYPESAFE_API_KEY`
+    // because this test overrides `decision_endpoint` to a local mock server via `--context`.
     let out1 = Command::new(bin_path())
         .arg("run")
         .arg(workspace_file("bins/starness-cli/tests/fixtures/support_triage_decide.star"))
+        .arg("--skip-preflight")
         .arg("--context")
         .arg(&ctx_patch)
         .arg("--trace")
@@ -1713,6 +1716,7 @@ fn decide_support_triage_example_auto_refund_and_refusal_escalation() {
     let mut child2 = Command::new(bin_path())
         .arg("run")
         .arg(workspace_file("bins/starness-cli/tests/fixtures/support_triage_decide.star"))
+        .arg("--skip-preflight")
         .arg("--context")
         .arg(&ctx_patch)
         .arg("--events-stdin")

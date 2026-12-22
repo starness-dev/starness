@@ -23,13 +23,15 @@ use crate::loader::CompiledChart;
 /// Default OS keychain service namespace (matches `@starness/secrets` default).
 pub const DEFAULT_SECRET_KEYCHAIN_SERVICE: &str = starness_ir::DEFAULT_KEYCHAIN_SERVICE;
 
-/// A statically discovered `@starness/secrets` requirement.
+/// A statically discovered `@starness/secrets` requirement or implicit provider API key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SecretRequirement {
     pub name: String,
     pub source: SecretSource,
     pub service: String,
     pub optional: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub implicit: bool,
 }
 
 /// Best-effort AST hint for a `final_state(output = ...)` entry in a `states = { ... }` dict.
@@ -705,6 +707,7 @@ fn walk_expr(expr: &AstExpr, ctx: &CallScanCtx, scan: &mut AstScan) {
             let model_expr = find_named_arg(&call_args.args, "model")
                 .or_else(|| find_positional_arg(&call_args.args, 0));
             let has_custom_endpoint = has_non_none_named_arg(&call_args.args, "endpoint");
+            let has_explicit_api_key = has_non_none_named_arg(&call_args.args, "api_key");
             if let Some(expr) = model_expr {
                 if let Some(model) = expr_as_str(expr)
                     && !model.trim().is_empty()
@@ -715,9 +718,15 @@ fn walk_expr(expr: &AstExpr, ctx: &CallScanCtx, scan: &mut AstScan) {
                         .or_default()
                         .insert(trimmed.clone());
                     scan.llm_model_sites.insert(LlmModelSite {
-                        model: trimmed,
+                        model: trimmed.clone(),
                         has_custom_endpoint,
                     });
+                    if !has_custom_endpoint
+                        && !has_explicit_api_key
+                        && let Some(env_var) = infer_llm_api_key_env(&trimmed)
+                    {
+                        push_implicit_env_secret(scan, env_var);
+                    }
                 } else if expr_references_ctx_attr(expr, "model") {
                     scan.uses_ctx_llm_model = true;
                 }
@@ -822,6 +831,20 @@ fn walk_expr(expr: &AstExpr, ctx: &CallScanCtx, scan: &mut AstScan) {
             }
         } else if let Some(provider) = ctx.decide_provider_fns.get(fn_name) {
             let has_custom_endpoint = has_non_none_named_arg(&call_args.args, "endpoint");
+            let has_explicit_api_key = has_non_none_named_arg(&call_args.args, "api_key");
+            let has_explicit_account_id = has_non_none_named_arg(&call_args.args, "account_id");
+            if !has_custom_endpoint {
+                if !has_explicit_api_key
+                    && let Some(env_var) = decide_provider_api_key_env(provider)
+                {
+                    push_implicit_env_secret(scan, env_var);
+                }
+                if !has_explicit_account_id
+                    && ProviderId::parse(provider) == ProviderId::CloudflareWorkersAi
+                {
+                    push_implicit_env_secret(scan, "CLOUDFLARE_ACCOUNT_ID");
+                }
+            }
             let model_expr = find_named_arg(&call_args.args, "model")
                 .or_else(|| find_positional_arg(&call_args.args, 0));
             if let Some(expr) = model_expr {
@@ -838,12 +861,33 @@ fn walk_expr(expr: &AstExpr, ctx: &CallScanCtx, scan: &mut AstScan) {
                         model: trimmed,
                         has_custom_endpoint,
                     });
+                } else if expr_is_none(expr) {
+                    if let Some(default_model) =
+                        starness_ir::model::default_decision_model_for_provider(
+                            &ProviderId::parse(provider),
+                        )
+                    {
+                        scan.decision_model_sites.insert(DecisionModelSite {
+                            provider: provider.clone(),
+                            model: default_model.to_owned(),
+                            has_custom_endpoint,
+                        });
+                    }
                 } else if expr_references_ctx_attr(expr, "decision_model") {
                     scan.uses_ctx_decision_model = true;
                 }
+            } else if let Some(default_model) =
+                starness_ir::model::default_decision_model_for_provider(&ProviderId::parse(provider))
+            {
+                scan.decision_model_sites.insert(DecisionModelSite {
+                    provider: provider.clone(),
+                    model: default_model.to_owned(),
+                    has_custom_endpoint,
+                });
             }
         } else if ctx.decide_router_fns.contains(fn_name) {
             let has_custom_endpoint = has_non_none_named_arg(&call_args.args, "endpoint");
+            let has_explicit_api_key = has_non_none_named_arg(&call_args.args, "api_key");
             let model_expr = find_named_arg(&call_args.args, "model")
                 .or_else(|| find_positional_arg(&call_args.args, 0));
             if let Some(expr) = model_expr {
@@ -857,10 +901,16 @@ fn walk_expr(expr: &AstExpr, ctx: &CallScanCtx, scan: &mut AstScan) {
                         .or_default()
                         .insert(trimmed.clone());
                     scan.decision_model_sites.insert(DecisionModelSite {
-                        provider: inferred,
+                        provider: inferred.clone(),
                         model: trimmed,
                         has_custom_endpoint,
                     });
+                    if !has_custom_endpoint
+                        && !has_explicit_api_key
+                        && let Some(env_var) = decide_provider_api_key_env(&inferred)
+                    {
+                        push_implicit_env_secret(scan, env_var);
+                    }
                 } else if expr_references_ctx_attr(expr, "decision_model") {
                     scan.uses_ctx_decision_model = true;
                 }
@@ -885,10 +935,13 @@ fn walk_expr(expr: &AstExpr, ctx: &CallScanCtx, scan: &mut AstScan) {
                         .or_default()
                         .insert(trimmed.clone());
                     scan.decision_model_sites.insert(DecisionModelSite {
-                        provider: inferred,
+                        provider: inferred.clone(),
                         model: trimmed,
                         has_custom_endpoint: false,
                     });
+                    if let Some(env_var) = decide_provider_api_key_env(&inferred) {
+                        push_implicit_env_secret(scan, env_var);
+                    }
                 } else if expr_references_ctx_attr(provider_expr, "decision_model") {
                     scan.uses_ctx_decision_model = true;
                 }
@@ -930,7 +983,73 @@ fn extract_secret_call(args: &[starlark_syntax::syntax::ast::AstArgument], scan:
         source,
         service,
         optional,
+        implicit: false,
     });
+}
+
+fn push_implicit_env_secret(scan: &mut AstScan, name: &str) {
+    scan.secrets.push(SecretRequirement {
+        name: name.to_owned(),
+        source: SecretSource::Env,
+        service: DEFAULT_SECRET_KEYCHAIN_SERVICE.to_owned(),
+        optional: false,
+        implicit: true,
+    });
+}
+
+fn expr_is_none(expr: &AstExpr) -> bool {
+    matches!(&expr.node, ExprP::Identifier(ident) if ident.node.ident.as_str() == "None")
+}
+
+fn decide_provider_api_key_env(provider: &str) -> Option<&'static str> {
+    match ProviderId::parse(provider) {
+        ProviderId::TypeSafe => Some("TYPESAFE_API_KEY"),
+        ProviderId::Google => Some("GEMINI_API_KEY"),
+        ProviderId::OpenAi => Some("OPENAI_API_KEY"),
+        ProviderId::OpenRouter => Some("OPENROUTER_API_KEY"),
+        ProviderId::CloudflareWorkersAi => Some("CLOUDFLARE_API_TOKEN"),
+        _ => None,
+    }
+}
+
+fn llm_provider_api_key_env(provider: &ProviderId) -> Option<&'static str> {
+    match provider {
+        ProviderId::OpenAi => Some("OPENAI_API_KEY"),
+        ProviderId::Anthropic => Some("ANTHROPIC_API_KEY"),
+        ProviderId::Google => Some("GEMINI_API_KEY"),
+        ProviderId::FireworksAi => Some("FIREWORKS_API_KEY"),
+        ProviderId::Mistral => Some("MISTRAL_API_KEY"),
+        ProviderId::Crusoe => Some("CRUSOE_API_KEY"),
+        ProviderId::DeepSeek => Some("DEEPSEEK_API_KEY"),
+        ProviderId::XAi => Some("XAI_API_KEY"),
+        ProviderId::OpenRouter => Some("OPENROUTER_API_KEY"),
+        ProviderId::CloudflareWorkersAi => Some("CLOUDFLARE_API_TOKEN"),
+        ProviderId::TypeSafe => Some("TYPESAFE_API_KEY"),
+        ProviderId::Other(other) => match other.as_str() {
+            "groq" => Some("GROQ_API_KEY"),
+            "togetherai" | "together" => Some("TOGETHER_API_KEY"),
+            "cohere" => Some("COHERE_API_KEY"),
+            "perplexity" => Some("PERPLEXITY_API_KEY"),
+            _ => None,
+        },
+    }
+}
+
+fn infer_llm_api_key_env(model: &str) -> Option<&'static str> {
+    let trimmed = model.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some((prefix, _)) = trimmed.split_once("::") {
+        return llm_provider_api_key_env(&ProviderId::parse(prefix));
+    }
+    if let Some(inferred) = ProviderId::infer_for_llm_model(trimmed) {
+        return llm_provider_api_key_env(&inferred);
+    }
+    if let Some((prefix, _)) = trimmed.split_once('/') {
+        return llm_provider_api_key_env(&ProviderId::parse(prefix));
+    }
+    None
 }
 
 fn find_positional_arg(
@@ -1100,7 +1219,9 @@ pub fn inspect_compiled_chart(compiled: &CompiledChart) -> ChartInspection {
         .collect();
 
     // Merge and deduplicate secrets from AST + static IR inputs.
-    // Keyed by `(source, service, name)`: `optional` is `true` only if ALL sites mark it optional.
+    // Keyed by `(source, service, name)`:
+    // - `optional` is `true` only if ALL sites mark it optional.
+    // - `implicit` is `true` only if ALL sites are implicit (explicit `secret(...)` wins).
     let mut merged_secrets: HashMap<(SecretSource, String, String), SecretRequirement> =
         HashMap::new();
     for req in compiled
@@ -1114,6 +1235,7 @@ pub fn inspect_compiled_chart(compiled: &CompiledChart) -> ChartInspection {
             .entry(key)
             .and_modify(|existing| {
                 existing.optional = existing.optional && req.optional;
+                existing.implicit = existing.implicit && req.implicit;
             })
             .or_insert_with(|| req.clone());
     }
@@ -1373,6 +1495,7 @@ fn collect_ir_secrets(val: &JsonValue, out: &mut Vec<SecretRequirement>) {
                         source,
                         service,
                         optional,
+                        implicit: false,
                     });
                 }
                 return;
@@ -1850,6 +1973,129 @@ chart = statechart(
             "verify_flow",
         ] {
             assert!(details.contains(expected), "missing `{expected}` in {details:?}");
+        }
+    }
+
+    #[test]
+    fn implicit_provider_secrets_are_required_and_explicit_secrets_win() {
+        let implicit_src = r#"
+load("@starness/decide", "jev", "gemini_decision", "openai_decision", "cloudflare_decision", "invoke_decision", "noul")
+load("@starness/llm", "invoke_llm")
+
+S = state_space("triage_jev", "triage_gem", "triage_oai", "triage_cf", "summarize", "done")
+chart = statechart(
+    id = "provider_defaults",
+    initial = S.triage_jev,
+    states = {
+        S.triage_jev: state(
+            invoke = [invoke_decision(
+                id = "j",
+                provider = jev(),
+                evidence = "hello",
+                questions = {"ok": noul("ok?")},
+                on_done = S.triage_gem,
+            )],
+        ),
+        S.triage_gem: state(
+            invoke = [invoke_decision(
+                id = "g",
+                provider = gemini_decision(),
+                evidence = "hello",
+                questions = {"ok": noul("ok?")},
+                on_done = S.triage_oai,
+            )],
+        ),
+        S.triage_oai: state(
+            invoke = [invoke_decision(
+                id = "o",
+                provider = openai_decision(),
+                evidence = "hello",
+                questions = {"ok": noul("ok?")},
+                on_done = S.triage_cf,
+            )],
+        ),
+        S.triage_cf: state(
+            invoke = [invoke_decision(
+                id = "cf",
+                provider = cloudflare_decision(),
+                evidence = "hello",
+                questions = {"ok": noul("ok?")},
+                on_done = S.summarize,
+            )],
+        ),
+        S.summarize: state(
+            invoke = [invoke_llm(
+                model = "openai::gpt-5",
+                prompt = "Summarize",
+                on_done = S.done,
+            )],
+        ),
+        S.done: final_state(),
+    },
+)
+"#;
+        let compiled =
+            crate::compile_starlark_str("provider_defaults.star", implicit_src, None)
+                .expect("compile implicit provider chart");
+        let report = inspect_compiled_chart(&compiled);
+        for name in [
+            "TYPESAFE_API_KEY",
+            "GEMINI_API_KEY",
+            "OPENAI_API_KEY",
+            "CLOUDFLARE_API_TOKEN",
+            "CLOUDFLARE_ACCOUNT_ID",
+        ] {
+            let found = report
+                .secrets
+                .iter()
+                .find(|s| s.name == name)
+                .unwrap_or_else(|| panic!("expected implicit secret `{name}` in {:?}", report.secrets));
+            assert!(!found.optional, "`{name}` must be required (optional == false)");
+            assert!(found.implicit, "`{name}` must be marked implicit == true");
+        }
+
+        let explicit_src = r#"
+load("@starness/decide", "jev", "invoke_decision", "noul")
+load("@starness/llm", "invoke_llm", "llm_model")
+load("@starness/secrets", "secret")
+
+S = state_space("triage", "summarize", "done")
+chart = statechart(
+    id = "provider_explicit",
+    initial = S.triage,
+    states = {
+        S.triage: state(
+            invoke = [invoke_decision(
+                id = "j",
+                provider = jev(api_key = secret("TYPESAFE_API_KEY")),
+                evidence = {"token": secret("EXTRA_TOKEN")},
+                questions = {"ok": noul("ok?")},
+                on_done = S.summarize,
+            )],
+        ),
+        S.summarize: state(
+            invoke = [invoke_llm(
+                model = llm_model("openai::gpt-5", api_key = secret("OPENAI_API_KEY")),
+                prompt = "Summarize",
+                on_done = S.done,
+            )],
+        ),
+        S.done: final_state(),
+    },
+)
+"#;
+        let compiled_exp =
+            crate::compile_starlark_str("provider_explicit.star", explicit_src, None)
+                .expect("compile explicit-secret chart");
+        let report_exp = inspect_compiled_chart(&compiled_exp);
+        for name in ["TYPESAFE_API_KEY", "OPENAI_API_KEY", "EXTRA_TOKEN"] {
+            let found = report_exp
+                .secrets
+                .iter()
+                .find(|s| s.name == name)
+                .unwrap_or_else(|| panic!("expected explicit secret `{name}` in {:?}", report_exp.secrets));
+            assert!(!found.optional, "explicit `{name}` must have optional == false");
+            assert!(!found.implicit, "explicit `{name}` must have implicit == false");
         }
     }
 }

@@ -13,6 +13,8 @@ pub enum ProviderId {
     DeepSeek,
     XAi,
     FireworksAi,
+    Mistral,
+    Crusoe,
     OpenRouter,
     CloudflareWorkersAi,
     TypeSafe,
@@ -28,6 +30,8 @@ impl ProviderId {
         Self::DeepSeek,
         Self::XAi,
         Self::FireworksAi,
+        Self::Mistral,
+        Self::Crusoe,
         Self::OpenRouter,
         Self::CloudflareWorkersAi,
         Self::TypeSafe,
@@ -43,6 +47,8 @@ impl ProviderId {
             "deepseek" => Self::DeepSeek,
             "xai" | "x-ai" => Self::XAi,
             "fireworks" | "fireworks-ai" | "fireworks_ai" => Self::FireworksAi,
+            "mistral" | "mistralai" | "mistral-ai" => Self::Mistral,
+            "crusoe" | "crusoecloud" | "crusoe-cloud" => Self::Crusoe,
             "openrouter" => Self::OpenRouter,
             "cloudflare" | "cloudflare-workers-ai" | "cf" => Self::CloudflareWorkersAi,
             "typesafe" | "jev" => Self::TypeSafe,
@@ -62,6 +68,8 @@ impl ProviderId {
             Self::DeepSeek => "deepseek",
             Self::XAi => "xai",
             Self::FireworksAi => "fireworks-ai",
+            Self::Mistral => "mistral",
+            Self::Crusoe => "crusoe",
             Self::OpenRouter => "openrouter",
             Self::CloudflareWorkersAi => "cloudflare-workers-ai",
             Self::TypeSafe => "typesafe",
@@ -78,6 +86,8 @@ impl ProviderId {
             Self::DeepSeek => Some("deepseek"),
             Self::XAi => Some("xai"),
             Self::FireworksAi => Some("fireworks-ai"),
+            Self::Mistral => Some("mistral"),
+            Self::Crusoe => Some("crusoe"),
             Self::OpenRouter => Some("openrouter"),
             Self::CloudflareWorkersAi => Some("cloudflare-workers-ai"),
             Self::TypeSafe => Some("typesafe"),
@@ -124,6 +134,15 @@ impl ProviderId {
             Some(Self::XAi)
         } else if lower.starts_with("accounts/fireworks/") {
             Some(Self::FireworksAi)
+        } else if lower.starts_with("mistral")
+            || lower.starts_with("ministral")
+            || lower.starts_with("magistral")
+            || lower.starts_with("codestral")
+            || lower.starts_with("devstral")
+            || lower.starts_with("pixtral")
+            || lower.starts_with("mixtral")
+        {
+            Some(Self::Mistral)
         } else {
             None
         }
@@ -285,11 +304,11 @@ pub const BUILTIN_MODEL_OVERRIDES: &[BuiltinModelOverride] = &[
     },
     BuiltinModelOverride {
         provider: ProviderId::Google,
-        canonical_id: "gemini-decision-1",
-        aliases: &[],
+        canonical_id: "gemini-decision-2",
+        aliases: &["gemini-decision-1"],
         supports_chat: false,
         supports_decisions: true,
-        pricing_source: Some((ProviderId::OpenRouter, "google/gemini-decision-1")),
+        pricing_source: Some((ProviderId::OpenRouter, "google/gemini-decision-2")),
         fallback_pricing: Some(StaticModelPricing {
             input_per_million: 0.1,
             output_per_million: 0.0,
@@ -302,13 +321,21 @@ pub const BUILTIN_MODEL_OVERRIDES: &[BuiltinModelOverride] = &[
     },
     BuiltinModelOverride {
         provider: ProviderId::TypeSafe,
-        canonical_id: "jev-1.14.0",
-        aliases: &["jev-1.13.0", "jev-1.14", "jev-1.13"],
+        canonical_id: "jev-1.16.0",
+        aliases: &[
+            "jev-1.16",
+            "jev-1.15.0",
+            "jev-1.15",
+            "jev-1.14.0",
+            "jev-1.14",
+            "jev-1.13.0",
+            "jev-1.13",
+        ],
         supports_chat: false,
         supports_decisions: true,
-        pricing_source: Some((ProviderId::OpenRouter, "typesafe/jev-1.14")),
+        pricing_source: Some((ProviderId::OpenRouter, "typesafe/jev-1.16")),
         fallback_pricing: Some(StaticModelPricing {
-            input_per_million: 0.042,
+            input_per_million: 0.021,
             output_per_million: 0.0,
             cache_read_per_million: None,
             cache_write_per_million: None,
@@ -323,9 +350,9 @@ pub const BUILTIN_MODEL_OVERRIDES: &[BuiltinModelOverride] = &[
         aliases: &[],
         supports_chat: false,
         supports_decisions: true,
-        pricing_source: Some((ProviderId::OpenRouter, "typesafe/jev-1.14")),
+        pricing_source: Some((ProviderId::OpenRouter, "typesafe/jev-1.16")),
         fallback_pricing: Some(StaticModelPricing {
-            input_per_million: 0.042,
+            input_per_million: 0.021,
             output_per_million: 0.0,
             cache_read_per_million: None,
             cache_write_per_million: None,
@@ -336,8 +363,13 @@ pub const BUILTIN_MODEL_OVERRIDES: &[BuiltinModelOverride] = &[
     },
     BuiltinModelOverride {
         provider: ProviderId::OpenRouter,
-        canonical_id: "typesafe/jev-1.14",
-        aliases: &["typesafe/jev-1.13", "~typesafe/jev-latest"],
+        canonical_id: "typesafe/jev-1.16",
+        aliases: &[
+            "typesafe/jev-1.15",
+            "typesafe/jev-1.14",
+            "typesafe/jev-1.13",
+            "~typesafe/jev-latest",
+        ],
         supports_chat: false,
         supports_decisions: true,
         pricing_source: None,
@@ -348,11 +380,15 @@ pub const BUILTIN_MODEL_OVERRIDES: &[BuiltinModelOverride] = &[
     },
     BuiltinModelOverride {
         provider: ProviderId::CloudflareWorkersAi,
+        // Keep `clef` (rolling alias) as canonical default: `decision-rs` 0.7/0.8 only accepts
+        // `clef`, `clef-flash`, and `clef-omni` for hosted Cloudflare Workers AI calls.
         canonical_id: "clef",
         aliases: &[
+            "clef-2",
             "clef-flash",
             "clef-omni",
             "@cf/cloudflare/clef",
+            "@cf/cloudflare/clef-2",
             "@cf/cloudflare/clef-flash",
             "@cf/cloudflare/clef-omni",
         ],
@@ -365,6 +401,15 @@ pub const BUILTIN_MODEL_OVERRIDES: &[BuiltinModelOverride] = &[
         surface_synthetic_decision_row: false,
     },
 ];
+
+/// Returns the default decision model ID for `provider`, derived from the first
+/// decision-capable entry in [`BUILTIN_MODEL_OVERRIDES`] for that provider.
+pub fn default_decision_model_for_provider(provider: &ProviderId) -> Option<&'static str> {
+    BUILTIN_MODEL_OVERRIDES
+        .iter()
+        .find(|entry| entry.supports_decisions && &entry.provider == provider)
+        .map(|entry| entry.canonical_id)
+}
 
 /// Returns canonical IDs and aliases of built-in decision-capable models for `provider`.
 pub fn builtin_decision_model_ids(provider: &ProviderId) -> Vec<&'static str> {
@@ -427,6 +472,18 @@ mod tests {
         assert_eq!(ProviderId::FireworksAi.as_static_str(), Some("fireworks-ai"));
         assert!(ProviderId::FireworksAi.is_primary());
         assert!(ProviderId::PRIMARY.contains(&ProviderId::FireworksAi));
+        assert_eq!(ProviderId::parse("mistral"), ProviderId::Mistral);
+        assert_eq!(ProviderId::parse("mistral-ai"), ProviderId::Mistral);
+        assert_eq!(ProviderId::Mistral.as_str(), "mistral");
+        assert_eq!(ProviderId::Mistral.as_static_str(), Some("mistral"));
+        assert!(ProviderId::Mistral.is_primary());
+        assert!(ProviderId::PRIMARY.contains(&ProviderId::Mistral));
+        assert_eq!(ProviderId::parse("crusoe"), ProviderId::Crusoe);
+        assert_eq!(ProviderId::parse("crusoe-cloud"), ProviderId::Crusoe);
+        assert_eq!(ProviderId::Crusoe.as_str(), "crusoe");
+        assert_eq!(ProviderId::Crusoe.as_static_str(), Some("crusoe"));
+        assert!(ProviderId::Crusoe.is_primary());
+        assert!(ProviderId::PRIMARY.contains(&ProviderId::Crusoe));
         assert!(ProviderId::Google.is_primary());
         assert!(!ProviderId::parse("groq").is_primary());
     }
@@ -456,6 +513,14 @@ mod tests {
         assert_eq!(
             ProviderId::infer_for_llm_model("accounts/fireworks/models/qwen3p8-max"),
             Some(ProviderId::FireworksAi)
+        );
+        assert_eq!(
+            ProviderId::infer_for_llm_model("mistral-large-2512"),
+            Some(ProviderId::Mistral)
+        );
+        assert_eq!(
+            ProviderId::infer_for_llm_model("codestral-latest"),
+            Some(ProviderId::Mistral)
         );
         assert_eq!(ProviderId::infer_for_llm_model("custom-llama"), None);
 
@@ -500,11 +565,20 @@ mod tests {
 
         assert!(is_builtin_decision_model(
             &ProviderId::Google,
+            "gemini-decision-2"
+        ));
+        assert!(is_builtin_decision_model(
+            &ProviderId::Google,
             "gemini-decision-1"
         ));
+        assert!(is_pure_builtin_decision_model("gemini-decision-2"));
         assert!(is_pure_builtin_decision_model("gemini-decision-1"));
-        assert!(is_pure_builtin_decision_model("google/gemini-decision-1"));
+        assert!(is_pure_builtin_decision_model("google/gemini-decision-2"));
 
+        assert!(is_builtin_decision_model(
+            &ProviderId::TypeSafe,
+            "jev-1.16.0"
+        ));
         assert!(is_builtin_decision_model(
             &ProviderId::TypeSafe,
             "jev-1.14.0"
@@ -513,7 +587,9 @@ mod tests {
             &ProviderId::TypeSafe,
             "jev-latest"
         ));
+        assert!(is_pure_builtin_decision_model("jev-1.16"));
         assert!(is_pure_builtin_decision_model("jev-1.14"));
+        assert!(is_pure_builtin_decision_model("typesafe/jev-1.16"));
         assert!(is_pure_builtin_decision_model("typesafe/jev-1.14"));
         assert!(is_pure_builtin_decision_model("~typesafe/jev-latest"));
 
@@ -521,6 +597,35 @@ mod tests {
             &ProviderId::CloudflareWorkersAi,
             "@cf/cloudflare/clef"
         ));
+        assert!(is_builtin_decision_model(
+            &ProviderId::CloudflareWorkersAi,
+            "clef-2"
+        ));
         assert!(is_pure_builtin_decision_model("clef-flash"));
+
+        assert_eq!(
+            default_decision_model_for_provider(&ProviderId::OpenAi),
+            Some("gpt-6-luna")
+        );
+        assert_eq!(
+            default_decision_model_for_provider(&ProviderId::Google),
+            Some("gemini-decision-2")
+        );
+        assert_eq!(
+            default_decision_model_for_provider(&ProviderId::TypeSafe),
+            Some("jev-1.16.0")
+        );
+        assert_eq!(
+            default_decision_model_for_provider(&ProviderId::OpenRouter),
+            Some("typesafe/jev-1.16")
+        );
+        assert_eq!(
+            default_decision_model_for_provider(&ProviderId::CloudflareWorkersAi),
+            Some("clef")
+        );
+        assert_eq!(
+            default_decision_model_for_provider(&ProviderId::Anthropic),
+            None
+        );
     }
 }

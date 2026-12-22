@@ -648,6 +648,7 @@ pub struct MissingSecret {
     pub source: SecretSource,
     pub service: String,
     pub hint: String,
+    pub implicit: bool,
 }
 
 /// Checks whether a secret is currently available without exposing its plaintext value.
@@ -668,14 +669,28 @@ pub fn check_secret_availability(
     }
 }
 
+/// Returns `true` when `STARNESS_AI_GATEWAY_URL` is configured in the process environment.
+pub fn is_ai_gateway_configured() -> bool {
+    crate::builtins::llm::GatewayEnvConfig::from_process_env()
+        .base_url
+        .is_some()
+}
+
 /// Checks every required (non-optional) secret in `requirements` and returns those that are missing.
-pub fn check_required_secrets(
+///
+/// When `gateway_configured` is `true`, implicit provider keys (`req.implicit && req.source == Env`)
+/// are skipped because the AI gateway supplies them.
+pub fn check_required_secrets_with_gateway(
     requirements: &[starness_starlark::SecretRequirement],
     machine_id: Option<&str>,
+    gateway_configured: bool,
 ) -> Vec<MissingSecret> {
     let mut missing = Vec::new();
     for req in requirements {
         if req.optional {
+            continue;
+        }
+        if req.implicit && gateway_configured && req.source == SecretSource::Env {
             continue;
         }
         match check_secret_availability(req.source, &req.name, &req.service, machine_id) {
@@ -686,6 +701,7 @@ pub fn check_required_secrets(
                     source: req.source,
                     service: req.service.clone(),
                     hint,
+                    implicit: req.implicit,
                 });
             }
             SecretAvailability::KeychainUnavailable(reason) => {
@@ -694,11 +710,51 @@ pub fn check_required_secrets(
                     source: req.source,
                     service: req.service.clone(),
                     hint: format!("OS keychain unavailable: {reason}"),
+                    implicit: req.implicit,
                 });
             }
         }
     }
     missing
+}
+
+/// Checks every required (non-optional) secret in `requirements` without gateway bypass.
+pub fn check_required_secrets(
+    requirements: &[starness_starlark::SecretRequirement],
+    machine_id: Option<&str>,
+) -> Vec<MissingSecret> {
+    check_required_secrets_with_gateway(requirements, machine_id, false)
+}
+
+/// Pre-flight secret check executed before entering a statechart's initial state.
+///
+/// Fails fast with a formatted error listing each missing required secret and whether it is an
+/// implicit provider key or an explicit `@starness/secrets` requirement.
+pub fn preflight_check_chart_secrets(
+    requirements: &[starness_starlark::SecretRequirement],
+    machine_id: Option<&str>,
+    gateway_configured: bool,
+) -> anyhow::Result<()> {
+    let missing = check_required_secrets_with_gateway(requirements, machine_id, gateway_configured);
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let target = machine_id
+        .map(|id| format!(" for machine `{id}`"))
+        .unwrap_or_default();
+    let mut details = format!("missing required secret(s){target}:");
+    for sec in &missing {
+        let kind = if sec.implicit {
+            "implicit provider key"
+        } else {
+            "explicit secret"
+        };
+        details.push_str(&format!(
+            "\n  - {} ({}, {kind}): {}",
+            sec.name, sec.source, sec.hint
+        ));
+    }
+    bail!("{details}");
 }
 
 #[cfg(test)]
@@ -936,5 +992,103 @@ mod tests {
             format!("{err:#}").contains(&missing_name),
             "error should mention missing path: {err:#}"
         );
+    }
+
+    #[test]
+    fn preflight_check_distinguishes_direct_vs_gateway_and_implicit_vs_explicit() {
+        let _guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let mock_path = std::env::temp_dir().join(format!(
+            "starness_preflight_kc_{}_{nanos}.json",
+            std::process::id()
+        ));
+        let prev_mock = std::env::var(KEYCHAIN_MOCK_FILE_ENV).ok();
+        let prev_ts = std::env::var("TYPESAFE_API_KEY").ok();
+        let prev_oai = std::env::var("OPENAI_API_KEY").ok();
+        let prev_lin = std::env::var("LINEAR_API_KEY").ok();
+
+        // SAFETY: serialized by TEST_ENV_LOCK.
+        unsafe {
+            std::env::set_var(KEYCHAIN_MOCK_FILE_ENV, &mock_path);
+            std::env::remove_var("TYPESAFE_API_KEY");
+            std::env::remove_var("OPENAI_API_KEY");
+            std::env::remove_var("LINEAR_API_KEY");
+        }
+
+        let implicit_only = vec![
+            starness_starlark::SecretRequirement {
+                name: "TYPESAFE_API_KEY".to_owned(),
+                source: SecretSource::Env,
+                service: DEFAULT_KEYCHAIN_SERVICE.to_owned(),
+                optional: false,
+                implicit: true,
+            },
+            starness_starlark::SecretRequirement {
+                name: "OPENAI_API_KEY".to_owned(),
+                source: SecretSource::Env,
+                service: DEFAULT_KEYCHAIN_SERVICE.to_owned(),
+                optional: false,
+                implicit: true,
+            },
+        ];
+
+        // Direct mode (gateway_configured = false): fails fast naming missing implicit keys.
+        let direct_err =
+            preflight_check_chart_secrets(&implicit_only, Some("triage"), false)
+                .expect_err("direct mode must fail fast when implicit provider keys are missing");
+        let direct_msg = format!("{direct_err:#}");
+        assert!(
+            direct_msg.contains("TYPESAFE_API_KEY")
+                && direct_msg.contains("OPENAI_API_KEY")
+                && direct_msg.contains("implicit provider key"),
+            "unexpected direct-mode preflight error: {direct_msg}"
+        );
+
+        // Gateway mode (gateway_configured = true): implicit provider keys are skipped.
+        preflight_check_chart_secrets(&implicit_only, Some("triage"), true)
+            .expect("gateway mode must allow missing implicit provider keys");
+
+        // Gateway mode with an explicit required secret still fails fast.
+        let mut with_explicit = implicit_only.clone();
+        with_explicit.push(starness_starlark::SecretRequirement {
+            name: "LINEAR_API_KEY".to_owned(),
+            source: SecretSource::Env,
+            service: DEFAULT_KEYCHAIN_SERVICE.to_owned(),
+            optional: false,
+            implicit: false,
+        });
+        let gw_err = preflight_check_chart_secrets(&with_explicit, Some("triage"), true)
+            .expect_err("gateway mode must still fail fast on missing explicit secret");
+        let gw_msg = format!("{gw_err:#}");
+        assert!(
+            gw_msg.contains("LINEAR_API_KEY")
+                && gw_msg.contains("explicit secret")
+                && !gw_msg.contains("TYPESAFE_API_KEY"),
+            "unexpected gateway-mode preflight error: {gw_msg}"
+        );
+
+        // Restore env.
+        unsafe {
+            match prev_mock {
+                Some(v) => std::env::set_var(KEYCHAIN_MOCK_FILE_ENV, v),
+                None => std::env::remove_var(KEYCHAIN_MOCK_FILE_ENV),
+            }
+            match prev_ts {
+                Some(v) => std::env::set_var("TYPESAFE_API_KEY", v),
+                None => std::env::remove_var("TYPESAFE_API_KEY"),
+            }
+            match prev_oai {
+                Some(v) => std::env::set_var("OPENAI_API_KEY", v),
+                None => std::env::remove_var("OPENAI_API_KEY"),
+            }
+            match prev_lin {
+                Some(v) => std::env::set_var("LINEAR_API_KEY", v),
+                None => std::env::remove_var("LINEAR_API_KEY"),
+            }
+        }
+        let _ = std::fs::remove_file(&mock_path);
     }
 }

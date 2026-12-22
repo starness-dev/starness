@@ -54,7 +54,7 @@ use crate::engine::{
     EngineClock, EngineLifecycle, EngineSnapshot, MachineStatus as Status, RealClock,
     TimerDeadline, earliest_wall_epoch_ms,
 };
-use crate::timer_scheduler::{NoopTimerScheduler, TimerScheduler};
+use crate::timer_scheduler::{CloudTimerScheduler, NoopTimerScheduler, TimerScheduler};
 
 use crate::mcp_server::{
     DEFAULT_MCP_SETTLE_TIMEOUT, McpInstanceView, McpMachineBackend, McpMachineEntry,
@@ -567,6 +567,9 @@ pub async fn serve_charts_http(
     };
     let timer_scheduler: Arc<dyn TimerScheduler> = options
         .timer_scheduler
+        .or_else(|| {
+            CloudTimerScheduler::from_env().map(|s| Arc::new(s) as Arc<dyn TimerScheduler>)
+        })
         .unwrap_or_else(|| Arc::new(NoopTimerScheduler));
     let clock: Arc<dyn EngineClock> = options
         .clock
@@ -737,6 +740,8 @@ pub async fn serve_charts_http(
         live.actor.trace_hub().close();
     }
 
+    state.timer_scheduler.flush().await;
+
     while conn_tasks.join_next().await.is_some() {}
 
     let _ = keep_awake_handle.await;
@@ -893,6 +898,7 @@ async fn spawn_or_rehydrate_instance(
         }
         snap
     };
+    server.timer_scheduler.flush().await;
 
     let initial_traces = trace_rx.drain();
     if !initial_traces.is_empty() {
@@ -970,24 +976,41 @@ async fn spawn_or_rehydrate_instance(
     let watch_server = Arc::clone(server);
     let watch_live = Arc::clone(&live);
     tokio::spawn(async move {
-        invoke_slot.update(view_rx.borrow().in_flight_invokes);
+        let initial_in_flight = view_rx.borrow().in_flight_invokes;
+        if initial_in_flight > invoke_slot.current {
+            invoke_slot.update(initial_in_flight);
+        }
         if !watch_live.finalized.load(Ordering::SeqCst)
             && let Ok(snap) = sync_and_maybe_finalize(&watch_server, &watch_live, None).await
             && snap.status.is_terminal()
         {
+            invoke_slot.update(0);
             return;
         }
+        invoke_slot.update(initial_in_flight);
+
         while view_rx.changed().await.is_ok() {
-            invoke_slot.update(view_rx.borrow().in_flight_invokes);
+            let next_in_flight = view_rx.borrow().in_flight_invokes;
+            // Acquire keep-awake immediately when invokes ramp up (0 -> >0) so the host stays
+            // awake during async work. When invokes ramp down (especially -> 0), persist the
+            // snapshot, sync wall timers, and flush external timer callbacks FIRST so the
+            // external scheduler acknowledges `next_wake_at_epoch_ms` before keep-awake releases.
+            if next_in_flight > invoke_slot.current {
+                invoke_slot.update(next_in_flight);
+            }
             if watch_live.finalized.load(Ordering::SeqCst) {
+                invoke_slot.update(next_in_flight);
                 break;
             }
             let Ok(snap) = sync_and_maybe_finalize(&watch_server, &watch_live, None).await else {
+                invoke_slot.update(next_in_flight);
                 continue;
             };
             if snap.status.is_terminal() {
+                invoke_slot.update(0);
                 break;
             }
+            invoke_slot.update(next_in_flight);
         }
     });
 
@@ -1007,6 +1030,8 @@ async fn sync_and_maybe_finalize(
                 .store
                 .get_instance(&live.machine_id, &live.instance_id)?
         {
+            drop(_p_guard);
+            server.timer_scheduler.flush().await;
             return Ok(existing);
         }
         let snap = live.capture_snapshot(forced_status).await;
@@ -1028,6 +1053,8 @@ async fn sync_and_maybe_finalize(
         live.actor.stop().await;
         live.actor.trace_hub().close();
     }
+
+    server.timer_scheduler.flush().await;
 
     Ok(snap)
 }
@@ -1496,6 +1523,18 @@ async fn dispatch_http_request(
                 return Ok(res.json(status_code, &body));
             }
 
+            let inspection = starness_starlark::inspect_compiled_chart(&reg.chart);
+            if let Err(err) = crate::builtins::secrets::preflight_check_chart_secrets(
+                &inspection.secrets,
+                Some(machine_id),
+                crate::builtins::secrets::is_ai_gateway_configured(),
+            ) {
+                return Ok(res.json(
+                    StatusCode::PRECONDITION_FAILED,
+                    &json!({"error": format!("{err:#}")}),
+                ));
+            }
+
             let created = match spawn_or_rehydrate_instance(
                 state,
                 &reg,
@@ -1863,12 +1902,14 @@ async fn dispatch_http_request(
                     break;
                 }
             }
+            let next_wake_at_epoch_ms = state.store.earliest_next_wake_at_epoch_ms()?;
             Ok(res.json(
                 StatusCode::OK,
                 &json!({
                     "checked": checked,
                     "woken": woken,
                     "failed": failed,
+                    "next_wake_at_epoch_ms": next_wake_at_epoch_ms,
                 }),
             ))
         }
@@ -1964,6 +2005,7 @@ async fn dispatch_http_request(
                 let _ = state.remove_live(machine_id, instance_id);
                 cancel_all_timers(state, machine_id, instance_id, Some(&existing));
                 drop(_lifecycle_guard);
+                state.timer_scheduler.flush().await;
                 if let Err(err) = state.blob_store.drain_pending_deletes().await {
                     eprintln!("[serve] post-purge pending_blob_deletes drain failed: {err:#}");
                 }
@@ -2005,6 +2047,7 @@ async fn dispatch_http_request(
                 drop(_lifecycle_guard);
                 live.actor.stop().await;
                 live.actor.trace_hub().close();
+                state.timer_scheduler.flush().await;
                 state.notify_instance_waiters(machine_id, instance_id);
                 state.global_trace_notify.notify_waiters();
                 return Ok(res.json(StatusCode::OK, &serde_json::to_value(&cancelled_snap)?));
@@ -2027,6 +2070,7 @@ async fn dispatch_http_request(
                 state.global_trace_notify.notify_waiters();
             }
             drop(_lifecycle_guard);
+            state.timer_scheduler.flush().await;
             Ok(res.json(StatusCode::OK, &serde_json::to_value(&existing)?))
         }
 

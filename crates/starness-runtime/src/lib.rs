@@ -62,7 +62,11 @@ pub use engine::{
     SimulatedClock, StopReason, TimerDeadline, earliest_wall_epoch_ms,
 };
 pub use timer_scheduler::{
-    InMemoryTimerScheduler, NoopTimerScheduler, TimerScheduler, TimerSchedulerEvent,
+    CloudTimerScheduler, InMemoryTimerScheduler, NoopTimerScheduler, TIMER_CALLBACK_TOKEN_ENV,
+    TIMER_CALLBACK_URL_ENV, TimerScheduler, TimerSchedulerEvent,
+};
+pub use builtins::secrets::{
+    is_ai_gateway_configured, preflight_check_chart_secrets,
 };
 pub use serve::{
     CommandKeepAwake, KEEP_AWAKE_ACQUIRE_ARGS_ENV, KEEP_AWAKE_CMD_ENV,

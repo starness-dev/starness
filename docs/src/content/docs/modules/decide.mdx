@@ -101,15 +101,19 @@ Provide exactly one of `path` or `base64`.
 
 ## Decision Providers
 
-All providers accept `model` (omit or pass `None` to use the provider default), `api_key` (defaults to the provider's `@starness/secrets` env/keychain secret when `endpoint` is omitted), and optional custom `endpoint`:
+All providers accept `model` (omit or pass `None` to use the provider default), `api_key`, and optional custom `endpoint`. When `api_key` and `endpoint` are omitted, Starness reads the provider's default environment variable at runtime, scrubs it from traces, and records it in `starness inspect` as an implicit required secret (`implicit: true`). Startup pre-flight fails before entering the initial state if a required key is missing. Pass `api_key = secret("...")` to bind an explicit secret (`implicit: false`) or load from OS keychain or file:
 
-| Constructor | Default Model | Default Secret |
+| Constructor | Default Model | Default Env Var |
 | :--- | :--- | :--- |
-| `jev(model=None, *, api_key=None, endpoint=None)` | `"jev-1.14.0"` | `TYPESAFE_API_KEY` |
+| `jev(model=None, *, api_key=None, endpoint=None)` | `"jev-1.16.0"` | `TYPESAFE_API_KEY` |
 | `openai_decision(model=None, *, api_key=None, endpoint=None)` | `"gpt-6-luna"` | `OPENAI_API_KEY` |
-| `gemini_decision(model=None, *, api_key=None, endpoint=None)` | `"gemini-decision-1"` | `GEMINI_API_KEY` |
-| `openrouter_decision(model=None, *, api_key=None, endpoint=None)` | `"typesafe/jev-1.14"` | `OPENROUTER_API_KEY` |
+| `gemini_decision(model=None, *, api_key=None, endpoint=None)` | `"gemini-decision-2"` | `GEMINI_API_KEY` |
+| `openrouter_decision(model=None, *, api_key=None, endpoint=None)` | `"typesafe/jev-1.16"` | `OPENROUTER_API_KEY` |
 | `cloudflare_decision(model=None, *, account_id=None, api_key=None, endpoint=None)` | `"clef"` | `CLOUDFLARE_ACCOUNT_ID` + `CLOUDFLARE_API_TOKEN` |
+
+### AI gateway routing
+
+Set `STARNESS_AI_GATEWAY_URL` to route `@starness/decide` calls that omit an explicit `endpoint` through `<STARNESS_AI_GATEWAY_URL>/decide/<provider>/` (`typesafe`, `openai`, `gemini`, `openrouter`, or `cloudflare`). Starness attaches `X-Starness-Machine`, `X-Starness-Run-Id`, and `X-Starness-State` attribution headers on every gateway request. Startup pre-flight skips implicit provider keys when `STARNESS_AI_GATEWAY_URL` is set, while explicit `secret(...)` declarations remain required. At runtime, when `api_key` is omitted and the provider's default environment variable is unset, Starness falls back to `STARNESS_AI_GATEWAY_TOKEN`. If neither is set, the call fails with an error naming the required environment variable. Passing an explicit `endpoint` bypasses the gateway.
 
 ### Model Validation & Discovery
 
