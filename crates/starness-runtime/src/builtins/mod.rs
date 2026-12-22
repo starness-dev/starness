@@ -6,6 +6,7 @@ pub mod child_isolation;
 pub mod clock;
 pub mod decide;
 pub mod exec;
+pub mod gateway_proxy;
 pub mod http;
 pub mod llm;
 pub mod mcp;

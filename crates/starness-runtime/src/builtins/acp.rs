@@ -400,9 +400,45 @@ async fn execute_acp_turn_inner(
     let config_map = agent.get("config").and_then(Value::as_object);
     let mcp_server = TurnMcpServer::start_if_configured(exec, &input).await?;
     let bridge_spec = mcp_server.as_ref().map(|s| s.launch_spec().clone());
-    let gateway_injection = detect_acp_agent_kind(protocol, command_prog, &args)
-        .map(|kind| build_acp_gateway_injection(kind, &gateway_cfg, &resolved_envs, &args))
-        .unwrap_or_default();
+    let agent_kind = detect_acp_agent_kind(protocol, command_prog, &args);
+    let mut _gateway_proxy_guard: Option<crate::builtins::gateway_proxy::GatewayCredentialProxyGuard> =
+        None;
+    let gateway_injection = if let Some(kind) = agent_kind {
+        let has_byok = kind
+            .gateway_profile()
+            .byok_env_keys
+            .iter()
+            .any(|key| resolved_envs.contains_key(*key));
+        let upstream_base = gateway_cfg
+            .base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if !has_byok
+            && let (Some(upstream_base), Some(real_token)) = (upstream_base, &gateway_cfg.token)
+        {
+            // Shield `STARNESS_AI_GATEWAY_TOKEN` from the child process behind a per-turn
+            // loopback proxy so a prompt-injected agent cannot exfiltrate workspace credentials.
+            let proxy = crate::builtins::gateway_proxy::GatewayCredentialProxyGuard::spawn(
+                upstream_base,
+                real_token.clone(),
+                exec,
+            )
+            .await?;
+            scrubber.register("STARNESS_ACP_TURN_TOKEN", proxy.turn_token());
+            let proxied_cfg = AcpGatewayEnvConfig {
+                base_url: Some(proxy.base_url().to_owned()),
+                token: Some(proxy.turn_token().clone()),
+            };
+            let injection = build_acp_gateway_injection(kind, &proxied_cfg, &resolved_envs, &args);
+            _gateway_proxy_guard = Some(proxy);
+            injection
+        } else {
+            build_acp_gateway_injection(kind, &gateway_cfg, &resolved_envs, &args)
+        }
+    } else {
+        AcpGatewayInjection::default()
+    };
 
     match protocol {
         "CLAUDE_CLI" | "CODEX_CLI" | "AGY_CLI" => {

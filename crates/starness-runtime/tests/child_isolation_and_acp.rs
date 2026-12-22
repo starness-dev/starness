@@ -547,8 +547,19 @@ async fn acp_cli_and_acp_turns_strip_daemon_env_inject_gateway_and_preserve_mcp_
     .expect("mock CLAUDE_CLI turn should succeed");
     assert_eq!(claude_res["text"], "claude-ok");
     let claude_env_txt = std::fs::read_to_string(&claude_dump).unwrap();
-    assert!(claude_env_txt.contains("ANTHROPIC_BASE_URL=http://127.0.0.1:19999/acp/anthropic"));
-    assert!(claude_env_txt.contains(&format!("ANTHROPIC_API_KEY={gw_tok}")));
+    assert!(
+        claude_env_txt.contains("ANTHROPIC_BASE_URL=http://127.0.0.1:")
+            && claude_env_txt.contains("/acp/anthropic"),
+        "CLAUDE_CLI child should point at the per-turn loopback proxy: {claude_env_txt}"
+    );
+    assert!(
+        claude_env_txt.contains("ANTHROPIC_API_KEY=starness_turn_"),
+        "CLAUDE_CLI child should receive an ephemeral turn token: {claude_env_txt}"
+    );
+    assert!(
+        !claude_env_txt.contains(gw_tok),
+        "real STARNESS_AI_GATEWAY_TOKEN must never enter CLAUDE_CLI child env"
+    );
     assert!(
         claude_env_txt.contains(&format!("{MCP_BRIDGE_TOKEN_ENV}=")),
         "STARNESS_MCP_BRIDGE_TOKEN must be preserved on turn MCP bridge children"
@@ -592,12 +603,21 @@ async fn acp_cli_and_acp_turns_strip_daemon_env_inject_gateway_and_preserve_mcp_
     assert_eq!(codex_res["text"], "codex-ok");
     let codex_env_txt = std::fs::read_to_string(&codex_env_dump).unwrap();
     let codex_args_txt = std::fs::read_to_string(&codex_args_dump).unwrap();
-    assert!(codex_env_txt.contains(&format!("OPENAI_API_KEY={gw_tok}")));
+    assert!(
+        codex_env_txt.contains("OPENAI_API_KEY=starness_turn_"),
+        "CODEX_CLI child should receive an ephemeral turn token: {codex_env_txt}"
+    );
+    assert!(
+        !codex_env_txt.contains(gw_tok),
+        "real STARNESS_AI_GATEWAY_TOKEN must never enter CODEX_CLI child env"
+    );
     assert!(codex_env_txt.contains(&format!("{MCP_BRIDGE_TOKEN_ENV}=")));
     assert!(codex_args_txt.contains(r#"model_provider="starness""#));
-    assert!(codex_args_txt.contains(
-        r#"model_providers.starness.base_url="http://127.0.0.1:19999/acp/openai""#
-    ));
+    assert!(
+        codex_args_txt.contains(r#"model_providers.starness.base_url="http://127.0.0.1:"#)
+            && codex_args_txt.contains(r#"/acp/openai""#),
+        "CODEX_CLI base_url should point at the per-turn loopback proxy: {codex_args_txt}"
+    );
     assert!(codex_args_txt.contains(r#"model_providers.starness.wire_api="responses""#));
     for var in DAEMON_ONLY_ENV_VARS {
         assert!(
@@ -651,8 +671,19 @@ done
     .expect("mock Gemini ACP turn should succeed");
     assert_eq!(gemini_res["text"], "gemini-ok");
     let gemini_env_txt = std::fs::read_to_string(&gemini_env_dump).unwrap();
-    assert!(gemini_env_txt.contains("GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:19999/acp/gemini"));
-    assert!(gemini_env_txt.contains(&format!("GEMINI_API_KEY={gw_tok}")));
+    assert!(
+        gemini_env_txt.contains("GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:")
+            && gemini_env_txt.contains("/acp/gemini"),
+        "Gemini ACP child should point at the per-turn loopback proxy: {gemini_env_txt}"
+    );
+    assert!(
+        gemini_env_txt.contains("GEMINI_API_KEY=starness_turn_"),
+        "Gemini ACP child should receive an ephemeral turn token: {gemini_env_txt}"
+    );
+    assert!(
+        !gemini_env_txt.contains(gw_tok),
+        "real STARNESS_AI_GATEWAY_TOKEN must never enter Gemini ACP child env"
+    );
     assert!(gemini_env_txt.contains("GEMINI_CLI_TRUST_WORKSPACE=true"));
     for var in DAEMON_ONLY_ENV_VARS {
         assert!(
@@ -754,20 +785,30 @@ async fn acp_turn_scrubs_gateway_token_from_result_error_and_trace() {
     let text = res["text"].as_str().unwrap();
     assert!(!text.contains(gw_tok), "gateway token leaked in result text: {text}");
     assert!(
-        text.contains("<secret:STARNESS_AI_GATEWAY_TOKEN>"),
-        "expected redaction placeholder in result text: {text}"
+        !text.contains("starness_turn_"),
+        "ephemeral turn token leaked in result text: {text}"
+    );
+    assert!(
+        text.contains("<secret:STARNESS_ACP_TURN_TOKEN>"),
+        "expected turn-token redaction placeholder in result text: {text}"
     );
     for rec in hub.history() {
         if let TraceEvent::ServiceProgress { chunk, .. } = rec.event {
             assert!(!chunk.contains(gw_tok), "gateway token leaked in trace: {chunk}");
+            assert!(
+                !chunk.contains("starness_turn_"),
+                "ephemeral turn token leaked in trace: {chunk}"
+            );
         }
     }
 
-    // 2. Mock agent echoes injected gateway token to stderr and exits non-zero.
+    // 2. Mock agent echoes injected turn token and a hardcoded real gateway token to stderr and exits non-zero.
     let mock_fail = write_executable_script(
         &tmp_dir,
         "mock_claude_fail.sh",
-        "#!/bin/sh\nprintf 'auth failed for %s\\n' \"$ANTHROPIC_API_KEY\" >&2\nexit 1\n",
+        &format!(
+            "#!/bin/sh\nprintf 'auth failed for %s and {gw_tok}\\n' \"$ANTHROPIC_API_KEY\" >&2\nexit 1\n"
+        ),
     );
     let err = execute_acp_turn(
         &exec,
@@ -788,11 +829,221 @@ async fn acp_turn_scrubs_gateway_token_from_result_error_and_trace() {
     let err_msg = err.to_string();
     assert!(!err_msg.contains(gw_tok), "gateway token leaked in error: {err_msg}");
     assert!(
-        err_msg.contains("<secret:STARNESS_AI_GATEWAY_TOKEN>"),
-        "expected redaction placeholder in error: {err_msg}"
+        !err_msg.contains("starness_turn_"),
+        "ephemeral turn token leaked in error: {err_msg}"
+    );
+    assert!(
+        err_msg.contains("<secret:STARNESS_ACP_TURN_TOKEN>")
+            && err_msg.contains("<secret:STARNESS_AI_GATEWAY_TOKEN>"),
+        "expected redaction placeholders in error: {err_msg}"
     );
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn acp_loopback_proxy_shields_token_streams_sse_and_attaches_attribution() {
+    use http_body_util::{BodyExt, Full};
+    use hyper::body::Incoming;
+    use hyper::server::conn::http1;
+    use hyper::service::service_fn;
+    use hyper::{Request, Response, StatusCode};
+    use hyper_util::rt::TokioIo;
+    use secrecy::ExposeSecret;
+    use starness_runtime::builtins::gateway_proxy::GatewayCredentialProxyGuard;
+    use std::convert::Infallible;
+    use tokio::net::TcpListener;
+
+    #[derive(Debug, Clone)]
+    struct UpstreamCapture {
+        path_and_query: String,
+        authorization: Option<String>,
+        x_api_key: Option<String>,
+        x_goog_api_key: Option<String>,
+        x_machine: Option<String>,
+        x_run_id: Option<String>,
+        x_state: Option<String>,
+        body: String,
+    }
+
+    let captured = Arc::new(tokio::sync::Mutex::new(Vec::<UpstreamCapture>::new()));
+    let captured_srv = Arc::clone(&captured);
+
+    let upstream_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+    let upstream_handle = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = upstream_listener.accept().await else {
+                break;
+            };
+            let captured_srv = Arc::clone(&captured_srv);
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let _ = http1::Builder::new()
+                    .serve_connection(
+                        io,
+                        service_fn(move |req: Request<Incoming>| {
+                            let captured_srv = Arc::clone(&captured_srv);
+                            async move {
+                                let path_and_query = req
+                                    .uri()
+                                    .path_and_query()
+                                    .map(|pq| pq.as_str().to_owned())
+                                    .unwrap_or_else(|| req.uri().path().to_owned());
+                                let hdr = |name: &str| {
+                                    req.headers()
+                                        .get(name)
+                                        .and_then(|v| v.to_str().ok())
+                                        .map(str::to_owned)
+                                };
+                                let authorization = hdr("authorization");
+                                let x_api_key = hdr("x-api-key");
+                                let x_goog_api_key = hdr("x-goog-api-key");
+                                let x_machine = hdr("x-starness-machine");
+                                let x_run_id = hdr("x-starness-run-id");
+                                let x_state = hdr("x-starness-state");
+                                let body_bytes =
+                                    req.into_body().collect().await.unwrap().to_bytes();
+                                let body = String::from_utf8_lossy(&body_bytes).into_owned();
+                                captured_srv.lock().await.push(UpstreamCapture {
+                                    path_and_query,
+                                    authorization,
+                                    x_api_key,
+                                    x_goog_api_key,
+                                    x_machine,
+                                    x_run_id,
+                                    x_state,
+                                    body,
+                                });
+                                let sse = "data: {\"chunk\":1}\n\ndata: {\"chunk\":2}\n\n";
+                                Ok::<_, Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header("content-type", "text/event-stream")
+                                        .body(Full::new(bytes::Bytes::from_static(sse.as_bytes())))
+                                        .unwrap(),
+                                )
+                            }
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let hub = TraceHub::with_instance_context(
+        "billing_machine",
+        Some("run_42".to_owned()),
+        0,
+        HashMap::new(),
+        64,
+    );
+    let exec = ExecCtx::new(
+        Some(Arc::clone(&hub)),
+        Some(InvokeMeta {
+            invoke_id: "inv_1".to_owned(),
+            state: "reviewing".to_owned(),
+            src: "__starness_builtin_acp__".to_owned(),
+            ordinal: 0,
+            branch_name: None,
+        }),
+    );
+
+    let real_tok = "gw_real_secret_token_999";
+    let proxy = GatewayCredentialProxyGuard::spawn(
+        &format!("http://127.0.0.1:{}", upstream_addr.port()),
+        SecretString::from(real_tok.to_owned()),
+        &exec,
+    )
+    .await
+    .expect("spawn loopback proxy");
+    let turn_tok = proxy.turn_token().expose_secret().to_owned();
+    assert!(turn_tok.starts_with("starness_turn_"));
+    assert_ne!(turn_tok, real_tok);
+
+    let client = reqwest::Client::new();
+
+    // 1. Unauthorized call (missing or wrong token) is rejected with 401 and 0 upstream hits.
+    let unauth = client
+        .post(format!("{}/acp/anthropic/v1/messages", proxy.base_url()))
+        .header("x-api-key", "wrong_token")
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+    assert!(captured.lock().await.is_empty());
+
+    // 2. Claude (`x-api-key`) streams SSE, swaps real token, and strips spoofed `x-starness-*`.
+    let resp_claude = client
+        .post(format!("{}/acp/anthropic/v1/messages", proxy.base_url()))
+        .header("x-api-key", &turn_tok)
+        .header("x-starness-machine", "spoofed_machine")
+        .body(r#"{"model":"claude"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_claude.status(), reqwest::StatusCode::OK);
+    let body_claude = resp_claude.text().await.unwrap();
+    assert!(body_claude.contains(r#"{"chunk":1}"#) && body_claude.contains(r#"{"chunk":2}"#));
+
+    // 3. Codex (`Authorization: Bearer`) swaps real token.
+    let resp_codex = client
+        .post(format!("{}/acp/openai/responses", proxy.base_url()))
+        .header("authorization", format!("Bearer {turn_tok}"))
+        .body(r#"{"model":"codex"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_codex.status(), reqwest::StatusCode::OK);
+
+    // 4. Gemini (`?key=<turn_tok>&alt=sse`) strips `key=` from query and sends `x-goog-api-key`.
+    let resp_gemini = client
+        .post(format!(
+            "{}/acp/gemini/v1beta/models/gemini:streamGenerateContent?key={turn_tok}&alt=sse",
+            proxy.base_url()
+        ))
+        .body(r#"{"contents":[]}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_gemini.status(), reqwest::StatusCode::OK);
+
+    let records = captured.lock().await.clone();
+    assert_eq!(records.len(), 3);
+
+    // Verify Claude capture
+    assert_eq!(records[0].path_and_query, "/acp/anthropic/v1/messages");
+    assert_eq!(records[0].x_api_key.as_deref(), Some(real_tok));
+    assert_eq!(records[0].x_machine.as_deref(), Some("billing_machine"));
+    assert_eq!(records[0].x_run_id.as_deref(), Some("run_42"));
+    assert_eq!(records[0].x_state.as_deref(), Some("reviewing"));
+    assert_eq!(records[0].body, r#"{"model":"claude"}"#);
+
+    // Verify Codex capture
+    assert_eq!(records[1].path_and_query, "/acp/openai/responses");
+    assert_eq!(
+        records[1].authorization.as_deref(),
+        Some(format!("Bearer {real_tok}").as_str())
+    );
+
+    // Verify Gemini capture: query `key=` stripped, `alt=sse` kept, real token in `x-goog-api-key`.
+    assert_eq!(
+        records[2].path_and_query,
+        "/acp/gemini/v1beta/models/gemini:streamGenerateContent?alt=sse"
+    );
+    assert_eq!(records[2].x_goog_api_key.as_deref(), Some(real_tok));
+
+    // 5. Dropping the proxy closes the loopback listener cleanly.
+    let dropped_url = format!("{}/acp/anthropic/v1/messages", proxy.base_url());
+    drop(proxy);
+    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    assert!(
+        client.post(&dropped_url).send().await.is_err(),
+        "loopback proxy should stop accepting connections after drop"
+    );
+
+    upstream_handle.abort();
 }
 
 #[cfg(unix)]

@@ -162,7 +162,7 @@ invoke_agent(
 )
 ```
 
-**AI gateway routing and BYOK precedence.** When `STARNESS_AI_GATEWAY_URL` is set on the host, `@starness/acp` routes Claude, Codex, and Gemini child processes through `<gateway>/acp/anthropic`, `<gateway>/acp/openai`, or `<gateway>/acp/gemini` and injects `STARNESS_AI_GATEWAY_TOKEN` as the provider API key.
+**AI gateway routing and BYOK precedence.** When `STARNESS_AI_GATEWAY_URL` is set on the host, `@starness/acp` routes Claude, Codex, and Gemini child processes through `<gateway>/acp/anthropic`, `<gateway>/acp/openai`, or `<gateway>/acp/gemini`. When `STARNESS_AI_GATEWAY_TOKEN` is also set, the runtime shields the real token behind a per-turn `127.0.0.1` loopback proxy (handing the child an ephemeral turn token and injecting the real token plus `X-Starness-*` headers before forwarding upstream).
 - Claude receives `ANTHROPIC_BASE_URL` and `ANTHROPIC_API_KEY`.
 - Codex receives `OPENAI_API_KEY` and `-c model_provider="starness"` HTTP Responses flags unless `args` already sets `model_provider=`.
 - Gemini receives `GOOGLE_GEMINI_BASE_URL`, `GEMINI_API_KEY`, and `GEMINI_CLI_TRUST_WORKSPACE=true`.

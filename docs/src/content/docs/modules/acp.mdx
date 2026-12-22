@@ -60,7 +60,7 @@ invoke_agent(
 
 ## AI gateway routing and BYOK precedence
 
-When `STARNESS_AI_GATEWAY_URL` is set in the host environment, `@starness/acp` routes recognized Claude, Codex, and Gemini child processes through that gateway. If `STARNESS_AI_GATEWAY_TOKEN` is also set, the runtime injects it as the provider API key and scrubs it from turn output, errors, and trace events.
+When `STARNESS_AI_GATEWAY_URL` is set in the host environment, `@starness/acp` routes recognized Claude, Codex, and Gemini child processes through that gateway. If `STARNESS_AI_GATEWAY_TOKEN` is also set, the runtime binds a per-turn streaming loopback proxy on `127.0.0.1`, hands the child an ephemeral placeholder token instead of the real gateway token, swaps in `STARNESS_AI_GATEWAY_TOKEN` plus `X-Starness-{Machine,Run-Id,State}` headers on outbound requests, and scrubs both tokens from turn output, errors, and trace events.
 
 | Agent family | Gateway route | Injected environment and flags | BYOK override keys |
 | :--- | :--- | :--- | :--- |
