@@ -842,6 +842,8 @@ async fn execute_mcp_client_call_inner(
     input: &Value,
     scrubber: &mut crate::builtins::secrets::SecretScrubber,
 ) -> anyhow::Result<Value> {
+    crate::builtins::child_isolation::register_daemon_token_redactions(scrubber);
+
     let obj = input
         .as_object()
         .ok_or_else(|| anyhow::anyhow!("`@starness/mcp` input must be an object"))?;
@@ -1007,7 +1009,11 @@ async fn call_stdio_mcp_server(
         })
         .unwrap_or_default();
 
+    let privileges = crate::builtins::child_isolation::ChildPrivilegeConfig::from_process_env()?;
     let mut cmd = tokio::process::Command::new(command_prog);
+    // Strip daemon-only credentials and drop child UID/GID before applying explicit server env
+    // so external stdio MCP servers cannot access host daemon tokens.
+    crate::builtins::child_isolation::apply_child_isolation(&mut cmd, privileges)?;
     cmd.args(&args);
 
     if let Some(cwd) = server

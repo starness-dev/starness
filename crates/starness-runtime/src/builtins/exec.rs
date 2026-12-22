@@ -9,6 +9,9 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
+use crate::builtins::child_isolation::{
+    ChildPrivilegeConfig, apply_child_isolation, register_daemon_token_redactions,
+};
 use crate::builtins::secrets::{SecretScrubber, resolve_secret_string_map};
 use crate::exec_ctx::ExecCtx;
 use crate::trace::ProgressKind;
@@ -30,6 +33,9 @@ async fn execute_command_inner(
     input: &Value,
     scrubber: &mut SecretScrubber,
 ) -> anyhow::Result<Value> {
+    register_daemon_token_redactions(scrubber);
+    let privileges = ChildPrivilegeConfig::from_process_env()?;
+
     let (cmd_vec, cwd, env_map, stdin_str, timeout_ms, check) = if let Some(arr) = input.as_array() {
         let args = parse_string_list(arr)?;
         (args, None, None, None, 60_000_u64, true)
@@ -59,6 +65,7 @@ async fn execute_command_inner(
     };
 
     let mut command = Command::new(program);
+    apply_child_isolation(&mut command, privileges)?;
     command
         .args(args)
         .kill_on_drop(true)
@@ -181,6 +188,9 @@ async fn read_streamed<R: AsyncRead + Unpin>(
     Ok(all)
 }
 
+/// Ensures the child's dedicated process group (`process_group(0)`) is `SIGKILL`ed on timeout,
+/// cancellation, or early drop so background grandchildren cannot outlive the owning state even
+/// after env stripping and UID/GID privilege drops.
 #[cfg(unix)]
 struct ProcessGroupGuard {
     pgid: Option<i32>,

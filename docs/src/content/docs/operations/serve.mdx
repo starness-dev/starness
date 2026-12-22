@@ -29,6 +29,12 @@ For programmatic embedding in Rust, `ServeOptions` exposes:
 - `cors_allowed_origins: Vec<String>` (default empty)
 - `allow_purge: bool` (default `false`)
 
+## Child process isolation
+
+Subprocesses spawned by `@starness/exec`, `@starness/acp`, and stdio `@starness/mcp` do not inherit daemon credentials. Before spawning a child process, the runtime strips `STARNESS_SERVE_TOKEN`, `STARNESS_AI_GATEWAY_TOKEN`, `STARNESS_TIMER_CALLBACK_URL`, `STARNESS_SERVE_AUTH_HEADER`, `STARNESS_KEEP_AWAKE_CMD`, `STARNESS_KEEP_AWAKE_ACQUIRE_ARGS`, and `STARNESS_KEEP_AWAKE_RELEASE_ARGS`. It also registers `STARNESS_SERVE_TOKEN` and `STARNESS_AI_GATEWAY_TOKEN` with the output scrubber so echoed values are redacted from stdout, stderr, trace events, and error strings. `STARNESS_MCP_BRIDGE_TOKEN` stays intact for turn-scoped MCP bridge children.
+
+On Unix hosts, set `STARNESS_CHILD_UID` and `STARNESS_CHILD_GID` to unsigned 32-bit integers to drop child privileges before execution. The runtime applies the GID before the UID and rejects non-numeric or out-of-range values before spawning. Setting either variable on a non-Unix host returns an error.
+
 ## HTTP & SSE API
 
 | Route | Purpose |

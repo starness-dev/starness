@@ -162,6 +162,13 @@ invoke_agent(
 )
 ```
 
+**AI gateway routing, subscription auth, and BYOK precedence.** When `STARNESS_AI_GATEWAY_URL` is set on the host, `@starness/acp` can route Claude, Codex, Gemini, and OpenCode child processes through that gateway. When `STARNESS_AI_GATEWAY_TOKEN` is also set, the runtime shields the real token behind a per-turn `127.0.0.1` loopback proxy (handing the child an ephemeral turn token and injecting the real token plus `X-Starness-*` headers before forwarding upstream).
+- Claude receives `ANTHROPIC_BASE_URL` and `ANTHROPIC_API_KEY`.
+- Codex receives `OPENAI_API_KEY` and `-c model_provider="starness"` HTTP Responses flags unless `args` already sets `model_provider=`.
+- Gemini receives `GOOGLE_GEMINI_BASE_URL`, `GEMINI_API_KEY`, and `GEMINI_CLI_TRUST_WORKSPACE=true`.
+- OpenCode receives `OPENCODE_CONFIG_CONTENT` JSON configuring `anthropic`, `openai`, `google`, `mistral`, and `fireworks-ai` `baseURL` and `apiKey` options.
+- `billing = "subscription"` and `billing = "local"` never inject gateway credentials. `billing = "api"` always injects gateway credentials unless `agent.env` supplies a BYOK key. `billing = "auto"` (default) skips gateway injection when BYOK keys or canonical subscription credentials (`CLAUDE_CODE_OAUTH_TOKEN` / `~/.claude/.credentials.json`, `~/.codex/auth.json` OAuth tokens, `~/.gemini/oauth_creds.json`, `~/.local/share/opencode/auth.json`) are present, and otherwise routes through the gateway with a progress log noting the fallback.
+
 ---
 
 ## 4. `@starness/mcp` — Deterministic MCP Client Calls
