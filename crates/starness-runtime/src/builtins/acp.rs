@@ -93,6 +93,7 @@ pub enum AcpAgentKind {
     Claude,
     Codex,
     Gemini,
+    OpenCode,
 }
 
 /// Host AI gateway settings read from `STARNESS_AI_GATEWAY_URL` and `STARNESS_AI_GATEWAY_TOKEN`.
@@ -181,6 +182,8 @@ fn classify_agent_token(token: &str) -> Option<AcpAgentKind> {
         Some(AcpAgentKind::Codex)
     } else if token.contains("gemini") {
         Some(AcpAgentKind::Gemini)
+    } else if token.contains("opencode") {
+        Some(AcpAgentKind::OpenCode)
     } else {
         None
     }
@@ -189,7 +192,7 @@ fn classify_agent_token(token: &str) -> Option<AcpAgentKind> {
 struct AcpGatewayProfile {
     route_segment: &'static str,
     base_url_env: Option<&'static str>,
-    api_key_env: &'static str,
+    api_key_env: Option<&'static str>,
     byok_env_keys: &'static [&'static str],
     extra_env: &'static [(&'static str, &'static str)],
 }
@@ -200,28 +203,209 @@ impl AcpAgentKind {
             Self::Claude => AcpGatewayProfile {
                 route_segment: "anthropic",
                 base_url_env: Some("ANTHROPIC_BASE_URL"),
-                api_key_env: "ANTHROPIC_API_KEY",
+                api_key_env: Some("ANTHROPIC_API_KEY"),
                 byok_env_keys: &["ANTHROPIC_API_KEY"],
                 extra_env: &[],
             },
             Self::Codex => AcpGatewayProfile {
                 route_segment: "openai",
                 base_url_env: None,
-                api_key_env: "OPENAI_API_KEY",
+                api_key_env: Some("OPENAI_API_KEY"),
                 byok_env_keys: &["OPENAI_API_KEY"],
                 extra_env: &[],
             },
             Self::Gemini => AcpGatewayProfile {
                 route_segment: "gemini",
                 base_url_env: Some("GOOGLE_GEMINI_BASE_URL"),
-                api_key_env: "GEMINI_API_KEY",
+                api_key_env: Some("GEMINI_API_KEY"),
                 byok_env_keys: &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
                 // Gemini CLI exits with code 55 in untrusted headless directories unless workspace
                 // trust is explicitly enabled.
                 extra_env: &[("GEMINI_CLI_TRUST_WORKSPACE", "true")],
             },
+            Self::OpenCode => AcpGatewayProfile {
+                route_segment: "",
+                base_url_env: None,
+                api_key_env: None,
+                byok_env_keys: &[
+                    "OPENCODE_CONFIG_CONTENT",
+                    "ANTHROPIC_API_KEY",
+                    "OPENAI_API_KEY",
+                    "GEMINI_API_KEY",
+                    "GOOGLE_GENERATIVE_AI_API_KEY",
+                    "OPENROUTER_API_KEY",
+                    "MISTRAL_API_KEY",
+                    "FIREWORKS_API_KEY",
+                ],
+                extra_env: &[],
+            },
         }
     }
+}
+
+fn non_empty_json_str(val: Option<&Value>) -> bool {
+    val.and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+}
+
+fn read_json_file(path: &Path) -> Option<Value> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+/// Resolves the home directory of the target child user (looking up `STARNESS_CHILD_UID` in
+/// `/etc/passwd` on Unix when set, otherwise falling back to `HOME` / `USERPROFILE`).
+pub fn resolve_child_home_dir(privileges: &ChildPrivilegeConfig) -> Option<PathBuf> {
+    #[cfg(unix)]
+    if let Some(uid) = privileges.uid
+        && let Ok(passwd) = std::fs::read_to_string("/etc/passwd")
+    {
+        let uid_str = uid.to_string();
+        for line in passwd.lines() {
+            let mut fields = line.split(':');
+            let _user = fields.next();
+            let _pw = fields.next();
+            let line_uid = fields.next();
+            let _gid = fields.next();
+            let _gecos = fields.next();
+            let home = fields.next();
+            if line_uid == Some(uid_str.as_str())
+                && let Some(home_dir) = home
+                && !home_dir.trim().is_empty()
+            {
+                return Some(PathBuf::from(home_dir.trim()));
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = privileges;
+
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Detects whether canonical subscription/interactive OAuth credentials already exist for `kind`
+/// under `home_dir` (or `explicit_env` / process env for `CLAUDE_CODE_OAUTH_TOKEN`).
+///
+/// Used only when `billing == BillingMode::Auto` so a user who authenticated their coding agent
+/// via subscription login is not silently overridden with API gateway billing. Workflows that
+/// require a hard guarantee against API spend should set `billing = "subscription"`.
+pub fn has_subscription_credentials(
+    kind: AcpAgentKind,
+    home_dir: Option<&Path>,
+    explicit_env: &indexmap::IndexMap<String, SecretString>,
+) -> bool {
+    match kind {
+        AcpAgentKind::Claude => {
+            if explicit_env
+                .get("CLAUDE_CODE_OAUTH_TOKEN")
+                .is_some_and(|v| !v.expose_secret().trim().is_empty())
+                || std::env::var("CLAUDE_CODE_OAUTH_TOKEN")
+                    .ok()
+                    .is_some_and(|v| !v.trim().is_empty())
+            {
+                return true;
+            }
+            let Some(home) = home_dir else {
+                return false;
+            };
+            let Some(json) = read_json_file(&home.join(".claude").join(".credentials.json")) else {
+                return false;
+            };
+            json.get("claudeAiOauth").is_some_and(|oauth| {
+                non_empty_json_str(oauth.get("accessToken"))
+                    || non_empty_json_str(oauth.get("refreshToken"))
+            })
+        }
+        AcpAgentKind::Codex => {
+            let Some(home) = home_dir else {
+                return false;
+            };
+            let Some(json) = read_json_file(&home.join(".codex").join("auth.json")) else {
+                return false;
+            };
+            // Ignore API-key-only `auth.json` files so only ChatGPT/OAuth subscription logins
+            // suppress gateway routing.
+            json.get("tokens").is_some_and(|tokens| {
+                non_empty_json_str(tokens.get("access_token"))
+                    || non_empty_json_str(tokens.get("refresh_token"))
+                    || non_empty_json_str(tokens.get("id_token"))
+            })
+        }
+        AcpAgentKind::Gemini => {
+            let Some(home) = home_dir else {
+                return false;
+            };
+            let Some(json) = read_json_file(&home.join(".gemini").join("oauth_creds.json")) else {
+                return false;
+            };
+            non_empty_json_str(json.get("access_token"))
+                || non_empty_json_str(json.get("refresh_token"))
+        }
+        AcpAgentKind::OpenCode => {
+            let auth_path = home_dir
+                .map(|h| h.join(".local").join("share").join("opencode").join("auth.json"))
+                .or_else(|| {
+                    std::env::var_os("XDG_DATA_HOME")
+                        .filter(|v| !v.is_empty())
+                        .map(PathBuf::from)
+                        .map(|d| d.join("opencode").join("auth.json"))
+                });
+            let Some(path) = auth_path else {
+                return false;
+            };
+            let Some(Value::Object(providers)) = read_json_file(&path) else {
+                return false;
+            };
+            providers.values().any(|entry| {
+                non_empty_json_str(entry.get("access"))
+                    || non_empty_json_str(entry.get("refresh"))
+                    || non_empty_json_str(entry.get("key"))
+                    || non_empty_json_str(entry.get("token"))
+            })
+        }
+    }
+}
+
+/// Pure policy decision for whether an ACP turn should route through `STARNESS_AI_GATEWAY_URL`.
+pub fn should_use_acp_gateway(
+    billing: BillingMode,
+    has_byok: bool,
+    has_subscription: bool,
+    gateway_configured: bool,
+) -> bool {
+    if !gateway_configured || has_byok {
+        return false;
+    }
+    match billing {
+        BillingMode::Subscription | BillingMode::Local => false,
+        BillingMode::Api => true,
+        BillingMode::Auto => !has_subscription,
+    }
+}
+
+fn opencode_gateway_config_json(trimmed_base: &str, token: Option<&SecretString>) -> String {
+    let api_key = token.map(|t| t.expose_secret().to_owned());
+    let make_provider = |path: &str| {
+        let mut opts = serde_json::Map::new();
+        opts.insert("baseURL".to_owned(), json!(format!("{trimmed_base}{path}")));
+        if let Some(ref k) = api_key {
+            opts.insert("apiKey".to_owned(), json!(k));
+        }
+        json!({ "options": Value::Object(opts) })
+    };
+    json!({
+        "provider": {
+            "anthropic": make_provider("/acp/anthropic/v1"),
+            "openai": make_provider("/acp/openai/v1"),
+            "google": make_provider("/acp/gemini/v1beta"),
+            "mistral": make_provider("/llm/mistral/v1"),
+            "fireworks-ai": make_provider("/llm/fireworks-ai/v1"),
+        }
+    })
+    .to_string()
 }
 
 fn has_codex_model_provider_override(args: &[String]) -> bool {
@@ -286,18 +470,26 @@ pub fn build_acp_gateway_injection(
         return AcpGatewayInjection::default();
     }
 
-    let route_url = format!("{trimmed_base}/acp/{}", profile.route_segment);
     let mut out = AcpGatewayInjection::default();
 
+    if kind == AcpAgentKind::OpenCode {
+        let cfg_json = opencode_gateway_config_json(trimmed_base, gateway.token.as_ref());
+        out.env
+            .push(("OPENCODE_CONFIG_CONTENT".to_owned(), SecretString::from(cfg_json)));
+        return out;
+    }
+
+    let route_url = format!("{trimmed_base}/acp/{}", profile.route_segment);
     if let Some(base_url_env) = profile.base_url_env
         && !explicit_env.contains_key(base_url_env)
     {
         out.env
             .push((base_url_env.to_owned(), SecretString::from(route_url.clone())));
     }
-    if let Some(token) = &gateway.token {
-        out.env
-            .push((profile.api_key_env.to_owned(), token.clone()));
+    if let Some(api_key_env) = profile.api_key_env
+        && let Some(token) = &gateway.token
+    {
+        out.env.push((api_key_env.to_owned(), token.clone()));
     }
     for &(key, val) in profile.extra_env {
         if !explicit_env.contains_key(key) {
@@ -403,9 +595,10 @@ async fn execute_acp_turn_inner(
     let agent_kind = detect_acp_agent_kind(protocol, command_prog, &args);
     let mut _gateway_proxy_guard: Option<crate::builtins::gateway_proxy::GatewayCredentialProxyGuard> =
         None;
+    let mut gateway_routed = false;
     let gateway_injection = if let Some(kind) = agent_kind {
-        let has_byok = kind
-            .gateway_profile()
+        let profile = kind.gateway_profile();
+        let has_byok = profile
             .byok_env_keys
             .iter()
             .any(|key| resolved_envs.contains_key(*key));
@@ -414,31 +607,63 @@ async fn execute_acp_turn_inner(
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        if !has_byok
-            && let (Some(upstream_base), Some(real_token)) = (upstream_base, &gateway_cfg.token)
-        {
-            // Shield `STARNESS_AI_GATEWAY_TOKEN` from the child process behind a per-turn
-            // loopback proxy so a prompt-injected agent cannot exfiltrate workspace credentials.
-            let proxy = crate::builtins::gateway_proxy::GatewayCredentialProxyGuard::spawn(
-                upstream_base,
-                real_token.clone(),
-                exec,
-            )
-            .await?;
-            scrubber.register("STARNESS_ACP_TURN_TOKEN", proxy.turn_token());
-            let proxied_cfg = AcpGatewayEnvConfig {
-                base_url: Some(proxy.base_url().to_owned()),
-                token: Some(proxy.turn_token().clone()),
+        let child_home = resolve_child_home_dir(&privileges);
+        let has_subscription = if billing == BillingMode::Auto {
+            has_subscription_credentials(kind, child_home.as_deref(), &resolved_envs)
+        } else {
+            false
+        };
+        if should_use_acp_gateway(billing, has_byok, has_subscription, upstream_base.is_some()) {
+            if billing == BillingMode::Auto {
+                exec.report_progress(
+                    ProgressKind::Log,
+                    format!(
+                        "routing {command_prog} via AI gateway (no subscription auth detected; set billing=\"subscription\" to disallow API fallback)"
+                    ),
+                );
+            }
+            let injection = if let (Some(upstream_base), Some(real_token)) =
+                (upstream_base, &gateway_cfg.token)
+            {
+                // Shield `STARNESS_AI_GATEWAY_TOKEN` from the child process behind a per-turn
+                // loopback proxy so a prompt-injected agent cannot exfiltrate workspace credentials.
+                let proxy = crate::builtins::gateway_proxy::GatewayCredentialProxyGuard::spawn(
+                    upstream_base,
+                    real_token.clone(),
+                    exec,
+                )
+                .await?;
+                scrubber.register("STARNESS_ACP_TURN_TOKEN", proxy.turn_token());
+                let proxied_cfg = AcpGatewayEnvConfig {
+                    base_url: Some(proxy.base_url().to_owned()),
+                    token: Some(proxy.turn_token().clone()),
+                };
+                let inj = build_acp_gateway_injection(kind, &proxied_cfg, &resolved_envs, &args);
+                _gateway_proxy_guard = Some(proxy);
+                inj
+            } else {
+                build_acp_gateway_injection(kind, &gateway_cfg, &resolved_envs, &args)
             };
-            let injection = build_acp_gateway_injection(kind, &proxied_cfg, &resolved_envs, &args);
-            _gateway_proxy_guard = Some(proxy);
+            gateway_routed = !injection.env.is_empty() || !injection.extra_args.is_empty();
             injection
         } else {
-            build_acp_gateway_injection(kind, &gateway_cfg, &resolved_envs, &args)
+            // Even when gateway routing is disabled (e.g. `billing = "subscription"` or local
+            // subscription auth detected), preserve non-billing headless safety vars such as
+            // `GEMINI_CLI_TRUST_WORKSPACE=true`.
+            let mut non_gateway = AcpGatewayInjection::default();
+            for &(key, val) in profile.extra_env {
+                if !resolved_envs.contains_key(key) {
+                    non_gateway
+                        .env
+                        .push((key.to_owned(), SecretString::from(val.to_owned())));
+                }
+            }
+            non_gateway
         }
     } else {
         AcpGatewayInjection::default()
     };
+    let effective_has_api_key_env = has_explicit_api_key_env || gateway_routed;
 
     match protocol {
         "CLAUDE_CLI" | "CODEX_CLI" | "AGY_CLI" => {
@@ -512,7 +737,7 @@ async fn execute_acp_turn_inner(
                 model,
                 billing,
                 pricing_override,
-                has_explicit_api_key_env,
+                effective_has_api_key_env,
                 &mut result,
             )?;
             return Ok(result);
@@ -585,7 +810,7 @@ async fn execute_acp_turn_inner(
         model,
         billing,
         pricing_override,
-        has_explicit_api_key_env,
+        effective_has_api_key_env,
         &mut result,
     )?;
     Ok(result)

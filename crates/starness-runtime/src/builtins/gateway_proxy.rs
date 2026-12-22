@@ -1,6 +1,6 @@
 //! Per-turn streaming loopback credential proxy for `@starness/acp` gateway routing.
 //!
-//! Security boundary: external agent CLIs (`claude`, `codex`, `gemini`) need an API key in their
+//! Security boundary: external agent CLIs (`claude`, `codex`, `gemini`, `opencode`) need an API key in their
 //! environment to talk to an AI gateway, but exposing `STARNESS_AI_GATEWAY_TOKEN` directly to
 //! untrusted child processes would let a prompt-injected tool exfiltrate the workspace's gateway
 //! token. Instead, the daemon binds an ephemeral `127.0.0.1:0` proxy for the duration of the turn,

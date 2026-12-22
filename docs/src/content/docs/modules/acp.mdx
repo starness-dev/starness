@@ -58,17 +58,27 @@ invoke_agent(
 
 ---
 
-## AI gateway routing and BYOK precedence
+## AI gateway routing, subscription auth, and BYOK precedence
 
-When `STARNESS_AI_GATEWAY_URL` is set in the host environment, `@starness/acp` routes recognized Claude, Codex, and Gemini child processes through that gateway. If `STARNESS_AI_GATEWAY_TOKEN` is also set, the runtime binds a per-turn streaming loopback proxy on `127.0.0.1`, hands the child an ephemeral placeholder token instead of the real gateway token, swaps in `STARNESS_AI_GATEWAY_TOKEN` plus `X-Starness-{Machine,Run-Id,State}` headers on outbound requests, and scrubs both tokens from turn output, errors, and trace events.
+When `STARNESS_AI_GATEWAY_URL` is set in the host environment, `@starness/acp` can route recognized Claude, Codex, Gemini, and OpenCode child processes through that gateway. If `STARNESS_AI_GATEWAY_TOKEN` is also set, the runtime binds a per-turn streaming loopback proxy on `127.0.0.1`, hands the child an ephemeral placeholder token instead of the real gateway token, swaps in `STARNESS_AI_GATEWAY_TOKEN` plus `X-Starness-{Machine,Run-Id,State}` headers on outbound requests, and scrubs both tokens from turn output, errors, and trace events.
 
-| Agent family | Gateway route | Injected environment and flags | BYOK override keys |
-| :--- | :--- | :--- | :--- |
-| Claude (`CLAUDE_CLI` or `claude*`) | `<gateway>/acp/anthropic` | `ANTHROPIC_BASE_URL`, `ANTHROPIC_API_KEY` | `ANTHROPIC_API_KEY` |
-| Codex (`CODEX_CLI` or `codex*`) | `<gateway>/acp/openai` | `OPENAI_API_KEY`, `-c model_provider="starness"` HTTP Responses profile | `OPENAI_API_KEY` |
-| Gemini (`gemini*` ACP) | `<gateway>/acp/gemini` | `GOOGLE_GEMINI_BASE_URL`, `GEMINI_API_KEY`, `GEMINI_CLI_TRUST_WORKSPACE=true` | `GEMINI_API_KEY`, `GOOGLE_API_KEY` |
+| Agent family | Gateway route | Injected environment and flags | BYOK override keys | Subscription credentials checked in `billing = "auto"` |
+| :--- | :--- | :--- | :--- | :--- |
+| Claude (`CLAUDE_CLI` or `claude*`) | `<gateway>/acp/anthropic` | `ANTHROPIC_BASE_URL`, `ANTHROPIC_API_KEY` | `ANTHROPIC_API_KEY` | `CLAUDE_CODE_OAUTH_TOKEN`, `~/.claude/.credentials.json` (`claudeAiOauth`) |
+| Codex (`CODEX_CLI` or `codex*`) | `<gateway>/acp/openai` | `OPENAI_API_KEY`, `-c model_provider="starness"` HTTP Responses profile | `OPENAI_API_KEY` | `~/.codex/auth.json` (`tokens`) |
+| Gemini (`gemini*` ACP) | `<gateway>/acp/gemini` | `GOOGLE_GEMINI_BASE_URL`, `GEMINI_API_KEY`, `GEMINI_CLI_TRUST_WORKSPACE=true` | `GEMINI_API_KEY`, `GOOGLE_API_KEY` | `~/.gemini/oauth_creds.json` |
+| OpenCode (`opencode*` ACP) | `<gateway>/acp/*` and `<gateway>/llm/*` | `OPENCODE_CONFIG_CONTENT` JSON (`anthropic`, `openai`, `google`, `mistral`, `fireworks-ai`) | `OPENCODE_CONFIG_CONTENT` or provider `*_API_KEY` | `~/.local/share/opencode/auth.json` |
 
-Explicit entries in `agent.env` always take precedence over gateway defaults. If `agent.env` provides any BYOK key listed for that agent family, the runtime skips gateway injection for that turn. Explicit non-key variables such as `ANTHROPIC_BASE_URL`, `GOOGLE_GEMINI_BASE_URL`, or `GEMINI_CLI_TRUST_WORKSPACE` are preserved. For Codex, passing a `model_provider=` override via `-c` or `--config=` skips the injected `starness` provider flags.
+The agent's `billing` field controls whether gateway routing runs for a turn:
+
+| `billing` | Behavior when `STARNESS_AI_GATEWAY_URL` is set |
+| :--- | :--- |
+| `"subscription"` | Never injects gateway credentials or Codex provider flags. Always uses the CLI's subscription auth and fails with an auth error if not logged in. |
+| `"local"` | Never injects gateway credentials. |
+| `"api"` | Always injects gateway credentials unless `agent.env` provides a BYOK key. |
+| `"auto"` (default) | Uses BYOK if `agent.env` supplies a key, uses subscription auth if canonical subscription credentials exist for the child user, and otherwise falls back to the AI gateway and emits a progress log noting the fallback. |
+
+Explicit entries in `agent.env` always take precedence over gateway defaults. Explicit non-key variables such as `ANTHROPIC_BASE_URL`, `GOOGLE_GEMINI_BASE_URL`, or `GEMINI_CLI_TRUST_WORKSPACE` are preserved. For Codex, passing a `model_provider=` override via `-c` or `--config=` skips the injected `starness` provider flags. For Gemini, `GEMINI_CLI_TRUST_WORKSPACE=true` is still set in headless mode even when gateway routing is skipped.
 
 ---
 

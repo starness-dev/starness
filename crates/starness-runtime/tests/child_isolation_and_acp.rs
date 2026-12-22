@@ -4,10 +4,11 @@ use std::sync::{Arc, Mutex};
 use indexmap::IndexMap;
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
+use starness_ir::BillingMode;
 use starness_runtime::ExecCtx;
 use starness_runtime::builtins::acp::{
     AcpAgentKind, AcpGatewayEnvConfig, build_acp_gateway_injection, detect_acp_agent_kind,
-    execute_acp_turn,
+    execute_acp_turn, has_subscription_credentials, should_use_acp_gateway,
 };
 use starness_runtime::builtins::child_isolation::{
     CHILD_GID_ENV, CHILD_UID_ENV, ChildPrivilegeConfig, DAEMON_ONLY_ENV_VARS, SERVE_TOKEN_ENV,
@@ -497,7 +498,17 @@ async fn acp_cli_and_acp_turns_strip_daemon_env_inject_gateway_and_preserve_mcp_
     let _lock = ENV_LOCK.lock().await;
     let gw_tok = "gw_test_token_acp_turn_555";
     let serve_tok = "serve_acp_turn_secret_888";
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "starness_acp_isolation_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let empty_home = tmp_dir.join("empty_home");
+    std::fs::create_dir_all(&empty_home).unwrap();
+
     let _guard = EnvGuard::set(&[
+        ("HOME", Some(empty_home.to_str().unwrap())),
+        ("CLAUDE_CODE_OAUTH_TOKEN", None),
         (AI_GATEWAY_URL_ENV, Some("http://127.0.0.1:19999")),
         (AI_GATEWAY_TOKEN_ENV, Some(gw_tok)),
         (SERVE_TOKEN_ENV, Some(serve_tok)),
@@ -509,13 +520,6 @@ async fn acp_cli_and_acp_turns_strip_daemon_env_inject_gateway_and_preserve_mcp_
         (CHILD_UID_ENV, None),
         (CHILD_GID_ENV, None),
     ]);
-
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "starness_acp_isolation_test_{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-    std::fs::create_dir_all(&tmp_dir).unwrap();
 
     // 1. Mock Claude CLI script: dumps env + verifies STARNESS_MCP_BRIDGE_TOKEN + ANTHROPIC_*.
     let claude_dump = tmp_dir.join("claude_env.txt");
@@ -1321,5 +1325,343 @@ async fn live_local_clis_hit_mock_http_gateway() {
     }
 
     srv_handle.abort();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn acp_gateway_builder_opencode_and_override_precedence() {
+    assert_eq!(
+        detect_acp_agent_kind("ACP", "/usr/local/bin/opencode", &["acp".to_owned()]),
+        Some(AcpAgentKind::OpenCode)
+    );
+    assert_eq!(
+        detect_acp_agent_kind(
+            "ACP",
+            "npx",
+            &["-y".to_owned(), "opencode-ai".to_owned(), "acp".to_owned()]
+        ),
+        Some(AcpAgentKind::OpenCode)
+    );
+
+    let gw = AcpGatewayEnvConfig {
+        base_url: Some("https://gateway.example.com/".to_owned()),
+        token: Some(SecretString::from("gw_test_token_opencode".to_owned())),
+    };
+    let empty_env = IndexMap::new();
+    let inj = build_acp_gateway_injection(AcpAgentKind::OpenCode, &gw, &empty_env, &[]);
+    assert!(inj.extra_args.is_empty());
+    let cfg_str = inj
+        .env
+        .iter()
+        .find(|(k, _)| k == "OPENCODE_CONFIG_CONTENT")
+        .map(|(_, v)| v.expose_secret())
+        .expect("OPENCODE_CONFIG_CONTENT injected");
+    let cfg: Value = serde_json::from_str(cfg_str).expect("valid OpenCode JSON config");
+    assert_eq!(
+        cfg["provider"]["anthropic"]["options"]["baseURL"],
+        "https://gateway.example.com/acp/anthropic/v1"
+    );
+    assert_eq!(
+        cfg["provider"]["anthropic"]["options"]["apiKey"],
+        "gw_test_token_opencode"
+    );
+    assert_eq!(
+        cfg["provider"]["openai"]["options"]["baseURL"],
+        "https://gateway.example.com/acp/openai/v1"
+    );
+    assert_eq!(
+        cfg["provider"]["google"]["options"]["baseURL"],
+        "https://gateway.example.com/acp/gemini/v1beta"
+    );
+    assert_eq!(
+        cfg["provider"]["mistral"]["options"]["baseURL"],
+        "https://gateway.example.com/llm/mistral/v1"
+    );
+    assert_eq!(
+        cfg["provider"]["fireworks-ai"]["options"]["baseURL"],
+        "https://gateway.example.com/llm/fireworks-ai/v1"
+    );
+
+    // Explicit OPENCODE_CONFIG_CONTENT or provider BYOK key skips gateway injection.
+    for override_key in ["OPENCODE_CONFIG_CONTENT", "ANTHROPIC_API_KEY", "OPENAI_API_KEY"] {
+        let mut byok = IndexMap::new();
+        byok.insert(override_key.to_owned(), SecretString::from("user_val".to_owned()));
+        let skipped = build_acp_gateway_injection(AcpAgentKind::OpenCode, &gw, &byok, &[]);
+        assert!(
+            skipped.env.is_empty(),
+            "expected {override_key} to disable OpenCode gateway injection"
+        );
+    }
+}
+
+#[test]
+fn acp_billing_mode_and_subscription_credential_detection() {
+    // Pure policy matrix.
+    assert!(!should_use_acp_gateway(BillingMode::Subscription, false, false, true));
+    assert!(!should_use_acp_gateway(BillingMode::Local, false, false, true));
+    assert!(should_use_acp_gateway(BillingMode::Api, false, true, true));
+    assert!(!should_use_acp_gateway(BillingMode::Api, true, false, true));
+    assert!(should_use_acp_gateway(BillingMode::Auto, false, false, true));
+    assert!(!should_use_acp_gateway(BillingMode::Auto, false, true, true));
+    assert!(!should_use_acp_gateway(BillingMode::Auto, true, false, true));
+    assert!(!should_use_acp_gateway(BillingMode::Auto, false, false, false));
+
+    let tmp_home = std::env::temp_dir().join(format!(
+        "starness_sub_detect_{}_{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&tmp_home).unwrap();
+    let empty_env = IndexMap::new();
+
+    // Empty home dir has no subscription credentials for any agent.
+    for kind in [
+        AcpAgentKind::Claude,
+        AcpAgentKind::Codex,
+        AcpAgentKind::Gemini,
+        AcpAgentKind::OpenCode,
+    ] {
+        assert!(
+            !has_subscription_credentials(kind, Some(&tmp_home), &empty_env),
+            "expected no subscription credentials in empty home for {kind:?}"
+        );
+    }
+
+    // Claude OAuth via env or ~/.claude/.credentials.json.
+    let mut claude_oauth_env = IndexMap::new();
+    claude_oauth_env.insert(
+        "CLAUDE_CODE_OAUTH_TOKEN".to_owned(),
+        SecretString::from("oauth_tok_123".to_owned()),
+    );
+    assert!(has_subscription_credentials(
+        AcpAgentKind::Claude,
+        Some(&tmp_home),
+        &claude_oauth_env
+    ));
+    std::fs::create_dir_all(tmp_home.join(".claude")).unwrap();
+    std::fs::write(
+        tmp_home.join(".claude").join(".credentials.json"),
+        r#"{"claudeAiOauth":{"accessToken":"tok_abc"}}"#,
+    )
+    .unwrap();
+    assert!(has_subscription_credentials(
+        AcpAgentKind::Claude,
+        Some(&tmp_home),
+        &empty_env
+    ));
+
+    // Codex API-key-only auth.json must NOT count as subscription; OAuth tokens MUST count.
+    std::fs::create_dir_all(tmp_home.join(".codex")).unwrap();
+    std::fs::write(
+        tmp_home.join(".codex").join("auth.json"),
+        r#"{"OPENAI_API_KEY":"sk-test"}"#,
+    )
+    .unwrap();
+    assert!(!has_subscription_credentials(
+        AcpAgentKind::Codex,
+        Some(&tmp_home),
+        &empty_env
+    ));
+    std::fs::write(
+        tmp_home.join(".codex").join("auth.json"),
+        r#"{"tokens":{"access_token":"chatgpt_oauth_tok"}}"#,
+    )
+    .unwrap();
+    assert!(has_subscription_credentials(
+        AcpAgentKind::Codex,
+        Some(&tmp_home),
+        &empty_env
+    ));
+
+    // Gemini ~/.gemini/oauth_creds.json.
+    std::fs::create_dir_all(tmp_home.join(".gemini")).unwrap();
+    std::fs::write(
+        tmp_home.join(".gemini").join("oauth_creds.json"),
+        r#"{"refresh_token":"gem_refresh_tok"}"#,
+    )
+    .unwrap();
+    assert!(has_subscription_credentials(
+        AcpAgentKind::Gemini,
+        Some(&tmp_home),
+        &empty_env
+    ));
+
+    // OpenCode ~/.local/share/opencode/auth.json.
+    std::fs::create_dir_all(tmp_home.join(".local/share/opencode")).unwrap();
+    std::fs::write(
+        tmp_home.join(".local/share/opencode/auth.json"),
+        r#"{"anthropic":{"type":"oauth","access":"oc_oauth_tok"}}"#,
+    )
+    .unwrap();
+    assert!(has_subscription_credentials(
+        AcpAgentKind::OpenCode,
+        Some(&tmp_home),
+        &empty_env
+    ));
+
+    let _ = std::fs::remove_dir_all(&tmp_home);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn acp_execute_turn_respects_billing_subscription_and_auto_fallback_with_opencode() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let _lock = ENV_LOCK.lock().await;
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "starness_acp_billing_test_{}_{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    let empty_home = tmp_dir.join("empty_home");
+    std::fs::create_dir_all(&empty_home).unwrap();
+
+    let gw_tok = "gw_test_token_billing_secret";
+    let _guard = EnvGuard::set(&[
+        ("HOME", Some(empty_home.to_str().unwrap())),
+        ("CLAUDE_CODE_OAUTH_TOKEN", None),
+        (AI_GATEWAY_URL_ENV, Some("https://gateway.example.com")),
+        (AI_GATEWAY_TOKEN_ENV, Some(gw_tok)),
+        (SERVE_TOKEN_ENV, Some("serve_test_token_billing")),
+        (CHILD_UID_ENV, None),
+        (CHILD_GID_ENV, None),
+    ]);
+
+    // Mock OpenCode ACP server script that dumps its env to a file and completes one ACP turn.
+    let opencode_env_file = tmp_dir.join("opencode.env");
+    let opencode_script = tmp_dir.join("opencode");
+    std::fs::write(
+        &opencode_script,
+        format!(
+            r#"#!/bin/sh
+env > "{env_file}"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1,"agentCapabilities":{{}}}}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"sess-oc"}}}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn","usage":{{"inputTokens":10,"outputTokens":5}}}}}}\n' "$id"
+      exit 0
+      ;;
+  esac
+done
+"#,
+            env_file = opencode_env_file.display()
+        ),
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&opencode_script).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&opencode_script, perms).unwrap();
+
+    // 1. `billing = "subscription"` must NEVER inject OPENCODE_CONFIG_CONTENT even with empty HOME.
+    let sub_out = execute_acp_turn(
+        &ExecCtx::empty(),
+        json!({}),
+        json!({
+            "agent": {
+                "id": "oc_sub",
+                "protocol": "ACP",
+                "command": opencode_script.to_string_lossy(),
+                "args": ["acp"],
+                "cwd": tmp_dir.to_string_lossy(),
+                "billing": "subscription",
+                "timeout_ms": 10_000,
+            },
+            "prompt": "hello",
+        }),
+    )
+    .await
+    .expect("opencode subscription turn succeeds");
+    assert_eq!(sub_out["usage"]["billing"], "subscription");
+    let env_sub = std::fs::read_to_string(&opencode_env_file).unwrap();
+    assert!(!env_sub.contains("OPENCODE_CONFIG_CONTENT="));
+    assert!(!env_sub.contains(gw_tok));
+
+    // 2. `billing = "auto"` with empty HOME falls back to gateway via loopback proxy and logs it.
+    let trace_hub = TraceHub::new("opencode_billing", HashMap::new());
+    let exec_with_trace = ExecCtx::new(
+        Some(Arc::clone(&trace_hub)),
+        Some(InvokeMeta {
+            invoke_id: "inv_oc_auto".to_owned(),
+            state: "work".to_owned(),
+            src: "__starness_builtin_acp__".to_owned(),
+            ordinal: 0,
+            branch_name: None,
+        }),
+    );
+    let auto_out = execute_acp_turn(
+        &exec_with_trace,
+        json!({}),
+        json!({
+            "agent": {
+                "id": "oc_auto",
+                "protocol": "ACP",
+                "command": opencode_script.to_string_lossy(),
+                "args": ["acp"],
+                "cwd": tmp_dir.to_string_lossy(),
+                "billing": "auto",
+                "timeout_ms": 10_000,
+            },
+            "prompt": "hello",
+        }),
+    )
+    .await
+    .expect("opencode auto fallback turn succeeds");
+    assert_eq!(auto_out["usage"]["billing"], "api");
+    let env_auto = std::fs::read_to_string(&opencode_env_file).unwrap();
+    assert!(env_auto.contains("OPENCODE_CONFIG_CONTENT="));
+    assert!(env_auto.contains("http://127.0.0.1:"));
+    assert!(env_auto.contains("starness_turn_"));
+    assert!(!env_auto.contains(gw_tok));
+
+    let saw_fallback_log = trace_hub.history().iter().any(|rec| {
+        matches!(
+            &rec.event,
+            TraceEvent::ServiceProgress { chunk, .. }
+                if chunk.contains("routing")
+                    && chunk.contains("via AI gateway")
+                    && chunk.contains(r#"billing="subscription""#)
+        )
+    });
+    assert!(
+        saw_fallback_log,
+        "expected progress log explaining AI gateway fallback in auto mode"
+    );
+
+    // 3. `billing = "auto"` with ~/.local/share/opencode/auth.json present skips gateway injection.
+    std::fs::create_dir_all(empty_home.join(".local/share/opencode")).unwrap();
+    std::fs::write(
+        empty_home.join(".local/share/opencode/auth.json"),
+        r#"{"anthropic":{"type":"oauth","access":"oc_sub_tok"}}"#,
+    )
+    .unwrap();
+    let sub_auto_out = execute_acp_turn(
+        &ExecCtx::empty(),
+        json!({}),
+        json!({
+            "agent": {
+                "id": "oc_auto_sub",
+                "protocol": "ACP",
+                "command": opencode_script.to_string_lossy(),
+                "args": ["acp"],
+                "cwd": tmp_dir.to_string_lossy(),
+                "billing": "auto",
+                "timeout_ms": 10_000,
+            },
+            "prompt": "hello",
+        }),
+    )
+    .await
+    .expect("opencode auto with subscription auth succeeds");
+    assert_eq!(sub_auto_out["usage"]["billing"], "subscription");
+    let env_auto_sub = std::fs::read_to_string(&opencode_env_file).unwrap();
+    assert!(!env_auto_sub.contains("OPENCODE_CONFIG_CONTENT="));
+
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
