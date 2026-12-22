@@ -54,7 +54,7 @@ use crate::engine::{
     EngineClock, EngineLifecycle, EngineSnapshot, MachineStatus as Status, RealClock,
     TimerDeadline, earliest_wall_epoch_ms,
 };
-use crate::timer_scheduler::{NoopTimerScheduler, TimerScheduler};
+use crate::timer_scheduler::{CloudTimerScheduler, NoopTimerScheduler, TimerScheduler};
 
 use crate::mcp_server::{
     DEFAULT_MCP_SETTLE_TIMEOUT, McpInstanceView, McpMachineBackend, McpMachineEntry,
@@ -567,6 +567,9 @@ pub async fn serve_charts_http(
     };
     let timer_scheduler: Arc<dyn TimerScheduler> = options
         .timer_scheduler
+        .or_else(|| {
+            CloudTimerScheduler::from_env().map(|s| Arc::new(s) as Arc<dyn TimerScheduler>)
+        })
         .unwrap_or_else(|| Arc::new(NoopTimerScheduler));
     let clock: Arc<dyn EngineClock> = options
         .clock
@@ -736,6 +739,8 @@ pub async fn serve_charts_http(
         live.actor.stop().await;
         live.actor.trace_hub().close();
     }
+
+    state.timer_scheduler.flush().await;
 
     while conn_tasks.join_next().await.is_some() {}
 
@@ -970,24 +975,44 @@ async fn spawn_or_rehydrate_instance(
     let watch_server = Arc::clone(server);
     let watch_live = Arc::clone(&live);
     tokio::spawn(async move {
-        invoke_slot.update(view_rx.borrow().in_flight_invokes);
+        let initial_in_flight = view_rx.borrow().in_flight_invokes;
+        if initial_in_flight > invoke_slot.current {
+            invoke_slot.update(initial_in_flight);
+        }
         if !watch_live.finalized.load(Ordering::SeqCst)
             && let Ok(snap) = sync_and_maybe_finalize(&watch_server, &watch_live, None).await
-            && snap.status.is_terminal()
         {
-            return;
+            watch_server.timer_scheduler.flush().await;
+            if snap.status.is_terminal() {
+                invoke_slot.update(0);
+                return;
+            }
         }
+        invoke_slot.update(initial_in_flight);
+
         while view_rx.changed().await.is_ok() {
-            invoke_slot.update(view_rx.borrow().in_flight_invokes);
+            let next_in_flight = view_rx.borrow().in_flight_invokes;
+            // Acquire keep-awake immediately when invokes ramp up (0 -> >0) so the host stays
+            // awake during async work. When invokes ramp down (especially -> 0), persist the
+            // snapshot, sync wall timers, and flush external timer callbacks FIRST so the
+            // external scheduler acknowledges `next_wake_at_epoch_ms` before keep-awake releases.
+            if next_in_flight > invoke_slot.current {
+                invoke_slot.update(next_in_flight);
+            }
             if watch_live.finalized.load(Ordering::SeqCst) {
+                invoke_slot.update(next_in_flight);
                 break;
             }
             let Ok(snap) = sync_and_maybe_finalize(&watch_server, &watch_live, None).await else {
+                invoke_slot.update(next_in_flight);
                 continue;
             };
+            watch_server.timer_scheduler.flush().await;
             if snap.status.is_terminal() {
+                invoke_slot.update(0);
                 break;
             }
+            invoke_slot.update(next_in_flight);
         }
     });
 
@@ -1863,12 +1888,14 @@ async fn dispatch_http_request(
                     break;
                 }
             }
+            let next_wake_at_epoch_ms = state.store.earliest_next_wake_at_epoch_ms()?;
             Ok(res.json(
                 StatusCode::OK,
                 &json!({
                     "checked": checked,
                     "woken": woken,
                     "failed": failed,
+                    "next_wake_at_epoch_ms": next_wake_at_epoch_ms,
                 }),
             ))
         }

@@ -61,17 +61,40 @@ struct ProviderEndpointSpec {
     inferred_model_prefix: Option<&'static str>,
 }
 
-const PROVIDER_ENDPOINT_SPECS: &[ProviderEndpointSpec] = &[ProviderEndpointSpec {
-    provider: ProviderId::FireworksAi,
-    gateway_slug: "fireworks-ai",
-    // `genai 0.7.5` lacks an OpenAI-compatible Fireworks adapter without incompatible defaults,
-    // so route Fireworks through `AdapterKind::OpenAI` against its inference endpoint.
-    adapter_override: Some(AdapterKind::OpenAI),
-    direct_endpoint: Some("https://api.fireworks.ai/inference/v1/"),
-    api_key_env: Some("FIREWORKS_API_KEY"),
-    default_model_prefix: Some("accounts/fireworks/models/"),
-    inferred_model_prefix: Some("accounts/fireworks/"),
-}];
+const PROVIDER_ENDPOINT_SPECS: &[ProviderEndpointSpec] = &[
+    ProviderEndpointSpec {
+        provider: ProviderId::FireworksAi,
+        gateway_slug: "fireworks-ai",
+        // `genai 0.7.5` lacks an OpenAI-compatible Fireworks adapter without incompatible defaults,
+        // so route Fireworks through `AdapterKind::OpenAI` against its inference endpoint.
+        adapter_override: Some(AdapterKind::OpenAI),
+        direct_endpoint: Some("https://api.fireworks.ai/inference/v1/"),
+        api_key_env: Some("FIREWORKS_API_KEY"),
+        default_model_prefix: Some("accounts/fireworks/models/"),
+        inferred_model_prefix: Some("accounts/fireworks/"),
+    },
+    ProviderEndpointSpec {
+        provider: ProviderId::Mistral,
+        gateway_slug: "mistral",
+        adapter_override: Some(AdapterKind::Mistral),
+        direct_endpoint: None,
+        api_key_env: None,
+        default_model_prefix: None,
+        inferred_model_prefix: None,
+    },
+    ProviderEndpointSpec {
+        provider: ProviderId::Crusoe,
+        gateway_slug: "crusoe",
+        // `genai 0.7.5` has no built-in Crusoe adapter and would otherwise fall back to
+        // unauthenticated Ollama `/api/chat`. Map Crusoe explicitly onto `AdapterKind::OpenAI`
+        // so streaming calls hit `/chat/completions` with `stream_options.include_usage: true`.
+        adapter_override: Some(AdapterKind::OpenAI),
+        direct_endpoint: Some("https://api.inference.crusoecloud.com/v1/"),
+        api_key_env: Some("CRUSOE_API_KEY"),
+        default_model_prefix: None,
+        inferred_model_prefix: None,
+    },
+];
 
 fn provider_endpoint_spec(provider: &ProviderId) -> Option<&'static ProviderEndpointSpec> {
     PROVIDER_ENDPOINT_SPECS
@@ -304,13 +327,13 @@ struct ParsedModelSpec {
 }
 
 #[derive(Debug, Clone, Default)]
-struct GatewayEnvConfig {
-    base_url: Option<String>,
-    token: Option<SecretString>,
+pub(crate) struct GatewayEnvConfig {
+    pub(crate) base_url: Option<String>,
+    pub(crate) token: Option<SecretString>,
 }
 
 impl GatewayEnvConfig {
-    fn from_process_env() -> Self {
+    pub(crate) fn from_process_env() -> Self {
         let base_url = std::env::var(AI_GATEWAY_URL_ENV)
             .ok()
             .map(|v| v.trim().to_owned())
@@ -359,6 +382,8 @@ fn gateway_slug_for_provider(prov: &ProviderId) -> String {
         ProviderId::DeepSeek => "deepseek".to_owned(),
         ProviderId::XAi => "xai".to_owned(),
         ProviderId::FireworksAi => "fireworks-ai".to_owned(),
+        ProviderId::Mistral => "mistral".to_owned(),
+        ProviderId::Crusoe => "crusoe".to_owned(),
         ProviderId::OpenRouter => "openrouter".to_owned(),
         ProviderId::CloudflareWorkersAi => "cloudflare-workers-ai".to_owned(),
         ProviderId::TypeSafe => "typesafe".to_owned(),
@@ -451,7 +476,7 @@ fn sanitize_header_value(raw: &str) -> String {
     raw.chars().filter(|c| !c.is_control()).collect()
 }
 
-fn build_gateway_attribution_headers(exec: &ExecCtx) -> Vec<(&'static str, String)> {
+pub(crate) fn build_gateway_attribution_headers(exec: &ExecCtx) -> Vec<(&'static str, String)> {
     let mut headers = Vec::with_capacity(3);
     if let Some(machine) = exec.machine_id() {
         let clean = sanitize_header_value(machine);
@@ -2937,6 +2962,113 @@ mod tests {
         assert!(req_anth_lower.contains("x-starness-machine: triage_machine"));
         assert!(req_anth_lower.contains("x-starness-run-id: inst-run-99"));
         assert!(req_anth_lower.contains("x-starness-state: classify"));
+    }
+
+    #[tokio::test]
+    async fn crusoe_and_mistral_route_through_gateway_with_expected_adapters() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let mut captured = Vec::new();
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 32768];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req_str = String::from_utf8_lossy(&buf[..n]).into_owned();
+                captured.push(req_str);
+
+                let sse = concat!(
+                    "data: {\"id\":\"cmpl-1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":null}]}\n\n",
+                    "data: {\"id\":\"cmpl-1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2,\"total_tokens\":12}}\n\n",
+                    "data: [DONE]\n\n"
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                    sse.len()
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+                let _ = sock.shutdown().await;
+            }
+            captured
+        });
+
+        let hub = crate::trace::TraceHub::with_instance_context(
+            "open_weight_flow",
+            Some("run-ow-7".to_owned()),
+            0,
+            std::collections::HashMap::new(),
+            64,
+        );
+        let meta = crate::exec_ctx::InvokeMeta {
+            invoke_id: "inv-ow-1".to_owned(),
+            state: "generate".to_owned(),
+            src: "llm".to_owned(),
+            ordinal: 0,
+            branch_name: None,
+        };
+        let exec = ExecCtx::new(Some(hub), Some(meta));
+        let gw = GatewayEnvConfig {
+            base_url: Some(format!("http://{addr}/gw")),
+            token: Some(SecretString::from("st_sp_ow_token".to_owned())),
+        };
+
+        let out_crusoe = execute_llm_with_gateway(
+            &exec,
+            json!({}),
+            json!({
+                "model": "crusoe::meta-llama/Llama-3.3-70B-Instruct",
+                "prompt": "Ping",
+                "stream": true,
+                "timeout_ms": 10000
+            }),
+            gw.clone(),
+        )
+        .await
+        .expect("crusoe gateway call");
+        assert_eq!(out_crusoe["provider"], "crusoe");
+        assert_eq!(out_crusoe["model"], "meta-llama/Llama-3.3-70B-Instruct");
+
+        let out_mistral = execute_llm_with_gateway(
+            &exec,
+            json!({}),
+            json!({
+                "model": "mistral::codestral-latest",
+                "prompt": "Ping",
+                "stream": true,
+                "timeout_ms": 10000
+            }),
+            gw,
+        )
+        .await
+        .expect("mistral gateway call");
+        assert_eq!(out_mistral["provider"], "mistral");
+        assert_eq!(out_mistral["model"], "codestral-latest");
+
+        let captured = server.await.unwrap();
+        let req_crusoe = &captured[0];
+        let req_crusoe_lower = req_crusoe.to_ascii_lowercase();
+        assert!(
+            req_crusoe.starts_with("POST /gw/llm/crusoe/chat/completions "),
+            "unexpected crusoe path:\n{req_crusoe}"
+        );
+        assert!(req_crusoe_lower.contains("authorization: bearer st_sp_ow_token"));
+        assert!(req_crusoe_lower.contains("x-starness-machine: open_weight_flow"));
+        assert!(req_crusoe_lower.contains("x-starness-run-id: run-ow-7"));
+        assert!(req_crusoe_lower.contains("x-starness-state: generate"));
+        let (_, crusoe_body_str) = req_crusoe.split_once("\r\n\r\n").unwrap();
+        let crusoe_body: Value = serde_json::from_str(crusoe_body_str).unwrap();
+        assert_eq!(crusoe_body["model"], "meta-llama/Llama-3.3-70B-Instruct");
+        assert_eq!(crusoe_body["stream_options"]["include_usage"], true);
+
+        let req_mistral = &captured[1];
+        let req_mistral_lower = req_mistral.to_ascii_lowercase();
+        assert!(
+            req_mistral.starts_with("POST /gw/llm/mistral/chat/completions "),
+            "unexpected mistral path:\n{req_mistral}"
+        );
+        assert!(req_mistral_lower.contains("authorization: bearer st_sp_ow_token"));
+        assert!(req_mistral_lower.contains("x-starness-machine: open_weight_flow"));
     }
 
     #[tokio::test]

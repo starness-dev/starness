@@ -1852,4 +1852,97 @@ chart = statechart(
             assert!(details.contains(expected), "missing `{expected}` in {details:?}");
         }
     }
+
+    #[test]
+    fn default_decide_secrets_are_optional_while_explicit_secrets_stay_required() {
+        let zero_secret_src = r#"
+load("@starness/decide", "jev", "gemini_decision", "openai_decision", "invoke_decision", "noul")
+
+S = state_space("triage_jev", "triage_gem", "triage_oai", "done")
+chart = statechart(
+    id = "decide_defaults",
+    initial = S.triage_jev,
+    states = {
+        S.triage_jev: state(
+            invoke = [invoke_decision(
+                id = "j",
+                provider = jev(),
+                evidence = "hello",
+                questions = {"ok": noul("ok?")},
+                on_done = S.triage_gem,
+            )],
+        ),
+        S.triage_gem: state(
+            invoke = [invoke_decision(
+                id = "g",
+                provider = gemini_decision(),
+                evidence = "hello",
+                questions = {"ok": noul("ok?")},
+                on_done = S.triage_oai,
+            )],
+        ),
+        S.triage_oai: state(
+            invoke = [invoke_decision(
+                id = "o",
+                provider = openai_decision(),
+                evidence = "hello",
+                questions = {"ok": noul("ok?")},
+                on_done = S.done,
+            )],
+        ),
+        S.done: final_state(),
+    },
+)
+"#;
+        let compiled =
+            crate::compile_starlark_str("decide_defaults.star", zero_secret_src, None)
+                .expect("compile zero-secret decide chart");
+        let report = inspect_compiled_chart(&compiled);
+        assert!(
+            report.secrets.iter().all(|s| s.optional),
+            "default jev/gemini_decision/openai_decision secrets must all be optional: {:?}",
+            report.secrets
+        );
+        for name in ["TYPESAFE_API_KEY", "GEMINI_API_KEY", "OPENAI_API_KEY"] {
+            assert!(
+                report.secrets.iter().any(|s| s.name == name && s.optional),
+                "expected optional secret `{name}` in {:?}",
+                report.secrets
+            );
+        }
+
+        let explicit_src = r#"
+load("@starness/decide", "jev", "invoke_decision", "noul")
+load("@starness/secrets", "secret")
+
+S = state_space("triage", "done")
+chart = statechart(
+    id = "decide_explicit",
+    initial = S.triage,
+    states = {
+        S.triage: state(
+            invoke = [invoke_decision(
+                id = "j",
+                provider = jev(api_key = secret("TYPESAFE_API_KEY")),
+                evidence = {"token": secret("EXTRA_TOKEN")},
+                questions = {"ok": noul("ok?")},
+                on_done = S.done,
+            )],
+        ),
+        S.done: final_state(),
+    },
+)
+"#;
+        let compiled_exp =
+            crate::compile_starlark_str("decide_explicit.star", explicit_src, None)
+                .expect("compile explicit-secret decide chart");
+        let report_exp = inspect_compiled_chart(&compiled_exp);
+        for name in ["TYPESAFE_API_KEY", "EXTRA_TOKEN"] {
+            assert!(
+                report_exp.secrets.iter().any(|s| s.name == name && !s.optional),
+                "explicit secret `{name}` must remain optional == false: {:?}",
+                report_exp.secrets
+            );
+        }
+    }
 }

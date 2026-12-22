@@ -980,7 +980,7 @@ def jev(
         fail("jev `model` must not be empty")
     resolved_key = api_key
     if resolved_key == None and endpoint == None:
-        resolved_key = __starness_secret__("TYPESAFE_API_KEY")
+        resolved_key = __starness_secret__("TYPESAFE_API_KEY", optional = True)
     return DecisionProvider(
         provider = "typesafe",
         model = resolved_model,
@@ -1003,7 +1003,7 @@ def gemini_decision(
         fail("gemini_decision `model` must not be empty")
     resolved_key = api_key
     if resolved_key == None and endpoint == None:
-        resolved_key = __starness_secret__("GEMINI_API_KEY")
+        resolved_key = __starness_secret__("GEMINI_API_KEY", optional = True)
     return DecisionProvider(
         provider = "gemini",
         model = resolved_model,
@@ -1026,7 +1026,7 @@ def openai_decision(
         fail("openai_decision `model` must not be empty")
     resolved_key = api_key
     if resolved_key == None and endpoint == None:
-        resolved_key = __starness_secret__("OPENAI_API_KEY")
+        resolved_key = __starness_secret__("OPENAI_API_KEY", optional = True)
     return DecisionProvider(
         provider = "openai",
         model = resolved_model,

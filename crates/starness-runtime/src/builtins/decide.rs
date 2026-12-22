@@ -17,6 +17,9 @@ use indexmap::IndexMap;
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Map, Value, json};
 
+use crate::builtins::llm::{
+    AI_GATEWAY_TOKEN_ENV, GatewayEnvConfig, build_gateway_attribution_headers,
+};
 use crate::builtins::secrets::{
     SecretScrubber, resolve_optional_secret_value, resolve_secrets_in_value,
 };
@@ -50,14 +53,153 @@ pub async fn execute_decision(
     _ctx: Value,
     input: Value,
 ) -> anyhow::Result<Value> {
+    execute_decision_with_gateway(exec, _ctx, input, GatewayEnvConfig::from_process_env()).await
+}
+
+async fn execute_decision_with_gateway(
+    exec: &ExecCtx,
+    _ctx: Value,
+    input: Value,
+    gateway: GatewayEnvConfig,
+) -> anyhow::Result<Value> {
     let mut scrubber = SecretScrubber::with_exec(exec);
-    let res = execute_decision_inner(exec, &input, &mut scrubber).await;
+    let res = execute_decision_inner(exec, &input, &gateway, &mut scrubber).await;
     scrubber.scrub_outcome(res)
+}
+
+fn decide_gateway_slug(provider_str: &str) -> String {
+    match provider_str.trim().to_ascii_lowercase().as_str() {
+        "typesafe" | "jev" => "typesafe".to_owned(),
+        "gemini" | "google" => "gemini".to_owned(),
+        "openai" => "openai".to_owned(),
+        "openrouter" => "openrouter".to_owned(),
+        "cloudflare" => "cloudflare".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+/// Drop guard aborting the ephemeral loopback header-injection proxy once a single
+/// `decision-rs` call completes.
+struct GatewayHeaderProxyGuard {
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for GatewayHeaderProxyGuard {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
+/// Spins up a single-call loopback HTTP/1.1 forwarder that relays `decision-rs` POST requests to
+/// `upstream_url` while attaching `X-Starness-*` attribution headers.
+///
+/// `decision-rs` 0.7.0 does not expose a custom-header hook on `Client` or `HttpClient`, yet
+/// validates loopback HTTP endpoints cleanly. Using a tiny loopback forwarder preserves 100% of
+/// `decision-rs` wire encoding, decoding, and retry logic across `typesafe`, `gemini`,
+/// `openrouter`, and `cloudflare` without duplicating protocol codecs.
+async fn spawn_gateway_header_proxy(
+    http: reqwest::Client,
+    upstream_url: String,
+    extra_headers: Vec<(&'static str, String)>,
+    timeout_ms: u64,
+) -> anyhow::Result<(String, GatewayHeaderProxyGuard)> {
+    use http_body_util::{BodyExt, Full};
+    use hyper::body::{Bytes, Incoming};
+    use hyper::server::conn::http1;
+    use hyper_util::rt::TokioIo;
+    use hyper_util::service::TowerToHyperService;
+    use std::convert::Infallible;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .context("failed binding local decision gateway header proxy")?;
+    let local_addr = listener.local_addr()?;
+    let proxy_url = format!("http://{local_addr}/decide");
+
+    let upstream = Arc::new(upstream_url);
+    let headers = Arc::new(extra_headers);
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let _ = stream.set_nodelay(true);
+            let http = http.clone();
+            let upstream = Arc::clone(&upstream);
+            let headers = Arc::clone(&headers);
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let svc = tower::service_fn(move |req: http::Request<Incoming>| {
+                    let http = http.clone();
+                    let upstream = Arc::clone(&upstream);
+                    let headers = Arc::clone(&headers);
+                    async move {
+                        let (parts, body) = req.into_parts();
+                        let Ok(collected) = body.collect().await else {
+                            let resp = http::Response::builder()
+                                .status(http::StatusCode::BAD_REQUEST)
+                                .body(Full::new(Bytes::new()))
+                                .unwrap();
+                            return Ok::<_, Infallible>(resp);
+                        };
+                        let mut out_req = http
+                            .request(parts.method, upstream.as_str())
+                            .timeout(Duration::from_millis(timeout_ms))
+                            .body(collected.to_bytes());
+                        for (name, val) in &parts.headers {
+                            if name == http::header::HOST || name == http::header::CONTENT_LENGTH {
+                                continue;
+                            }
+                            out_req = out_req.header(name, val);
+                        }
+                        for (k, v) in headers.iter() {
+                            out_req = out_req.header(*k, v.as_str());
+                        }
+                        match out_req.send().await {
+                            Ok(up_resp) => {
+                                let status = up_resp.status();
+                                let up_headers = up_resp.headers().clone();
+                                let up_bytes = up_resp.bytes().await.unwrap_or_default();
+                                let mut builder = http::Response::builder().status(status);
+                                for (name, val) in &up_headers {
+                                    if name == http::header::TRANSFER_ENCODING
+                                        || name == http::header::CONNECTION
+                                    {
+                                        continue;
+                                    }
+                                    builder = builder.header(name, val);
+                                }
+                                let resp = builder
+                                    .body(Full::new(up_bytes))
+                                    .unwrap_or_else(|_| http::Response::new(Full::new(Bytes::new())));
+                                Ok(resp)
+                            }
+                            Err(_) => {
+                                let resp = http::Response::builder()
+                                    .status(http::StatusCode::BAD_GATEWAY)
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap();
+                                Ok(resp)
+                            }
+                        }
+                    }
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(io, TowerToHyperService::new(svc))
+                    .await;
+            });
+        }
+    });
+
+    Ok((proxy_url, GatewayHeaderProxyGuard { handle }))
 }
 
 async fn execute_decision_inner(
     exec: &ExecCtx,
     input: &Value,
+    gateway: &GatewayEnvConfig,
     scrubber: &mut SecretScrubber,
 ) -> anyhow::Result<Value> {
     let obj = input
@@ -118,9 +260,28 @@ async fn execute_decision_inner(
 
     let resolved_api_key =
         resolve_optional_secret_value(provider_obj.get("api_key"), "api_key", scrubber)?;
-    let has_api_key = resolved_api_key.is_some();
     let resolved_account_id =
         resolve_optional_secret_value(provider_obj.get("account_id"), "account_id", scrubber)?;
+
+    let gateway_base = if endpoint_opt.is_none() {
+        gateway.base_url.as_deref()
+    } else {
+        None
+    };
+
+    let effective_api_key = if let Some(key) = resolved_api_key {
+        Some(key)
+    } else if gateway_base.is_some() {
+        if let Some(gw_token) = &gateway.token {
+            scrubber.register(AI_GATEWAY_TOKEN_ENV, gw_token);
+            Some(gw_token.clone())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let has_api_key = effective_api_key.is_some();
 
     let timeout_ms = obj
         .get("timeout_ms")
@@ -134,12 +295,48 @@ async fn execute_decision_inner(
     settings.timeout_ms = timeout_ms;
     let pool = shared_decision_http()?.clone();
 
-    let openai_key_clone = resolved_api_key.clone();
+    let attribution_headers = if gateway_base.is_some() {
+        build_gateway_attribution_headers(exec)
+    } else {
+        Vec::new()
+    };
+
+    let gateway_endpoint_owned = gateway_base.map(|gw_url| {
+        let gw_base = gw_url.trim_end_matches('/');
+        let slug = decide_gateway_slug(provider_str);
+        format!("{gw_base}/decide/{slug}/")
+    });
+    let effective_endpoint = endpoint_opt.or(gateway_endpoint_owned.as_deref());
+
+    let mut _header_proxy_guard: Option<GatewayHeaderProxyGuard> = None;
+    let client_endpoint_owned: Option<String> = if !provider_str.eq_ignore_ascii_case("openai")
+        && gateway_base.is_some()
+        && !attribution_headers.is_empty()
+    {
+        if let Some(upstream_url) = effective_endpoint {
+            let (proxy_url, guard) = spawn_gateway_header_proxy(
+                pool.as_reqwest().clone(),
+                upstream_url.to_owned(),
+                attribution_headers.clone(),
+                timeout_ms,
+            )
+            .await?;
+            _header_proxy_guard = Some(guard);
+            Some(proxy_url)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let client_endpoint = client_endpoint_owned.as_deref().or(effective_endpoint);
+
+    let openai_key_clone = effective_api_key.clone();
     let client = build_decision_client(
         provider_str,
         model_str,
-        endpoint_opt,
-        resolved_api_key,
+        client_endpoint,
+        effective_api_key,
         resolved_account_id,
         pool,
         settings,
@@ -189,8 +386,9 @@ async fn execute_decision_inner(
             exec,
             &client,
             model_str,
-            endpoint_opt,
+            effective_endpoint,
             openai_key_clone.as_ref(),
+            &attribution_headers,
             timeout_ms,
             &decision_input,
             questions_obj,
@@ -680,6 +878,7 @@ async fn execute_openai_without_flatten(
     model_str: &str,
     endpoint_opt: Option<&str>,
     api_key_opt: Option<&SecretString>,
+    extra_headers: &[(&'static str, String)],
     timeout_ms: u64,
     input: &Input,
     questions_obj: &Map<String, Value>,
@@ -789,6 +988,9 @@ async fn execute_openai_without_flatten(
 
     if let Some(secret) = api_key_opt {
         req = req.header("Authorization", format!("Bearer {}", secret.expose_secret()));
+    }
+    for (k, v) in extra_headers {
+        req = req.header(*k, v.as_str());
     }
 
     let resp = req.send().await.context("HTTP transport error")?;
@@ -1221,5 +1423,171 @@ mod tests {
             extract_http_error_detail(body),
             "The model `gpt-5.4-mini` does not exist"
         );
+    }
+
+    #[tokio::test]
+    async fn gateway_routing_attaches_attribution_headers_and_falls_back_to_gateway_token() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let mut captured = Vec::new();
+            for idx in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 32768];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req_str = String::from_utf8_lossy(&buf[..n]).into_owned();
+                captured.push(req_str);
+
+                let body = if idx == 0 {
+                    // TypeSafe System One response format
+                    json!({
+                        "model": "jev-1.14.0",
+                        "answers": {
+                            "urgent": { "type": "noul", "noul": 0.91 }
+                        },
+                        "usage": {
+                            "input_tokens": 12,
+                            "output_tokens": 0,
+                            "total_tokens": 12
+                        }
+                    })
+                    .to_string()
+                } else {
+                    // OpenAI Decisions response format
+                    json!({
+                        "id": "dec-oai-1",
+                        "model": "gpt-6-luna",
+                        "answers": [
+                            { "name": "urgent", "type": "predicate", "probability": 0.87 }
+                        ],
+                        "usage": {
+                            "input_tokens": 15,
+                            "output_tokens": 0,
+                            "total_tokens": 15
+                        }
+                    })
+                    .to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+                let _ = sock.shutdown().await;
+            }
+            captured
+        });
+
+        let hub = crate::trace::TraceHub::with_instance_context(
+            "triage_decide",
+            Some("run-dec-42".to_owned()),
+            0,
+            std::collections::HashMap::new(),
+            64,
+        );
+        let meta = crate::exec_ctx::InvokeMeta {
+            invoke_id: "inv-dec-1".to_owned(),
+            state: "score_ticket".to_owned(),
+            src: "decide".to_owned(),
+            ordinal: 0,
+            branch_name: None,
+        };
+        let exec = ExecCtx::new(Some(std::sync::Arc::clone(&hub)), Some(meta));
+        let gw = GatewayEnvConfig {
+            base_url: Some(format!("http://{addr}/gw")),
+            token: Some(SecretString::from("st_sp_decide_gw_secret".to_owned())),
+        };
+
+        // 1. TypeSafe `jev()` with optional missing key falls back to gateway token and sends
+        // attribution headers through the loopback proxy.
+        let out_jev = execute_decision_with_gateway(
+            &exec,
+            Value::Null,
+            json!({
+                "provider": {
+                    "provider": "typesafe",
+                    "model": "jev-1.14.0",
+                    "api_key": {
+                        "$starness_secret": {
+                            "name": "STARNESS_TEST_UNSET_TYPESAFE_KEY",
+                            "source": "env",
+                            "service": "starness",
+                            "prefix": "",
+                            "optional": true
+                        }
+                    }
+                },
+                "evidence": "Production database is down",
+                "questions": {
+                    "urgent": { "kind": "noul", "instructions": "Is this urgent?" }
+                }
+            }),
+            gw.clone(),
+        )
+        .await
+        .expect("jev gateway call should succeed");
+        assert_eq!(out_jev["answers"]["urgent"]["value"], true);
+
+        // 2. OpenAI `openai_decision()` with optional missing key falls back to gateway token
+        // and sends attribution headers directly.
+        let out_oai = execute_decision_with_gateway(
+            &exec,
+            Value::Null,
+            json!({
+                "provider": {
+                    "provider": "openai",
+                    "model": "gpt-6-luna",
+                    "api_key": {
+                        "$starness_secret": {
+                            "name": "STARNESS_TEST_UNSET_OPENAI_KEY",
+                            "source": "env",
+                            "service": "starness",
+                            "prefix": "",
+                            "optional": true
+                        }
+                    }
+                },
+                "evidence": "Production database is down",
+                "questions": {
+                    "urgent": { "kind": "noul", "instructions": "Is this urgent?" }
+                }
+            }),
+            gw,
+        )
+        .await
+        .expect("openai gateway call should succeed");
+        assert_eq!(out_oai["answers"]["urgent"]["value"], true);
+
+        assert!(
+            exec.scrub_text("leaked st_sp_decide_gw_secret")
+                .contains("<secret:STARNESS_AI_GATEWAY_TOKEN>")
+        );
+
+        let captured = server.await.unwrap();
+        let req_jev = &captured[0];
+        let req_jev_lower = req_jev.to_ascii_lowercase();
+        assert!(
+            req_jev.starts_with("POST /gw/decide/typesafe/ "),
+            "unexpected typesafe decide path:\n{req_jev}"
+        );
+        assert!(req_jev_lower.contains("authorization: bearer st_sp_decide_gw_secret"));
+        assert!(req_jev_lower.contains("x-starness-machine: triage_decide"));
+        assert!(req_jev_lower.contains("x-starness-run-id: run-dec-42"));
+        assert!(req_jev_lower.contains("x-starness-state: score_ticket"));
+
+        let req_oai = &captured[1];
+        let req_oai_lower = req_oai.to_ascii_lowercase();
+        assert!(
+            req_oai.starts_with("POST /gw/decide/openai/ "),
+            "unexpected openai decide path:\n{req_oai}"
+        );
+        assert!(req_oai_lower.contains("authorization: bearer st_sp_decide_gw_secret"));
+        assert!(req_oai_lower.contains("x-starness-machine: triage_decide"));
+        assert!(req_oai_lower.contains("x-starness-run-id: run-dec-42"));
+        assert!(req_oai_lower.contains("x-starness-state: score_ticket"));
     }
 }

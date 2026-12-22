@@ -1734,4 +1734,44 @@ mod tests {
         assert!(!primary_fw.is_empty());
         assert!(primary_fw.iter().all(|r| r.provider == "fireworks-ai"));
     }
+
+    #[test]
+    fn mistral_and_crusoe_resolve_as_primary_providers_in_catalog() {
+        let svc = PricingService::global();
+
+        assert!(svc.lookup("mistral", "codestral-latest").is_some());
+        assert!(matches!(
+            svc.check_llm_model("mistral::codestral-latest"),
+            LlmModelCheck::Supported { .. }
+        ));
+        assert!(matches!(
+            svc.check_llm_model("mistral/codestral-latest"),
+            LlmModelCheck::Supported { .. }
+        ));
+
+        assert!(
+            svc.lookup("crusoe", "meta-llama/Llama-3.3-70B-Instruct")
+                .is_some()
+        );
+        assert!(matches!(
+            svc.check_llm_model("crusoe::meta-llama/Llama-3.3-70B-Instruct"),
+            LlmModelCheck::Supported { .. }
+        ));
+
+        let mistral_rows = svc.list_models(&ModelListFilter {
+            providers: vec!["mistral".to_owned()],
+            limit: 5,
+            ..Default::default()
+        });
+        assert!(!mistral_rows.is_empty());
+        assert!(mistral_rows.iter().all(|r| r.provider == "mistral"));
+
+        let crusoe_rows = svc.list_models(&ModelListFilter {
+            providers: vec!["crusoe".to_owned()],
+            limit: 5,
+            ..Default::default()
+        });
+        assert!(!crusoe_rows.is_empty());
+        assert!(crusoe_rows.iter().all(|r| r.provider == "crusoe"));
+    }
 }

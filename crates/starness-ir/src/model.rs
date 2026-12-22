@@ -13,6 +13,8 @@ pub enum ProviderId {
     DeepSeek,
     XAi,
     FireworksAi,
+    Mistral,
+    Crusoe,
     OpenRouter,
     CloudflareWorkersAi,
     TypeSafe,
@@ -28,6 +30,8 @@ impl ProviderId {
         Self::DeepSeek,
         Self::XAi,
         Self::FireworksAi,
+        Self::Mistral,
+        Self::Crusoe,
         Self::OpenRouter,
         Self::CloudflareWorkersAi,
         Self::TypeSafe,
@@ -43,6 +47,8 @@ impl ProviderId {
             "deepseek" => Self::DeepSeek,
             "xai" | "x-ai" => Self::XAi,
             "fireworks" | "fireworks-ai" | "fireworks_ai" => Self::FireworksAi,
+            "mistral" | "mistralai" | "mistral-ai" => Self::Mistral,
+            "crusoe" | "crusoecloud" | "crusoe-cloud" => Self::Crusoe,
             "openrouter" => Self::OpenRouter,
             "cloudflare" | "cloudflare-workers-ai" | "cf" => Self::CloudflareWorkersAi,
             "typesafe" | "jev" => Self::TypeSafe,
@@ -62,6 +68,8 @@ impl ProviderId {
             Self::DeepSeek => "deepseek",
             Self::XAi => "xai",
             Self::FireworksAi => "fireworks-ai",
+            Self::Mistral => "mistral",
+            Self::Crusoe => "crusoe",
             Self::OpenRouter => "openrouter",
             Self::CloudflareWorkersAi => "cloudflare-workers-ai",
             Self::TypeSafe => "typesafe",
@@ -78,6 +86,8 @@ impl ProviderId {
             Self::DeepSeek => Some("deepseek"),
             Self::XAi => Some("xai"),
             Self::FireworksAi => Some("fireworks-ai"),
+            Self::Mistral => Some("mistral"),
+            Self::Crusoe => Some("crusoe"),
             Self::OpenRouter => Some("openrouter"),
             Self::CloudflareWorkersAi => Some("cloudflare-workers-ai"),
             Self::TypeSafe => Some("typesafe"),
@@ -124,6 +134,15 @@ impl ProviderId {
             Some(Self::XAi)
         } else if lower.starts_with("accounts/fireworks/") {
             Some(Self::FireworksAi)
+        } else if lower.starts_with("mistral")
+            || lower.starts_with("ministral")
+            || lower.starts_with("magistral")
+            || lower.starts_with("codestral")
+            || lower.starts_with("devstral")
+            || lower.starts_with("pixtral")
+            || lower.starts_with("mixtral")
+        {
+            Some(Self::Mistral)
         } else {
             None
         }
@@ -427,6 +446,18 @@ mod tests {
         assert_eq!(ProviderId::FireworksAi.as_static_str(), Some("fireworks-ai"));
         assert!(ProviderId::FireworksAi.is_primary());
         assert!(ProviderId::PRIMARY.contains(&ProviderId::FireworksAi));
+        assert_eq!(ProviderId::parse("mistral"), ProviderId::Mistral);
+        assert_eq!(ProviderId::parse("mistral-ai"), ProviderId::Mistral);
+        assert_eq!(ProviderId::Mistral.as_str(), "mistral");
+        assert_eq!(ProviderId::Mistral.as_static_str(), Some("mistral"));
+        assert!(ProviderId::Mistral.is_primary());
+        assert!(ProviderId::PRIMARY.contains(&ProviderId::Mistral));
+        assert_eq!(ProviderId::parse("crusoe"), ProviderId::Crusoe);
+        assert_eq!(ProviderId::parse("crusoe-cloud"), ProviderId::Crusoe);
+        assert_eq!(ProviderId::Crusoe.as_str(), "crusoe");
+        assert_eq!(ProviderId::Crusoe.as_static_str(), Some("crusoe"));
+        assert!(ProviderId::Crusoe.is_primary());
+        assert!(ProviderId::PRIMARY.contains(&ProviderId::Crusoe));
         assert!(ProviderId::Google.is_primary());
         assert!(!ProviderId::parse("groq").is_primary());
     }
@@ -456,6 +487,14 @@ mod tests {
         assert_eq!(
             ProviderId::infer_for_llm_model("accounts/fireworks/models/qwen3p8-max"),
             Some(ProviderId::FireworksAi)
+        );
+        assert_eq!(
+            ProviderId::infer_for_llm_model("mistral-large-2512"),
+            Some(ProviderId::Mistral)
+        );
+        assert_eq!(
+            ProviderId::infer_for_llm_model("codestral-latest"),
+            Some(ProviderId::Mistral)
         );
         assert_eq!(ProviderId::infer_for_llm_model("custom-llama"), None);
 
