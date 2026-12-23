@@ -393,14 +393,23 @@ enum Commands {
         action: ModelsCommand,
     },
 
-    /// Manage Starness Cloud workspaces, deployments, runs, and trace logs.
+    /// Manage Starness Cloud workspaces, deployments, runs, secrets, triggers, domains, exec, and console.
     Cloud {
         #[command(subcommand)]
         action: cloud::CloudCommand,
     },
 
+    /// Authenticate with Starness Cloud via OAuth 2.0 Device Authorization (distinct from `starness auth` for MCP).
+    Login(cloud::LoginArgs),
+
+    /// Remove stored Starness Cloud credentials from the OS keyring.
+    Logout(cloud::LogoutArgs),
+
     /// Bundle and deploy a `.star` workflow to Starness Cloud (alias for `starness cloud deploy`).
     Deploy(cloud::DeployArgs),
+
+    /// Open an interactive remote terminal session in a Starness Cloud workspace (alias for `starness cloud console`).
+    Console(cloud::ConsoleArgs),
 
     /// Internal stdio <-> localhost TCP bridge for turn-scoped MCP tools.
     #[command(name = "mcp-bridge", hide = true)]
@@ -760,7 +769,10 @@ fn main() -> ExitCode {
         Commands::Pricing { action } => run_pricing(action),
         Commands::Models { action } => run_models(action),
         Commands::Cloud { action } => cloud::run_cloud(action),
+        Commands::Login(args) => cloud::run_login(args),
+        Commands::Logout(args) => cloud::run_logout(args),
         Commands::Deploy(args) => cloud::run_deploy(args),
+        Commands::Console(args) => cloud::run_console(args),
         Commands::McpBridge { addr } => run_mcp_bridge(&addr),
     }
 }

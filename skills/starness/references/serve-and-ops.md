@@ -149,3 +149,77 @@ curl -s -X DELETE "http://127.0.0.1:8080/machines/coding_session_llm/instances/$
   ```bash
   starness lsp
   ```
+
+---
+
+## 4. Starness Cloud Operations (`starness login` & `starness cloud`)
+
+Starness Cloud hosts `.star` workflows in managed workspaces with the same `schema_version: 1` `--json` stdout contract used by `starness check` and `starness run`. Human messages go to `stderr` when `--json` is set.
+
+### Authentication
+- **Interactive login**: `starness login` runs OAuth 2.0 Device Authorization and stores the bearer token in the OS keyring under `starness.cloud` (distinct from `starness auth`, which manages OAuth 2.1 tokens for remote MCP servers). Check status with `starness login --status --json` and clear credentials with `starness logout`.
+- **Non-interactive / CI authentication**: export `STARNESS_CLOUD_TOKEN` (`st_pat_...`). `STARNESS_CLOUD_TOKEN` takes precedence over the OS keyring. Unauthenticated non-TTY calls fail immediately with exit code `1` and `{"schema_version": 1, "ok": false, "error": "auth_required"}`.
+
+### Six-Step Local-to-Cloud Loop
+```bash
+# 1-2. Verify locally with zero network I/O
+starness check workflow.star --json
+starness test workflow_test.star --json
+
+# 3. Confirm org, wallet, and workspace
+starness cloud status --json
+
+# 4. Bundle transitive load(...) files + sibling .ui.json and deploy
+starness cloud deploy workflow.star --json
+
+# 5. Execute remotely and wait for final snapshot + usage
+starness cloud run my_machine --input '{"prompt":"hello"}' --wait --json
+
+# 6. Dispatch events, inspect traces, run one-shot commands, or open a terminal
+starness cloud send my_machine <instance_id> APPROVE --payload '{"reviewer":"alice"}' --json
+starness cloud logs my_machine <instance_id> --after 0 --limit 50 --json
+starness cloud logs my_machine <instance_id> -f
+starness cloud exec -- ls -la
+starness console
+```
+
+### Handling `422 missing_secrets` (Browser Secret Hand-Off)
+When a deployed workflow declares a required `secret("NAME")` that is not yet stored in the target workspace, `starness cloud deploy --json` exits `1` with:
+```json
+{
+  "schema_version": 1,
+  "ok": false,
+  "error": "missing_secrets",
+  "status": 422,
+  "missing": ["LINEAR_API_KEY"],
+  "secrets_url": "https://app.starness.cloud/<org>/<workspace>/secrets?required=LINEAR_API_KEY",
+  "next_steps": ["..."]
+}
+```
+- **For coding agents**: hand `secrets_url` directly to the user so they can enter secret values in the browser without pasting credentials into chat or terminal history, then re-run `starness cloud deploy`.
+- **For local shells / CI**: pass values only via `--from-env` or stdin (never as a positional CLI argument):
+  ```bash
+  starness cloud secrets set LINEAR_API_KEY --from-env LINEAR_API_KEY --json
+  printf '%s' "$OPENAI_API_KEY" | starness cloud secrets set OPENAI_API_KEY --kind byok --json
+  starness cloud secrets list --json
+  starness cloud secrets delete OPENAI_API_KEY --json
+  ```
+
+### Triggers, Custom Domains, Exec & Console
+```bash
+# Webhook and cron triggers
+starness cloud triggers create --machine my_machine --event PR_OPENED --preset github --json
+starness cloud triggers create --machine my_machine --cron "0 9 * * 1-5" --timezone UTC --json
+starness cloud triggers list --json
+starness cloud triggers delete <trigger_id> --json
+
+# Custom domains
+starness cloud domains add workflows.example.com --machine my_machine --json
+starness cloud domains verify workflows.example.com --json
+starness cloud domains list --json
+starness cloud domains delete workflows.example.com --json
+
+# One-shot command (propagates remote exit code) and interactive remote terminal
+starness cloud exec --workspace default -- uname -a
+starness console --workspace default
+```

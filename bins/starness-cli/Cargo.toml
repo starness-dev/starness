@@ -30,3 +30,7 @@ starlark.workspace = true
 starlark_lsp.workspace = true
 starlark_syntax.workspace = true
 tokio.workspace = true
+tokio-tungstenite.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

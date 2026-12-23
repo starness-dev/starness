@@ -100,7 +100,16 @@ Always verify before executing any external calls:
 4. **`starness run <file.star> --trace -`** (add `--context '{...}'`, `--events-stdin`, or `--atif trajectory.json` for Harbor ATIF export) — Inspect lossless JSONL trace records (`started`, `transition`, `service_started`, `service_progress`, `service_finished`).
 5. **`starness eval <file_eval.star> --out <dir>`** *(optional, live)* — Run budgeted `@starness/eval` suites over inline, JSONL, or Harbor task datasets and compare regressions with `--compare baseline/summary.json`.
 
-> Read [`references/serve-and-ops.md`](references/serve-and-ops.md) when hosting durable multi-instance workflows with `starness serve --db`, wiring webhooks/human approvals over HTTP + SSE, or exposing a workflow via `starness acp`.
+### Step 5: Deploy & Operate on Starness Cloud (Six-Step Loop)
+When deploying verified `.star` workflows to Starness Cloud, use the `schema_version: 1` `--json` contract end to end:
+1. **`starness check <file.star> --json`** — Verify types, graph reachability, and secret isolation with zero I/O.
+2. **`starness test <file_test.star> --json`** — Run deterministic offline tests before touching remote state.
+3. **`starness cloud status --json`** — Confirm organization, wallet balance, and target workspace. If unauthenticated, run `starness login` interactively (distinct from `starness auth` for MCP OAuth 2.1) or set `STARNESS_CLOUD_TOKEN` in non-interactive shells.
+4. **`starness cloud deploy <file.star> --json`** (alias: `starness deploy`) — Bundles the entry `.star` file, transitive local `load(...)` modules, and sibling `.ui.json`. If deploy exits `1` with `error: "missing_secrets"` (`status: 422`), give the user the returned `secrets_url` so they can enter secret values directly in the browser without exposing plaintext to the terminal (or store from an existing env var via `starness cloud secrets set <NAME> --from-env <ENV_VAR>`), then re-run deploy.
+5. **`starness cloud run <machine> --input '{...}' --wait --json`** — Start a remote instance and wait for completion and `usage`.
+6. **`starness cloud send` / `logs` / `exec` / `console`** — Dispatch external events (`cloud send <machine> <id> <EVENT>`), inspect paged JSONL or live SSE traces (`cloud logs <machine> <id> [--after N] [-f] --json`), run one-shot workspace commands (`cloud exec -- <cmd...>`), or open an interactive remote terminal (`starness console`).
+
+> Read [`references/serve-and-ops.md`](references/serve-and-ops.md) when operating Starness Cloud workspaces, hosting self-managed HTTP/SSE daemons with `starness serve --db`, or exposing a workflow via `starness acp`.
 
 ---
 

@@ -1,25 +1,35 @@
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fmt;
 use std::fs;
-use std::io::{IsTerminal, Write};
+use std::io::{IsTerminal, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use clap::{Args, Subcommand};
+use clap::{Args, Subcommand, ValueEnum};
+use futures::{SinkExt, StreamExt};
 use reqwest::StatusCode;
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Map, Value, json};
 use starlark::syntax::AstModule;
 use starness_runtime::HEADLESS_SCHEMA_VERSION;
+use starness_runtime::builtins::secrets::{keychain_delete, keychain_get_optional, keychain_set};
 use starness_starlark::{chart_dialect, resolve_builtin_module};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::mpsc;
+use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::header::{AUTHORIZATION, HeaderValue};
 
 use crate::HUMAN_TO_STDERR;
 
 pub const DEFAULT_CLOUD_URL: &str = "https://api.starness.cloud";
 pub const ENV_CLOUD_TOKEN: &str = "STARNESS_CLOUD_TOKEN";
 pub const ENV_CLOUD_URL: &str = "STARNESS_CLOUD_URL";
+pub const CLOUD_KEYRING_SERVICE: &str = "starness.cloud";
+pub const CLOUD_KEYRING_ACCOUNT: &str = "default";
 
 #[derive(Debug, Subcommand)]
 pub enum CloudCommand {
@@ -32,8 +42,369 @@ pub enum CloudCommand {
     /// Start a workflow instance on Starness Cloud (optionally waiting for completion and usage).
     Run(CloudRunArgs),
 
+    /// Dispatch an event to a running cloud workflow instance.
+    Send(CloudSendArgs),
+
     /// Fetch paged JSONL trace logs or stream live SSE trace events for a cloud workflow instance.
     Logs(CloudLogsArgs),
+
+    /// Manage workspace secrets (values are read only from `--from-env` or stdin, never argv).
+    Secrets {
+        #[command(subcommand)]
+        action: CloudSecretsCommand,
+    },
+
+    /// Manage workspace webhook and cron triggers.
+    Triggers {
+        #[command(subcommand)]
+        action: CloudTriggersCommand,
+    },
+
+    /// Manage custom domains attached to a workspace.
+    Domains {
+        #[command(subcommand)]
+        action: CloudDomainsCommand,
+    },
+
+    /// Execute a one-shot command inside a cloud workspace and propagate its exit code.
+    Exec(CloudExecArgs),
+
+    /// Open an interactive remote terminal session in a cloud workspace.
+    Console(ConsoleArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct LoginArgs {
+    /// Override the Starness Cloud Control Plane API base URL (`STARNESS_CLOUD_URL`).
+    #[arg(long = "cloud-url", value_name = "URL")]
+    pub cloud_url: Option<String>,
+
+    /// Print the verification URL and code without automatically opening the system browser.
+    #[arg(long = "no-browser")]
+    pub no_browser: bool,
+
+    /// Check whether a Starness Cloud credential is configured without starting device login.
+    #[arg(long)]
+    pub status: bool,
+
+    /// Emit machine-readable JSON (`schema_version: 1`) on stdout.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct LogoutArgs {
+    /// Emit machine-readable JSON (`schema_version: 1`) on stdout.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct CloudSendArgs {
+    /// Deployed workflow machine ID.
+    pub machine: String,
+
+    /// Workflow instance ID.
+    pub instance_id: String,
+
+    /// Event type name to dispatch (e.g. `APPROVE`, `PROMPT`).
+    pub event: String,
+
+    /// Optional JSON object merged into the event payload.
+    #[arg(long, value_name = "JSON")]
+    pub payload: Option<String>,
+
+    /// Target workspace ID (`ws_...`) or slug.
+    #[arg(long, value_name = "WORKSPACE")]
+    pub workspace: Option<String>,
+
+    /// Override the Starness Cloud Control Plane API base URL (`STARNESS_CLOUD_URL`).
+    #[arg(long = "cloud-url", value_name = "URL")]
+    pub cloud_url: Option<String>,
+
+    /// Emit machine-readable JSON (`schema_version: 1`) on stdout.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CloudSecretKind {
+    Workflow,
+    Byok,
+    #[value(name = "webhook_signing")]
+    WebhookSigning,
+}
+
+impl CloudSecretKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Workflow => "workflow",
+            Self::Byok => "byok",
+            Self::WebhookSigning => "webhook_signing",
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+pub enum CloudSecretsCommand {
+    /// List secret names and metadata in a workspace (never values).
+    List {
+        /// Target workspace ID (`ws_...`) or slug.
+        #[arg(long, value_name = "WORKSPACE")]
+        workspace: Option<String>,
+
+        /// Override the Starness Cloud Control Plane API base URL (`STARNESS_CLOUD_URL`).
+        #[arg(long = "cloud-url", value_name = "URL")]
+        cloud_url: Option<String>,
+
+        /// Emit machine-readable JSON (`schema_version: 1`) on stdout.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Store or update a workspace secret from `--from-env` or stdin (never accepts value in argv).
+    Set {
+        /// Secret name (e.g. `LINEAR_API_KEY`).
+        name: String,
+
+        /// Read the secret value from this environment variable instead of stdin.
+        #[arg(long = "from-env", value_name = "ENV_VAR")]
+        from_env: Option<String>,
+
+        /// Secret category (`workflow`, `byok`, or `webhook_signing`).
+        #[arg(long, value_enum, default_value_t = CloudSecretKind::Workflow)]
+        kind: CloudSecretKind,
+
+        /// Target workspace ID (`ws_...`) or slug.
+        #[arg(long, value_name = "WORKSPACE")]
+        workspace: Option<String>,
+
+        /// Override the Starness Cloud Control Plane API base URL (`STARNESS_CLOUD_URL`).
+        #[arg(long = "cloud-url", value_name = "URL")]
+        cloud_url: Option<String>,
+
+        /// Emit machine-readable JSON (`schema_version: 1`) on stdout.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Delete a secret from a workspace.
+    Delete {
+        /// Secret name to delete.
+        name: String,
+
+        /// Target workspace ID (`ws_...`) or slug.
+        #[arg(long, value_name = "WORKSPACE")]
+        workspace: Option<String>,
+
+        /// Override the Starness Cloud Control Plane API base URL (`STARNESS_CLOUD_URL`).
+        #[arg(long = "cloud-url", value_name = "URL")]
+        cloud_url: Option<String>,
+
+        /// Emit machine-readable JSON (`schema_version: 1`) on stdout.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum TriggerKindArg {
+    Webhook,
+    Cron,
+}
+
+impl TriggerKindArg {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Webhook => "webhook",
+            Self::Cron => "cron",
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+pub enum CloudTriggersCommand {
+    /// List webhook and cron triggers in a workspace.
+    List {
+        /// Target workspace ID (`ws_...`) or slug.
+        #[arg(long, value_name = "WORKSPACE")]
+        workspace: Option<String>,
+
+        /// Override the Starness Cloud Control Plane API base URL (`STARNESS_CLOUD_URL`).
+        #[arg(long = "cloud-url", value_name = "URL")]
+        cloud_url: Option<String>,
+
+        /// Emit machine-readable JSON (`schema_version: 1`) on stdout.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Create a webhook or cron trigger in a workspace.
+    Create {
+        /// Target deployed workflow machine ID.
+        #[arg(long, value_name = "MACHINE")]
+        machine: String,
+
+        /// Trigger type (`webhook` or `cron`; inferred as `cron` when `--cron` is provided).
+        #[arg(long, value_enum)]
+        kind: Option<TriggerKindArg>,
+
+        /// Event name to dispatch for webhook triggers.
+        #[arg(long, value_name = "EVENT")]
+        event: Option<String>,
+
+        /// Optional webhook signature preset (e.g. `stripe`, `github`, `linear`, `slack`).
+        #[arg(long, value_name = "PRESET")]
+        preset: Option<String>,
+
+        /// Cron expression for scheduled triggers (e.g. `0 9 * * 1-5`).
+        #[arg(long, value_name = "EXPR")]
+        cron: Option<String>,
+
+        /// IANA timezone for cron triggers (e.g. `UTC`, `America/Los_Angeles`).
+        #[arg(long, value_name = "TZ")]
+        timezone: Option<String>,
+
+        /// Optional initial context JSON object for triggered runs.
+        #[arg(long, value_name = "JSON")]
+        context: Option<String>,
+
+        /// Target workspace ID (`ws_...`) or slug.
+        #[arg(long, value_name = "WORKSPACE")]
+        workspace: Option<String>,
+
+        /// Override the Starness Cloud Control Plane API base URL (`STARNESS_CLOUD_URL`).
+        #[arg(long = "cloud-url", value_name = "URL")]
+        cloud_url: Option<String>,
+
+        /// Emit machine-readable JSON (`schema_version: 1`) on stdout.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Delete a trigger from a workspace.
+    Delete {
+        /// Trigger ID to delete.
+        trigger_id: String,
+
+        /// Target workspace ID (`ws_...`) or slug.
+        #[arg(long, value_name = "WORKSPACE")]
+        workspace: Option<String>,
+
+        /// Override the Starness Cloud Control Plane API base URL (`STARNESS_CLOUD_URL`).
+        #[arg(long = "cloud-url", value_name = "URL")]
+        cloud_url: Option<String>,
+
+        /// Emit machine-readable JSON (`schema_version: 1`) on stdout.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum CloudDomainsCommand {
+    /// List custom domains attached to a workspace.
+    List {
+        /// Target workspace ID (`ws_...`) or slug.
+        #[arg(long, value_name = "WORKSPACE")]
+        workspace: Option<String>,
+
+        /// Override the Starness Cloud Control Plane API base URL (`STARNESS_CLOUD_URL`).
+        #[arg(long = "cloud-url", value_name = "URL")]
+        cloud_url: Option<String>,
+
+        /// Emit machine-readable JSON (`schema_version: 1`) on stdout.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Attach a custom domain hostname to a workspace (optionally pinned to a single machine).
+    Add {
+        /// Custom domain hostname (e.g. `workflows.example.com`).
+        hostname: String,
+
+        /// Optional workflow machine ID to pin this domain to.
+        #[arg(long, value_name = "MACHINE")]
+        machine: Option<String>,
+
+        /// Target workspace ID (`ws_...`) or slug.
+        #[arg(long, value_name = "WORKSPACE")]
+        workspace: Option<String>,
+
+        /// Override the Starness Cloud Control Plane API base URL (`STARNESS_CLOUD_URL`).
+        #[arg(long = "cloud-url", value_name = "URL")]
+        cloud_url: Option<String>,
+
+        /// Emit machine-readable JSON (`schema_version: 1`) on stdout.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Trigger or check DNS and TLS verification for a custom domain.
+    Verify {
+        /// Custom domain hostname to verify.
+        hostname: String,
+
+        /// Target workspace ID (`ws_...`) or slug.
+        #[arg(long, value_name = "WORKSPACE")]
+        workspace: Option<String>,
+
+        /// Override the Starness Cloud Control Plane API base URL (`STARNESS_CLOUD_URL`).
+        #[arg(long = "cloud-url", value_name = "URL")]
+        cloud_url: Option<String>,
+
+        /// Emit machine-readable JSON (`schema_version: 1`) on stdout.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Remove a custom domain from a workspace.
+    Delete {
+        /// Custom domain hostname to remove.
+        hostname: String,
+
+        /// Target workspace ID (`ws_...`) or slug.
+        #[arg(long, value_name = "WORKSPACE")]
+        workspace: Option<String>,
+
+        /// Override the Starness Cloud Control Plane API base URL (`STARNESS_CLOUD_URL`).
+        #[arg(long = "cloud-url", value_name = "URL")]
+        cloud_url: Option<String>,
+
+        /// Emit machine-readable JSON (`schema_version: 1`) on stdout.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct CloudExecArgs {
+    /// Target workspace ID (`ws_...`) or slug.
+    #[arg(long, value_name = "WORKSPACE")]
+    pub workspace: Option<String>,
+
+    /// Override the Starness Cloud Control Plane API base URL (`STARNESS_CLOUD_URL`).
+    #[arg(long = "cloud-url", value_name = "URL")]
+    pub cloud_url: Option<String>,
+
+    /// Emit machine-readable JSON (`schema_version: 1`) on stdout.
+    #[arg(long)]
+    pub json: bool,
+
+    /// Command and arguments to execute inside the workspace.
+    #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+    pub cmd: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct ConsoleArgs {
+    /// Target workspace ID (`ws_...`) or slug.
+    #[arg(long, value_name = "WORKSPACE")]
+    pub workspace: Option<String>,
+
+    /// Override the Starness Cloud Control Plane API base URL (`STARNESS_CLOUD_URL`).
+    #[arg(long = "cloud-url", value_name = "URL")]
+    pub cloud_url: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -159,6 +530,60 @@ impl fmt::Debug for CloudConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TokenSource {
+    Env,
+    Keyring,
+}
+
+impl TokenSource {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Env => "env",
+            Self::Keyring => "keyring",
+        }
+    }
+}
+
+/// Persistence boundary for Starness Cloud bearer tokens.
+///
+/// Storing credentials behind a `TokenStore` trait keeps `SecretString` values inside the OS
+/// keyring (`starness.cloud`) in production while allowing tests to inject an in-memory stub
+/// without touching the developer's real keychain.
+trait TokenStore: Send + Sync {
+    fn get(&self) -> Result<Option<SecretString>, CloudError>;
+    fn set(&self, token: &SecretString) -> Result<(), CloudError>;
+    fn delete(&self) -> Result<bool, CloudError>;
+}
+
+struct OsKeyringTokenStore;
+
+impl TokenStore for OsKeyringTokenStore {
+    fn get(&self) -> Result<Option<SecretString>, CloudError> {
+        keychain_get_optional(CLOUD_KEYRING_SERVICE, CLOUD_KEYRING_ACCOUNT).map_err(|e| {
+            CloudError::Transport {
+                message: format!("failed reading Starness Cloud token from OS keyring: {e}"),
+            }
+        })
+    }
+
+    fn set(&self, token: &SecretString) -> Result<(), CloudError> {
+        keychain_set(CLOUD_KEYRING_SERVICE, CLOUD_KEYRING_ACCOUNT, token).map_err(|e| {
+            CloudError::Transport {
+                message: format!("failed storing Starness Cloud token in OS keyring: {e}"),
+            }
+        })
+    }
+
+    fn delete(&self) -> Result<bool, CloudError> {
+        keychain_delete(CLOUD_KEYRING_SERVICE, CLOUD_KEYRING_ACCOUNT).map_err(|e| {
+            CloudError::Transport {
+                message: format!("failed deleting Starness Cloud token from OS keyring: {e}"),
+            }
+        })
+    }
+}
+
 #[derive(Debug)]
 enum CloudError {
     AuthRequired {
@@ -171,6 +596,11 @@ enum CloudError {
     Bundle {
         code: &'static str,
         message: String,
+    },
+    MissingSecrets {
+        message: String,
+        missing: Vec<String>,
+        secrets_url: Option<String>,
     },
     Api {
         status: u16,
@@ -189,6 +619,7 @@ impl CloudError {
             Self::AuthRequired { .. } => "auth_required",
             Self::InvalidInput { code, .. } => code,
             Self::Bundle { code, .. } => code,
+            Self::MissingSecrets { .. } => "missing_secrets",
             Self::Api { code, .. } => code.as_str(),
             Self::Transport { .. } => "transport_error",
             Self::Interrupted => "interrupted",
@@ -200,6 +631,7 @@ impl CloudError {
             Self::AuthRequired { message }
             | Self::InvalidInput { message, .. }
             | Self::Bundle { message, .. }
+            | Self::MissingSecrets { message, .. }
             | Self::Api { message, .. }
             | Self::Transport { message } => message.clone(),
             Self::Interrupted => "interrupted by SIGINT".to_owned(),
@@ -215,6 +647,7 @@ impl CloudError {
 
     fn status(&self) -> Option<u16> {
         match self {
+            Self::MissingSecrets { .. } => Some(422),
             Self::Api { status, .. } => Some(*status),
             _ => None,
         }
@@ -232,17 +665,67 @@ pub fn run_cloud(action: CloudCommand) -> ExitCode {
         CloudCommand::Status(args) => run_with_runtime(args.json, exec_status(args)),
         CloudCommand::Deploy(args) => run_deploy(args),
         CloudCommand::Run(args) => run_with_runtime(args.json, exec_run(args)),
+        CloudCommand::Send(args) => run_with_runtime(args.json, exec_send(args)),
         CloudCommand::Logs(args) => run_with_runtime(args.json, exec_logs(args)),
+        CloudCommand::Secrets { action } => {
+            let json_mode = match &action {
+                CloudSecretsCommand::List { json, .. }
+                | CloudSecretsCommand::Set { json, .. }
+                | CloudSecretsCommand::Delete { json, .. } => *json,
+            };
+            run_with_runtime(json_mode, exec_secrets(action))
+        }
+        CloudCommand::Triggers { action } => {
+            let json_mode = match &action {
+                CloudTriggersCommand::List { json, .. }
+                | CloudTriggersCommand::Create { json, .. }
+                | CloudTriggersCommand::Delete { json, .. } => *json,
+            };
+            run_with_runtime(json_mode, exec_triggers(action))
+        }
+        CloudCommand::Domains { action } => {
+            let json_mode = match &action {
+                CloudDomainsCommand::List { json, .. }
+                | CloudDomainsCommand::Add { json, .. }
+                | CloudDomainsCommand::Verify { json, .. }
+                | CloudDomainsCommand::Delete { json, .. } => *json,
+            };
+            run_with_runtime(json_mode, exec_domains(action))
+        }
+        CloudCommand::Exec(args) => run_with_exit_code(args.json, exec_workspace_cmd(args)),
+        CloudCommand::Console(args) => run_console(args),
     }
+}
+
+pub fn run_login(args: LoginArgs) -> ExitCode {
+    run_with_runtime(args.json, exec_login(args))
+}
+
+pub fn run_logout(args: LogoutArgs) -> ExitCode {
+    run_with_runtime(args.json, exec_logout(args))
 }
 
 pub fn run_deploy(args: DeployArgs) -> ExitCode {
     run_with_runtime(args.json, exec_deploy(args))
 }
 
+pub fn run_console(args: ConsoleArgs) -> ExitCode {
+    run_with_runtime(false, exec_console(args))
+}
+
 fn run_with_runtime<F>(json_mode: bool, fut: F) -> ExitCode
 where
     F: std::future::Future<Output = Result<(), CloudError>>,
+{
+    run_with_exit_code(json_mode, async move {
+        fut.await?;
+        Ok(ExitCode::SUCCESS)
+    })
+}
+
+fn run_with_exit_code<F>(json_mode: bool, fut: F) -> ExitCode
+where
+    F: std::future::Future<Output = Result<ExitCode, CloudError>>,
 {
     if json_mode {
         HUMAN_TO_STDERR.store(true, Ordering::Relaxed);
@@ -261,12 +744,33 @@ where
         }
     };
     match rt.block_on(fut) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(err) => {
             emit_error(&err, json_mode);
             err.exit_code()
         }
     }
+}
+
+fn missing_secrets_next_steps(missing: &[String], secrets_url: Option<&str>) -> Vec<String> {
+    let mut steps = Vec::new();
+    if let Some(url) = secrets_url {
+        steps.push(format!(
+            "Open {url} in your browser to add the missing workspace secret(s) without exposing values to the terminal."
+        ));
+    }
+    if let Some(first) = missing.first() {
+        steps.push(format!(
+            "Or set via CLI from an environment variable: starness cloud secrets set {first} --from-env {first}"
+        ));
+    } else {
+        steps.push(
+            "Or set via CLI from an environment variable: starness cloud secrets set <NAME> --from-env <ENV_VAR>"
+                .to_owned(),
+        );
+    }
+    steps.push("Re-run `starness cloud deploy <file.star>` once all required secrets are stored.".to_owned());
+    steps
 }
 
 fn emit_error(err: &CloudError, json_mode: bool) {
@@ -279,17 +783,42 @@ fn emit_error(err: &CloudError, json_mode: bool) {
         if let Some(status) = err.status() {
             obj.insert("status".to_owned(), json!(status));
         }
+        if let CloudError::MissingSecrets {
+            missing,
+            secrets_url,
+            ..
+        } = err
+        {
+            obj.insert("missing".to_owned(), json!(missing));
+            if let Some(url) = secrets_url {
+                obj.insert("secrets_url".to_owned(), json!(url));
+            }
+            obj.insert(
+                "next_steps".to_owned(),
+                json!(missing_secrets_next_steps(missing, secrets_url.as_deref())),
+            );
+        }
         println!("{}", Value::Object(obj));
+    } else if let CloudError::MissingSecrets {
+        message,
+        missing,
+        secrets_url,
+    } = err
+    {
+        eprintln!("ERROR [missing_secrets]: {message}");
+        if !missing.is_empty() {
+            eprintln!("Missing required secret(s): {}", missing.join(", "));
+        }
+        for step in missing_secrets_next_steps(missing, secrets_url.as_deref()) {
+            eprintln!("  -> {step}");
+        }
     } else {
         eprintln!("ERROR [{}]: {}", err.code(), err.message());
     }
 }
 
-fn resolve_cloud_config(
-    cloud_url_flag: Option<&str>,
-    json_mode: bool,
-) -> Result<CloudConfig, CloudError> {
-    let base_url = cloud_url_flag
+fn resolve_cloud_base_url(cloud_url_flag: Option<&str>) -> String {
+    cloud_url_flag
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
@@ -301,29 +830,61 @@ fn resolve_cloud_config(
         })
         .unwrap_or_else(|| DEFAULT_CLOUD_URL.to_owned())
         .trim_end_matches('/')
-        .to_owned();
+        .to_owned()
+}
 
-    let raw_token = std::env::var(ENV_CLOUD_TOKEN)
+fn resolve_cloud_config(
+    cloud_url_flag: Option<&str>,
+    json_mode: bool,
+) -> Result<CloudConfig, CloudError> {
+    let store = OsKeyringTokenStore;
+    resolve_cloud_config_with_store(cloud_url_flag, json_mode, &store).map(|(cfg, _)| cfg)
+}
+
+fn resolve_cloud_config_with_store(
+    cloud_url_flag: Option<&str>,
+    json_mode: bool,
+    store: &dyn TokenStore,
+) -> Result<(CloudConfig, TokenSource), CloudError> {
+    let base_url = resolve_cloud_base_url(cloud_url_flag);
+
+    // Priority order: explicit `STARNESS_CLOUD_TOKEN` env var overrides the OS keyring so CI
+    // jobs and automation tokens take precedence over an interactive developer login.
+    if let Some(env_token) = std::env::var(ENV_CLOUD_TOKEN)
         .ok()
         .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty())
+    {
+        return Ok((
+            CloudConfig {
+                base_url,
+                token: SecretString::from(env_token),
+            },
+            TokenSource::Env,
+        ));
+    }
 
-    let Some(token_str) = raw_token else {
-        let non_tty = json_mode || !std::io::stdin().is_terminal();
-        let message = if non_tty {
-            format!(
-                "authentication required in non-interactive mode: set `{ENV_CLOUD_TOKEN}` (`st_pat_...`)"
-            )
-        } else {
-            format!("not authenticated: export `{ENV_CLOUD_TOKEN}=st_pat_...` and retry")
-        };
-        return Err(CloudError::AuthRequired { message });
+    if let Some(keyring_token) = store.get()? {
+        return Ok((
+            CloudConfig {
+                base_url,
+                token: keyring_token,
+            },
+            TokenSource::Keyring,
+        ));
+    }
+
+    let non_tty = json_mode || !std::io::stdin().is_terminal();
+    let message = if non_tty {
+        format!(
+            "authentication required in non-interactive mode: set `{ENV_CLOUD_TOKEN}` (`st_pat_...`) or run `starness login` interactively"
+        )
+    } else {
+        format!(
+            "not authenticated: run `starness login` or export `{ENV_CLOUD_TOKEN}=st_pat_...` and retry"
+        )
     };
-
-    Ok(CloudConfig {
-        base_url,
-        token: SecretString::from(token_str),
-    })
+    Err(CloudError::AuthRequired { message })
 }
 
 fn build_http_client(timeout: Option<Duration>) -> Result<reqwest::Client, CloudError> {
@@ -377,6 +938,28 @@ async fn parse_api_error(resp: reqwest::Response) -> CloudError {
             .and_then(Value::as_str)
             .map(str::to_owned)
             .unwrap_or_else(|| format!("HTTP {status_u16}: {body_text}"));
+        if status == StatusCode::UNPROCESSABLE_ENTITY && code == "missing_secrets" {
+            let missing = parsed
+                .get("missing")
+                .or_else(|| parsed.get("missing_secrets"))
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let secrets_url = parsed
+                .get("secrets_url")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            return CloudError::MissingSecrets {
+                message,
+                missing,
+                secrets_url,
+            };
+        }
         return CloudError::Api {
             status: status_u16,
             code,
@@ -1185,6 +1768,1422 @@ async fn exec_logs(args: CloudLogsArgs) -> Result<(), CloudError> {
     Ok(())
 }
 
+fn is_safe_browser_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    trimmed.starts_with("https://") || trimmed.starts_with("http://")
+}
+
+fn open_browser(url: &str) {
+    let trimmed = url.trim();
+    if !is_safe_browser_url(trimmed) {
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(trimmed).spawn();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(trimmed).spawn();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "start", "", trimmed])
+            .spawn();
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        let _ = trimmed;
+    }
+}
+
+async fn exec_login(args: LoginArgs) -> Result<(), CloudError> {
+    let store = OsKeyringTokenStore;
+    exec_login_with_store(args, &store).await
+}
+
+async fn exec_login_with_store(args: LoginArgs, store: &dyn TokenStore) -> Result<(), CloudError> {
+    let base_url = resolve_cloud_base_url(args.cloud_url.as_deref());
+
+    if args.status {
+        let auth_source = match resolve_cloud_config_with_store(
+            args.cloud_url.as_deref(),
+            args.json,
+            store,
+        ) {
+            Ok((_, src)) => Some(src),
+            Err(CloudError::AuthRequired { .. }) => None,
+            Err(other) => return Err(other),
+        };
+        let authenticated = auth_source.is_some();
+        if args.json {
+            let out = json!({
+                "schema_version": HEADLESS_SCHEMA_VERSION,
+                "ok": true,
+                "authenticated": authenticated,
+                "source": auth_source.map(TokenSource::as_str),
+                "cloud_url": base_url,
+            });
+            return print_json_stdout(&out);
+        }
+        if let Some(src) = auth_source {
+            println!("Authenticated with {base_url} (source: {})", src.as_str());
+        } else {
+            println!("Not authenticated with {base_url}. Run `starness login` to sign in.");
+        }
+        return Ok(());
+    }
+
+    let client = build_http_client(Some(Duration::from_secs(30)))?;
+    let device_url = format!("{base_url}/v1/auth/device");
+    let device_resp = send_json_request(
+        client
+            .post(&device_url)
+            .json(&json!({ "client_id": "starness-cli" })),
+    )
+    .await?;
+
+    let device_code = device_resp
+        .get("device_code")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| CloudError::Transport {
+            message: "device authorization response missing `device_code`".to_owned(),
+        })?
+        .to_owned();
+    let user_code = device_resp
+        .get("user_code")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| CloudError::Transport {
+            message: "device authorization response missing `user_code`".to_owned(),
+        })?
+        .to_owned();
+    let verification_uri = device_resp
+        .get("verification_uri")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| CloudError::Transport {
+            message: "device authorization response missing `verification_uri`".to_owned(),
+        })?
+        .to_owned();
+    let verification_uri_complete = device_resp
+        .get("verification_uri_complete")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let expires_in = device_resp
+        .get("expires_in")
+        .and_then(Value::as_u64)
+        .unwrap_or(600);
+    let mut poll_interval = if let Some(ms) = device_resp.get("interval_ms").and_then(Value::as_u64)
+    {
+        Duration::from_millis(ms.max(1))
+    } else {
+        let secs = device_resp
+            .get("interval")
+            .and_then(Value::as_u64)
+            .unwrap_or(5);
+        Duration::from_secs(secs)
+    };
+
+    let open_target = verification_uri_complete
+        .as_deref()
+        .unwrap_or(verification_uri.as_str());
+
+    if args.json {
+        // Keep stdout pure for the final `schema_version: 1` JSON envelope; send interactive
+        // verification prompts to stderr so scripts and coding agents can parse stdout cleanly.
+        eprintln!("To sign in, open: {open_target}");
+        eprintln!("Verification code: {user_code}");
+    } else {
+        println!("Open the following URL in your browser to authorize Starness CLI:");
+        println!("  {open_target}");
+        println!("Enter verification code: {user_code}");
+        if !args.no_browser && std::io::stdin().is_terminal() {
+            open_browser(open_target);
+        }
+    }
+
+    let token_url = format!("{base_url}/v1/auth/device/token");
+    let deadline = Instant::now() + Duration::from_secs(expires_in.max(1));
+
+    loop {
+        if Instant::now() >= deadline {
+            return Err(CloudError::Api {
+                status: 400,
+                code: "expired_token".to_owned(),
+                message: "device authorization code expired before approval".to_owned(),
+            });
+        }
+
+        if !poll_interval.is_zero() {
+            tokio::select! {
+                () = tokio::time::sleep(poll_interval) => {}
+                _ = tokio::signal::ctrl_c() => return Err(CloudError::Interrupted),
+            }
+        }
+
+        let resp = tokio::select! {
+            res = client
+                .post(&token_url)
+                .json(&json!({
+                    "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
+                    "device_code": device_code,
+                }))
+                .send() => res.map_err(|e| CloudError::Transport {
+                    message: format!("device token poll failed: {e}"),
+                })?,
+            _ = tokio::signal::ctrl_c() => return Err(CloudError::Interrupted),
+        };
+
+        let status = resp.status();
+        let body_text = resp.text().await.unwrap_or_default();
+        if status.is_success() {
+            let parsed: Value =
+                serde_json::from_str(&body_text).map_err(|e| CloudError::Transport {
+                    message: format!("invalid JSON from device token endpoint: {e}"),
+                })?;
+            let access_token = parsed
+                .get("access_token")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| CloudError::Transport {
+                    message: "device token response missing `access_token`".to_owned(),
+                })?;
+
+            // Wrap the bearer token immediately in `SecretString` and persist it in the OS
+            // keyring (`starness.cloud`) without ever printing token bytes to stdout or stderr.
+            let secret = SecretString::from(access_token.to_owned());
+            store.set(&secret)?;
+
+            let org = parsed.get("org").cloned();
+            if args.json {
+                let mut out = Map::new();
+                out.insert("schema_version".to_owned(), json!(HEADLESS_SCHEMA_VERSION));
+                out.insert("ok".to_owned(), json!(true));
+                out.insert("authenticated".to_owned(), json!(true));
+                out.insert("storage".to_owned(), json!("keyring"));
+                out.insert("service".to_owned(), json!(CLOUD_KEYRING_SERVICE));
+                out.insert("cloud_url".to_owned(), json!(base_url));
+                out.insert("verification_uri".to_owned(), json!(verification_uri));
+                out.insert("user_code".to_owned(), json!(user_code));
+                if let Some(org_val) = org {
+                    out.insert("org".to_owned(), org_val);
+                }
+                return print_json_stdout(&Value::Object(out));
+            }
+            println!(
+                "Authenticated with {base_url}. Token stored in OS keyring (`{CLOUD_KEYRING_SERVICE}`)."
+            );
+            return Ok(());
+        }
+
+        let err_parsed = serde_json::from_str::<Value>(&body_text).ok();
+        let err_code = err_parsed
+            .as_ref()
+            .and_then(|v| v.get("error"))
+            .and_then(Value::as_str)
+            .unwrap_or("api_error");
+
+        match err_code {
+            "authorization_pending" => continue,
+            "slow_down" => {
+                // RFC 8628 section 3.5: increase polling interval by 5 seconds on `slow_down`
+                // (or +50 ms when a test stub configured a sub-second interval).
+                let bump = if poll_interval >= Duration::from_secs(1) {
+                    Duration::from_secs(5)
+                } else {
+                    Duration::from_millis(50)
+                };
+                poll_interval += bump;
+                continue;
+            }
+            "expired_token" | "access_denied" => {
+                let msg = err_parsed
+                    .as_ref()
+                    .and_then(|v| v.get("message").or_else(|| v.get("error_description")))
+                    .and_then(Value::as_str)
+                    .unwrap_or(err_code)
+                    .to_owned();
+                return Err(CloudError::Api {
+                    status: status.as_u16(),
+                    code: err_code.to_owned(),
+                    message: msg,
+                });
+            }
+            _ => {
+                let msg = err_parsed
+                    .as_ref()
+                    .and_then(|v| v.get("message").or_else(|| v.get("error_description")))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("HTTP {}: {}", status.as_u16(), body_text.trim()));
+                return Err(CloudError::Api {
+                    status: status.as_u16(),
+                    code: err_code.to_owned(),
+                    message: msg,
+                });
+            }
+        }
+    }
+}
+
+async fn exec_logout(args: LogoutArgs) -> Result<(), CloudError> {
+    let store = OsKeyringTokenStore;
+    exec_logout_with_store(args, &store)
+}
+
+fn exec_logout_with_store(args: LogoutArgs, store: &dyn TokenStore) -> Result<(), CloudError> {
+    let removed = store.delete()?;
+    if args.json {
+        let out = json!({
+            "schema_version": HEADLESS_SCHEMA_VERSION,
+            "ok": true,
+            "logged_out": true,
+            "removed": removed,
+            "service": CLOUD_KEYRING_SERVICE,
+        });
+        return print_json_stdout(&out);
+    }
+    if removed {
+        println!("Removed Starness Cloud token from OS keyring (`{CLOUD_KEYRING_SERVICE}`).");
+    } else {
+        println!("No Starness Cloud token was stored in OS keyring (`{CLOUD_KEYRING_SERVICE}`).");
+    }
+    Ok(())
+}
+
+async fn exec_send(args: CloudSendArgs) -> Result<(), CloudError> {
+    let cfg = resolve_cloud_config(args.cloud_url.as_deref(), args.json)?;
+    let machine = validate_path_segment("machine", &args.machine)?;
+    let instance_id = validate_path_segment("instance_id", &args.instance_id)?;
+    let event_name = args.event.trim();
+    if event_name.is_empty() {
+        return Err(CloudError::InvalidInput {
+            code: "invalid_event",
+            message: "event name must not be empty".to_owned(),
+        });
+    }
+
+    let mut body = match args.payload.as_deref() {
+        Some(raw) => match parse_json_object_arg("--payload", raw)? {
+            Value::Object(map) => map,
+            _ => unreachable!("parse_json_object_arg guarantees Value::Object"),
+        },
+        None => Map::new(),
+    };
+    body.insert("type".to_owned(), Value::String(event_name.to_owned()));
+
+    let client = build_http_client(Some(Duration::from_secs(30)))?;
+    let ws_id = resolve_workspace_id(&client, &cfg, args.workspace.as_deref(), None, false).await?;
+
+    let url = format!(
+        "{}/v1/workspaces/{ws_id}/machines/{machine}/instances/{instance_id}/events",
+        cfg.base_url
+    );
+    let payload = send_json_request(
+        client
+            .post(&url)
+            .bearer_auth(cfg.token.expose_secret())
+            .json(&Value::Object(body)),
+    )
+    .await?;
+    let enveloped = ensure_headless_envelope(payload);
+
+    if args.json {
+        return print_json_stdout(&enveloped);
+    }
+
+    let status = enveloped
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("-");
+    println!("Sent {event_name} -> {machine}/{instance_id} (status: {status})");
+    Ok(())
+}
+
+/// RAII guard that disables terminal echo on Unix TTY stdin while reading a secret value
+/// and restores the original `termios` attributes on drop (including error or panic unwind).
+#[cfg(unix)]
+struct EchoOffGuard {
+    orig: Option<libc::termios>,
+}
+
+#[cfg(unix)]
+impl EchoOffGuard {
+    fn enter_if_tty(is_tty: bool) -> Self {
+        if !is_tty {
+            return Self { orig: None };
+        }
+        // SAFETY: `tcgetattr` initializes `orig` on success for `STDIN_FILENO`.
+        unsafe {
+            let mut orig = std::mem::MaybeUninit::<libc::termios>::zeroed();
+            if libc::tcgetattr(libc::STDIN_FILENO, orig.as_mut_ptr()) != 0 {
+                return Self { orig: None };
+            }
+            let orig = orig.assume_init();
+            let mut no_echo = orig;
+            no_echo.c_lflag &= !libc::ECHO;
+            if libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &no_echo) != 0 {
+                return Self { orig: None };
+            }
+            Self { orig: Some(orig) }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for EchoOffGuard {
+    fn drop(&mut self) {
+        if let Some(orig) = &self.orig {
+            // SAFETY: restoring previously captured `termios` attributes on `STDIN_FILENO`.
+            unsafe {
+                let _ = libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, orig);
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+struct EchoOffGuard;
+
+#[cfg(not(unix))]
+impl EchoOffGuard {
+    fn enter_if_tty(_is_tty: bool) -> Self {
+        Self
+    }
+}
+
+fn scrub_secret_from_error(err: CloudError, secret: &str) -> CloudError {
+    if secret.is_empty() {
+        return err;
+    }
+    let scrub = |s: String| s.replace(secret, "[REDACTED]");
+    match err {
+        CloudError::AuthRequired { message } => CloudError::AuthRequired {
+            message: scrub(message),
+        },
+        CloudError::InvalidInput { code, message } => CloudError::InvalidInput {
+            code,
+            message: scrub(message),
+        },
+        CloudError::Bundle { code, message } => CloudError::Bundle {
+            code,
+            message: scrub(message),
+        },
+        CloudError::MissingSecrets {
+            message,
+            missing,
+            secrets_url,
+        } => CloudError::MissingSecrets {
+            message: scrub(message),
+            missing,
+            secrets_url,
+        },
+        CloudError::Api {
+            status,
+            code,
+            message,
+        } => CloudError::Api {
+            status,
+            code,
+            message: scrub(message),
+        },
+        CloudError::Transport { message } => CloudError::Transport {
+            message: scrub(message),
+        },
+        CloudError::Interrupted => CloudError::Interrupted,
+    }
+}
+
+/// Reads a workspace secret value strictly from `--from-env` or stdin.
+///
+/// Accepting a secret value as a positional CLI argument would expose plaintext credentials in
+/// `ps` output, shell history, and audit logs. Wrapping the value immediately in `SecretString`
+/// ensures accidental `Debug` formatting never leaks secret bytes.
+fn read_secret_value(from_env: Option<&str>) -> Result<SecretString, CloudError> {
+    let raw = if let Some(env_var) = from_env {
+        let var_name = env_var.trim();
+        if var_name.is_empty() {
+            return Err(CloudError::InvalidInput {
+                code: "invalid_env_var",
+                message: "`--from-env` variable name must not be empty".to_owned(),
+            });
+        }
+        std::env::var(var_name).map_err(|_| CloudError::InvalidInput {
+            code: "missing_env_var",
+            message: format!("environment variable `{var_name}` is not set"),
+        })?
+    } else {
+        let is_tty = std::io::stdin().is_terminal();
+        if is_tty {
+            eprintln!("Enter secret value and press Ctrl-D (EOF):");
+        }
+        let _echo_guard = EchoOffGuard::enter_if_tty(is_tty);
+        let mut buf = String::new();
+        std::io::stdin()
+            .read_to_string(&mut buf)
+            .map_err(|e| CloudError::Transport {
+                message: format!("failed reading secret value from stdin: {e}"),
+            })?;
+        drop(_echo_guard);
+        if is_tty {
+            eprintln!();
+        }
+        // Strip a single trailing newline so `printf '%s\n' ... | starness cloud secrets set`
+        // does not embed a line ending in API keys.
+        if buf.ends_with('\n') {
+            buf.pop();
+            if buf.ends_with('\r') {
+                buf.pop();
+            }
+        }
+        buf
+    };
+
+    if raw.is_empty() {
+        return Err(CloudError::InvalidInput {
+            code: "empty_secret_value",
+            message: "secret value must not be empty".to_owned(),
+        });
+    }
+    Ok(SecretString::from(raw))
+}
+
+async fn exec_secrets(action: CloudSecretsCommand) -> Result<(), CloudError> {
+    match action {
+        CloudSecretsCommand::List {
+            workspace,
+            cloud_url,
+            json,
+        } => {
+            let cfg = resolve_cloud_config(cloud_url.as_deref(), json)?;
+            let client = build_http_client(Some(Duration::from_secs(30)))?;
+            let ws_id =
+                resolve_workspace_id(&client, &cfg, workspace.as_deref(), None, false).await?;
+            let url = format!("{}/v1/workspaces/{ws_id}/secrets", cfg.base_url);
+            let payload = send_json_request(
+                client
+                    .get(&url)
+                    .bearer_auth(cfg.token.expose_secret()),
+            )
+            .await?;
+            let enveloped = ensure_headless_envelope(payload);
+            if json {
+                return print_json_stdout(&enveloped);
+            }
+            let secrets = enveloped
+                .get("secrets")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            if secrets.is_empty() {
+                println!("No secrets stored in workspace {ws_id}.");
+            } else {
+                for item in &secrets {
+                    let name = item
+                        .get("name")
+                        .or_else(|| item.get("secret_name"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("-");
+                    let kind = item
+                        .get("kind")
+                        .and_then(Value::as_str)
+                        .unwrap_or("workflow");
+                    println!("  {name:<32}  {kind}");
+                }
+            }
+            Ok(())
+        }
+        CloudSecretsCommand::Set {
+            name,
+            from_env,
+            kind,
+            workspace,
+            cloud_url,
+            json,
+        } => {
+            let cfg = resolve_cloud_config(cloud_url.as_deref(), json)?;
+            let safe_name = validate_path_segment("secret name", &name)?;
+            let secret_val = read_secret_value(from_env.as_deref())?;
+            let client = build_http_client(Some(Duration::from_secs(30)))?;
+            let ws_id =
+                resolve_workspace_id(&client, &cfg, workspace.as_deref(), None, false).await?;
+            let url = format!(
+                "{}/v1/workspaces/{ws_id}/secrets/{safe_name}",
+                cfg.base_url
+            );
+            let payload = send_json_request(
+                client
+                    .put(&url)
+                    .bearer_auth(cfg.token.expose_secret())
+                    .json(&json!({
+                        "value": secret_val.expose_secret(),
+                        "kind": kind.as_str(),
+                    })),
+            )
+            .await
+            .map_err(|err| scrub_secret_from_error(err, secret_val.expose_secret()))?;
+            // Strip any unexpected `value` field defensively so plaintext secret bytes can never
+            // be echoed to stdout even if a misbehaving proxy reflects request fields.
+            let mut enveloped = ensure_headless_envelope(payload);
+            if let Some(obj) = enveloped.as_object_mut() {
+                obj.remove("value");
+                obj.entry("name".to_owned())
+                    .or_insert_with(|| Value::String(safe_name.clone()));
+                obj.entry("kind".to_owned())
+                    .or_insert_with(|| Value::String(kind.as_str().to_owned()));
+                obj.entry("workspace_id".to_owned())
+                    .or_insert_with(|| Value::String(ws_id.clone()));
+            }
+            if json {
+                return print_json_stdout(&enveloped);
+            }
+            println!(
+                "Stored secret `{safe_name}` (kind: {}) in workspace {ws_id}.",
+                kind.as_str()
+            );
+            Ok(())
+        }
+        CloudSecretsCommand::Delete {
+            name,
+            workspace,
+            cloud_url,
+            json,
+        } => {
+            let cfg = resolve_cloud_config(cloud_url.as_deref(), json)?;
+            let safe_name = validate_path_segment("secret name", &name)?;
+            let client = build_http_client(Some(Duration::from_secs(30)))?;
+            let ws_id =
+                resolve_workspace_id(&client, &cfg, workspace.as_deref(), None, false).await?;
+            let url = format!(
+                "{}/v1/workspaces/{ws_id}/secrets/{safe_name}",
+                cfg.base_url
+            );
+            let payload = send_json_request(
+                client
+                    .delete(&url)
+                    .bearer_auth(cfg.token.expose_secret()),
+            )
+            .await?;
+            let enveloped = ensure_headless_envelope(payload);
+            if json {
+                return print_json_stdout(&enveloped);
+            }
+            println!("Deleted secret `{safe_name}` from workspace {ws_id}.");
+            Ok(())
+        }
+    }
+}
+
+async fn exec_triggers(action: CloudTriggersCommand) -> Result<(), CloudError> {
+    match action {
+        CloudTriggersCommand::List {
+            workspace,
+            cloud_url,
+            json,
+        } => {
+            let cfg = resolve_cloud_config(cloud_url.as_deref(), json)?;
+            let client = build_http_client(Some(Duration::from_secs(30)))?;
+            let ws_id =
+                resolve_workspace_id(&client, &cfg, workspace.as_deref(), None, false).await?;
+            let url = format!("{}/v1/workspaces/{ws_id}/triggers", cfg.base_url);
+            let payload = send_json_request(
+                client
+                    .get(&url)
+                    .bearer_auth(cfg.token.expose_secret()),
+            )
+            .await?;
+            let enveloped = ensure_headless_envelope(payload);
+            if json {
+                return print_json_stdout(&enveloped);
+            }
+            let triggers = enveloped
+                .get("triggers")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            if triggers.is_empty() {
+                println!("No triggers configured in workspace {ws_id}.");
+            } else {
+                for item in &triggers {
+                    let id = item
+                        .get("trigger_id")
+                        .or_else(|| item.get("id"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("-");
+                    let kind = item.get("kind").and_then(Value::as_str).unwrap_or("-");
+                    let machine = item.get("machine").and_then(Value::as_str).unwrap_or("-");
+                    println!("  {id}  {kind:<10}  {machine}");
+                }
+            }
+            Ok(())
+        }
+        CloudTriggersCommand::Create {
+            machine,
+            kind,
+            event,
+            preset,
+            cron,
+            timezone,
+            context,
+            workspace,
+            cloud_url,
+            json,
+        } => {
+            let cfg = resolve_cloud_config(cloud_url.as_deref(), json)?;
+            let safe_machine = validate_path_segment("machine", &machine)?;
+            let resolved_kind = kind.unwrap_or(if cron.is_some() {
+                TriggerKindArg::Cron
+            } else {
+                TriggerKindArg::Webhook
+            });
+            if resolved_kind == TriggerKindArg::Cron && cron.as_deref().is_none_or(|c| c.trim().is_empty()) {
+                return Err(CloudError::InvalidInput {
+                    code: "missing_cron_expression",
+                    message: "cron triggers require `--cron <EXPR>`".to_owned(),
+                });
+            }
+            let initial_context = match context.as_deref() {
+                Some(raw) => Some(parse_json_object_arg("--context", raw)?),
+                None => None,
+            };
+
+            let client = build_http_client(Some(Duration::from_secs(30)))?;
+            let ws_id =
+                resolve_workspace_id(&client, &cfg, workspace.as_deref(), None, false).await?;
+            let url = format!("{}/v1/workspaces/{ws_id}/triggers", cfg.base_url);
+
+            let mut body = Map::new();
+            body.insert("kind".to_owned(), Value::String(resolved_kind.as_str().to_owned()));
+            body.insert("machine".to_owned(), Value::String(safe_machine));
+            if let Some(ev) = event {
+                body.insert("event".to_owned(), Value::String(ev));
+            }
+            if let Some(p) = preset {
+                body.insert("preset".to_owned(), Value::String(p));
+            }
+            if let Some(c) = cron {
+                body.insert("cron_expr".to_owned(), Value::String(c));
+            }
+            if let Some(tz) = timezone {
+                body.insert("timezone".to_owned(), Value::String(tz));
+            }
+            if let Some(ctx) = initial_context {
+                body.insert("initial_context".to_owned(), ctx);
+            }
+
+            let payload = send_json_request(
+                client
+                    .post(&url)
+                    .bearer_auth(cfg.token.expose_secret())
+                    .json(&Value::Object(body)),
+            )
+            .await?;
+            let enveloped = ensure_headless_envelope(payload);
+            if json {
+                return print_json_stdout(&enveloped);
+            }
+            let id = enveloped
+                .get("trigger_id")
+                .or_else(|| enveloped.get("id"))
+                .and_then(Value::as_str)
+                .unwrap_or("-");
+            println!("Created {} trigger `{id}` in workspace {ws_id}.", resolved_kind.as_str());
+            if let Some(webhook_url) = enveloped.get("webhook_url").and_then(Value::as_str) {
+                println!("Webhook URL: {webhook_url}");
+            }
+            Ok(())
+        }
+        CloudTriggersCommand::Delete {
+            trigger_id,
+            workspace,
+            cloud_url,
+            json,
+        } => {
+            let cfg = resolve_cloud_config(cloud_url.as_deref(), json)?;
+            let safe_id = validate_path_segment("trigger_id", &trigger_id)?;
+            let client = build_http_client(Some(Duration::from_secs(30)))?;
+            let ws_id =
+                resolve_workspace_id(&client, &cfg, workspace.as_deref(), None, false).await?;
+            let url = format!("{}/v1/workspaces/{ws_id}/triggers/{safe_id}", cfg.base_url);
+            let payload = send_json_request(
+                client
+                    .delete(&url)
+                    .bearer_auth(cfg.token.expose_secret()),
+            )
+            .await?;
+            let enveloped = ensure_headless_envelope(payload);
+            if json {
+                return print_json_stdout(&enveloped);
+            }
+            println!("Deleted trigger `{safe_id}` from workspace {ws_id}.");
+            Ok(())
+        }
+    }
+}
+
+async fn exec_domains(action: CloudDomainsCommand) -> Result<(), CloudError> {
+    match action {
+        CloudDomainsCommand::List {
+            workspace,
+            cloud_url,
+            json,
+        } => {
+            let cfg = resolve_cloud_config(cloud_url.as_deref(), json)?;
+            let client = build_http_client(Some(Duration::from_secs(30)))?;
+            let ws_id =
+                resolve_workspace_id(&client, &cfg, workspace.as_deref(), None, false).await?;
+            let url = format!("{}/v1/workspaces/{ws_id}/domains", cfg.base_url);
+            let payload = send_json_request(
+                client
+                    .get(&url)
+                    .bearer_auth(cfg.token.expose_secret()),
+            )
+            .await?;
+            let enveloped = ensure_headless_envelope(payload);
+            if json {
+                return print_json_stdout(&enveloped);
+            }
+            let domains = enveloped
+                .get("domains")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            if domains.is_empty() {
+                println!("No custom domains attached to workspace {ws_id}.");
+            } else {
+                for item in &domains {
+                    let host = item.get("hostname").and_then(Value::as_str).unwrap_or("-");
+                    let status = item.get("status").and_then(Value::as_str).unwrap_or("-");
+                    println!("  {host:<40}  {status}");
+                }
+            }
+            Ok(())
+        }
+        CloudDomainsCommand::Add {
+            hostname,
+            machine,
+            workspace,
+            cloud_url,
+            json,
+        } => {
+            let cfg = resolve_cloud_config(cloud_url.as_deref(), json)?;
+            let safe_host = validate_path_segment("hostname", &hostname)?;
+            let safe_machine = match machine.as_deref() {
+                Some(m) => Some(validate_path_segment("machine", m)?),
+                None => None,
+            };
+            let client = build_http_client(Some(Duration::from_secs(30)))?;
+            let ws_id =
+                resolve_workspace_id(&client, &cfg, workspace.as_deref(), None, false).await?;
+            let url = format!("{}/v1/workspaces/{ws_id}/domains", cfg.base_url);
+            let mut body = Map::new();
+            body.insert("hostname".to_owned(), Value::String(safe_host.clone()));
+            if let Some(m) = safe_machine {
+                body.insert("machine".to_owned(), Value::String(m));
+            }
+            let payload = send_json_request(
+                client
+                    .post(&url)
+                    .bearer_auth(cfg.token.expose_secret())
+                    .json(&Value::Object(body)),
+            )
+            .await?;
+            let enveloped = ensure_headless_envelope(payload);
+            if json {
+                return print_json_stdout(&enveloped);
+            }
+            let status = enveloped
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("pending");
+            println!("Added domain `{safe_host}` to workspace {ws_id} (status: {status}).");
+            Ok(())
+        }
+        CloudDomainsCommand::Verify {
+            hostname,
+            workspace,
+            cloud_url,
+            json,
+        } => {
+            let cfg = resolve_cloud_config(cloud_url.as_deref(), json)?;
+            let safe_host = validate_path_segment("hostname", &hostname)?;
+            let client = build_http_client(Some(Duration::from_secs(30)))?;
+            let ws_id =
+                resolve_workspace_id(&client, &cfg, workspace.as_deref(), None, false).await?;
+            let url = format!(
+                "{}/v1/workspaces/{ws_id}/domains/{safe_host}/verify",
+                cfg.base_url
+            );
+            let payload = send_json_request(
+                client
+                    .post(&url)
+                    .bearer_auth(cfg.token.expose_secret()),
+            )
+            .await?;
+            let enveloped = ensure_headless_envelope(payload);
+            if json {
+                return print_json_stdout(&enveloped);
+            }
+            let verified = enveloped
+                .get("verified")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let status = enveloped
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or(if verified { "verified" } else { "pending" });
+            println!("Domain `{safe_host}` verification status: {status}");
+            Ok(())
+        }
+        CloudDomainsCommand::Delete {
+            hostname,
+            workspace,
+            cloud_url,
+            json,
+        } => {
+            let cfg = resolve_cloud_config(cloud_url.as_deref(), json)?;
+            let safe_host = validate_path_segment("hostname", &hostname)?;
+            let client = build_http_client(Some(Duration::from_secs(30)))?;
+            let ws_id =
+                resolve_workspace_id(&client, &cfg, workspace.as_deref(), None, false).await?;
+            let url = format!(
+                "{}/v1/workspaces/{ws_id}/domains/{safe_host}",
+                cfg.base_url
+            );
+            let payload = send_json_request(
+                client
+                    .delete(&url)
+                    .bearer_auth(cfg.token.expose_secret()),
+            )
+            .await?;
+            let enveloped = ensure_headless_envelope(payload);
+            if json {
+                return print_json_stdout(&enveloped);
+            }
+            println!("Removed domain `{safe_host}` from workspace {ws_id}.");
+            Ok(())
+        }
+    }
+}
+
+fn map_remote_exit_code(remote_exit: i64) -> u8 {
+    if remote_exit == 0 {
+        0
+    } else if remote_exit < 0 {
+        1
+    } else {
+        u8::try_from(remote_exit.min(255)).unwrap_or(1)
+    }
+}
+
+async fn exec_workspace_cmd(args: CloudExecArgs) -> Result<ExitCode, CloudError> {
+    let cfg = resolve_cloud_config(args.cloud_url.as_deref(), args.json)?;
+    let client = build_http_client(Some(Duration::from_secs(120)))?;
+    let ws_id = resolve_workspace_id(&client, &cfg, args.workspace.as_deref(), None, false).await?;
+    let url = format!("{}/v1/workspaces/{ws_id}/exec", cfg.base_url);
+    let payload = send_json_request(
+        client
+            .post(&url)
+            .bearer_auth(cfg.token.expose_secret())
+            .json(&json!({ "cmd": args.cmd })),
+    )
+    .await?;
+
+    let remote_exit = payload
+        .get("exit_code")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let exit_u8 = map_remote_exit_code(remote_exit);
+
+    if args.json {
+        let mut enveloped = ensure_headless_envelope(payload);
+        if let Some(obj) = enveloped.as_object_mut() {
+            obj.insert("ok".to_owned(), Value::Bool(remote_exit == 0));
+            obj.entry("exit_code".to_owned())
+                .or_insert_with(|| json!(remote_exit));
+            obj.entry("workspace_id".to_owned())
+                .or_insert_with(|| Value::String(ws_id));
+        }
+        print_json_stdout(&enveloped)?;
+        return Ok(ExitCode::from(exit_u8));
+    }
+
+    if let Some(out) = payload.get("stdout").and_then(Value::as_str)
+        && !out.is_empty()
+    {
+        print!("{out}");
+        let _ = std::io::stdout().flush();
+    }
+    if let Some(err) = payload.get("stderr").and_then(Value::as_str)
+        && !err.is_empty()
+    {
+        eprint!("{err}");
+        let _ = std::io::stderr().flush();
+    }
+    Ok(ExitCode::from(exit_u8))
+}
+
+/// Serializes a structured PTY window resize frame sent over the `/console` WebSocket.
+///
+/// Using a JSON text frame keeps out-of-band terminal geometry updates distinct from binary
+/// stdin/stdout byte streams so `SIGWINCH` resizes cannot collide with raw terminal escapes.
+pub fn serialize_resize_frame(cols: u16, rows: u16) -> String {
+    json!({
+        "type": "resize",
+        "cols": cols,
+        "rows": rows,
+    })
+    .to_string()
+}
+
+fn ws_console_url(base_url: &str, ws_id: &str) -> Result<String, CloudError> {
+    let trimmed = base_url.trim_end_matches('/');
+    let ws_base = if let Some(rest) = trimmed.strip_prefix("https://") {
+        format!("wss://{rest}")
+    } else if let Some(rest) = trimmed.strip_prefix("http://") {
+        format!("ws://{rest}")
+    } else if trimmed.starts_with("wss://") || trimmed.starts_with("ws://") {
+        trimmed.to_owned()
+    } else {
+        return Err(CloudError::InvalidInput {
+            code: "invalid_cloud_url",
+            message: format!("unsupported cloud URL scheme `{base_url}`"),
+        });
+    };
+    Ok(format!("{ws_base}/v1/workspaces/{ws_id}/console"))
+}
+
+/// RAII guard that enables terminal raw mode for interactive PTY sessions and unconditionally
+/// restores cooked mode on normal exit, error, panic unwind, or `SIGINT`.
+struct RawModeGuard {
+    active: bool,
+}
+
+impl RawModeGuard {
+    fn enter_if_tty(is_tty: bool) -> Result<Self, CloudError> {
+        if !is_tty {
+            return Ok(Self { active: false });
+        }
+        crossterm::terminal::enable_raw_mode().map_err(|e| CloudError::Transport {
+            message: format!("failed to enable terminal raw mode: {e}"),
+        })?;
+        Ok(Self { active: true })
+    }
+}
+
+impl Drop for RawModeGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = crossterm::terminal::disable_raw_mode();
+        }
+    }
+}
+
+/// Cancellable `AsyncRead` wrapper over process stdin for interactive console sessions.
+///
+/// Using `tokio::io::stdin()` spawns a blocking task on Tokio's blocking pool that cannot be
+/// interrupted when the WebSocket closes, causing `Runtime::drop` to hang until the user presses
+/// a key. On Unix, this reader uses a dedicated `std::thread` with `libc::poll` over
+/// `[STDIN_FILENO, wake_pipe_read_fd]` so stdin file flags (e.g. `O_NONBLOCK`) are never mutated
+/// and dropping the reader wakes and joins the thread immediately.
+struct ConsoleStdinReader {
+    rx: mpsc::UnboundedReceiver<std::io::Result<Vec<u8>>>,
+    pending: Vec<u8>,
+    pending_pos: usize,
+    #[cfg(unix)]
+    wake_write_fd: libc::c_int,
+    #[cfg(unix)]
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ConsoleStdinReader {
+    fn spawn() -> Result<Self, CloudError> {
+        let (tx, rx) = mpsc::unbounded_channel();
+
+        #[cfg(unix)]
+        {
+            let mut pipe_fds = [0 as libc::c_int; 2];
+            // SAFETY: `pipe_fds` is a valid 2-element array for `libc::pipe`.
+            if unsafe { libc::pipe(pipe_fds.as_mut_ptr()) } != 0 {
+                return Err(CloudError::Transport {
+                    message: format!(
+                        "failed creating console stdin wake pipe: {}",
+                        std::io::Error::last_os_error()
+                    ),
+                });
+            }
+            let wake_read_fd = pipe_fds[0];
+            let wake_write_fd = pipe_fds[1];
+            // SAFETY: setting `FD_CLOEXEC` on newly created pipe descriptors.
+            unsafe {
+                let _ = libc::fcntl(wake_read_fd, libc::F_SETFD, libc::FD_CLOEXEC);
+                let _ = libc::fcntl(wake_write_fd, libc::F_SETFD, libc::FD_CLOEXEC);
+            }
+
+            let handle = std::thread::Builder::new()
+                .name("starness-console-stdin".to_owned())
+                .spawn(move || {
+                    let mut buf = [0_u8; 4096];
+                    loop {
+                        let mut pfds = [
+                            libc::pollfd {
+                                fd: libc::STDIN_FILENO,
+                                events: libc::POLLIN,
+                                revents: 0,
+                            },
+                            libc::pollfd {
+                                fd: wake_read_fd,
+                                events: libc::POLLIN,
+                                revents: 0,
+                            },
+                        ];
+                        // SAFETY: `pfds` points to 2 valid `pollfd` entries.
+                        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
+                        if rc < 0 {
+                            let err = std::io::Error::last_os_error();
+                            if err.kind() == std::io::ErrorKind::Interrupted {
+                                continue;
+                            }
+                            let _ = tx.send(Err(err));
+                            break;
+                        }
+                        if pfds[1].revents != 0 {
+                            break;
+                        }
+                        if (pfds[0].revents & libc::POLLNVAL) != 0 {
+                            break;
+                        }
+                        if (pfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+                            // SAFETY: reading into `buf` from `STDIN_FILENO`.
+                            let n = unsafe {
+                                libc::read(
+                                    libc::STDIN_FILENO,
+                                    buf.as_mut_ptr().cast::<libc::c_void>(),
+                                    buf.len(),
+                                )
+                            };
+                            if n > 0 {
+                                #[allow(clippy::cast_sign_loss)]
+                                if tx.send(Ok(buf[..n as usize].to_vec())).is_err() {
+                                    break;
+                                }
+                            } else if n == 0 {
+                                break;
+                            } else {
+                                let err = std::io::Error::last_os_error();
+                                if err.kind() == std::io::ErrorKind::Interrupted {
+                                    continue;
+                                }
+                                let _ = tx.send(Err(err));
+                                break;
+                            }
+                        }
+                    }
+                    // SAFETY: thread uniquely owns `wake_read_fd`.
+                    unsafe {
+                        let _ = libc::close(wake_read_fd);
+                    }
+                })
+                .map_err(|e| {
+                    // SAFETY: cleaning up both pipe fds when thread spawn fails.
+                    unsafe {
+                        let _ = libc::close(wake_read_fd);
+                        let _ = libc::close(wake_write_fd);
+                    }
+                    CloudError::Transport {
+                        message: format!("failed spawning console stdin reader thread: {e}"),
+                    }
+                })?;
+
+            Ok(Self {
+                rx,
+                pending: Vec::new(),
+                pending_pos: 0,
+                wake_write_fd,
+                handle: Some(handle),
+            })
+        }
+
+        #[cfg(not(unix))]
+        {
+            let _ = std::thread::Builder::new()
+                .name("starness-console-stdin".to_owned())
+                .spawn(move || {
+                    let mut stdin = std::io::stdin();
+                    let mut buf = [0_u8; 4096];
+                    loop {
+                        match stdin.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                if tx.send(Ok(buf[..n].to_vec())).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(e) => {
+                                let _ = tx.send(Err(e));
+                                break;
+                            }
+                        }
+                    }
+                })
+                .map_err(|e| CloudError::Transport {
+                    message: format!("failed spawning console stdin reader thread: {e}"),
+                })?;
+            Ok(Self {
+                rx,
+                pending: Vec::new(),
+                pending_pos: 0,
+            })
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ConsoleStdinReader {
+    fn drop(&mut self) {
+        let byte = [1_u8];
+        // SAFETY: waking and closing the write end of our private wake pipe.
+        unsafe {
+            let _ = libc::write(self.wake_write_fd, byte.as_ptr().cast::<libc::c_void>(), 1);
+            let _ = libc::close(self.wake_write_fd);
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl AsyncRead for ConsoleStdinReader {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        if this.pending_pos < this.pending.len() {
+            let avail = &this.pending[this.pending_pos..];
+            let to_copy = avail.len().min(buf.remaining());
+            buf.put_slice(&avail[..to_copy]);
+            this.pending_pos += to_copy;
+            if this.pending_pos >= this.pending.len() {
+                this.pending.clear();
+                this.pending_pos = 0;
+            }
+            return std::task::Poll::Ready(Ok(()));
+        }
+
+        match this.rx.poll_recv(cx) {
+            std::task::Poll::Pending => std::task::Poll::Pending,
+            std::task::Poll::Ready(None) => std::task::Poll::Ready(Ok(())),
+            std::task::Poll::Ready(Some(Err(e))) => std::task::Poll::Ready(Err(e)),
+            std::task::Poll::Ready(Some(Ok(chunk))) => {
+                let to_copy = chunk.len().min(buf.remaining());
+                buf.put_slice(&chunk[..to_copy]);
+                if to_copy < chunk.len() {
+                    this.pending = chunk;
+                    this.pending_pos = to_copy;
+                }
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+    }
+}
+
+async fn run_console_ws_session<S, R, W>(
+    ws_stream: S,
+    mut input: R,
+    mut output: W,
+    mut resize_rx: mpsc::UnboundedReceiver<(u16, u16)>,
+    initial_size: Option<(u16, u16)>,
+) -> Result<(), CloudError>
+where
+    S: futures::Stream<Item = Result<WsMessage, tokio_tungstenite::tungstenite::Error>>
+        + futures::Sink<WsMessage, Error = tokio_tungstenite::tungstenite::Error>
+        + Unpin,
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let (mut ws_tx, mut ws_rx) = ws_stream.split();
+
+    if let Some((cols, rows)) = initial_size {
+        ws_tx
+            .send(WsMessage::Text(serialize_resize_frame(cols, rows).into()))
+            .await
+            .map_err(|e| CloudError::Transport {
+                message: format!("failed sending initial PTY resize frame: {e}"),
+            })?;
+    }
+
+    let mut stdin_buf = [0_u8; 4096];
+    let mut stdin_open = true;
+
+    loop {
+        tokio::select! {
+            ws_item = ws_rx.next() => {
+                match ws_item {
+                    Some(Ok(WsMessage::Binary(data))) => {
+                        output.write_all(&data).await.map_err(|e| CloudError::Transport {
+                            message: format!("failed writing console output: {e}"),
+                        })?;
+                        output.flush().await.map_err(|e| CloudError::Transport {
+                            message: format!("failed flushing console output: {e}"),
+                        })?;
+                    }
+                    Some(Ok(WsMessage::Text(text))) => {
+                        output.write_all(text.as_bytes()).await.map_err(|e| CloudError::Transport {
+                            message: format!("failed writing console output: {e}"),
+                        })?;
+                        output.flush().await.map_err(|e| CloudError::Transport {
+                            message: format!("failed flushing console output: {e}"),
+                        })?;
+                    }
+                    Some(Ok(WsMessage::Ping(payload))) => {
+                        let _ = ws_tx.send(WsMessage::Pong(payload)).await;
+                    }
+                    Some(Ok(WsMessage::Pong(_) | WsMessage::Frame(_))) => {}
+                    Some(Ok(WsMessage::Close(_))) | None => break,
+                    Some(Err(e)) => {
+                        return Err(CloudError::Transport {
+                            message: format!("console WebSocket error: {e}"),
+                        });
+                    }
+                }
+            }
+            read_res = input.read(&mut stdin_buf), if stdin_open => {
+                match read_res {
+                    Ok(0) => {
+                        stdin_open = false;
+                        // In non-interactive piped mode, half-closing stdin does not tear down
+                        // the socket immediately so remaining server output can drain cleanly.
+                    }
+                    Ok(n) => {
+                        ws_tx
+                            .send(WsMessage::Binary(stdin_buf[..n].to_vec().into()))
+                            .await
+                            .map_err(|e| CloudError::Transport {
+                                message: format!("failed sending console input: {e}"),
+                            })?;
+                    }
+                    Err(e) => {
+                        return Err(CloudError::Transport {
+                            message: format!("failed reading console input: {e}"),
+                        });
+                    }
+                }
+            }
+            maybe_size = resize_rx.recv() => {
+                if let Some((cols, rows)) = maybe_size {
+                    ws_tx
+                        .send(WsMessage::Text(serialize_resize_frame(cols, rows).into()))
+                        .await
+                        .map_err(|e| CloudError::Transport {
+                            message: format!("failed sending PTY resize frame: {e}"),
+                        })?;
+                }
+            }
+            // Keep `ctrl_c()` active even in raw mode: keyboard Ctrl-C sends raw byte `0x03`
+            // on stdin (forwarded to the remote PTY), whereas an external OS `SIGINT` must
+            // cleanly exit and drop `RawModeGuard` to restore cooked terminal mode.
+            _ = tokio::signal::ctrl_c() => {
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(200),
+                    ws_tx.send(WsMessage::Close(None)),
+                )
+                .await;
+                return Err(CloudError::Interrupted);
+            }
+        }
+    }
+
+    let _ = tokio::time::timeout(
+        Duration::from_millis(200),
+        ws_tx.send(WsMessage::Close(None)),
+    )
+    .await;
+    Ok(())
+}
+
+async fn exec_console(args: ConsoleArgs) -> Result<(), CloudError> {
+    let cfg = resolve_cloud_config(args.cloud_url.as_deref(), false)?;
+    let client = build_http_client(Some(Duration::from_secs(30)))?;
+    let ws_id = resolve_workspace_id(&client, &cfg, args.workspace.as_deref(), None, false).await?;
+    let url = ws_console_url(&cfg.base_url, &ws_id)?;
+
+    let mut req = url
+        .as_str()
+        .into_client_request()
+        .map_err(|e| CloudError::InvalidInput {
+            code: "invalid_console_url",
+            message: format!("failed building console WebSocket request: {e}"),
+        })?;
+    let auth_val = HeaderValue::from_str(&format!("Bearer {}", cfg.token.expose_secret()))
+        .map_err(|e| CloudError::InvalidInput {
+            code: "invalid_token",
+            message: format!("invalid authorization header value: {e}"),
+        })?;
+    req.headers_mut().insert(AUTHORIZATION, auth_val);
+
+    let (ws_stream, _) = tokio::select! {
+        res = connect_async(req) => res.map_err(|e| CloudError::Transport {
+            message: format!("failed connecting to workspace console: {e}"),
+        })?,
+        _ = tokio::signal::ctrl_c() => return Err(CloudError::Interrupted),
+    };
+
+    let is_tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    let _raw_guard = RawModeGuard::enter_if_tty(is_tty)?;
+    let initial_size = if is_tty {
+        crossterm::terminal::size().ok()
+    } else {
+        None
+    };
+
+    let (resize_tx, resize_rx) = mpsc::unbounded_channel();
+
+    #[cfg(unix)]
+    let _sigwinch_task = if is_tty {
+        let tx = resize_tx.clone();
+        Some(tokio::spawn(async move {
+            if let Ok(mut stream) =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change())
+            {
+                while stream.recv().await.is_some() {
+                    if let Ok((cols, rows)) = crossterm::terminal::size()
+                        && tx.send((cols, rows)).is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        }))
+    } else {
+        None
+    };
+
+    let stdin_reader = ConsoleStdinReader::spawn()?;
+    let result = run_console_ws_session(
+        ws_stream,
+        stdin_reader,
+        tokio::io::stdout(),
+        resize_rx,
+        initial_size,
+    )
+    .await;
+
+    #[cfg(unix)]
+    if let Some(handle) = _sigwinch_task {
+        handle.abort();
+    }
+
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1347,5 +3346,249 @@ x = X
         let frames = dec.push(&full[split_at..]);
         assert_eq!(frames, vec![r#"{"msg":"hello 🚀 world"}"#]);
         assert!(!frames[0].contains('\u{FFFD}'));
+    }
+
+    #[derive(Default)]
+    struct InMemoryTokenStore {
+        token: std::sync::Mutex<Option<SecretString>>,
+    }
+
+    impl TokenStore for InMemoryTokenStore {
+        fn get(&self) -> Result<Option<SecretString>, CloudError> {
+            Ok(self.token.lock().unwrap().clone())
+        }
+
+        fn set(&self, token: &SecretString) -> Result<(), CloudError> {
+            *self.token.lock().unwrap() = Some(token.clone());
+            Ok(())
+        }
+
+        fn delete(&self) -> Result<bool, CloudError> {
+            Ok(self.token.lock().unwrap().take().is_some())
+        }
+    }
+
+    #[test]
+    fn serialize_resize_frame_emits_structured_json() {
+        let frame = serialize_resize_frame(132, 43);
+        let parsed: Value = serde_json::from_str(&frame).unwrap();
+        assert_eq!(parsed["type"], "resize");
+        assert_eq!(parsed["cols"], 132);
+        assert_eq!(parsed["rows"], 43);
+    }
+
+    #[test]
+    fn ws_console_url_maps_http_and_https_schemes() {
+        assert_eq!(
+            ws_console_url("https://api.starness.cloud/", "ws_123").unwrap(),
+            "wss://api.starness.cloud/v1/workspaces/ws_123/console"
+        );
+        assert_eq!(
+            ws_console_url("http://127.0.0.1:8080", "ws_abc").unwrap(),
+            "ws://127.0.0.1:8080/v1/workspaces/ws_abc/console"
+        );
+        assert_eq!(
+            ws_console_url("ftp://example.com", "ws_abc")
+                .unwrap_err()
+                .code(),
+            "invalid_cloud_url"
+        );
+    }
+
+    #[test]
+    fn is_safe_browser_url_allows_only_http_and_https() {
+        assert!(is_safe_browser_url("https://starness.cloud/device?code=ABCD"));
+        assert!(is_safe_browser_url("http://127.0.0.1:8080/device"));
+        assert!(!is_safe_browser_url("file:///etc/passwd"));
+        assert!(!is_safe_browser_url("javascript:alert(1)"));
+        assert!(!is_safe_browser_url("data:text/html,<script>alert(1)</script>"));
+        assert!(!is_safe_browser_url("ftp://example.com/file"));
+        assert!(!is_safe_browser_url(""));
+    }
+
+    #[test]
+    fn map_remote_exit_code_never_clamps_negative_to_zero() {
+        assert_eq!(map_remote_exit_code(0), 0);
+        assert_eq!(map_remote_exit_code(-1), 1);
+        assert_eq!(map_remote_exit_code(-137), 1);
+        assert_eq!(map_remote_exit_code(42), 42);
+        assert_eq!(map_remote_exit_code(300), 255);
+    }
+
+    #[test]
+    fn scrub_secret_from_error_redacts_echoed_secret_bytes() {
+        let raw_secret = "sk_live_super_secret_echo_99999";
+        let err = CloudError::Api {
+            status: 500,
+            code: "server_error".to_owned(),
+            message: format!("proxy echoed body containing {raw_secret} twice: {raw_secret}"),
+        };
+        let scrubbed = scrub_secret_from_error(err, raw_secret);
+        let msg = scrubbed.message();
+        assert!(!msg.contains(raw_secret), "secret leaked in message: {msg}");
+        assert_eq!(
+            msg,
+            "proxy echoed body containing [REDACTED] twice: [REDACTED]"
+        );
+    }
+
+    #[tokio::test]
+    async fn login_resolve_logout_with_store_round_trip() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            for idx in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0_u8; 4096];
+                let _ = stream.read(&mut buf).await.unwrap();
+                let body = if idx == 0 {
+                    json!({
+                        "device_code": "dev_unit_1",
+                        "user_code": "UNIT-1234",
+                        "verification_uri": format!("http://{addr}/device"),
+                        "expires_in": 60,
+                        "interval_ms": 1,
+                    })
+                } else {
+                    json!({
+                        "access_token": "st_pat_behavioral_store_token_777",
+                        "org": { "slug": "acme" }
+                    })
+                };
+                let bytes = serde_json::to_vec(&body).unwrap();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    bytes.len()
+                );
+                stream.write_all(resp.as_bytes()).await.unwrap();
+                stream.write_all(&bytes).await.unwrap();
+                stream.flush().await.unwrap();
+            }
+        });
+
+        let store = InMemoryTokenStore::default();
+        let base_url = format!("http://{addr}");
+        exec_login_with_store(
+            LoginArgs {
+                no_browser: true,
+                status: false,
+                cloud_url: Some(base_url.clone()),
+                json: false,
+            },
+            &store,
+        )
+        .await
+        .unwrap();
+        server.await.unwrap();
+
+        assert_eq!(
+            store.get().unwrap().unwrap().expose_secret(),
+            "st_pat_behavioral_store_token_777"
+        );
+
+        let env_token_unset = std::env::var(ENV_CLOUD_TOKEN)
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .is_none();
+        if env_token_unset {
+            let (cfg, src) =
+                resolve_cloud_config_with_store(Some(&base_url), true, &store).unwrap();
+            assert_eq!(src, TokenSource::Keyring);
+            assert_eq!(
+                cfg.token.expose_secret(),
+                "st_pat_behavioral_store_token_777"
+            );
+        }
+
+        exec_logout_with_store(LogoutArgs { json: false }, &store).unwrap();
+        assert!(store.get().unwrap().is_none());
+
+        if env_token_unset {
+            let err = resolve_cloud_config_with_store(Some(&base_url), true, &store).unwrap_err();
+            assert_eq!(err.code(), "auth_required");
+        }
+    }
+
+    #[tokio::test]
+    async fn console_ws_session_forwards_pty_io_and_resize_frames() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let mut received_resizes = Vec::new();
+            let mut received_input = Vec::new();
+
+            while let Some(Ok(msg)) = ws.next().await {
+                match msg {
+                    WsMessage::Text(txt) => {
+                        let parsed: Value = serde_json::from_str(&txt).unwrap();
+                        if parsed["type"] == "resize" {
+                            received_resizes.push((
+                                parsed["cols"].as_u64().unwrap(),
+                                parsed["rows"].as_u64().unwrap(),
+                            ));
+                            if received_resizes.len() == 2 {
+                                ws.send(WsMessage::Binary(b"resized-ok\n".to_vec().into()))
+                                    .await
+                                    .unwrap();
+                                ws.send(WsMessage::Close(None)).await.unwrap();
+                                break;
+                            }
+                        }
+                    }
+                    WsMessage::Binary(bytes) => {
+                        received_input.extend_from_slice(&bytes);
+                        ws.send(WsMessage::Binary(
+                            format!("echo:{}", String::from_utf8_lossy(&bytes))
+                                .into_bytes()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    WsMessage::Close(_) => break,
+                    _ => {}
+                }
+            }
+            (received_resizes, received_input)
+        });
+
+        let (ws_stream, _) = connect_async(format!("ws://{addr}")).await.unwrap();
+        let (mut stdin_writer, stdin_reader) = tokio::io::duplex(256);
+        let (stdout_writer, mut stdout_reader) = tokio::io::duplex(256);
+        let (resize_tx, resize_rx) = mpsc::unbounded_channel();
+
+        let driver = tokio::spawn(async move {
+            stdin_writer.write_all(b"id -un\n").await.unwrap();
+            stdin_writer.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            resize_tx.send((120, 40)).unwrap();
+            drop(stdin_writer);
+            drop(resize_tx);
+        });
+
+        run_console_ws_session(
+            ws_stream,
+            stdin_reader,
+            stdout_writer,
+            resize_rx,
+            Some((80, 24)),
+        )
+        .await
+        .unwrap();
+
+        driver.await.unwrap();
+        let (resizes, input) = server_task.await.unwrap();
+        assert_eq!(resizes, vec![(80, 24), (120, 40)]);
+        assert_eq!(String::from_utf8_lossy(&input), "id -un\n");
+
+        let mut captured = Vec::new();
+        stdout_reader.read_to_end(&mut captured).await.unwrap();
+        let out_str = String::from_utf8_lossy(&captured);
+        assert!(out_str.contains("echo:id -un\n"), "stdout was: {out_str:?}");
+        assert!(out_str.contains("resized-ok\n"), "stdout was: {out_str:?}");
     }
 }
