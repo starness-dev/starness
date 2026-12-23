@@ -1,0 +1,106 @@
+---
+title: "Starness v0.4.0: Cloud CLI, Hyper Serve, AI Gateway Routing & Process Isolation"
+description: "Starness v0.4.0 introduces the starness cloud CLI, a hyper-backed starness serve runtime with hot POST /reload, unified AI gateway routing across LLM, Decide, and ACP, child process isolation, and cloud timer callbacks."
+sidebar:
+  label: "v0.4.0 — 2026-12-23"
+  order: 999600
+---
+
+import { Tabs, TabItem } from "@astrojs/starlight/components";
+
+**Released:** 2026-12-23 · **Version:** `v0.4.0` · [GitHub Release](https://github.com/starness-dev/starness/releases/tag/v0.4.0) · [Full Diff (v0.3.0...v0.4.0)](https://github.com/starness-dev/starness/compare/v0.3.0...v0.4.0)
+
+### Install or upgrade Starness v0.4.0
+
+<Tabs>
+  <TabItem label="Homebrew">
+    ```bash
+    brew upgrade starness-dev/tap/starness
+    ```
+  </TabItem>
+  <TabItem label="Shell">
+    ```bash
+    curl -fsSL https://starness.dev/install.sh | sh
+    ```
+  </TabItem>
+  <TabItem label="Cargo">
+    ```bash
+    cargo install --git https://github.com/starness-dev/starness starness-cli
+    ```
+  </TabItem>
+</Tabs>
+
+See [Install & Agent Skill](/getting-started/install/) for checksum verification and coding-agent skill setup.
+
+Starness v0.4.0 brings end-to-end cloud workflow operations to the CLI alongside a major runtime upgrade for hosted deployments. This release introduces the `starness cloud` command suite, rewrites `starness serve` on `hyper` with hot `POST /reload`, routes `@starness/llm`, `@starness/decide`, and `@starness/acp` through AI gateways, and hardens subprocess execution with environment stripping and UID/GID privilege dropping.
+
+## `starness cloud` CLI
+
+You can now authenticate, deploy, inspect, and debug hosted Starness workflows directly from the CLI. Commands span the full lifecycle—from initial login and deployment to secret management, triggers, custom domains, one-off commands, and an interactive PTY console:
+
+```bash
+starness cloud login
+starness cloud deploy
+starness cloud status
+starness cloud run
+starness cloud logs
+```
+
+Operational subcommands (`starness cloud secrets`, `triggers`, `domains`, `exec`, and `console`) are also included, with UTF-8 SSE line buffering, clean `BrokenPipe` handling, and hardened PTY console `SIGINT` and exit handling. See the [CLI Reference & Agent LSP](/operations/cli-and-lsp/) for command details.
+
+## Hyper-Backed `starness serve` & Hot `POST /reload`
+
+`serve_charts_http` has been rewritten from a custom `BufReader` HTTP parser to `hyper`, improving HTTP compliance, streaming reliability, and graceful shutdown behavior (draining active connections and waiting for trace streams to settle).
+
+Key additions for production hosting:
+
+- **Hot chart reload via `POST /reload`**: Reload updated statecharts in-place without restarting the server process.
+- **Expanded `/health` telemetry & wake scheduling**: Richer health reporting paired with store-level earliest-wake queries.
+- **Cloud-agnostic `KeepAwakeHook` & custom auth headers**: Built-in lease loops keep active runs alive on hibernating platforms, alongside configurable `STARNESS_SERVE_AUTH_HEADER` authentication.
+
+```bash
+# Inspect server health and hot-reload charts without restarting
+curl -fsS http://127.0.0.1:8080/health
+curl -fsS -X POST http://127.0.0.1:8080/reload
+```
+
+See [Durable Hosting (starness serve)](/operations/serve/) for server configuration and endpoints.
+
+## Unified AI Gateway Routing & New Providers
+
+Model and agent traffic across Starness's AI modules can now be routed through a centralized AI gateway.
+
+### `@starness/llm`
+
+- Route LLM requests through an AI gateway via `STARNESS_AI_GATEWAY_URL`, backed by unified `ProviderEndpointSpec` handling.
+- Promoted `FireworksAi` and added **Mistral** and **Crusoe** provider support.
+- See [@starness/llm](/modules/llm/) for provider configuration.
+
+### `@starness/decide`
+
+- Added AI gateway routing and unified default decision models across providers.
+- Resolved default provider environment variables directly in the runtime instead of treating them as implicit optional secrets.
+- Updated `models.dev` catalog tracking for the latest model releases.
+- See [@starness/decide](/modules/decide/) for calibrated routing details.
+
+### `@starness/acp`
+
+- Added ACP gateway configuration profiles, OpenCode gateway routing, and `BillingMode` subscription auth precedence.
+- Shielded ACP gateway tokens behind a **per-turn streaming loopback proxy** so spawned coding agents never receive raw gateway credentials in their environment.
+- See [@starness/acp](/modules/acp/) for agent orchestration options.
+
+## Child Process Isolation: Env Stripping & UID/GID Drop
+
+Subprocess spawning across [`@starness/exec`](/modules/exec/), [`@starness/mcp`](/modules/mcp/), and [`@starness/acp`](/modules/acp/) now shares a unified child-isolation layer. Starness strips sensitive parent environment variables before launching child processes and supports UID/GID privilege dropping for hardened server and multi-tenant deployments. See [Durable Hosting (starness serve)](/operations/serve/) and [@starness/acp](/modules/acp/) for deployment guidance.
+
+## `CloudTimerScheduler` Callbacks & Secret Preflight Checks
+
+- **External timer callbacks**: `CloudTimerScheduler` lets managed hosting environments register external wake callbacks so suspended workflows wake up on time to fire [statechart timers](/core/statecharts/).
+- **Implicit key inspection & startup preflight**: Static inspection now marks implicit provider keys, and statechart startup preflights required credentials before execution begins. See [Secrets & Hygiene](/core/secrets/).
+
+## Other Improvements & Fixes
+
+- Clarified in [Costs, Usage & Budgeting](/operations/costs-and-budgeting/) that `model_pricing` overrides apply locally only, and refreshed bundled `models.dev` pricing metadata.
+- Updated the built-in Agent Skill documentation to cover `starness cloud`, `starness serve`, and ACP gateway workflows.
+- Fixed PTY console exit blocking and `SIGINT` handling in `starness cloud console`, and hardened `secrets`, `exec`, timer callbacks, and `decide` proxy routing.
+- Added runtime benchmark targets (`bench_serve`, `bench_timers_tick`, `bench_exec_spawn`) and expanded integration test suites for `hyper` serving, AI gateway routing, cloud timers, and child process isolation.
