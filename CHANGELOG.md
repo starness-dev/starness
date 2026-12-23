@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.4.0](https://github.com/starness-dev/starness/compare/v0.3.0...v0.4.0) (2026-12-23)
+
+
+### Features
+
+* **cli:** add cloud login, secrets, triggers, domains, exec, console, and skill docs ([#97](https://github.com/starness-dev/starness/issues/97)) ([22e5f5e](https://github.com/starness-dev/starness/commit/22e5f5e5723d719309f2dc035aa4f4a1b2f9de73))
+* **cli:** add cloud status, deploy, run, and logs commands ([#94](https://github.com/starness-dev/starness/issues/94)) ([43e671b](https://github.com/starness-dev/starness/commit/43e671bc62454155a9431fdc971884e0d6b45144))
+* **runtime:** ACP gateway config, child env stripping, and UID/GID drop ([#96](https://github.com/starness-dev/starness/issues/96)) ([4ce9a8f](https://github.com/starness-dev/starness/commit/4ce9a8fdf795f3aabce7c6a3408605fd3aa8a783))
+* **runtime:** CloudTimerScheduler callbacks, decide gateway routing, and Mistral/Crusoe providers ([#95](https://github.com/starness-dev/starness/issues/95)) ([de7d901](https://github.com/starness-dev/starness/commit/de7d901cdae8a3dfe67340145b67e7346ba3e9b6))
+* **runtime:** hyper serve_charts_http, POST /reload, KeepAwakeHook, and AI gateway llm routing ([#90](https://github.com/starness-dev/starness/issues/90)) ([7d14e35](https://github.com/starness-dev/starness/commit/7d14e35879623e3d7e09bee8cd1119b0cd372040))
+
+
+### Miscellaneous Chores
+
+* bump next release to 0.4.0 ([#98](https://github.com/starness-dev/starness/issues/98)) ([a2d7daa](https://github.com/starness-dev/starness/commit/a2d7daad10a97549582b4f6a0f441eec845d77b6))
+
 ## [0.3.0](https://github.com/starness-dev/starness/compare/v0.2.2...v0.3.0) (2026-12-21)
 
 

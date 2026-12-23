@@ -1,6 +1,6 @@
 [package]
 name = "starness-channels"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 license = "Apache-2.0"
 description = "Multi-channel messaging bridge connecting Telegram, Slack, Discord, WhatsApp, iMessage, Matrix, Email, and Webhooks to starness serve."
