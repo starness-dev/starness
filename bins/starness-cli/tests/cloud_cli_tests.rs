@@ -1881,3 +1881,382 @@ async fn console_and_top_level_alias_bridge_websocket_pty_with_bearer_auth() {
         assert_eq!(auth.as_deref(), Some("Bearer st_pat_console_ws_token"));
     }
 }
+
+#[tokio::test]
+async fn env_token_takes_precedence_over_keyring_mock_file() {
+    let dir = temp_dir("env-precedence");
+    let keychain_file = dir.join("mock-keychain.json");
+    let keyring_token = "st_pat_keyring_lower_priority_token";
+    let env_token = "st_pat_mock_token_1234567890abcdef";
+
+    // Populate the mock keychain via the real `starness login` flow first.
+    let login_stub = start_stateful_stub(StatefulStubData {
+        issued_token: keyring_token.to_owned(),
+        ..Default::default()
+    })
+    .await;
+    let stub_url = login_stub.base_url.clone();
+    let kc = keychain_file.clone();
+    let login_out = tokio::task::spawn_blocking(move || {
+        Command::new(starness_bin())
+            .args(["login", "--no-browser", "--json"])
+            .env_remove("STARNESS_CLOUD_TOKEN")
+            .env("STARNESS_CLOUD_URL", &stub_url)
+            .env("STARNESS_KEYCHAIN_MOCK_FILE", &kc)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(
+        login_out.status.success(),
+        "seed login failed: {}",
+        String::from_utf8_lossy(&login_out.stderr)
+    );
+
+    // With BOTH `STARNESS_KEYCHAIN_MOCK_FILE` and `STARNESS_CLOUD_TOKEN` set, env must win.
+    let cp = start_mock_control_plane().await;
+    let cp_url = cp.base_url.clone();
+    let kc = keychain_file.clone();
+    let status_out = tokio::task::spawn_blocking(move || {
+        Command::new(starness_bin())
+            .args(["login", "--status", "--json"])
+            .env("STARNESS_CLOUD_TOKEN", env_token)
+            .env("STARNESS_CLOUD_URL", &cp_url)
+            .env("STARNESS_KEYCHAIN_MOCK_FILE", &kc)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(status_out.status.success());
+    let status_json: Value =
+        serde_json::from_str(String::from_utf8_lossy(&status_out.stdout).trim()).unwrap();
+    assert_eq!(status_json["authenticated"], true);
+    assert_eq!(status_json["source"], "env");
+
+    // `cloud status` against `start_mock_control_plane` only succeeds if `env_token` was sent.
+    let cp_url = cp.base_url.clone();
+    let kc = keychain_file.clone();
+    let cloud_status_out = tokio::task::spawn_blocking(move || {
+        Command::new(starness_bin())
+            .args(["cloud", "status", "--json"])
+            .env("STARNESS_CLOUD_TOKEN", env_token)
+            .env("STARNESS_CLOUD_URL", &cp_url)
+            .env("STARNESS_KEYCHAIN_MOCK_FILE", &kc)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(
+        cloud_status_out.status.success(),
+        "cloud status should authenticate with env token over keyring: {}",
+        String::from_utf8_lossy(&cloud_status_out.stderr)
+    );
+    let reqs = cp.requests.lock().unwrap();
+    assert!(
+        reqs.iter()
+            .any(|r| r.auth.as_deref() == Some(&format!("Bearer {env_token}"))),
+        "expected env token bearer auth in recorded requests"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn exec_negative_exit_code_exits_nonzero_and_secrets_set_scrubs_echoed_error() {
+    let token = "st_pat_edge_case_token";
+    let secret_plaintext = "sk_live_must_never_leak_in_error_body_888";
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let Some(req) = read_http_request(&mut stream).await else {
+                continue;
+            };
+            if req.method == "POST" && req.target.ends_with("/exec") {
+                write_json_response(
+                    &mut stream,
+                    "200 OK",
+                    &json!({
+                        "schema_version": 1,
+                        "ok": false,
+                        "exit_code": -1,
+                        "stdout": "",
+                        "stderr": "killed by signal\n"
+                    }),
+                )
+                .await;
+            } else if req.method == "PUT" && req.target.contains("/secrets/") {
+                write_json_response(
+                    &mut stream,
+                    "500 Internal Server Error",
+                    &json!({
+                        "error": "backend_failure",
+                        "message": format!("upstream echoed payload: {}", req.body),
+                    }),
+                )
+                .await;
+            }
+        }
+    });
+
+    // 1. Negative remote exit_code (-1) must exit with status 1 (never clamped to 0).
+    let base_url = format!("http://{addr}");
+    let exec_out = tokio::task::spawn_blocking(move || {
+        Command::new(starness_bin())
+            .args([
+                "cloud",
+                "exec",
+                "--workspace",
+                "ws_edge",
+                "--json",
+                "--",
+                "killed",
+            ])
+            .env("STARNESS_CLOUD_TOKEN", token)
+            .env("STARNESS_CLOUD_URL", &base_url)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(exec_out.status.code(), Some(1));
+    let exec_json: Value =
+        serde_json::from_str(String::from_utf8_lossy(&exec_out.stdout).trim()).unwrap();
+    assert_eq!(exec_json["ok"], false);
+    assert_eq!(exec_json["exit_code"], -1);
+
+    // 2. If the server echoes the secret value in an error body, CLI output must scrub it.
+    let base_url = format!("http://{addr}");
+    let secret_out = tokio::task::spawn_blocking(move || {
+        Command::new(starness_bin())
+            .args([
+                "cloud",
+                "secrets",
+                "set",
+                "ECHOED_SECRET",
+                "--from-env",
+                "TEST_ECHOED_SECRET_VAL",
+                "--workspace",
+                "ws_edge",
+                "--json",
+            ])
+            .env("STARNESS_CLOUD_TOKEN", token)
+            .env("STARNESS_CLOUD_URL", &base_url)
+            .env("TEST_ECHOED_SECRET_VAL", secret_plaintext)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(secret_out.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&secret_out.stdout);
+    let stderr = String::from_utf8_lossy(&secret_out.stderr);
+    assert!(
+        !stdout.contains(secret_plaintext) && !stderr.contains(secret_plaintext),
+        "secret value leaked! stdout={stdout} stderr={stderr}"
+    );
+    assert!(stdout.contains("[REDACTED]"), "expected redaction marker in stdout: {stdout}");
+
+    server.await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn console_on_real_pty_exits_on_clean_ws_close_and_restores_mode_on_external_sigint() {
+    use std::os::fd::FromRawFd;
+    use std::time::{Duration, Instant};
+
+    fn open_pty() -> (libc::c_int, libc::c_int) {
+        let mut master: libc::c_int = -1;
+        let mut slave: libc::c_int = -1;
+        let rc = unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(rc, 0, "openpty failed: {}", std::io::Error::last_os_error());
+        (master, slave)
+    }
+
+    fn get_termios(fd: libc::c_int) -> libc::termios {
+        let mut tio = std::mem::MaybeUninit::<libc::termios>::zeroed();
+        let rc = unsafe { libc::tcgetattr(fd, tio.as_mut_ptr()) };
+        assert_eq!(rc, 0, "tcgetattr failed: {}", std::io::Error::last_os_error());
+        unsafe { tio.assume_init() }
+    }
+
+    fn termios_flags(tio: &libc::termios) -> (libc::tcflag_t, libc::tcflag_t, libc::tcflag_t, libc::tcflag_t) {
+        // Mask `PENDIN`, a transient kernel state flag set on macOS PTYs when leaving raw mode.
+        (tio.c_iflag, tio.c_oflag, tio.c_cflag, tio.c_lflag & !libc::PENDIN)
+    }
+
+    let token = "st_pat_pty_real_test_token";
+
+    // Case A: Clean WebSocket close on a real PTY exits 0 quickly with NO keypress and restores termios.
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ws_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            // Wait for initial resize frame confirming TTY raw mode started, then close cleanly.
+            let _ = tokio::time::timeout(Duration::from_secs(2), ws.next()).await;
+            let _ = ws.send(WsMessage::Binary(b"hello-pty\r\n".to_vec().into())).await;
+            let _ = ws.send(WsMessage::Close(None)).await;
+        });
+
+        let (master, slave) = open_pty();
+        let orig_flags = termios_flags(&get_termios(slave));
+        let slave_in = unsafe { libc::dup(slave) };
+        let slave_out = unsafe { libc::dup(slave) };
+        let slave_err = unsafe { libc::dup(slave) };
+        assert!(slave_in >= 0 && slave_out >= 0 && slave_err >= 0);
+
+        let base_url = format!("http://{addr}");
+        let t0 = Instant::now();
+        let mut child = Command::new(starness_bin())
+            .args(["console", "--workspace", "ws_pty_close"])
+            .env("STARNESS_CLOUD_TOKEN", token)
+            .env("STARNESS_CLOUD_URL", &base_url)
+            .stdin(unsafe { Stdio::from_raw_fd(slave_in) })
+            .stdout(unsafe { Stdio::from_raw_fd(slave_out) })
+            .stderr(unsafe { Stdio::from_raw_fd(slave_err) })
+            .spawn()
+            .unwrap();
+
+        let status = tokio::task::spawn_blocking(move || {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                if let Some(st) = child.try_wait().unwrap() {
+                    return Some(st);
+                }
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        })
+        .await
+        .unwrap();
+        let elapsed = t0.elapsed();
+        let after_flags = termios_flags(&get_termios(slave));
+
+        unsafe {
+            libc::close(master);
+            libc::close(slave);
+        }
+        ws_task.await.unwrap();
+
+        let status = status.expect("starness console hung after clean WebSocket close on real PTY");
+        assert_eq!(status.code(), Some(0), "expected exit 0, got {status:?} in {elapsed:?}");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "expected fast exit after clean WS close, took {elapsed:?}"
+        );
+        assert_eq!(after_flags, orig_flags, "terminal attributes were not restored after clean close");
+    }
+
+    // Case B: External SIGINT while in raw mode on a real PTY exits 130 and restores cooked mode.
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let ws_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            // Receiving the initial resize frame proves `RawModeGuard` has already entered raw mode.
+            let _ = tokio::time::timeout(Duration::from_secs(2), ws.next()).await;
+            let _ = ready_tx.send(());
+            while let Some(Ok(msg)) = ws.next().await {
+                if matches!(msg, WsMessage::Close(_)) {
+                    break;
+                }
+            }
+        });
+
+        let (master, slave) = open_pty();
+        let orig_flags = termios_flags(&get_termios(slave));
+        let slave_in = unsafe { libc::dup(slave) };
+        let slave_out = unsafe { libc::dup(slave) };
+        let slave_err = unsafe { libc::dup(slave) };
+        assert!(slave_in >= 0 && slave_out >= 0 && slave_err >= 0);
+
+        let base_url = format!("http://{addr}");
+        let mut child = Command::new(starness_bin())
+            .args(["console", "--workspace", "ws_pty_sigint"])
+            .env("STARNESS_CLOUD_TOKEN", token)
+            .env("STARNESS_CLOUD_URL", &base_url)
+            .stdin(unsafe { Stdio::from_raw_fd(slave_in) })
+            .stdout(unsafe { Stdio::from_raw_fd(slave_out) })
+            .stderr(unsafe { Stdio::from_raw_fd(slave_err) })
+            .spawn()
+            .unwrap();
+        let child_pid = child.id() as libc::pid_t;
+
+        ready_rx.await.unwrap();
+        // Verify the child actually entered raw mode (`ICANON` disabled) before sending SIGINT.
+        let during_flags = termios_flags(&get_termios(slave));
+        assert_eq!(
+            during_flags.3 & libc::ICANON,
+            0,
+            "expected raw mode (ICANON disabled) while connected to PTY"
+        );
+
+        let t_sig = Instant::now();
+        let kill_rc = unsafe { libc::kill(child_pid, libc::SIGINT) };
+        assert_eq!(kill_rc, 0, "kill(SIGINT) failed");
+
+        let status = tokio::task::spawn_blocking(move || {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                if let Some(st) = child.try_wait().unwrap() {
+                    return Some(st);
+                }
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        })
+        .await
+        .unwrap();
+        let elapsed = t_sig.elapsed();
+        let after_flags = termios_flags(&get_termios(slave));
+
+        unsafe {
+            libc::close(master);
+            libc::close(slave);
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(2), ws_task).await;
+
+        let status = status.expect("starness console hung after external SIGINT in raw mode");
+        assert_eq!(status.code(), Some(130), "expected exit 130, got {status:?} in {elapsed:?}");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "expected fast exit after external SIGINT, took {elapsed:?}"
+        );
+        assert_eq!(
+            after_flags, orig_flags,
+            "cooked terminal mode was not restored after external SIGINT"
+        );
+    }
+}

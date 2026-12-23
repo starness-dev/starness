@@ -41,7 +41,7 @@ ANSI colors are automatically enabled on interactive terminals and disabled when
 
 ## Headless JSON Contracts (`--json`)
 
-`starness check --json`, `starness test --json`, `starness run --json`, `starness eval --json`, `starness login --json`, and `starness cloud <subcommand> --json` emit machine-readable JSON on `stdout` and route human warnings and progress logs to `stderr`.
+`starness check --json`, `starness test --json`, `starness run --json`, `starness eval --json`, `starness login --json`, and `starness cloud <subcommand> --json` (all cloud subcommands except interactive `console`, which has no `--json` flag) emit machine-readable JSON on `stdout` and route human warnings and progress logs to `stderr`.
 
 - **Schema version:** `check`, `run`, `eval`, and the programmatic Rust API share `schema_version: 1` (`HEADLESS_SCHEMA_VERSION`).
 - **Error and exit-code parity:** Every early error (missing files, invalid `--context`, bad `--event`, compile failure, runtime error, or failing `on_final` output) still emits valid JSON on `stdout` with `ok: false` and exits non-zero.

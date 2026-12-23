@@ -1768,24 +1768,33 @@ async fn exec_logs(args: CloudLogsArgs) -> Result<(), CloudError> {
     Ok(())
 }
 
+fn is_safe_browser_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    trimmed.starts_with("https://") || trimmed.starts_with("http://")
+}
+
 fn open_browser(url: &str) {
+    let trimmed = url.trim();
+    if !is_safe_browser_url(trimmed) {
+        return;
+    }
     #[cfg(target_os = "macos")]
     {
-        let _ = std::process::Command::new("open").arg(url).spawn();
+        let _ = std::process::Command::new("open").arg(trimmed).spawn();
     }
     #[cfg(target_os = "linux")]
     {
-        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+        let _ = std::process::Command::new("xdg-open").arg(trimmed).spawn();
     }
     #[cfg(target_os = "windows")]
     {
         let _ = std::process::Command::new("cmd")
-            .args(["/C", "start", "", url])
+            .args(["/C", "start", "", trimmed])
             .spawn();
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
-        let _ = url;
+        let _ = trimmed;
     }
 }
 
@@ -2096,6 +2105,100 @@ async fn exec_send(args: CloudSendArgs) -> Result<(), CloudError> {
     Ok(())
 }
 
+/// RAII guard that disables terminal echo on Unix TTY stdin while reading a secret value
+/// and restores the original `termios` attributes on drop (including error or panic unwind).
+#[cfg(unix)]
+struct EchoOffGuard {
+    orig: Option<libc::termios>,
+}
+
+#[cfg(unix)]
+impl EchoOffGuard {
+    fn enter_if_tty(is_tty: bool) -> Self {
+        if !is_tty {
+            return Self { orig: None };
+        }
+        // SAFETY: `tcgetattr` initializes `orig` on success for `STDIN_FILENO`.
+        unsafe {
+            let mut orig = std::mem::MaybeUninit::<libc::termios>::zeroed();
+            if libc::tcgetattr(libc::STDIN_FILENO, orig.as_mut_ptr()) != 0 {
+                return Self { orig: None };
+            }
+            let orig = orig.assume_init();
+            let mut no_echo = orig;
+            no_echo.c_lflag &= !libc::ECHO;
+            if libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &no_echo) != 0 {
+                return Self { orig: None };
+            }
+            Self { orig: Some(orig) }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for EchoOffGuard {
+    fn drop(&mut self) {
+        if let Some(orig) = &self.orig {
+            // SAFETY: restoring previously captured `termios` attributes on `STDIN_FILENO`.
+            unsafe {
+                let _ = libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, orig);
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+struct EchoOffGuard;
+
+#[cfg(not(unix))]
+impl EchoOffGuard {
+    fn enter_if_tty(_is_tty: bool) -> Self {
+        Self
+    }
+}
+
+fn scrub_secret_from_error(err: CloudError, secret: &str) -> CloudError {
+    if secret.is_empty() {
+        return err;
+    }
+    let scrub = |s: String| s.replace(secret, "[REDACTED]");
+    match err {
+        CloudError::AuthRequired { message } => CloudError::AuthRequired {
+            message: scrub(message),
+        },
+        CloudError::InvalidInput { code, message } => CloudError::InvalidInput {
+            code,
+            message: scrub(message),
+        },
+        CloudError::Bundle { code, message } => CloudError::Bundle {
+            code,
+            message: scrub(message),
+        },
+        CloudError::MissingSecrets {
+            message,
+            missing,
+            secrets_url,
+        } => CloudError::MissingSecrets {
+            message: scrub(message),
+            missing,
+            secrets_url,
+        },
+        CloudError::Api {
+            status,
+            code,
+            message,
+        } => CloudError::Api {
+            status,
+            code,
+            message: scrub(message),
+        },
+        CloudError::Transport { message } => CloudError::Transport {
+            message: scrub(message),
+        },
+        CloudError::Interrupted => CloudError::Interrupted,
+    }
+}
+
 /// Reads a workspace secret value strictly from `--from-env` or stdin.
 ///
 /// Accepting a secret value as a positional CLI argument would expose plaintext credentials in
@@ -2115,15 +2218,21 @@ fn read_secret_value(from_env: Option<&str>) -> Result<SecretString, CloudError>
             message: format!("environment variable `{var_name}` is not set"),
         })?
     } else {
-        if std::io::stdin().is_terminal() {
+        let is_tty = std::io::stdin().is_terminal();
+        if is_tty {
             eprintln!("Enter secret value and press Ctrl-D (EOF):");
         }
+        let _echo_guard = EchoOffGuard::enter_if_tty(is_tty);
         let mut buf = String::new();
         std::io::stdin()
             .read_to_string(&mut buf)
             .map_err(|e| CloudError::Transport {
                 message: format!("failed reading secret value from stdin: {e}"),
             })?;
+        drop(_echo_guard);
+        if is_tty {
+            eprintln!();
+        }
         // Strip a single trailing newline so `printf '%s\n' ... | starness cloud secrets set`
         // does not embed a line ending in API keys.
         if buf.ends_with('\n') {
@@ -2216,7 +2325,8 @@ async fn exec_secrets(action: CloudSecretsCommand) -> Result<(), CloudError> {
                         "kind": kind.as_str(),
                     })),
             )
-            .await?;
+            .await
+            .map_err(|err| scrub_secret_from_error(err, secret_val.expose_secret()))?;
             // Strip any unexpected `value` field defensively so plaintext secret bytes can never
             // be echoed to stdout even if a misbehaving proxy reflects request fields.
             let mut enveloped = ensure_headless_envelope(payload);
@@ -2561,6 +2671,16 @@ async fn exec_domains(action: CloudDomainsCommand) -> Result<(), CloudError> {
     }
 }
 
+fn map_remote_exit_code(remote_exit: i64) -> u8 {
+    if remote_exit == 0 {
+        0
+    } else if remote_exit < 0 {
+        1
+    } else {
+        u8::try_from(remote_exit.min(255)).unwrap_or(1)
+    }
+}
+
 async fn exec_workspace_cmd(args: CloudExecArgs) -> Result<ExitCode, CloudError> {
     let cfg = resolve_cloud_config(args.cloud_url.as_deref(), args.json)?;
     let client = build_http_client(Some(Duration::from_secs(120)))?;
@@ -2578,7 +2698,7 @@ async fn exec_workspace_cmd(args: CloudExecArgs) -> Result<ExitCode, CloudError>
         .get("exit_code")
         .and_then(Value::as_i64)
         .unwrap_or(0);
-    let exit_u8 = u8::try_from(remote_exit.clamp(0, 255)).unwrap_or(1);
+    let exit_u8 = map_remote_exit_code(remote_exit);
 
     if args.json {
         let mut enveloped = ensure_headless_envelope(payload);
@@ -2664,13 +2784,223 @@ impl Drop for RawModeGuard {
     }
 }
 
+/// Cancellable `AsyncRead` wrapper over process stdin for interactive console sessions.
+///
+/// Using `tokio::io::stdin()` spawns a blocking task on Tokio's blocking pool that cannot be
+/// interrupted when the WebSocket closes, causing `Runtime::drop` to hang until the user presses
+/// a key. On Unix, this reader uses a dedicated `std::thread` with `libc::poll` over
+/// `[STDIN_FILENO, wake_pipe_read_fd]` so stdin file flags (e.g. `O_NONBLOCK`) are never mutated
+/// and dropping the reader wakes and joins the thread immediately.
+struct ConsoleStdinReader {
+    rx: mpsc::UnboundedReceiver<std::io::Result<Vec<u8>>>,
+    pending: Vec<u8>,
+    pending_pos: usize,
+    #[cfg(unix)]
+    wake_write_fd: libc::c_int,
+    #[cfg(unix)]
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ConsoleStdinReader {
+    fn spawn() -> Result<Self, CloudError> {
+        let (tx, rx) = mpsc::unbounded_channel();
+
+        #[cfg(unix)]
+        {
+            let mut pipe_fds = [0 as libc::c_int; 2];
+            // SAFETY: `pipe_fds` is a valid 2-element array for `libc::pipe`.
+            if unsafe { libc::pipe(pipe_fds.as_mut_ptr()) } != 0 {
+                return Err(CloudError::Transport {
+                    message: format!(
+                        "failed creating console stdin wake pipe: {}",
+                        std::io::Error::last_os_error()
+                    ),
+                });
+            }
+            let wake_read_fd = pipe_fds[0];
+            let wake_write_fd = pipe_fds[1];
+            // SAFETY: setting `FD_CLOEXEC` on newly created pipe descriptors.
+            unsafe {
+                let _ = libc::fcntl(wake_read_fd, libc::F_SETFD, libc::FD_CLOEXEC);
+                let _ = libc::fcntl(wake_write_fd, libc::F_SETFD, libc::FD_CLOEXEC);
+            }
+
+            let handle = std::thread::Builder::new()
+                .name("starness-console-stdin".to_owned())
+                .spawn(move || {
+                    let mut buf = [0_u8; 4096];
+                    loop {
+                        let mut pfds = [
+                            libc::pollfd {
+                                fd: libc::STDIN_FILENO,
+                                events: libc::POLLIN,
+                                revents: 0,
+                            },
+                            libc::pollfd {
+                                fd: wake_read_fd,
+                                events: libc::POLLIN,
+                                revents: 0,
+                            },
+                        ];
+                        // SAFETY: `pfds` points to 2 valid `pollfd` entries.
+                        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
+                        if rc < 0 {
+                            let err = std::io::Error::last_os_error();
+                            if err.kind() == std::io::ErrorKind::Interrupted {
+                                continue;
+                            }
+                            let _ = tx.send(Err(err));
+                            break;
+                        }
+                        if pfds[1].revents != 0 {
+                            break;
+                        }
+                        if (pfds[0].revents & libc::POLLNVAL) != 0 {
+                            break;
+                        }
+                        if (pfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+                            // SAFETY: reading into `buf` from `STDIN_FILENO`.
+                            let n = unsafe {
+                                libc::read(
+                                    libc::STDIN_FILENO,
+                                    buf.as_mut_ptr().cast::<libc::c_void>(),
+                                    buf.len(),
+                                )
+                            };
+                            if n > 0 {
+                                #[allow(clippy::cast_sign_loss)]
+                                if tx.send(Ok(buf[..n as usize].to_vec())).is_err() {
+                                    break;
+                                }
+                            } else if n == 0 {
+                                break;
+                            } else {
+                                let err = std::io::Error::last_os_error();
+                                if err.kind() == std::io::ErrorKind::Interrupted {
+                                    continue;
+                                }
+                                let _ = tx.send(Err(err));
+                                break;
+                            }
+                        }
+                    }
+                    // SAFETY: thread uniquely owns `wake_read_fd`.
+                    unsafe {
+                        let _ = libc::close(wake_read_fd);
+                    }
+                })
+                .map_err(|e| {
+                    // SAFETY: cleaning up both pipe fds when thread spawn fails.
+                    unsafe {
+                        let _ = libc::close(wake_read_fd);
+                        let _ = libc::close(wake_write_fd);
+                    }
+                    CloudError::Transport {
+                        message: format!("failed spawning console stdin reader thread: {e}"),
+                    }
+                })?;
+
+            Ok(Self {
+                rx,
+                pending: Vec::new(),
+                pending_pos: 0,
+                wake_write_fd,
+                handle: Some(handle),
+            })
+        }
+
+        #[cfg(not(unix))]
+        {
+            let _ = std::thread::Builder::new()
+                .name("starness-console-stdin".to_owned())
+                .spawn(move || {
+                    let mut stdin = std::io::stdin();
+                    let mut buf = [0_u8; 4096];
+                    loop {
+                        match stdin.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                if tx.send(Ok(buf[..n].to_vec())).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(e) => {
+                                let _ = tx.send(Err(e));
+                                break;
+                            }
+                        }
+                    }
+                })
+                .map_err(|e| CloudError::Transport {
+                    message: format!("failed spawning console stdin reader thread: {e}"),
+                })?;
+            Ok(Self {
+                rx,
+                pending: Vec::new(),
+                pending_pos: 0,
+            })
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ConsoleStdinReader {
+    fn drop(&mut self) {
+        let byte = [1_u8];
+        // SAFETY: waking and closing the write end of our private wake pipe.
+        unsafe {
+            let _ = libc::write(self.wake_write_fd, byte.as_ptr().cast::<libc::c_void>(), 1);
+            let _ = libc::close(self.wake_write_fd);
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl AsyncRead for ConsoleStdinReader {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        if this.pending_pos < this.pending.len() {
+            let avail = &this.pending[this.pending_pos..];
+            let to_copy = avail.len().min(buf.remaining());
+            buf.put_slice(&avail[..to_copy]);
+            this.pending_pos += to_copy;
+            if this.pending_pos >= this.pending.len() {
+                this.pending.clear();
+                this.pending_pos = 0;
+            }
+            return std::task::Poll::Ready(Ok(()));
+        }
+
+        match this.rx.poll_recv(cx) {
+            std::task::Poll::Pending => std::task::Poll::Pending,
+            std::task::Poll::Ready(None) => std::task::Poll::Ready(Ok(())),
+            std::task::Poll::Ready(Some(Err(e))) => std::task::Poll::Ready(Err(e)),
+            std::task::Poll::Ready(Some(Ok(chunk))) => {
+                let to_copy = chunk.len().min(buf.remaining());
+                buf.put_slice(&chunk[..to_copy]);
+                if to_copy < chunk.len() {
+                    this.pending = chunk;
+                    this.pending_pos = to_copy;
+                }
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+    }
+}
+
 async fn run_console_ws_session<S, R, W>(
     ws_stream: S,
     mut input: R,
     mut output: W,
     mut resize_rx: mpsc::UnboundedReceiver<(u16, u16)>,
     initial_size: Option<(u16, u16)>,
-    raw_mode: bool,
 ) -> Result<(), CloudError>
 where
     S: futures::Stream<Item = Result<WsMessage, tokio_tungstenite::tungstenite::Error>>
@@ -2757,14 +3087,25 @@ where
                         })?;
                 }
             }
-            _ = tokio::signal::ctrl_c(), if !raw_mode => {
-                let _ = ws_tx.send(WsMessage::Close(None)).await;
+            // Keep `ctrl_c()` active even in raw mode: keyboard Ctrl-C sends raw byte `0x03`
+            // on stdin (forwarded to the remote PTY), whereas an external OS `SIGINT` must
+            // cleanly exit and drop `RawModeGuard` to restore cooked terminal mode.
+            _ = tokio::signal::ctrl_c() => {
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(200),
+                    ws_tx.send(WsMessage::Close(None)),
+                )
+                .await;
                 return Err(CloudError::Interrupted);
             }
         }
     }
 
-    let _ = ws_tx.send(WsMessage::Close(None)).await;
+    let _ = tokio::time::timeout(
+        Duration::from_millis(200),
+        ws_tx.send(WsMessage::Close(None)),
+    )
+    .await;
     Ok(())
 }
 
@@ -2825,13 +3166,13 @@ async fn exec_console(args: ConsoleArgs) -> Result<(), CloudError> {
         None
     };
 
+    let stdin_reader = ConsoleStdinReader::spawn()?;
     let result = run_console_ws_session(
         ws_stream,
-        tokio::io::stdin(),
+        stdin_reader,
         tokio::io::stdout(),
         resize_rx,
         initial_size,
-        is_tty,
     )
     .await;
 
@@ -3055,18 +3396,118 @@ x = X
     }
 
     #[test]
-    fn in_memory_token_store_round_trips_and_clears_secret() {
+    fn is_safe_browser_url_allows_only_http_and_https() {
+        assert!(is_safe_browser_url("https://starness.cloud/device?code=ABCD"));
+        assert!(is_safe_browser_url("http://127.0.0.1:8080/device"));
+        assert!(!is_safe_browser_url("file:///etc/passwd"));
+        assert!(!is_safe_browser_url("javascript:alert(1)"));
+        assert!(!is_safe_browser_url("data:text/html,<script>alert(1)</script>"));
+        assert!(!is_safe_browser_url("ftp://example.com/file"));
+        assert!(!is_safe_browser_url(""));
+    }
+
+    #[test]
+    fn map_remote_exit_code_never_clamps_negative_to_zero() {
+        assert_eq!(map_remote_exit_code(0), 0);
+        assert_eq!(map_remote_exit_code(-1), 1);
+        assert_eq!(map_remote_exit_code(-137), 1);
+        assert_eq!(map_remote_exit_code(42), 42);
+        assert_eq!(map_remote_exit_code(300), 255);
+    }
+
+    #[test]
+    fn scrub_secret_from_error_redacts_echoed_secret_bytes() {
+        let raw_secret = "sk_live_super_secret_echo_99999";
+        let err = CloudError::Api {
+            status: 500,
+            code: "server_error".to_owned(),
+            message: format!("proxy echoed body containing {raw_secret} twice: {raw_secret}"),
+        };
+        let scrubbed = scrub_secret_from_error(err, raw_secret);
+        let msg = scrubbed.message();
+        assert!(!msg.contains(raw_secret), "secret leaked in message: {msg}");
+        assert_eq!(
+            msg,
+            "proxy echoed body containing [REDACTED] twice: [REDACTED]"
+        );
+    }
+
+    #[tokio::test]
+    async fn login_resolve_logout_with_store_round_trip() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            for idx in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0_u8; 4096];
+                let _ = stream.read(&mut buf).await.unwrap();
+                let body = if idx == 0 {
+                    json!({
+                        "device_code": "dev_unit_1",
+                        "user_code": "UNIT-1234",
+                        "verification_uri": format!("http://{addr}/device"),
+                        "expires_in": 60,
+                        "interval_ms": 1,
+                    })
+                } else {
+                    json!({
+                        "access_token": "st_pat_behavioral_store_token_777",
+                        "org": { "slug": "acme" }
+                    })
+                };
+                let bytes = serde_json::to_vec(&body).unwrap();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    bytes.len()
+                );
+                stream.write_all(resp.as_bytes()).await.unwrap();
+                stream.write_all(&bytes).await.unwrap();
+                stream.flush().await.unwrap();
+            }
+        });
+
         let store = InMemoryTokenStore::default();
-        assert!(store.get().unwrap().is_none());
-        let secret = SecretString::from("st_pat_in_memory_unit_token".to_owned());
-        store.set(&secret).unwrap();
+        let base_url = format!("http://{addr}");
+        exec_login_with_store(
+            LoginArgs {
+                no_browser: true,
+                status: false,
+                cloud_url: Some(base_url.clone()),
+                json: false,
+            },
+            &store,
+        )
+        .await
+        .unwrap();
+        server.await.unwrap();
+
         assert_eq!(
             store.get().unwrap().unwrap().expose_secret(),
-            "st_pat_in_memory_unit_token"
+            "st_pat_behavioral_store_token_777"
         );
-        assert!(store.delete().unwrap());
-        assert!(!store.delete().unwrap());
+
+        let env_token_unset = std::env::var(ENV_CLOUD_TOKEN)
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .is_none();
+        if env_token_unset {
+            let (cfg, src) =
+                resolve_cloud_config_with_store(Some(&base_url), true, &store).unwrap();
+            assert_eq!(src, TokenSource::Keyring);
+            assert_eq!(
+                cfg.token.expose_secret(),
+                "st_pat_behavioral_store_token_777"
+            );
+        }
+
+        exec_logout_with_store(LogoutArgs { json: false }, &store).unwrap();
         assert!(store.get().unwrap().is_none());
+
+        if env_token_unset {
+            let err = resolve_cloud_config_with_store(Some(&base_url), true, &store).unwrap_err();
+            assert_eq!(err.code(), "auth_required");
+        }
     }
 
     #[tokio::test]
@@ -3135,7 +3576,6 @@ x = X
             stdout_writer,
             resize_rx,
             Some((80, 24)),
-            false,
         )
         .await
         .unwrap();

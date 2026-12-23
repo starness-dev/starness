@@ -97,7 +97,7 @@ Always verify before executing any external calls:
 1. **`starness check <file.star>`** — Static typecheck, graph reachability, dangling `StateId`s, duplicate MCP tools, `secret(...)`-in-`context` check, and `@starness/test` / `@starness/eval` validation (use `--no-tests` / `--no-evals` to skip when checking globs). Fix every error here first.
 2. **`starness test <file_test.star>`** — Run deterministic offline `@starness/test` scenarios (sealed stubs, `stub_sequence`, virtual clock `advance_time`, post-run `expect` assertions) with zero API spend.
 3. **`starness diagram <file.star>`** — Inspect the Mermaid `stateDiagram-v2` to confirm hierarchy, parallel regions, `on_done`/`on_error` branches, and terminal states match intent.
-4. **`starness run <file.star> --trace -`** (add `--context '{...}'`, `--events-stdin`, or `--atif trajectory.json` for Harbor ATIF export) — Inspect lossless JSONL trace records (`started`, `transition`, `service_started`, `service_finished`, `service_progress`).
+4. **`starness run <file.star> --trace -`** (add `--context '{...}'`, `--events-stdin`, or `--atif trajectory.json` for Harbor ATIF export) — Inspect lossless JSONL trace records (`started`, `transition`, `service_started`, `service_progress`, `service_finished`).
 5. **`starness eval <file_eval.star> --out <dir>`** *(optional, live)* — Run budgeted `@starness/eval` suites over inline, JSONL, or Harbor task datasets and compare regressions with `--compare baseline/summary.json`.
 
 ### Step 5: Deploy & Operate on Starness Cloud (Six-Step Loop)
