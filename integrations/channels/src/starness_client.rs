@@ -288,7 +288,7 @@ impl StarnessClient {
         resp.json().await.context("invalid JSON from /health")
     }
 
-    /// Create or reuse an instance (`POST /machines/:machine/instances` with `idempotent = true`).
+    /// Create or reuse an instance (`POST /statecharts/:machine/instances` with `idempotent = true`).
     pub async fn ensure_instance(
         &self,
         machine: &str,
@@ -297,7 +297,7 @@ impl StarnessClient {
     ) -> Result<Value> {
         validate_path_segment("machine", machine)?;
         validate_path_segment("instance_id", instance_id)?;
-        let url = format!("{}/machines/{machine}/instances", self.base_url);
+        let url = format!("{}/statecharts/{machine}/instances", self.base_url);
         let body = CreateInstanceBody {
             id: instance_id,
             idempotent: true,
@@ -325,7 +325,7 @@ impl StarnessClient {
             .context("invalid JSON from POST /instances")
     }
 
-    /// Fetch an instance snapshot (`GET /machines/:machine/instances/:id`).
+    /// Fetch an instance snapshot (`GET /statecharts/:machine/instances/:id`).
     ///
     /// Returns `Ok(None)` when the server responds with `404 Not Found`, `Err(AuthError)` on
     /// `401`/`403`, and `Err` on other non-2xx or transport errors.
@@ -333,7 +333,7 @@ impl StarnessClient {
         validate_path_segment("machine", machine)?;
         validate_path_segment("instance_id", instance_id)?;
         let url = format!(
-            "{}/machines/{machine}/instances/{instance_id}",
+            "{}/statecharts/{machine}/instances/{instance_id}",
             self.base_url
         );
         let resp = self
@@ -363,7 +363,7 @@ impl StarnessClient {
         Ok(Some(body))
     }
 
-    /// Dispatch an event to an instance (`POST /machines/:machine/instances/:id/events`).
+    /// Dispatch an event to an instance (`POST /statecharts/:machine/instances/:id/events`).
     pub async fn send_event(
         &self,
         machine: &str,
@@ -373,7 +373,7 @@ impl StarnessClient {
         validate_path_segment("machine", machine)?;
         validate_path_segment("instance_id", instance_id)?;
         let url = format!(
-            "{}/machines/{machine}/instances/{instance_id}/events",
+            "{}/statecharts/{machine}/instances/{instance_id}/events",
             self.base_url
         );
         let resp = self
@@ -398,7 +398,7 @@ impl StarnessClient {
             .context("invalid JSON from POST /events")
     }
 
-    /// Subscribe to `GET /machines/:machine/instances/:id/trace` (SSE) and forward parsed
+    /// Subscribe to `GET /statecharts/:machine/instances/:id/trace` (SSE) and forward parsed
     /// [`TraceMessage`] records into `tx` until the stream closes or `cancel` fires.
     pub async fn stream_trace(
         &self,
@@ -411,7 +411,7 @@ impl StarnessClient {
             .await
     }
 
-    /// Subscribe to `GET /machines/:machine/instances/:id/trace?after=<after_seq>` (SSE)
+    /// Subscribe to `GET /statecharts/:machine/instances/:id/trace?after=<after_seq>` (SSE)
     /// with `Last-Event-ID: <after_seq>`, decoding UTF-8 safely across chunk boundaries and
     /// skipping any boundary event with `0 < seq <= after_seq`.
     ///
@@ -427,7 +427,7 @@ impl StarnessClient {
         validate_path_segment("machine", machine)?;
         validate_path_segment("instance_id", instance_id)?;
         let url = format!(
-            "{}/machines/{machine}/instances/{instance_id}/trace?after={since_seq}",
+            "{}/statecharts/{machine}/instances/{instance_id}/trace?after={since_seq}",
             self.base_url
         );
         let mut req = self

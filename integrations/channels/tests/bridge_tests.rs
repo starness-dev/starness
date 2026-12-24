@@ -558,13 +558,13 @@ async fn end_to_end_bridge_routes_messages_typing_and_replies() {
     let serve_state = MockServeState::default();
     let app = Router::new()
         .route("/health", get(mock_health))
-        .route("/machines/{machine}/instances", post(mock_ensure_instance))
+        .route("/statecharts/{machine}/instances", post(mock_ensure_instance))
         .route(
-            "/machines/{machine}/instances/{id}/events",
+            "/statecharts/{machine}/instances/{id}/events",
             post(mock_send_event),
         )
         .route(
-            "/machines/{machine}/instances/{id}/trace",
+            "/statecharts/{machine}/instances/{id}/trace",
             get(mock_trace_sse),
         )
         .with_state(serve_state.clone());
@@ -837,13 +837,13 @@ async fn bridge_normalizes_discord_react_shortcode_and_survives_reaction_errors(
 
     let app = Router::new()
         .route("/health", get(mock_health))
-        .route("/machines/{machine}/instances", post(mock_ensure_instance))
+        .route("/statecharts/{machine}/instances", post(mock_ensure_instance))
         .route(
-            "/machines/{machine}/instances/{id}/events",
+            "/statecharts/{machine}/instances/{id}/events",
             post(mock_send_event_shortcode),
         )
         .route(
-            "/machines/{machine}/instances/{id}/trace",
+            "/statecharts/{machine}/instances/{id}/trace",
             get(mock_trace_sse),
         )
         .with_state(serve_state);
@@ -968,13 +968,13 @@ async fn concurrent_overlapping_turns_route_by_turn_id_with_latest_fallback() {
 
     let app = Router::new()
         .route("/health", get(mock_health))
-        .route("/machines/{machine}/instances", post(mock_ensure_instance))
+        .route("/statecharts/{machine}/instances", post(mock_ensure_instance))
         .route(
-            "/machines/{machine}/instances/{id}/events",
+            "/statecharts/{machine}/instances/{id}/events",
             post(mock_overlapping_events),
         )
         .route(
-            "/machines/{machine}/instances/{id}/trace",
+            "/statecharts/{machine}/instances/{id}/trace",
             get(mock_trace_sse),
         )
         .with_state(serve_state);
@@ -1099,13 +1099,13 @@ async fn startup_reattaches_local_state_sessions_and_resumes_from_delivery_curso
 
     let app = Router::new()
         .route("/health", get(mock_health))
-        .route("/machines/{machine}/instances", post(mock_ensure_instance))
+        .route("/statecharts/{machine}/instances", post(mock_ensure_instance))
         .route(
-            "/machines/{machine}/instances/{id}/events",
+            "/statecharts/{machine}/instances/{id}/events",
             post(mock_send_event),
         )
         .route(
-            "/machines/{machine}/instances/{id}/trace",
+            "/statecharts/{machine}/instances/{id}/trace",
             get(mock_trace_sse),
         )
         .with_state(serve_state.clone());
@@ -1244,7 +1244,7 @@ async fn sse_reconnect_resumes_from_local_cursor_without_replaying_old_frames() 
     let app = Router::new()
         .route("/health", get(mock_health))
         .route(
-            "/machines/{machine}/instances/{id}/trace",
+            "/statecharts/{machine}/instances/{id}/trace",
             get(mock_flaky_sse),
         )
         .with_state(serve_state.clone());
@@ -1338,7 +1338,7 @@ async fn completed_and_purged_sessions_cleanup_state_and_do_not_spin_reconnects(
     let app = Router::new()
         .route("/health", get(mock_health))
         .route(
-            "/machines/{machine}/instances/{id}",
+            "/statecharts/{machine}/instances/{id}",
             get(move |Path((_m, id)): Path<(String, String)>| {
                 let c = Arc::clone(&checks_for_route);
                 async move {
@@ -1355,7 +1355,7 @@ async fn completed_and_purged_sessions_cleanup_state_and_do_not_spin_reconnects(
             }),
         )
         .route(
-            "/machines/{machine}/instances/{id}/trace",
+            "/statecharts/{machine}/instances/{id}/trace",
             get(mock_empty_or_404_sse),
         )
         .with_state(serve_state.clone());
@@ -1504,11 +1504,11 @@ async fn failed_outbound_delivery_does_not_advance_cursor_and_retries_on_reconne
     let app = Router::new()
         .route("/health", get(mock_health))
         .route(
-            "/machines/{machine}/instances/{id}",
+            "/statecharts/{machine}/instances/{id}",
             get(|| async { Json(json!({"id": "retry-1", "status": "waiting", "done": false})) }),
         )
         .route(
-            "/machines/{machine}/instances/{id}/trace",
+            "/statecharts/{machine}/instances/{id}/trace",
             get(mock_retry_sse),
         )
         .with_state(serve_state.clone());
@@ -1581,7 +1581,7 @@ async fn starness_client_sends_bearer_token_when_configured() {
 
     let app = Router::new()
         .route(
-            "/machines/{machine}/instances",
+            "/statecharts/{machine}/instances",
             post(move |headers: HeaderMap| {
                 let l = Arc::clone(&log_ensure);
                 async move {
@@ -1595,7 +1595,7 @@ async fn starness_client_sends_bearer_token_when_configured() {
             }),
         )
         .route(
-            "/machines/{machine}/instances/{id}",
+            "/statecharts/{machine}/instances/{id}",
             get(move |headers: HeaderMap| {
                 let l = Arc::clone(&log_get);
                 async move {
@@ -1609,7 +1609,7 @@ async fn starness_client_sends_bearer_token_when_configured() {
             }),
         )
         .route(
-            "/machines/{machine}/instances/{id}/events",
+            "/statecharts/{machine}/instances/{id}/events",
             post(move |headers: HeaderMap| {
                 let l = Arc::clone(&log_event);
                 async move {
@@ -1623,7 +1623,7 @@ async fn starness_client_sends_bearer_token_when_configured() {
             }),
         )
         .route(
-            "/machines/{machine}/instances/{id}/trace",
+            "/statecharts/{machine}/instances/{id}/trace",
             get(move |headers: HeaderMap| {
                 let l = Arc::clone(&log_trace);
                 async move {
@@ -1728,18 +1728,18 @@ async fn re_messaging_terminal_instance_does_not_replay_or_send_event() {
     let app = Router::new()
         .route("/health", get(mock_health))
         .route(
-            "/machines/{machine}/instances",
+            "/statecharts/{machine}/instances",
             post(|Json(body): Json<Value>| async move {
                 let id = body["id"].as_str().unwrap_or("inst").to_string();
                 Json(json!({"id": id, "status": "completed", "done": true}))
             }),
         )
         .route(
-            "/machines/{machine}/instances/{id}/events",
+            "/statecharts/{machine}/instances/{id}/events",
             post(mock_send_event),
         )
         .route(
-            "/machines/{machine}/instances/{id}/trace",
+            "/statecharts/{machine}/instances/{id}/trace",
             get(mock_trace_sse),
         )
         .with_state(serve_state.clone());
@@ -1875,11 +1875,11 @@ async fn send_final_partial_delivery_and_undelivered_do_not_resend_and_advance_c
         let app = Router::new()
             .route("/health", get(mock_health))
             .route(
-                "/machines/{machine}/instances/{id}",
+                "/statecharts/{machine}/instances/{id}",
                 get(|| async { Json(json!({"id": "nr", "status": "waiting", "done": false})) }),
             )
             .route(
-                "/machines/{machine}/instances/{id}/trace",
+                "/statecharts/{machine}/instances/{id}/trace",
                 get(mock_trace_sse),
             )
             .with_state(serve_state.clone());
@@ -1967,7 +1967,7 @@ async fn restarted_persisted_anchor_omits_empty_in_reply_to_and_references() {
     let app = Router::new()
         .route("/health", get(mock_health))
         .route(
-            "/machines/{machine}/instances/{id}/trace",
+            "/statecharts/{machine}/instances/{id}/trace",
             get(mock_trace_sse),
         )
         .with_state(serve_state);
@@ -2043,7 +2043,7 @@ async fn sse_auth_error_401_stops_retrying_and_preserves_persisted_cursor() {
     let app = Router::new()
         .route("/health", get(mock_health))
         .route(
-            "/machines/{machine}/instances/{id}/trace",
+            "/statecharts/{machine}/instances/{id}/trace",
             get(move || {
                 let c = Arc::clone(&attempts_route);
                 async move {
@@ -2140,7 +2140,7 @@ async fn starness_client_debug_redacts_auth_token_and_rejects_invalid_path_segme
 
     // Verify 403 maps cleanly to typed `AuthError`.
     let app = Router::new().route(
-        "/machines/{machine}/instances/{id}",
+        "/statecharts/{machine}/instances/{id}",
         get(|| async { (axum::http::StatusCode::FORBIDDEN, "denied") }),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2162,7 +2162,7 @@ async fn sse_stream_decodes_split_multibyte_utf8_chunks_and_eof_frame() {
     use axum::response::Response;
 
     let app = Router::new().route(
-        "/machines/{machine}/instances/{id}/trace",
+        "/statecharts/{machine}/instances/{id}/trace",
         get(|| async {
             let wire = concat!(
                 "id: 1\n",

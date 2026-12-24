@@ -117,19 +117,21 @@ async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export async function listMachines(): Promise<MachineSummary[]> {
-  const data = await fetchJson<{ machines: MachineSummary[] }>("/machines");
-  return data.machines ?? [];
+  const data = await fetchJson<{ statecharts?: MachineSummary[]; machines?: MachineSummary[] }>(
+    "/statecharts",
+  );
+  return data.statecharts ?? data.machines ?? [];
 }
 
 export async function getDiagram(machineId: string): Promise<string> {
-  const res = await authFetch(`/machines/${encodeURIComponent(machineId)}/diagram`);
+  const res = await authFetch(`/statecharts/${encodeURIComponent(machineId)}/diagram`);
   if (!res.ok) return "";
   return res.text();
 }
 
 export async function listInstances(machineId: string): Promise<InstanceSnapshot[]> {
   const data = await fetchJson<{ instances: InstanceSnapshot[] }>(
-    `/machines/${encodeURIComponent(machineId)}/instances`,
+    `/statecharts/${encodeURIComponent(machineId)}/instances`,
   );
   return data.instances ?? [];
 }
@@ -139,7 +141,7 @@ export async function createInstance(
   context?: Record<string, unknown>,
 ): Promise<InstanceSnapshot> {
   return fetchJson<InstanceSnapshot>(
-    `/machines/${encodeURIComponent(machineId)}/instances`,
+    `/statecharts/${encodeURIComponent(machineId)}/instances`,
     {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -153,7 +155,7 @@ export async function getInstance(
   instanceId: string,
 ): Promise<InstanceSnapshot> {
   return fetchJson<InstanceSnapshot>(
-    `/machines/${encodeURIComponent(machineId)}/instances/${encodeURIComponent(instanceId)}`,
+    `/statecharts/${encodeURIComponent(machineId)}/instances/${encodeURIComponent(instanceId)}`,
   );
 }
 
@@ -165,7 +167,7 @@ export async function sendEvent(
 ): Promise<InstanceSnapshot> {
   const body = { type: eventType, ...(payload ?? {}) };
   return fetchJson<InstanceSnapshot>(
-    `/machines/${encodeURIComponent(machineId)}/instances/${encodeURIComponent(instanceId)}/events`,
+    `/statecharts/${encodeURIComponent(machineId)}/instances/${encodeURIComponent(instanceId)}/events`,
     {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -179,7 +181,7 @@ export async function cancelInstance(
   instanceId: string,
 ): Promise<void> {
   await fetchJson(
-    `/machines/${encodeURIComponent(machineId)}/instances/${encodeURIComponent(instanceId)}`,
+    `/statecharts/${encodeURIComponent(machineId)}/instances/${encodeURIComponent(instanceId)}`,
     { method: "DELETE" },
   );
 }
@@ -199,7 +201,7 @@ export async function uploadInstanceFile(
     headers["content-type"] = ct;
   }
   return fetchJson<UploadedFile>(
-    `/machines/${encodeURIComponent(machineId)}/instances/${encodeURIComponent(instanceId)}/files`,
+    `/statecharts/${encodeURIComponent(machineId)}/instances/${encodeURIComponent(instanceId)}/files`,
     {
       method: "POST",
       headers,
@@ -215,7 +217,7 @@ export async function downloadInstanceFile(
   blobId: string,
 ): Promise<{ blob: Blob; filename: string | null }> {
   const res = await authFetch(
-    `/machines/${encodeURIComponent(machineId)}/instances/${encodeURIComponent(instanceId)}/files/${encodeURIComponent(blobId)}`,
+    `/statecharts/${encodeURIComponent(machineId)}/instances/${encodeURIComponent(instanceId)}/files/${encodeURIComponent(blobId)}`,
   );
   if (res.status === 401) {
     throw new UnauthorizedError();
@@ -246,7 +248,7 @@ export function subscribeInstanceTrace(
   onRecord: (rec: TraceRecord) => void,
   onUnauthorized?: () => void,
 ): () => void {
-  const url = `/machines/${encodeURIComponent(machineId)}/instances/${encodeURIComponent(instanceId)}/trace`;
+  const url = `/statecharts/${encodeURIComponent(machineId)}/instances/${encodeURIComponent(instanceId)}/trace`;
   const token = getAuthToken();
 
   if (!token) {

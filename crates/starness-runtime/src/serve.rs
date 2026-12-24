@@ -1327,7 +1327,7 @@ async fn dispatch_http_request(
                 Ok(res.not_found("MCP service is not initialized".to_owned()))
             }
         }
-        (_, ["machines", machine_id, "mcp"]) => {
+        (_, ["statecharts" | "machines", machine_id, "mcp"]) => {
             let svc = catalog
                 .mcp
                 .as_ref()
@@ -1368,6 +1368,7 @@ async fn dispatch_http_request(
                     &json!({
                         "ok": true,
                         "db": target,
+                        "statecharts": machine_ids,
                         "machines": machine_ids,
                         "live_instances": state.live_count(),
                         "in_flight_invokes": state.in_flight_invokes(),
@@ -1408,7 +1409,7 @@ async fn dispatch_http_request(
             stream_global_trace(state, after_rowid, wants_jsonl, follow, res.cors_origin)
         }
 
-        ("GET", ["machines"]) => {
+        ("GET", ["statecharts" | "machines"]) => {
             let mut list = Vec::with_capacity(catalog.machines.len());
             for (id, reg) in &catalog.machines {
                 let counts = state
@@ -1417,12 +1418,15 @@ async fn dispatch_http_request(
                     .unwrap_or_default();
                 list.push(machine_summary_json(reg, &counts));
             }
-            Ok(res.json(StatusCode::OK, &json!({ "machines": list })))
+            Ok(res.json(
+                StatusCode::OK,
+                &json!({ "statecharts": list, "machines": list }),
+            ))
         }
 
-        ("GET", ["machines", machine_id]) => {
+        ("GET", ["statecharts" | "machines", machine_id]) => {
             let Some(reg) = catalog.machines.get(*machine_id) else {
-                return Ok(res.not_found(format!("machine `{machine_id}` is not registered")));
+                return Ok(res.not_found(format!("statechart `{machine_id}` is not registered")));
             };
             let counts = state
                 .store
@@ -1431,14 +1435,14 @@ async fn dispatch_http_request(
             Ok(res.json(StatusCode::OK, &machine_summary_json(reg, &counts)))
         }
 
-        ("GET", ["machines", machine_id, "diagram"]) => {
+        ("GET", ["statecharts" | "machines", machine_id, "diagram"]) => {
             let Some(reg) = catalog.machines.get(*machine_id) else {
                 return Ok(res.not_found(format!("machine `{machine_id}` is not registered")));
             };
             Ok(res.text(StatusCode::OK, "text/plain; charset=utf-8", &reg.diagram))
         }
 
-        ("POST", ["machines", machine_id, "instances"]) => {
+        ("POST", ["statecharts" | "machines", machine_id, "instances"]) => {
             let Some(reg) = catalog.machines.get(*machine_id).cloned() else {
                 return Ok(res.not_found(format!("machine `{machine_id}` is not registered")));
             };
@@ -1558,7 +1562,7 @@ async fn dispatch_http_request(
             Ok(res.json(StatusCode::CREATED, &enriched_instance_json(&reg, &created)?))
         }
 
-        ("GET", ["machines", machine_id, "instances"]) => {
+        ("GET", ["statecharts" | "machines", machine_id, "instances"]) => {
             if !catalog.machines.contains_key(*machine_id) {
                 return Ok(res.not_found(format!("machine `{machine_id}` is not registered")));
             }
@@ -1591,7 +1595,7 @@ async fn dispatch_http_request(
             ))
         }
 
-        ("GET", ["machines", machine_id, "instances", instance_id]) => {
+        ("GET", ["statecharts" | "machines", machine_id, "instances", instance_id]) => {
             let Some(reg) = catalog.machines.get(*machine_id).cloned() else {
                 if let Some(live) = state.get_live(machine_id, instance_id)
                     && !live.finalized.load(Ordering::SeqCst)
@@ -1617,8 +1621,8 @@ async fn dispatch_http_request(
 
         (
             "POST",
-            ["machines", machine_id, "instances", instance_id, "events" | "event"]
-            | ["machines", machine_id, "instances", instance_id, "events", _],
+            ["statecharts" | "machines", machine_id, "instances", instance_id, "events" | "event"]
+            | ["statecharts" | "machines", machine_id, "instances", instance_id, "events", _],
         ) => {
             let Some(reg) = catalog.machines.get(*machine_id).cloned() else {
                 return Ok(res.not_found(format!("machine `{machine_id}` is not registered")));
@@ -1677,7 +1681,7 @@ async fn dispatch_http_request(
             Ok(res.json(StatusCode::OK, &enriched_instance_json(&reg, &snap)?))
         }
 
-        ("POST", ["machines", machine_id, "instances", instance_id, "files"]) => {
+        ("POST", ["statecharts" | "machines", machine_id, "instances", instance_id, "files"]) => {
             if !catalog.machines.contains_key(*machine_id)
                 && state.get_live(machine_id, instance_id).is_none()
             {
@@ -1743,7 +1747,7 @@ async fn dispatch_http_request(
             Ok(res.json(StatusCode::CREATED, &serde_json::to_value(&blob_ref)?))
         }
 
-        ("GET", ["machines", machine_id, "instances", instance_id, "files"]) => {
+        ("GET", ["statecharts" | "machines", machine_id, "instances", instance_id, "files"]) => {
             if !catalog.machines.contains_key(*machine_id)
                 && state.get_live(machine_id, instance_id).is_none()
             {
@@ -1772,7 +1776,10 @@ async fn dispatch_http_request(
             Ok(res.json(StatusCode::OK, &serde_json::to_value(&blobs)?))
         }
 
-        ("GET", ["machines", machine_id, "instances", instance_id, "files", blob_id]) => {
+        (
+            "GET",
+            ["statecharts" | "machines", machine_id, "instances", instance_id, "files", blob_id],
+        ) => {
             if !catalog.machines.contains_key(*machine_id)
                 && state.get_live(machine_id, instance_id).is_none()
             {
@@ -1914,7 +1921,7 @@ async fn dispatch_http_request(
             ))
         }
 
-        ("POST", ["machines", machine_id, "instances", instance_id, "wake"]) => {
+        ("POST", ["statecharts" | "machines", machine_id, "instances", instance_id, "wake"]) => {
             let Some(reg) = catalog.machines.get(*machine_id).cloned() else {
                 return Ok(res.not_found(format!("machine `{machine_id}` is not registered")));
             };
@@ -1945,8 +1952,8 @@ async fn dispatch_http_request(
             }
         }
 
-        ("DELETE", ["machines", machine_id, "instances", instance_id])
-        | ("POST", ["machines", machine_id, "instances", instance_id, "cancel"]) => {
+        ("DELETE", ["statecharts" | "machines", machine_id, "instances", instance_id])
+        | ("POST", ["statecharts" | "machines", machine_id, "instances", instance_id, "cancel"]) => {
             if !catalog.machines.contains_key(*machine_id)
                 && state.get_live(machine_id, instance_id).is_none()
             {
@@ -2074,7 +2081,7 @@ async fn dispatch_http_request(
             Ok(res.json(StatusCode::OK, &serde_json::to_value(&existing)?))
         }
 
-        ("GET", ["machines", machine_id, "instances", instance_id, "trace"]) => {
+        ("GET", ["statecharts" | "machines", machine_id, "instances", instance_id, "trace"]) => {
             if !catalog.machines.contains_key(*machine_id)
                 && state.get_live(machine_id, instance_id).is_none()
             {
@@ -2131,7 +2138,7 @@ async fn dispatch_http_request(
             .await
         }
 
-        ("GET", ["machines", machine_id, "instances", instance_id, "usage"]) => {
+        ("GET", ["statecharts" | "machines", machine_id, "instances", instance_id, "usage"]) => {
             if !catalog.machines.contains_key(*machine_id)
                 && state.get_live(machine_id, instance_id).is_none()
             {
@@ -2502,22 +2509,22 @@ fn classify_auth_route<'a>(
         ("GET", [] | ["health"] | ["ui"] | ["ui", ..]) => None,
         ("POST", ["reload"]) => Some((AuthAction::Reload, None, None)),
         (_, ["mcp"]) => Some((AuthAction::Mcp, None, None)),
-        (_, ["machines", m, "mcp"]) => Some((AuthAction::Mcp, Some(m), None)),
-        ("POST", ["machines", m, "instances", id, "files"]) => {
+        (_, ["statecharts" | "machines", m, "mcp"]) => Some((AuthAction::Mcp, Some(m), None)),
+        ("POST", ["statecharts" | "machines", m, "instances", id, "files"]) => {
             Some((AuthAction::UploadBlob, Some(m), Some(id)))
         }
-        ("GET", ["machines", m, "instances", id, "files", _]) => {
+        ("GET", ["statecharts" | "machines", m, "instances", id, "files", _]) => {
             Some((AuthAction::DownloadBlob, Some(m), Some(id)))
         }
         (
             "POST",
-            ["machines", m, "instances", id, "events" | "event"]
-            | ["machines", m, "instances", id, "events", _],
+            ["statecharts" | "machines", m, "instances", id, "events" | "event"]
+            | ["statecharts" | "machines", m, "instances", id, "events", _],
         ) => Some((AuthAction::DispatchEvent, Some(m), Some(id))),
-        ("POST", ["machines", m, "instances"]) => {
+        ("POST", ["statecharts" | "machines", m, "instances"]) => {
             Some((AuthAction::DispatchEvent, Some(m), None))
         }
-        ("DELETE", ["machines", m, "instances", id]) => {
+        ("DELETE", ["statecharts" | "machines", m, "instances", id]) => {
             let purge = query_params
                 .get("purge")
                 .is_some_and(|v| v == "true" || v == "1");
@@ -2528,19 +2535,19 @@ fn classify_auth_route<'a>(
             };
             Some((action, Some(m), Some(id)))
         }
-        ("POST", ["machines", m, "instances", id, "cancel"]) => {
+        ("POST", ["statecharts" | "machines", m, "instances", id, "cancel"]) => {
             Some((AuthAction::CancelInstance, Some(m), Some(id)))
         }
         ("POST", ["internal", "timers", "tick"]) => {
             Some((AuthAction::InternalTimerTick, None, None))
         }
-        ("POST", ["machines", m, "instances", id, "wake"]) => {
+        ("POST", ["statecharts" | "machines", m, "instances", id, "wake"]) => {
             Some((AuthAction::InternalTimerTick, Some(m), Some(id)))
         }
-        ("GET", ["machines", m, "instances", id, ..]) => {
+        ("GET", ["statecharts" | "machines", m, "instances", id, ..]) => {
             Some((AuthAction::Read, Some(m), Some(id)))
         }
-        ("GET", ["machines", m, ..]) => Some((AuthAction::Read, Some(m), None)),
+        ("GET", ["statecharts" | "machines", m, ..]) => Some((AuthAction::Read, Some(m), None)),
         _ => Some((AuthAction::Read, None, None)),
     }
 }
@@ -2688,7 +2695,8 @@ fn format_content_disposition(filename: &str) -> String {
     }
 }
 
-/// Enriches an [`InstanceSnapshot`] JSON object with active `allowed_events` and resolved `ui` spec.
+/// Enriches an [`InstanceSnapshot`] JSON object with active `allowed_events`, typed
+/// `accepted_events` (including JSON payload schemas), `has_ui_view`, and resolved `ui` spec.
 fn enriched_instance_json(
     reg: &RegisteredMachine,
     snap: &InstanceSnapshot,
@@ -2710,7 +2718,27 @@ fn enriched_instance_json(
                 });
             (events, ui)
         };
+        let accepted_events: Vec<Value> = allowed_events
+            .iter()
+            .map(|ev_name| {
+                let ev_def = reg.chart.ir.schema.events.get(ev_name);
+                let mut entry = serde_json::Map::new();
+                entry.insert("name".to_owned(), json!(ev_name));
+                if let Some(schema) = ev_def
+                    .and_then(|d| d.payload_schema.as_ref())
+                    .map(|p| &p.json_schema)
+                {
+                    entry.insert("payload_schema".to_owned(), schema.clone());
+                }
+                if let Some(desc) = ev_def.and_then(|d| d.description.as_deref()) {
+                    entry.insert("description".to_owned(), json!(desc));
+                }
+                Value::Object(entry)
+            })
+            .collect();
         obj.insert("allowed_events".to_owned(), json!(allowed_events));
+        obj.insert("accepted_events".to_owned(), json!(accepted_events));
+        obj.insert("has_ui_view".to_owned(), json!(active_ui.is_some()));
         obj.insert("ui".to_owned(), active_ui.unwrap_or(Value::Null));
     }
     Ok(val)
@@ -7875,7 +7903,12 @@ chart = statechart(id = "extra", initial = S.idle, states = {S.idle: state()})
             &[],
         )
         .await;
-        assert_eq!(ev_st, 200);
+        assert_eq!(
+            ev_st,
+            200,
+            "unexpected event response: {}",
+            String::from_utf8_lossy(&ev_body)
+        );
         let ev_snap: Value = serde_json::from_slice(&ev_body).unwrap();
         assert_eq!(ev_snap["status"], "completed");
 
@@ -8027,5 +8060,91 @@ chart = statechart(
         shutdown.notify_waiters();
         server_task.await.unwrap().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn statecharts_routes_and_accepted_events_schemas_work_with_machines_alias() {
+        let src = r#"
+S = state_space("review", "approved")
+ReviewCtx = record(note = str)
+
+def on_approve(ctx, ev):
+    return ReviewCtx(note = ev.get("note", "approved"))
+
+chart = statechart(
+    id = "approval_flow",
+    initial = S.review,
+    context = ReviewCtx(note = ""),
+    states = {
+        S.review: state(on = [
+            transition(event = "APPROVE", target = S.approved, assign = on_approve),
+        ]),
+        S.approved: final_state(),
+    },
+)
+"#;
+        let compiled =
+            starness_starlark::compile_starlark_str("approval_flow.star", src, Some("chart"))
+                .unwrap();
+        let (listener, addr) = bind_serve_listener("127.0.0.1:0").await.unwrap();
+        let shutdown = Arc::new(Notify::new());
+        let server_task = tokio::spawn(serve_charts_http(
+            vec![ServeDefinition {
+                chart: compiled,
+                callbacks: HostCallbacks::new(),
+                ui_sheet: None,
+            }],
+            listener,
+            ServeOptions {
+                bind_addr: addr.to_string(),
+                shutdown: Some(Arc::clone(&shutdown)),
+                ..ServeOptions::default()
+            },
+        ));
+
+        let (list_st, _, list_body) = send_http_bytes(addr, "GET", "/statecharts", &[], &[]).await;
+        assert_eq!(list_st, 200);
+        let list_json: Value = serde_json::from_slice(&list_body).unwrap();
+        assert_eq!(list_json["statecharts"][0]["id"], "approval_flow");
+        assert_eq!(list_json["machines"][0]["id"], "approval_flow");
+
+        let (create_st, _, create_body) = send_http_bytes(
+            addr,
+            "POST",
+            "/statecharts/approval_flow/instances",
+            &[("content-type", "application/json")],
+            br#"{"id":"inst-1"}"#,
+        )
+        .await;
+        assert_eq!(create_st, 201);
+        let created: Value = serde_json::from_slice(&create_body).unwrap();
+        assert_eq!(created["status"], "waiting");
+        assert_eq!(created["has_ui_view"], false);
+        let accepted = created["accepted_events"].as_array().unwrap();
+        assert_eq!(accepted.len(), 1);
+        assert_eq!(accepted[0]["name"], "APPROVE");
+
+        // Deprecated `/machines/...` alias still works and advances the same instance.
+        let (ev_st, _, ev_body) = send_http_bytes(
+            addr,
+            "POST",
+            "/machines/approval_flow/instances/inst-1/events/APPROVE",
+            &[("content-type", "application/json")],
+            br#"{"note":"lgtm"}"#,
+        )
+        .await;
+        assert_eq!(
+            ev_st,
+            200,
+            "unexpected event response: {}",
+            String::from_utf8_lossy(&ev_body)
+        );
+        let after: Value = serde_json::from_slice(&ev_body).unwrap();
+        assert_eq!(after["status"], "completed");
+        assert_eq!(after["context"]["note"], "lgtm");
+        assert_eq!(after["accepted_events"], json!([]));
+
+        shutdown.notify_waiters();
+        server_task.await.unwrap().unwrap();
     }
 }
