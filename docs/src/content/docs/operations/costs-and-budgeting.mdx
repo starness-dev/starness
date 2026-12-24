@@ -62,7 +62,7 @@ Usage (3 calls): 14.2k total tokens (in=11.8k, out=2.4k, cache_read=6.0k) | cost
 
 - **Streaming traces (`--trace`)**: Every call emits a `usage_recorded` JSONL record with token pools (`input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens`, `reasoning_tokens`), cost provenance (`cost_source`), and running `totals`.
 - **Interactive TUI (`-i`)**: The Ratatui header displays a live token and cost ticker (`14.2k tok · $0.0412`).
-- **Durable hosting (`starness serve`)**: Usage events persist automatically in SQLite and are queryable at `GET /machines/:machine/instances/:id/usage` (even after completion or server restart).
+- **Durable hosting (`starness serve`)**: Usage events persist automatically in SQLite and are queryable at `GET /statecharts/:statechart/instances/:id/usage` (even after completion or server restart).
 
 ---
 

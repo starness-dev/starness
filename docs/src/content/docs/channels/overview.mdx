@@ -16,7 +16,7 @@ Connecting external chat channels to AI agents that can run shell commands (`@st
 ```mermaid
 flowchart LR
     Chat["Telegram · Slack · Discord · WhatsApp<br/>iMessage · Matrix · Email · Webhook"] <--> Bridge["starness-channels<br/>(integrations/channels)"]
-    Bridge -->|"POST /machines/:m/instances (idempotent)<br/>POST /instances/:id/events"| Serve["starness serve<br/>(HTTP + SSE + SQLite)"]
+    Bridge -->|"POST /statecharts/:s/instances (idempotent)<br/>POST /instances/:id/events"| Serve["starness serve<br/>(HTTP + SSE + SQLite)"]
     Serve -->|"GET /instances/:id/trace (SSE)<br/>service_started + transition"| Bridge
 ```
 

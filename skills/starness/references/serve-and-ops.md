@@ -53,37 +53,37 @@ starness serve examples/ --bind 127.0.0.1:8080 --db starness.db
 ```
 
 ### Lifecycle & Mental Model
-1. **Create an instance** (`POST /machines/:machine/instances`): Starts the machine in its initial state and returns an `InstanceSnapshot`. **The instance ID field is `.id`**.
-2. **Subscribe to live trace** (`GET /machines/:machine/instances/:id/trace`): Replays history from the start and streams live SSE events (`text/event-stream`, or pass `?format=jsonl`).
-3. **Dispatch events** (`POST /machines/:machine/instances/:id/events`): **Non-blocking!** It applies the synchronous transition (e.g., `gather_input` → `working.thinking`), kicks off any `invoke`s asynchronously in the background, and immediately returns the updated `InstanceSnapshot`.
-4. **Inspect current state** (`GET /machines/:machine/instances/:id`): Poll or fetch after an SSE `transition` event to read final `context`, `output`, and `status`:
+1. **Create an instance** (`POST /statecharts/:statechart/instances`; `/machines/:machine/instances` is kept as a temporary alias): Starts the statechart in its initial state and returns an `InstanceSnapshot`. **The instance ID field is `.id`**.
+2. **Subscribe to live trace** (`GET /statecharts/:statechart/instances/:id/trace`): Replays history from the start and streams live SSE events (`text/event-stream`, or pass `?format=jsonl`).
+3. **Dispatch events** (`POST /statecharts/:statechart/instances/:id/events`): **Non-blocking!** It applies the synchronous transition (e.g., `gather_input` → `working.thinking`), kicks off any `invoke`s asynchronously in the background, and immediately returns the updated `InstanceSnapshot`.
+4. **Inspect current state** (`GET /statecharts/:statechart/instances/:id`): Poll or fetch after an SSE `transition` event to read final `context`, `output`, `accepted_events` (names + payload JSON Schemas), `has_ui_view`, and `status`:
    - `active` — Non-final state with an `invoke` or `after` timer currently running.
    - `waiting` — Non-final quiescent state waiting on an external event (e.g., human approval or next `PROMPT`).
    - `completed` — Reached a top-level `final_state` (`done: true`).
    - `failed` — Terminated with an unhandled runtime error (`error` populated).
-   - `cancelled` — Stopped via `DELETE /machines/:machine/instances/:id`.
+   - `cancelled` — Stopped via `DELETE /statecharts/:statechart/instances/:id`.
 
 ### Complete `curl` Walkthrough
 
 ```bash
 # 1. Start an instance (optional: {"id":"pr-42","context":{...},"idempotent":true})
-ID=$(curl -s -X POST http://127.0.0.1:8080/machines/coding_session_llm/instances \
+ID=$(curl -s -X POST http://127.0.0.1:8080/statecharts/coding_session_llm/instances \
   -H 'content-type: application/json' -d '{}' | jq -r .id)
 
 # 2. Stream live tokens, tool calls, and transitions over SSE
-curl -N http://127.0.0.1:8080/machines/coding_session_llm/instances/$ID/trace &
+curl -N http://127.0.0.1:8080/statecharts/coding_session_llm/instances/$ID/trace &
 
 # 3. Send an event (non-blocking)
-curl -s -X POST http://127.0.0.1:8080/machines/coding_session_llm/instances/$ID/events \
+curl -s -X POST http://127.0.0.1:8080/statecharts/coding_session_llm/instances/$ID/events \
   -H 'content-type: application/json' \
   -d '{"type":"PROMPT","text":"Check git status with bash"}' | jq '{status, active_states}'
 
 # 4. Inspect snapshot once status returns to "waiting" or "completed"
-curl -s http://127.0.0.1:8080/machines/coding_session_llm/instances/$ID | jq '{status, active_states, context}'
+curl -s http://127.0.0.1:8080/statecharts/coding_session_llm/instances/$ID | jq '{status, active_states, accepted_events, context}'
 
 # 5. Cancel first, then optionally purge (requires --allow-purge on server startup)
-curl -s -X DELETE "http://127.0.0.1:8080/machines/coding_session_llm/instances/$ID"
-curl -s -X DELETE "http://127.0.0.1:8080/machines/coding_session_llm/instances/$ID?purge=true"
+curl -s -X DELETE "http://127.0.0.1:8080/statecharts/coding_session_llm/instances/$ID"
+curl -s -X DELETE "http://127.0.0.1:8080/statecharts/coding_session_llm/instances/$ID?purge=true"
 ```
 
 ### Security & Lifecycle Flags
@@ -97,20 +97,20 @@ curl -s -X DELETE "http://127.0.0.1:8080/machines/coding_session_llm/instances/$
 
 ### All HTTP Routes
 - `GET /ui` (or `GET /` with `Accept: text/html`) — Embedded Starness Studio (`@json-render/react` + `<MarkdownReview>` + Mermaid diagram + live SSE trace + bearer token unlock prompt). Set `STARNESS_UI_DIR` to serve a custom local build.
-- `GET /health` — Liveness, loaded machines, live actor count, DB target (public).
-- `GET /trace` — Server-wide SSE / JSONL firehose across all machines and instances.
-- `GET /machines` / `GET /machines/:machine` / `GET /machines/:machine/diagram`.
-- `POST /machines/:machine/instances` / `GET /machines/:machine/instances` (`?status=active|waiting|completed|failed|cancelled`).
-- `GET /machines/:machine/instances/:id` — Returns `InstanceSnapshot` enriched with active `ui` spec and `allowed_events`.
-- `DELETE /machines/:machine/instances/:id` — Cancel instance. With `?purge=true` (requires `--allow-purge` and terminal status; returns `403` if disabled or `409` if non-terminal), atomically deletes DB rows and drains blob objects from `object_store`.
-- `POST /machines/:machine/instances/:id/events` / `POST /machines/:machine/instances/:id/cancel`.
-- `POST /machines/:machine/instances/:id/wake` — Idempotent on-demand wakeup for due `WallEpochMs` timers (`next_wake_at_epoch_ms` on snapshots).
+- `GET /health` — Liveness, loaded statecharts, live actor count, DB target (public).
+- `GET /trace` — Server-wide SSE / JSONL firehose across all statecharts and instances.
+- `GET /statecharts` / `GET /statecharts/:statechart` / `GET /statecharts/:statechart/diagram` (`/machines/*` kept as temporary alias).
+- `POST /statecharts/:statechart/instances` / `GET /statecharts/:statechart/instances` (`?status=active|waiting|completed|failed|cancelled`).
+- `GET /statecharts/:statechart/instances/:id` — Returns `InstanceSnapshot` enriched with active `ui` spec, `has_ui_view`, `allowed_events`, and `accepted_events` (with payload JSON Schemas).
+- `DELETE /statecharts/:statechart/instances/:id` — Cancel instance. With `?purge=true` (requires `--allow-purge` and terminal status; returns `403` if disabled or `409` if non-terminal), atomically deletes DB rows and drains blob objects from `object_store`.
+- `POST /statecharts/:statechart/instances/:id/events` / `POST /statecharts/:statechart/instances/:id/cancel`.
+- `POST /statecharts/:statechart/instances/:id/wake` — Idempotent on-demand wakeup for due `WallEpochMs` timers (`next_wake_at_epoch_ms` on snapshots).
 - `POST /internal/timers/tick` — Bounded sweep using server clock (`{"limit"?: 1..=1000}`, default `100`; rejects unknown fields and `limit: 0` with `400`); returns `{checked, woken, failed, next_wake_at_epoch_ms}`.
 - External timer callbacks: set `STARNESS_TIMER_CALLBACK_URL` to have `starness serve` send idempotent HTTP `PUT` JSON updates (`action`, `machine`, `instance_id`, `timer_id`, `due_at_epoch_ms`, `next_wake_at_epoch_ms`) before releasing keep-awake leases. Set `STARNESS_TIMER_CALLBACK_TOKEN` for `Authorization: Bearer <token>` (falls back to `STARNESS_AI_GATEWAY_TOKEN` when unset).
-- `POST /machines/:machine/instances/:id/files` — Upload a file attachment (`X-Filename`, raw bytes up to 16 MiB); stores raw bytes in `<db_stem>.blobs/` (or custom `object_store`) and returns `BlobRef` (`{blob_id, sha256, name, mime, size}`; omits internal `path`) for passing in event payloads (e.g. `PromptInput` with `allow_attachments: true`, `files_field` default `"files"`).
-- `GET /machines/:machine/instances/:id/files` — List indexed `BlobRef` handles for the instance.
-- `GET /machines/:machine/instances/:id/files/:blob_id` — Download raw blob bytes with SHA-256 verification, `ETag`, `Content-Disposition: attachment`, `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox`, and `Cache-Control: private, no-store`.
-- `GET /machines/:machine/instances/:id/trace` (SSE or `?format=jsonl`).
+- `POST /statecharts/:statechart/instances/:id/files` — Upload a file attachment (`X-Filename`, raw bytes up to 16 MiB); stores raw bytes in `<db_stem>.blobs/` (or custom `object_store`) and returns `BlobRef` (`{blob_id, sha256, name, mime, size}`; omits internal `path`) for passing in event payloads (e.g. `PromptInput` with `allow_attachments: true`, `files_field` default `"files"`).
+- `GET /statecharts/:statechart/instances/:id/files` — List indexed `BlobRef` handles for the instance.
+- `GET /statecharts/:statechart/instances/:id/files/:blob_id` — Download raw blob bytes with SHA-256 verification, `ETag`, `Content-Disposition: attachment`, `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox`, and `Cache-Control: private, no-store`.
+- `GET /statecharts/:statechart/instances/:id/trace` (SSE or `?format=jsonl`).
 
 ---
 
@@ -166,19 +166,19 @@ Starness Cloud hosts `.star` workflows in managed workspaces with the same `sche
 starness check workflow.star --json
 starness test workflow_test.star --json
 
-# 3. Confirm org, wallet, and workspace
+# 3. Confirm org, wallet, and projects
 starness cloud status --json
 
-# 4. Bundle transitive load(...) files + sibling .ui.json and deploy
+# 4. Bundle transitive load(...) files + sibling .ui.json and deploy (upserts project from --project, starness.toml, or filename)
 starness cloud deploy workflow.star --json
 
-# 5. Execute remotely and wait for final snapshot + usage
-starness cloud run my_machine --input '{"prompt":"hello"}' --wait --json
+# 5. Execute remotely and stream typed milestones until waiting or terminal (--until final|<state>, --detach, --json --stream)
+starness cloud run my_statechart --input '{"prompt":"hello"}' --json
 
 # 6. Dispatch events, inspect traces, run one-shot commands, or open a terminal
-starness cloud send my_machine <instance_id> APPROVE --payload '{"reviewer":"alice"}' --json
-starness cloud logs my_machine <instance_id> --after 0 --limit 50 --json
-starness cloud logs my_machine <instance_id> -f
+starness cloud send my_statechart <instance_id> APPROVE --payload '{"reviewer":"alice"}' --json
+starness cloud logs my_statechart <instance_id> --after 0 --limit 50 --json
+starness cloud logs my_statechart <instance_id> -f
 starness cloud exec -- ls -la
 starness console
 ```
@@ -220,6 +220,6 @@ starness cloud domains list --json
 starness cloud domains delete workflows.example.com --json
 
 # One-shot command (propagates remote exit code) and interactive remote terminal
-starness cloud exec --workspace default -- uname -a
-starness console --workspace default
+starness cloud exec --project default -- uname -a
+starness console --project default
 ```

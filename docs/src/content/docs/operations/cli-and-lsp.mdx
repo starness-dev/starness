@@ -21,8 +21,8 @@ description: Every starness subcommand plus the built-in Starlark Language Serve
 | `starness auth <login\|status\|logout> <MCP_URL>` | Authenticate against OAuth 2.1 PKCE remote MCP servers and store tokens in the OS Keychain. |
 | `starness login [--no-browser] [--status] [--json]` | Authenticate with Starness Cloud via OAuth 2.0 Device Authorization and store the token in the OS keyring (`starness.cloud`). Use `starness logout` to clear stored credentials. |
 | `starness cloud <status\|deploy\|run\|send\|logs\|secrets\|triggers\|domains\|exec\|console>` | Manage Starness Cloud workspaces, deployments, runs, events, trace logs, workspace secrets, webhook/cron triggers, custom domains, one-shot `exec`, and interactive `console` sessions (`schema_version: 1` `--json` contracts). |
-| `starness deploy <file.star> [--workspace <ws>] [--json]` | Bundle and deploy a `.star` workflow to Starness Cloud (top-level alias for `starness cloud deploy`). |
-| `starness console [--workspace <ws>]` | Open an interactive remote terminal session in a Starness Cloud workspace (top-level alias for `starness cloud console`). |
+| `starness deploy <file.star> [--project <slug>] [--json]` | Bundle and deploy a `.star` workflow to Starness Cloud (upserts project from `--project`, `starness.toml`, or filename; top-level alias for `starness cloud deploy`). |
+| `starness console [--project <slug>]` | Open an interactive remote terminal session in a Starness Cloud project (top-level alias for `starness cloud console`). |
 | `starness acp <file.star>` | Expose any `.star` workflow as an ACP v1 agent over stdio (for parent workflows or ACP clients). |
 | `starness mcp <file.star> [--ephemeral]` | Expose a `.star` workflow as a stdio MCP server. |
 | `starness lsp` | Launch the Starness Starlark Language Server over stdio so your coding agent (or any LSP client) gets real-time static typechecking, diagnostics, and symbol completion on `.star` files. |

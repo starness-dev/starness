@@ -22,7 +22,7 @@ Embedders implement `ServeAuthenticator` to enforce bearer auth, JWTs, mTLS prox
 ### Route Access Matrix
 
 - **Public allowlist (no auth)**: `OPTIONS` preflight, `GET /`, `GET /health` (returns only `{"ok": true}` to unauthenticated callers when an authenticator is configured), `GET /ui`, `GET /ui/*` (static Web Studio assets).
-- **Protected API routes**: all `/machines*`, `/trace`, `/internal/timers/tick`, `/mcp`, and `/machines/:machine/mcp` routes—including `POST/GET .../files`, `GET .../files/:blob_id`, `POST .../events`, and `DELETE .../instances/:id`. Auth runs after header validation and before reading request bodies, so unauthenticated callers cannot enumerate machines or allocate 16 MiB bodies.
+- **Protected API routes**: all `/statecharts*`, `/machines*`, `/trace`, `/internal/timers/tick`, `/mcp`, and `/statecharts/:statechart/mcp` routes—including `POST/GET .../files`, `GET .../files/:blob_id`, `POST .../events`, and `DELETE .../instances/:id`. Auth runs after header validation and before reading request bodies, so unauthenticated callers cannot enumerate statecharts or allocate 16 MiB bodies.
 - **DNS rebinding guard**: default unauthenticated loopback binds also verify the `Host` header is loopback (`localhost`, `127.0.0.1`, or `[::1]`, rejecting mismatches with `403 Forbidden`), and startup verifies `listener.local_addr()` in addition to `options.bind_addr`.
 
 ## Tight CORS Defaults
@@ -47,7 +47,7 @@ On `ObjectBlobStore::get` error (including SHA-256 mismatch), the handler logs t
 
 ## Opt-In, Two-Step, Crash-Safe Purge
 
-`DELETE /machines/:machine/instances/:id?purge=true` enforces three layers of safety:
+`DELETE /statecharts/:statechart/instances/:id?purge=true` enforces three layers of safety:
 
 1. **Opt-in flag**: `ServeOptions::allow_purge` (`--allow-purge`) defaults to `false`; purge attempts return `403 Forbidden` without mutating state.
 2. **Terminal state required**: if the instance is live (non-finalized) or stored with `!status.is_terminal()`, purge returns `409 Conflict` without stopping or modifying the running instance. Callers must cancel first (`DELETE .../instances/:id` or `POST .../cancel`).
