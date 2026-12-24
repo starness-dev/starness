@@ -94,6 +94,19 @@ const PROVIDER_ENDPOINT_SPECS: &[ProviderEndpointSpec] = &[
         default_model_prefix: None,
         inferred_model_prefix: None,
     },
+    ProviderEndpointSpec {
+        provider: ProviderId::CloudflareWorkersAi,
+        gateway_slug: "cloudflare-workers-ai",
+        // `genai 0.7.5` has no built-in Cloudflare Workers AI adapter and would otherwise fall
+        // back to unauthenticated Ollama `/api/chat` (dropping `Authorization: Bearer`). Map it
+        // onto `AdapterKind::OpenAI` so both `cloudflare-workers-ai::@cf/...` and bare `@cf/...`
+        // models send Bearer-authenticated OpenAI-compatible requests.
+        adapter_override: Some(AdapterKind::OpenAI),
+        direct_endpoint: None,
+        api_key_env: Some("CLOUDFLARE_API_TOKEN"),
+        default_model_prefix: None,
+        inferred_model_prefix: Some("@cf/"),
+    },
 ];
 
 fn provider_endpoint_spec(provider: &ProviderId) -> Option<&'static ProviderEndpointSpec> {
@@ -305,9 +318,66 @@ pub fn canonical_to_genai(msg: &CanonicalMessage) -> ChatMessage {
     ChatMessage::new(role, MessageContent::from_parts(parts))
 }
 
+pub(crate) const PRE_RESPONSE_RETRY_DELAYS_MS: &[u64] = &[250, 750];
+
+pub(crate) fn is_hosted_sprite_mode() -> bool {
+    let has_env = |name: &str| {
+        std::env::var(name)
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty())
+    };
+    has_env("STARNESS_KEEP_AWAKE_CMD") || has_env(AI_GATEWAY_URL_ENV)
+}
+
+pub(crate) fn format_error_chain(err: &(dyn std::error::Error + 'static)) -> String {
+    let mut parts = vec![err.to_string()];
+    let mut cur = err.source();
+    while let Some(src) = cur {
+        let s = src.to_string();
+        if parts.last().map(String::as_str) != Some(s.as_str()) {
+            parts.push(s);
+        }
+        cur = src.source();
+    }
+    parts.join(" | caused by: ")
+}
+
+/// Returns `true` strictly for transient transport errors that occur before any HTTP response
+/// status is received (for example, stale keepalive sockets or brief post-wake DNS/connect
+/// failures after a Fly Sprite resumes from suspend). Never retries HTTP 4xx/5xx responses,
+/// response-body read errors, or post-send timeouts so LLM calls are never double-billed.
+pub(crate) fn is_retryable_pre_response_reqwest_error(err: &reqwest::Error) -> bool {
+    err.status().is_none() && (err.is_connect() || err.is_request())
+}
+
+fn is_retryable_pre_response_genai_error(err: &genai::Error) -> bool {
+    match err {
+        genai::Error::WebAdapterCall {
+            webc_error: genai::webc::Error::Reqwest(req_err),
+            ..
+        }
+        | genai::Error::WebModelCall {
+            webc_error: genai::webc::Error::Reqwest(req_err),
+            ..
+        } => is_retryable_pre_response_reqwest_error(req_err),
+        _ => false,
+    }
+}
+
 fn shared_genai_client() -> anyhow::Result<&'static Client> {
     static CLIENT: OnceLock<Result<Client, String>> = OnceLock::new();
-    match CLIENT.get_or_init(|| Client::builder().build().map_err(|e| e.to_string())) {
+    match CLIENT.get_or_init(|| {
+        let mut reqwest_builder = reqwest::Client::builder();
+        if is_hosted_sprite_mode() {
+            // Avoid keeping idle TCP/HTTP2 sockets across microVM suspend/resume cycles.
+            reqwest_builder = reqwest_builder.pool_max_idle_per_host(0);
+        }
+        let reqwest_client = reqwest_builder.build().map_err(|e| e.to_string())?;
+        Client::builder()
+            .with_reqwest(reqwest_client)
+            .build()
+            .map_err(|e| e.to_string())
+    }) {
         Ok(client) => Ok(client),
         Err(msg) => bail!("failed initializing genai HTTP client: {msg}"),
     }
@@ -422,6 +492,24 @@ fn gateway_slug_for_adapter(kind: AdapterKind) -> String {
     }
 }
 
+fn canonical_genai_arg_for_primary(parsed: &ProviderId, rest: &str, raw: &str) -> String {
+    match parsed {
+        ProviderId::Anthropic => format!("anthropic::{rest}"),
+        ProviderId::OpenAi => format!("openai::{rest}"),
+        ProviderId::Google => {
+            if rest.to_ascii_lowercase().starts_with("gemini") {
+                rest.to_owned()
+            } else {
+                format!("gemini::{rest}")
+            }
+        }
+        ProviderId::DeepSeek => format!("deepseek::{rest}"),
+        ProviderId::XAi => format!("xai::{rest}"),
+        ProviderId::OpenRouter => format!("open_router::{rest}"),
+        _ => raw.to_owned(),
+    }
+}
+
 fn normalize_llm_model_target(raw: &str) -> NormalizedLlmTarget {
     let trimmed = raw.trim();
     if let Some((ns, rest)) = trimmed.split_once("::") {
@@ -432,13 +520,16 @@ fn normalize_llm_model_target(raw: &str) -> NormalizedLlmTarget {
             if let Some(spec) = provider_endpoint_spec(&parsed) {
                 return normalized_target_for_spec(spec, rest_trimmed);
             }
-            let slug = if parsed.is_primary() {
-                gateway_slug_for_provider(&parsed)
+            let (genai_arg, slug) = if parsed.is_primary() {
+                (
+                    canonical_genai_arg_for_primary(&parsed, rest_trimmed, trimmed),
+                    gateway_slug_for_provider(&parsed),
+                )
             } else {
-                ns_trimmed.to_ascii_lowercase()
+                (trimmed.to_owned(), ns_trimmed.to_ascii_lowercase())
             };
             return NormalizedLlmTarget {
-                genai_arg: trimmed.to_owned(),
+                genai_arg,
                 endpoint_override: None,
                 explicit_gateway_slug: Some(slug),
                 logical_provider: None,
@@ -459,21 +550,8 @@ fn normalize_llm_model_target(raw: &str) -> NormalizedLlmTarget {
                 return normalized_target_for_spec(spec, rest_trimmed);
             }
             if parsed.is_primary() {
-                let genai_arg = match &parsed {
-                    ProviderId::Anthropic => format!("anthropic::{rest_trimmed}"),
-                    ProviderId::OpenAi => rest_trimmed.to_owned(),
-                    ProviderId::Google => {
-                        if rest_trimmed.to_ascii_lowercase().starts_with("gemini") {
-                            rest_trimmed.to_owned()
-                        } else {
-                            format!("gemini::{rest_trimmed}")
-                        }
-                    }
-                    ProviderId::DeepSeek => format!("deepseek::{rest_trimmed}"),
-                    ProviderId::XAi => format!("xai::{rest_trimmed}"),
-                    ProviderId::OpenRouter => format!("open_router::{rest_trimmed}"),
-                    _ => trimmed.to_owned(),
-                };
+                let genai_arg =
+                    canonical_genai_arg_for_primary(&parsed, rest_trimmed, trimmed);
                 return NormalizedLlmTarget {
                     genai_arg,
                     endpoint_override: None,
@@ -925,7 +1003,27 @@ async fn run_oneshot_chat(
     chat_req: ChatRequest,
     options: &ChatOptions,
 ) -> anyhow::Result<ChatOutcome> {
-    let res = client.exec_chat(target, chat_req, Some(options)).await?;
+    let mut attempt = 0usize;
+    let res = loop {
+        match client
+            .exec_chat(target.clone(), chat_req.clone(), Some(options))
+            .await
+        {
+            Ok(res) => break res,
+            Err(err)
+                if is_retryable_pre_response_genai_error(&err)
+                    && attempt < PRE_RESPONSE_RETRY_DELAYS_MS.len() =>
+            {
+                let delay_ms = PRE_RESPONSE_RETRY_DELAYS_MS[attempt];
+                attempt += 1;
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            }
+            Err(err) => {
+                let chain = format_error_chain(&err);
+                return Err(anyhow::anyhow!("{chain}"));
+            }
+        }
+    };
     let reported_model = Some(res.provider_model_iden.model_name.to_string());
     let reasoning = res.reasoning_content.clone().filter(|s| !s.is_empty());
     let stop_reason = res.stop_reason.clone();
@@ -970,9 +1068,27 @@ async fn run_streaming_chat(
     chat_req: ChatRequest,
     options: &ChatOptions,
 ) -> anyhow::Result<ChatOutcome> {
-    let mut stream_res = client
-        .exec_chat_stream(target, chat_req, Some(options))
-        .await?;
+    let mut attempt = 0usize;
+    let mut stream_res = loop {
+        match client
+            .exec_chat_stream(target.clone(), chat_req.clone(), Some(options))
+            .await
+        {
+            Ok(res) => break res,
+            Err(err)
+                if is_retryable_pre_response_genai_error(&err)
+                    && attempt < PRE_RESPONSE_RETRY_DELAYS_MS.len() =>
+            {
+                let delay_ms = PRE_RESPONSE_RETRY_DELAYS_MS[attempt];
+                attempt += 1;
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            }
+            Err(err) => {
+                let chain = format_error_chain(&err);
+                return Err(anyhow::anyhow!("{chain}"));
+            }
+        }
+    };
     let reported_model = Some(stream_res.model_iden.model_name.to_string());
 
     let mut streamed_text = String::new();
@@ -3139,5 +3255,212 @@ mod tests {
         let req = custom_srv.await.unwrap();
         assert!(req.starts_with("POST /custom/v1/chat/completions "));
         assert!(!req.contains("st_sp_should_not_be_used"));
+    }
+
+    #[tokio::test]
+    async fn gateway_provider_parity_never_falls_back_to_ollama() {
+        let client = shared_genai_client().unwrap();
+        let cases = [
+            (
+                "fireworks-ai::accounts/fireworks/models/deepseek-v3p1",
+                AdapterKind::OpenAI,
+                "fireworks-ai",
+            ),
+            ("crusoe::meta-llama/Llama-3.3-70B-Instruct", AdapterKind::OpenAI, "crusoe"),
+            (
+                "cloudflare-workers-ai::@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+                AdapterKind::OpenAI,
+                "cloudflare-workers-ai",
+            ),
+            (
+                "workers-ai::@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+                AdapterKind::OpenAI,
+                "cloudflare-workers-ai",
+            ),
+            (
+                "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+                AdapterKind::OpenAI,
+                "cloudflare-workers-ai",
+            ),
+            ("anthropic::claude-sonnet-4-5", AdapterKind::Anthropic, "anthropic"),
+            ("openai::gpt-4o-mini", AdapterKind::OpenAI, "openai"),
+            ("google-ai-studio::gemini-2.5-flash", AdapterKind::Gemini, "gemini"),
+            ("mistral::mistral-small-latest", AdapterKind::Mistral, "mistral"),
+            ("xai::grok-3-mini", AdapterKind::Xai, "xai"),
+        ];
+
+        for (model, expected_adapter, expected_slug) in cases {
+            let normalized = normalize_llm_model_target(model);
+            let mut target = client
+                .resolve_service_target(normalized.genai_arg.as_str())
+                .await
+                .unwrap_or_else(|e| panic!("failed resolving `{model}`: {e}"));
+            if let Some((spec, canonical_model)) = &normalized.endpoint_override
+                && let Some(kind) = spec.adapter_override
+            {
+                target.model = ModelIden::new(kind, canonical_model.as_str());
+            }
+            let slug = normalized
+                .explicit_gateway_slug
+                .clone()
+                .unwrap_or_else(|| gateway_slug_for_adapter(target.model.adapter_kind));
+            assert_ne!(
+                target.model.adapter_kind,
+                AdapterKind::Ollama,
+                "model `{model}` must not fall back to unauthenticated Ollama"
+            );
+            assert_eq!(
+                target.model.adapter_kind, expected_adapter,
+                "unexpected adapter for `{model}`"
+            );
+            assert_eq!(slug, expected_slug, "unexpected gateway slug for `{model}`");
+        }
+    }
+
+    #[tokio::test]
+    async fn cloudflare_workers_ai_sends_bearer_token_over_gateway() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let body = r#"{"id":"cmpl-cf","object":"chat.completion","created":1,"model":"@cf/meta/llama-3.3-70b-instruct-fp8-fast","choices":[{"index":0,"message":{"role":"assistant","content":"cf-ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            let _ = sock.shutdown().await;
+            req
+        });
+
+        let gw = GatewayEnvConfig {
+            base_url: Some(format!("http://{addr}")),
+            token: Some(SecretString::from("st_sp_cf_test_token".to_owned())),
+        };
+        let out = execute_llm_with_gateway(
+            &ExecCtx::empty(),
+            json!({}),
+            json!({
+                "model": "cloudflare-workers-ai::@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+                "prompt": "Hi",
+                "stream": false,
+                "timeout_ms": 5000
+            }),
+            gw,
+        )
+        .await
+        .expect("cloudflare workers ai gateway call");
+        assert_eq!(out["text"], "cf-ok");
+        let req = server.await.unwrap();
+        assert!(
+            req.starts_with("POST /llm/cloudflare-workers-ai/chat/completions "),
+            "unexpected request line: {req}"
+        );
+        assert!(
+            req.to_ascii_lowercase()
+                .contains("authorization: bearer st_sp_cf_test_token"),
+            "missing Bearer token in request: {req}"
+        );
+    }
+
+    #[tokio::test]
+    async fn pre_response_drop_retries_and_succeeds_but_http_500_does_not_retry() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 1. Drop first connection before response headers, succeed on second attempt.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_bg = Arc::clone(&attempts);
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let n_attempt = attempts_bg.fetch_add(1, Ordering::SeqCst);
+                let mut buf = vec![0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                if n_attempt == 0 {
+                    // Simulate stale keepalive / abrupt pre-response disconnect.
+                    drop(sock);
+                    continue;
+                }
+                let body = r#"{"id":"cmpl-retry","object":"chat.completion","created":1,"model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"recovered"},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":1,"total_tokens":3}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let gw = GatewayEnvConfig {
+            base_url: Some(format!("http://{addr}")),
+            token: Some(SecretString::from("st_sp_retry_tok".to_owned())),
+        };
+        let out = execute_llm_with_gateway(
+            &ExecCtx::empty(),
+            json!({}),
+            json!({
+                "model": "openai::gpt-4o-mini",
+                "prompt": "Hi",
+                "stream": false,
+                "timeout_ms": 5000
+            }),
+            gw,
+        )
+        .await
+        .expect("should recover after pre-response drop");
+        assert_eq!(out["text"], "recovered");
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        server.await.unwrap();
+
+        // 2. HTTP 500 must NOT retry (prevents double-billing).
+        let listener_500 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_500 = listener_500.local_addr().unwrap();
+        let attempts_500 = Arc::new(AtomicUsize::new(0));
+        let attempts_500_bg = Arc::clone(&attempts_500);
+        let server_500 = tokio::spawn(async move {
+            let (mut sock, _) = listener_500.accept().await.unwrap();
+            attempts_500_bg.fetch_add(1, Ordering::SeqCst);
+            let mut buf = vec![0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let body = r#"{"error":{"message":"upstream failure"}}"#;
+            let resp = format!(
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            let _ = sock.shutdown().await;
+        });
+
+        let gw_500 = GatewayEnvConfig {
+            base_url: Some(format!("http://{addr_500}")),
+            token: Some(SecretString::from("st_sp_retry_tok".to_owned())),
+        };
+        let err = execute_llm_with_gateway(
+            &ExecCtx::empty(),
+            json!({}),
+            json!({
+                "model": "openai::gpt-4o-mini",
+                "prompt": "Hi",
+                "stream": false,
+                "timeout_ms": 5000
+            }),
+            gw_500,
+        )
+        .await
+        .expect_err("HTTP 500 must fail without retrying");
+        assert!(err.to_string().contains("500"));
+        assert_eq!(attempts_500.load(Ordering::SeqCst), 1);
+        server_500.await.unwrap();
     }
 }

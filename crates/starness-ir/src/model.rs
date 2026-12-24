@@ -43,14 +43,16 @@ impl ProviderId {
         match lower.as_str() {
             "anthropic" | "claude" => Self::Anthropic,
             "openai" => Self::OpenAi,
-            "google" | "gemini" => Self::Google,
+            "google" | "gemini" | "google-ai-studio" => Self::Google,
             "deepseek" => Self::DeepSeek,
-            "xai" | "x-ai" => Self::XAi,
+            "xai" | "x-ai" | "grok" => Self::XAi,
             "fireworks" | "fireworks-ai" | "fireworks_ai" => Self::FireworksAi,
             "mistral" | "mistralai" | "mistral-ai" => Self::Mistral,
             "crusoe" | "crusoecloud" | "crusoe-cloud" => Self::Crusoe,
             "openrouter" => Self::OpenRouter,
-            "cloudflare" | "cloudflare-workers-ai" | "cf" => Self::CloudflareWorkersAi,
+            "cloudflare" | "cloudflare-workers-ai" | "workers-ai" | "cf" => {
+                Self::CloudflareWorkersAi
+            }
             "typesafe" | "jev" => Self::TypeSafe,
             "together" | "togetherai" | "together-ai" => Self::Other("togetherai".to_owned()),
             "bedrock" | "amazon-bedrock" => Self::Other("amazon-bedrock".to_owned()),

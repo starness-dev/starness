@@ -17,7 +17,10 @@ use indexmap::IndexMap;
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Map, Value, json};
 
-use crate::builtins::llm::{GatewayEnvConfig, build_gateway_attribution_headers};
+use crate::builtins::llm::{
+    GatewayEnvConfig, PRE_RESPONSE_RETRY_DELAYS_MS, build_gateway_attribution_headers,
+    format_error_chain, is_hosted_sprite_mode, is_retryable_pre_response_reqwest_error,
+};
 use crate::builtins::secrets::{
     SecretScrubber, resolve_optional_secret_value, resolve_secrets_in_value,
 };
@@ -32,7 +35,14 @@ use starness_ir::TokenUsage;
 
 fn shared_decision_http() -> anyhow::Result<&'static HttpClient> {
     static POOL: OnceLock<Result<HttpClient, String>> = OnceLock::new();
-    match POOL.get_or_init(|| HttpClient::new().map_err(|e| e.to_string())) {
+    match POOL.get_or_init(|| {
+        let res = if is_hosted_sprite_mode() {
+            HttpClient::with_pool(std::time::Duration::from_secs(1), 1)
+        } else {
+            HttpClient::new()
+        };
+        res.map_err(|e| e.to_string())
+    }) {
         Ok(pool) => Ok(pool),
         Err(msg) => bail!("failed initializing decision-rs HTTP pool: {msg}"),
     }
@@ -214,20 +224,38 @@ async fn spawn_gateway_header_proxy(
                                 .unwrap();
                             return Ok::<_, Infallible>(resp);
                         };
-                        let mut out_req = http
-                            .request(parts.method, upstream.as_str())
-                            .timeout(Duration::from_millis(timeout_ms))
-                            .body(collected.to_bytes());
-                        for (name, val) in &parts.headers {
-                            if name == http::header::HOST || name == http::header::CONTENT_LENGTH {
-                                continue;
+                        let req_bytes = collected.to_bytes();
+                        let mut attempt = 0usize;
+                        let send_res = loop {
+                            let mut out_req = http
+                                .request(parts.method.clone(), upstream.as_str())
+                                .timeout(Duration::from_millis(timeout_ms))
+                                .body(req_bytes.clone());
+                            for (name, val) in &parts.headers {
+                                if name == http::header::HOST
+                                    || name == http::header::CONTENT_LENGTH
+                                {
+                                    continue;
+                                }
+                                out_req = out_req.header(name, val);
                             }
-                            out_req = out_req.header(name, val);
-                        }
-                        for (k, v) in headers.iter() {
-                            out_req = out_req.header(*k, v.as_str());
-                        }
-                        match out_req.send().await {
+                            for (k, v) in headers.iter() {
+                                out_req = out_req.header(*k, v.as_str());
+                            }
+                            match out_req.send().await {
+                                Ok(resp) => break Ok(resp),
+                                Err(err)
+                                    if is_retryable_pre_response_reqwest_error(&err)
+                                        && attempt < PRE_RESPONSE_RETRY_DELAYS_MS.len() =>
+                                {
+                                    let delay_ms = PRE_RESPONSE_RETRY_DELAYS_MS[attempt];
+                                    attempt += 1;
+                                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                                }
+                                Err(err) => break Err(err),
+                            }
+                        };
+                        match send_res {
                             Ok(up_resp) => {
                                 let status = up_resp.status();
                                 let up_headers = up_resp.headers().clone();
@@ -246,10 +274,14 @@ async fn spawn_gateway_header_proxy(
                                     .unwrap_or_else(|_| http::Response::new(Full::new(Bytes::new())));
                                 Ok(resp)
                             }
-                            Err(_) => {
+                            Err(err) => {
+                                let body = format!(
+                                    "decision gateway forwarder error: {}",
+                                    format_error_chain(&err)
+                                );
                                 let resp = http::Response::builder()
                                     .status(http::StatusCode::BAD_GATEWAY)
-                                    .body(Full::new(Bytes::new()))
+                                    .body(Full::new(Bytes::from(body)))
                                     .unwrap();
                                 Ok(resp)
                             }
@@ -1057,22 +1089,38 @@ async fn execute_openai_without_flatten(
     }))?;
 
     let started = Instant::now();
-    let mut req = client
-        .http()
-        .as_reqwest()
-        .post(url)
-        .timeout(Duration::from_millis(timeout_ms))
-        .header("Content-Type", "application/json")
-        .body(req_body);
+    let mut attempt = 0usize;
+    let resp = loop {
+        let mut req = client
+            .http()
+            .as_reqwest()
+            .post(url)
+            .timeout(Duration::from_millis(timeout_ms))
+            .header("Content-Type", "application/json")
+            .body(req_body.clone());
 
-    if let Some(secret) = api_key_opt {
-        req = req.header("Authorization", format!("Bearer {}", secret.expose_secret()));
-    }
-    for (k, v) in extra_headers {
-        req = req.header(*k, v.as_str());
-    }
+        if let Some(secret) = api_key_opt {
+            req = req.header("Authorization", format!("Bearer {}", secret.expose_secret()));
+        }
+        for (k, v) in extra_headers {
+            req = req.header(*k, v.as_str());
+        }
 
-    let resp = req.send().await.context("HTTP transport error")?;
+        match req.send().await {
+            Ok(resp) => break resp,
+            Err(err)
+                if is_retryable_pre_response_reqwest_error(&err)
+                    && attempt < PRE_RESPONSE_RETRY_DELAYS_MS.len() =>
+            {
+                let delay_ms = PRE_RESPONSE_RETRY_DELAYS_MS[attempt];
+                attempt += 1;
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            }
+            Err(err) => {
+                bail!("HTTP transport error: {}", format_error_chain(&err));
+            }
+        }
+    };
     let status = resp.status();
     let req_id = resp
         .headers()
