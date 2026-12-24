@@ -185,7 +185,7 @@ async fn start_mock_control_plane() -> MockControlPlane {
                         )
                         .await;
                     }
-                    ("GET", "/v1/workspaces") => {
+                    ("GET", "/v1/projects" | "/v1/workspaces") => {
                         let list = if query == "slug=staging" {
                             json!([])
                         } else {
@@ -214,7 +214,7 @@ async fn start_mock_control_plane() -> MockControlPlane {
                         )
                         .await;
                     }
-                    ("POST", "/v1/workspaces") => {
+                    ("POST", "/v1/projects" | "/v1/workspaces") => {
                         let body: Value = serde_json::from_str(&req.body).unwrap_or(json!({}));
                         let slug = body["slug"].as_str().unwrap_or("staging");
                         write_json_response(
@@ -236,8 +236,12 @@ async fn start_mock_control_plane() -> MockControlPlane {
                         )
                         .await;
                     }
-                    ("POST", p) if p.starts_with("/v1/workspaces/") && p.ends_with("/deployments") => {
+                    ("POST", p)
+                        if (p.starts_with("/v1/projects/") || p.starts_with("/v1/workspaces/"))
+                            && p.ends_with("/deployments") =>
+                    {
                         let ws_id = p
+                            .trim_start_matches("/v1/projects/")
                             .trim_start_matches("/v1/workspaces/")
                             .trim_end_matches("/deployments");
                         write_json_response(
@@ -263,7 +267,11 @@ async fn start_mock_control_plane() -> MockControlPlane {
                         )
                         .await;
                     }
-                    ("POST", "/v1/workspaces/ws_mock_default/machines/hello_cloud/instances") => {
+                    (
+                        "POST",
+                        "/v1/projects/ws_mock_default/statecharts/hello_cloud/instances"
+                        | "/v1/workspaces/ws_mock_default/machines/hello_cloud/instances",
+                    ) => {
                         let body: Value = serde_json::from_str(&req.body).unwrap_or(json!({}));
                         let inst_id = body
                             .get("id")
@@ -289,7 +297,11 @@ async fn start_mock_control_plane() -> MockControlPlane {
                         )
                         .await;
                     }
-                    ("GET", "/v1/workspaces/ws_mock_default/machines/hello_cloud/instances/inst_mock_42/trace") => {
+                    (
+                        "GET",
+                        "/v1/projects/ws_mock_default/statecharts/hello_cloud/instances/inst_mock_42/trace"
+                        | "/v1/workspaces/ws_mock_default/machines/hello_cloud/instances/inst_mock_42/trace",
+                    ) => {
                         if query.contains("follow=true") {
                             let sse = concat!(
                                 "HTTP/1.1 200 OK\r\n",
@@ -707,7 +719,7 @@ P = PROMPT
     let recorded = server.requests.lock().unwrap();
     let deploy_req = recorded
         .iter()
-        .find(|r| r.method == "POST" && r.target == "/v1/workspaces/ws_created_staging/deployments")
+        .find(|r| r.method == "POST" && r.target == "/v1/projects/ws_created_staging/deployments")
         .expect("recorded deploy request");
     let deploy_body: Value = serde_json::from_str(&deploy_req.body).unwrap();
     assert_eq!(deploy_body["entry_file"], "hello.star");
@@ -717,17 +729,15 @@ P = PROMPT
     assert!(files_obj.contains_key("helpers/prompt.star"));
     assert_eq!(files_obj.len(), 3);
 
-    // Verify run request query and body
+    // Verify run request path and body
     let run_req = recorded
         .iter()
         .find(|r| {
             r.method == "POST"
                 && r.target
-                    .starts_with("/v1/workspaces/ws_mock_default/machines/hello_cloud/instances")
+                    .starts_with("/v1/projects/ws_mock_default/statecharts/hello_cloud/instances")
         })
         .expect("recorded run request");
-    assert!(run_req.target.contains("wait=true"));
-    assert!(run_req.target.contains("timeout_ms=15000"));
     let run_body: Value = serde_json::from_str(&run_req.body).unwrap();
     assert_eq!(run_body["id"], "inst_mock_42");
     assert_eq!(run_body["idempotent"], true);
@@ -891,7 +901,7 @@ async fn start_stateful_stub(initial: StatefulStubData) -> StatefulStubServer {
                         )
                         .await;
                     }
-                    ("GET", "/v1/workspaces") => {
+                    ("GET", "/v1/projects" | "/v1/workspaces") => {
                         write_json_response(
                             &mut stream,
                             "200 OK",
@@ -905,7 +915,11 @@ async fn start_stateful_stub(initial: StatefulStubData) -> StatefulStubServer {
                         )
                         .await;
                     }
-                    ("POST", "/v1/workspaces/ws_stub_default/deployments") => {
+                    (
+                        "POST",
+                        "/v1/projects/ws_stub_default/deployments"
+                        | "/v1/workspaces/ws_stub_default/deployments",
+                    ) => {
                         let missing: Vec<String> = {
                             let guard = st.lock().unwrap();
                             guard

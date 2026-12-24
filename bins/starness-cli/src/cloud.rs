@@ -423,12 +423,13 @@ pub struct DeployArgs {
     /// Entry `.star` statechart file to bundle and deploy.
     pub file: PathBuf,
 
-    /// Target workspace ID (`ws_...`) or slug.
-    #[arg(long, value_name = "WORKSPACE")]
-    pub workspace: Option<String>,
+    /// Target project ID (`ws_...`) or slug (created automatically if it does not exist).
+    /// When omitted, derived from `starness.toml` or the `.star` filename.
+    #[arg(long = "project", alias = "workspace", value_name = "PROJECT")]
+    pub project: Option<String>,
 
-    /// Create (or reuse) a workspace with this slug before deploying.
-    #[arg(long = "create-workspace", value_name = "SLUG")]
+    /// Deprecated alias for `--project` (kept hidden for backwards compatibility).
+    #[arg(long = "create-workspace", value_name = "SLUG", hide = true)]
     pub create_workspace: Option<String>,
 
     /// Override the Starness Cloud Control Plane API base URL (`STARNESS_CLOUD_URL`).
@@ -442,18 +443,18 @@ pub struct DeployArgs {
 
 #[derive(Debug, Args)]
 pub struct CloudRunArgs {
-    /// Deployed workflow machine ID.
+    /// Deployed statechart ID.
     pub machine: String,
 
-    /// Target workspace ID (`ws_...`) or slug.
-    #[arg(long, value_name = "WORKSPACE")]
+    /// Target project ID (`ws_...`) or slug.
+    #[arg(long = "project", alias = "workspace", value_name = "PROJECT")]
     pub workspace: Option<String>,
 
-    /// JSON object passed as workflow `input` (mutually exclusive with `--context`).
+    /// JSON object passed as statechart `input` (mutually exclusive with `--context`).
     #[arg(long, value_name = "JSON")]
     pub input: Option<String>,
 
-    /// JSON object merged into initial workflow `context` (mutually exclusive with `--input`).
+    /// JSON object merged into initial statechart `context` (mutually exclusive with `--input`).
     #[arg(long, value_name = "JSON")]
     pub context: Option<String>,
 
@@ -465,11 +466,24 @@ pub struct CloudRunArgs {
     #[arg(long)]
     pub idempotent: bool,
 
-    /// Wait for the instance to reach a settled state and return final snapshot plus `usage`.
+    /// Return immediately after creating the instance (prints `instance_id` and `instance_url`).
+    #[arg(long, alias = "no-wait")]
+    pub detach: bool,
+
+    /// Statechart boundary predicate to wait for: `waiting` (default, stops at waiting or terminal),
+    /// `final` (wait until terminal), or a specific state ID.
+    #[arg(long, default_value = "waiting", value_name = "BOUNDARY")]
+    pub until: String,
+
+    /// With `--json`, stream line-delimited JSON (NDJSON) milestones as they occur.
     #[arg(long)]
+    pub stream: bool,
+
+    /// Compatibility flag (waiting for the first quiescent boundary is now the default).
+    #[arg(long, hide = true)]
     pub wait: bool,
 
-    /// Maximum wait duration in milliseconds when `--wait` is set.
+    /// Safety ceiling in milliseconds while waiting for the `--until` boundary.
     #[arg(long = "timeout-ms", value_name = "MS")]
     pub timeout_ms: Option<u64>,
 
@@ -1005,9 +1019,9 @@ async fn fetch_workspaces(
     cfg: &CloudConfig,
     slug_filter: Option<&str>,
 ) -> Result<Vec<Value>, CloudError> {
-    let mut url = format!("{}/v1/workspaces", cfg.base_url);
+    let mut url = format!("{}/v1/projects", cfg.base_url);
     if let Some(slug) = slug_filter {
-        let safe_slug = validate_path_segment("workspace slug", slug)?;
+        let safe_slug = validate_path_segment("project slug", slug)?;
         url.push_str(&format!("?slug={safe_slug}"));
     }
     let payload = send_json_request(
@@ -1017,7 +1031,8 @@ async fn fetch_workspaces(
     )
     .await?;
     Ok(payload
-        .get("workspaces")
+        .get("projects")
+        .or_else(|| payload.get("workspaces"))
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default())
@@ -1028,8 +1043,8 @@ async fn create_workspace(
     cfg: &CloudConfig,
     slug: &str,
 ) -> Result<String, CloudError> {
-    let safe_slug = validate_path_segment("workspace slug", slug)?;
-    let url = format!("{}/v1/workspaces", cfg.base_url);
+    let safe_slug = validate_path_segment("project slug", slug)?;
+    let url = format!("{}/v1/projects", cfg.base_url);
     let created = send_json_request(
         client
             .post(&url)
@@ -1041,12 +1056,110 @@ async fn create_workspace(
     )
     .await?;
     created
-        .get("workspace_id")
+        .get("project_id")
+        .or_else(|| created.get("workspace_id"))
         .and_then(Value::as_str)
         .map(str::to_owned)
         .ok_or_else(|| CloudError::Transport {
-            message: "Control Plane create-workspace response missing `workspace_id`".to_owned(),
+            message: "Control Plane create-project response missing `project_id`".to_owned(),
         })
+}
+
+fn sanitize_project_slug(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in raw.trim().to_ascii_lowercase().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = out.trim_matches('-');
+    let truncated: String = trimmed.chars().take(40).collect();
+    let clean = truncated.trim_end_matches('-');
+    if clean.is_empty() {
+        "default".to_owned()
+    } else {
+        clean.to_owned()
+    }
+}
+
+fn read_starness_toml_project_name(dir: &Path) -> Option<String> {
+    let toml_path = dir.join("starness.toml");
+    let content = std::fs::read_to_string(toml_path).ok()?;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some((key, val)) = trimmed.split_once('=')
+            && matches!(key.trim(), "name" | "project")
+        {
+            let unquoted = val
+                .trim()
+                .trim_matches('"')
+                .trim_matches('\'')
+                .trim();
+            if !unquoted.is_empty() {
+                return Some(sanitize_project_slug(unquoted));
+            }
+        }
+    }
+    None
+}
+
+fn derive_project_slug(entry_file: &Path) -> String {
+    if let Some(parent) = entry_file.parent()
+        && let Some(name) = read_starness_toml_project_name(parent)
+    {
+        return name;
+    }
+    let stem = entry_file
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("default");
+    sanitize_project_slug(stem)
+}
+
+async fn upsert_project_id(
+    client: &reqwest::Client,
+    cfg: &CloudConfig,
+    explicit_project: Option<&str>,
+    entry_file: &Path,
+) -> Result<(String, String), CloudError> {
+    if let Some(raw) = explicit_project {
+        let trimmed = raw.trim();
+        if trimmed.starts_with("ws_") {
+            let id = validate_path_segment("project_id", trimmed)?;
+            return Ok((id.clone(), id));
+        }
+        let slug = sanitize_project_slug(trimmed);
+        let existing = fetch_workspaces(client, cfg, Some(&slug)).await?;
+        if let Some(id) = existing
+            .first()
+            .and_then(|w| w.get("project_id").or_else(|| w.get("workspace_id")))
+            .and_then(Value::as_str)
+        {
+            return Ok((id.to_owned(), slug));
+        }
+        let id = create_workspace(client, cfg, &slug).await?;
+        return Ok((id, slug));
+    }
+
+    let derived = derive_project_slug(entry_file);
+    let existing = fetch_workspaces(client, cfg, Some(&derived)).await?;
+    if let Some(id) = existing
+        .first()
+        .and_then(|w| w.get("project_id").or_else(|| w.get("workspace_id")))
+        .and_then(Value::as_str)
+    {
+        return Ok((id.to_owned(), derived));
+    }
+    let id = create_workspace(client, cfg, &derived).await?;
+    Ok((id, derived))
 }
 
 async fn resolve_workspace_id(
@@ -1404,19 +1517,23 @@ fn package_star_bundle(entry_path: &Path) -> Result<StarBundle, CloudError> {
 }
 
 async fn exec_deploy(args: DeployArgs) -> Result<(), CloudError> {
+    if args.project.is_some() && args.create_workspace.is_some() {
+        return Err(CloudError::InvalidInput {
+            code: "conflicting_arguments",
+            message: "cannot pass both `--project` and `--create-workspace`".to_owned(),
+        });
+    }
     let cfg = resolve_cloud_config(args.cloud_url.as_deref(), args.json)?;
     let bundle = package_star_bundle(&args.file)?;
     let client = build_http_client(Some(Duration::from_secs(120)))?;
-    let ws_id = resolve_workspace_id(
-        &client,
-        &cfg,
-        args.workspace.as_deref(),
-        args.create_workspace.as_deref(),
-        true,
-    )
-    .await?;
+    let explicit_project = args
+        .project
+        .as_deref()
+        .or(args.create_workspace.as_deref());
+    let (project_id, project_slug) =
+        upsert_project_id(&client, &cfg, explicit_project, &args.file).await?;
 
-    let url = format!("{}/v1/workspaces/{ws_id}/deployments", cfg.base_url);
+    let url = format!("{}/v1/projects/{project_id}/deployments", cfg.base_url);
     let body = json!({
         "entry_file": bundle.entry_file,
         "files": bundle.files,
@@ -1452,23 +1569,43 @@ async fn exec_deploy(args: DeployArgs) -> Result<(), CloudError> {
         .get("reloaded_in_place")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let machines: Vec<&str> = enveloped
-        .get("machines")
+    let statecharts: Vec<&str> = enveloped
+        .get("statecharts")
+        .or_else(|| enveloped.get("machines"))
         .and_then(Value::as_array)
         .map(|arr| arr.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
     println!(
-        "Deployed {} ({} file{}) -> workspace {} deployment {} v{} (reloaded_in_place={})",
+        "Deployed {} ({} file{}) -> project {} ({}) deployment {} v{} (reloaded_in_place={})",
         bundle.entry_file,
         bundle.files.len(),
         if bundle.files.len() == 1 { "" } else { "s" },
-        ws_id,
+        project_slug,
+        project_id,
         dep_id,
         version,
         reloaded
     );
-    if !machines.is_empty() {
-        println!("Machines: {}", machines.join(", "));
+    if !statecharts.is_empty() {
+        println!("Statecharts: {}", statecharts.join(", "));
+    }
+    if let Some(public_url) = enveloped
+        .get("urls")
+        .and_then(|u| u.get("public_url"))
+        .and_then(Value::as_str)
+    {
+        println!("URL        : {public_url}");
+    }
+    if let Some(sc_urls) = enveloped
+        .get("urls")
+        .and_then(|u| u.get("statecharts").or_else(|| u.get("workflow_subdomains")))
+        .and_then(Value::as_object)
+    {
+        for (name, url_val) in sc_urls {
+            if let Some(u) = url_val.as_str() {
+                println!("  {name}: {u}");
+            }
+        }
     }
     Ok(())
 }
@@ -1487,6 +1624,176 @@ fn parse_json_object_arg(flag: &str, raw: &str) -> Result<Value, CloudError> {
     Ok(val)
 }
 
+fn snapshot_matches_until(snap: &Value, until: &str) -> bool {
+    let status = snap.get("status").and_then(Value::as_str).unwrap_or("");
+    let is_terminal = matches!(status, "completed" | "failed" | "cancelled" | "canceled")
+        || snap.get("done").and_then(Value::as_bool) == Some(true);
+    match until.trim().to_ascii_lowercase().as_str() {
+        "" | "waiting" | "quiescent" => is_terminal || status == "waiting",
+        "final" | "done" | "completed" => is_terminal,
+        target_state => {
+            if is_terminal {
+                return true;
+            }
+            snap.get("active_states")
+                .or_else(|| snap.get("states"))
+                .and_then(Value::as_array)
+                .is_some_and(|arr| {
+                    arr.iter().filter_map(Value::as_str).any(|s| {
+                        s.eq_ignore_ascii_case(target_state)
+                            || s.rsplit('.').next().is_some_and(|leaf| leaf.eq_ignore_ascii_case(target_state))
+                    })
+                })
+        }
+    }
+}
+
+fn milestone_from_trace_record(record: &Value) -> Option<(Value, String)> {
+    let seq = record.get("seq").and_then(Value::as_u64);
+    let ev = record.get("event")?;
+    if let Some(obj) = ev.as_object() {
+        if let Some(entered) = obj.get("StateEntered").or_else(|| obj.get("state_entered")) {
+            let state = entered
+                .get("state")
+                .and_then(Value::as_str)
+                .or_else(|| entered.as_str())
+                .unwrap_or("?");
+            return Some((
+                json!({ "kind": "state_entered", "seq": seq, "state": state }),
+                format!("-> state `{state}`"),
+            ));
+        }
+        if let Some(inv) = obj.get("InvokeStarted").or_else(|| obj.get("invoke_started")) {
+            let service = inv
+                .get("service")
+                .or_else(|| inv.get("src"))
+                .and_then(Value::as_str)
+                .unwrap_or("invoke");
+            return Some((
+                json!({ "kind": "invoking", "seq": seq, "service": service }),
+                format!(".. invoking `{service}`"),
+            ));
+        }
+        if let Some(tr) = obj.get("Transition").or_else(|| obj.get("transition")) {
+            let event_name = tr.get("event").and_then(Value::as_str).unwrap_or("event");
+            return Some((
+                json!({ "kind": "transition", "seq": seq, "event": event_name }),
+                format!("-> event `{event_name}`"),
+            ));
+        }
+    }
+    None
+}
+
+fn build_next_commands(
+    machine: &str,
+    inst_id: &str,
+    snap: &Value,
+) -> Vec<String> {
+    let status = snap.get("status").and_then(Value::as_str).unwrap_or("");
+    let mut cmds = Vec::new();
+    if status == "waiting" {
+        if let Some(accepted) = snap.get("accepted_events").and_then(Value::as_array) {
+            for ev in accepted {
+                if let Some(name) = ev.get("name").and_then(Value::as_str) {
+                    cmds.push(format!("starness cloud send {machine} {inst_id} {name}"));
+                }
+            }
+        } else if let Some(allowed) = snap.get("allowed_events").and_then(Value::as_array) {
+            for ev in allowed {
+                if let Some(name) = ev.as_str() {
+                    cmds.push(format!("starness cloud send {machine} {inst_id} {name}"));
+                }
+            }
+        }
+    }
+    if matches!(status, "active" | "waiting") {
+        cmds.push(format!("starness cloud logs {machine} {inst_id} --follow"));
+    }
+    cmds
+}
+
+fn emit_milestone(
+    milestone: &Value,
+    human_line: &str,
+    milestones: &mut Vec<Value>,
+    args: &CloudRunArgs,
+) {
+    milestones.push(milestone.clone());
+    if args.json && args.stream {
+        if let Ok(line) = serde_json::to_string(milestone) {
+            println!("{line}");
+        }
+    } else if !args.json {
+        println!("{human_line}");
+    }
+}
+
+fn print_boundary_summary(
+    machine: &str,
+    inst_id: &str,
+    instance_url: Option<&str>,
+    snap: &Value,
+) {
+    let status = snap.get("status").and_then(Value::as_str).unwrap_or("-");
+    println!("Status   : {status}");
+    if let Some(states) = snap
+        .get("active_states")
+        .or_else(|| snap.get("states"))
+        .and_then(Value::as_array)
+    {
+        let joined: Vec<&str> = states.iter().filter_map(Value::as_str).collect();
+        if !joined.is_empty() {
+            println!("States   : {}", joined.join(", "));
+        }
+    }
+    if let Some(wake_ms) = snap.get("next_wake_at_epoch_ms").and_then(Value::as_i64) {
+        println!("Wakes at : {wake_ms} (epoch ms)");
+    }
+    if status == "waiting" {
+        if let Some(accepted) = snap.get("accepted_events").and_then(Value::as_array)
+            && !accepted.is_empty()
+        {
+            println!("Accepted events:");
+            for ev in accepted {
+                let name = ev.get("name").and_then(Value::as_str).unwrap_or("?");
+                let desc = ev.get("description").and_then(Value::as_str);
+                let schema_hint = ev
+                    .get("payload_schema")
+                    .map(|s| format!(" payload_schema={s}"))
+                    .unwrap_or_default();
+                match desc {
+                    Some(d) => println!("  - {name} ({d}){schema_hint}"),
+                    None => println!("  - {name}{schema_hint}"),
+                }
+            }
+        } else if let Some(allowed) = snap.get("allowed_events").and_then(Value::as_array)
+            && !allowed.is_empty()
+        {
+            let names: Vec<&str> = allowed.iter().filter_map(Value::as_str).collect();
+            println!("Accepted events: {}", names.join(", "));
+        }
+    }
+    if status != "active" {
+        if let Some(ctx) = snap.get("context") {
+            println!("Context  : {ctx}");
+        }
+        if let Some(usage) = snap.get("usage") {
+            println!("Usage    : {usage}");
+        }
+    }
+    if let Some(url) = instance_url {
+        println!("URL      : {url}");
+    }
+    let next_cmds = build_next_commands(machine, inst_id, snap);
+    if !next_cmds.is_empty() {
+        println!("Next:");
+        for cmd in next_cmds {
+            println!("  {cmd}");
+        }
+    }
+}
+
 async fn exec_run(args: CloudRunArgs) -> Result<(), CloudError> {
     if args.input.is_some() && args.context.is_some() {
         return Err(CloudError::InvalidInput {
@@ -1495,7 +1802,7 @@ async fn exec_run(args: CloudRunArgs) -> Result<(), CloudError> {
         });
     }
     let cfg = resolve_cloud_config(args.cloud_url.as_deref(), args.json)?;
-    let machine = validate_path_segment("machine", &args.machine)?;
+    let machine = validate_path_segment("statechart", &args.machine)?;
     let input_val = match args.input.as_deref() {
         Some(raw) => Some(parse_json_object_arg("--input", raw)?),
         None => None,
@@ -1508,30 +1815,16 @@ async fn exec_run(args: CloudRunArgs) -> Result<(), CloudError> {
         validate_path_segment("instance id", id)?;
     }
 
-    let timeout = if args.wait {
-        let ms = args.timeout_ms.unwrap_or(60_000);
-        Some(Duration::from_millis(ms.saturating_add(15_000)))
-    } else {
-        Some(Duration::from_secs(30))
-    };
-    let client = build_http_client(timeout)?;
-    let ws_id = resolve_workspace_id(&client, &cfg, args.workspace.as_deref(), None, false).await?;
+    let timeout_ms = args.timeout_ms.unwrap_or(60_000);
+    let client = build_http_client(Some(Duration::from_millis(timeout_ms.saturating_add(15_000))))?;
+    let project_id = resolve_workspace_id(&client, &cfg, args.workspace.as_deref(), None, false).await?;
 
-    let mut url = format!("{}/v1/workspaces/{ws_id}/machines/{machine}/instances", cfg.base_url);
-    let mut query_parts = Vec::new();
-    if args.wait {
-        query_parts.push("wait=true".to_owned());
-    }
-    if let Some(ms) = args.timeout_ms {
-        query_parts.push(format!("timeout_ms={ms}"));
-    }
-    if !query_parts.is_empty() {
-        url.push('?');
-        url.push_str(&query_parts.join("&"));
-    }
-
+    let create_url = format!(
+        "{}/v1/projects/{project_id}/statecharts/{machine}/instances",
+        cfg.base_url
+    );
     let mut body = Map::new();
-    if let Some(id) = args.id {
+    if let Some(id) = args.id.clone() {
         body.insert("id".to_owned(), Value::String(id));
     }
     if let Some(input) = input_val {
@@ -1544,33 +1837,155 @@ async fn exec_run(args: CloudRunArgs) -> Result<(), CloudError> {
         body.insert("idempotent".to_owned(), Value::Bool(true));
     }
 
-    let payload = send_json_request(
+    let mut snap = send_json_request(
         client
-            .post(&url)
+            .post(&create_url)
             .bearer_auth(cfg.token.expose_secret())
             .json(&Value::Object(body)),
     )
     .await?;
-    let enveloped = ensure_headless_envelope(payload);
+
+    let inst_id = snap
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("-")
+        .to_owned();
+    let instance_url = snap
+        .get("instance_url")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+
+    let mut milestones: Vec<Value> = Vec::new();
+    let created_milestone = json!({
+        "kind": "created",
+        "instance_id": inst_id,
+        "statechart": machine,
+        "instance_url": instance_url,
+    });
+    let created_line = match instance_url.as_deref() {
+        Some(u) => format!("Created  : {inst_id} ({u})"),
+        None => format!("Created  : {inst_id}"),
+    };
+    emit_milestone(&created_milestone, &created_line, &mut milestones, &args);
+
+    let mut detached_by_sigint = false;
+    if !args.detach && !snapshot_matches_until(&snap, &args.until) && inst_id != "-" {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+        let inspect_url = format!(
+            "{}/v1/projects/{project_id}/statecharts/{machine}/instances/{inst_id}",
+            cfg.base_url
+        );
+        let trace_url = format!(
+            "{}/v1/projects/{project_id}/statecharts/{machine}/instances/{inst_id}/trace?after=0&follow=true",
+            cfg.base_url
+        );
+        let stream_client = build_http_client(None)?;
+
+        let mut poll_interval = Duration::from_millis(200);
+        let sse_resp = tokio::select! {
+            res = stream_client
+                .get(&trace_url)
+                .bearer_auth(cfg.token.expose_secret())
+                .header(reqwest::header::ACCEPT, "text/event-stream")
+                .send() => res.ok().filter(|r| r.status().is_success()),
+            _ = tokio::signal::ctrl_c() => {
+                detached_by_sigint = true;
+                None
+            }
+            _ = tokio::time::sleep_until(deadline) => None,
+        };
+
+        if let Some(mut resp) = sse_resp {
+            let mut decoder = SseDecoder::default();
+            let mut next_poll = tokio::time::Instant::now() + poll_interval;
+            while tokio::time::Instant::now() < deadline && !detached_by_sigint {
+                tokio::select! {
+                    chunk = resp.chunk() => {
+                        match chunk {
+                            Ok(Some(bytes)) => {
+                                for frame in decoder.push(&bytes) {
+                                    if let Ok(rec) = serde_json::from_str::<Value>(&frame)
+                                        && let Some((m_val, m_line)) = milestone_from_trace_record(&rec)
+                                    {
+                                        emit_milestone(&m_val, &m_line, &mut milestones, &args);
+                                    }
+                                }
+                            }
+                            _ => break,
+                        }
+                    }
+                    _ = tokio::time::sleep_until(next_poll) => {
+                        if let Ok(updated) = send_json_request(
+                            client.get(&inspect_url).bearer_auth(cfg.token.expose_secret()),
+                        ).await {
+                            snap = updated;
+                            if snapshot_matches_until(&snap, &args.until) {
+                                break;
+                            }
+                        }
+                        poll_interval = (poll_interval * 2).min(Duration::from_millis(1000));
+                        next_poll = tokio::time::Instant::now() + poll_interval;
+                    }
+                    _ = tokio::signal::ctrl_c() => {
+                        detached_by_sigint = true;
+                        break;
+                    }
+                    _ = tokio::time::sleep_until(deadline) => break,
+                }
+            }
+        }
+
+        if !detached_by_sigint
+            && !snapshot_matches_until(&snap, &args.until)
+            && let Ok(updated) = send_json_request(
+                client.get(&inspect_url).bearer_auth(cfg.token.expose_secret()),
+            )
+            .await
+        {
+            snap = updated;
+        }
+    }
+
+    let settled = snapshot_matches_until(&snap, &args.until);
+    let status_str = snap.get("status").and_then(Value::as_str).unwrap_or("active");
+    let final_milestone = json!({
+        "kind": if detached_by_sigint { "detached" } else { status_str },
+        "instance_id": inst_id,
+        "status": status_str,
+        "settled": settled,
+        "instance_url": instance_url,
+        "accepted_events": snap.get("accepted_events").cloned().unwrap_or(Value::Null),
+        "next_wake_at_epoch_ms": snap.get("next_wake_at_epoch_ms").cloned().unwrap_or(Value::Null),
+    });
+    if args.json && args.stream {
+        if let Ok(line) = serde_json::to_string(&final_milestone) {
+            println!("{line}");
+        }
+        return Ok(());
+    }
+    milestones.push(final_milestone);
+
+    let next_commands = build_next_commands(&machine, &inst_id, &snap);
+    let mut enveloped = ensure_headless_envelope(snap.clone());
+    if let Some(obj) = enveloped.as_object_mut() {
+        obj.insert("settled".to_owned(), json!(settled));
+        obj.insert("detached".to_owned(), json!(args.detach || detached_by_sigint));
+        obj.insert("milestones".to_owned(), json!(milestones));
+        obj.insert("next_commands".to_owned(), json!(next_commands));
+        if let Some(ref url) = instance_url {
+            obj.entry("instance_url".to_owned())
+                .or_insert_with(|| json!(url));
+        }
+    }
 
     if args.json {
         return print_json_stdout(&enveloped);
     }
 
-    let inst_id = enveloped.get("id").and_then(Value::as_str).unwrap_or("-");
-    let status = enveloped
-        .get("status")
-        .and_then(Value::as_str)
-        .unwrap_or("-");
-    println!("Instance : {inst_id}");
-    println!("Machine  : {machine}");
-    println!("Status   : {status}");
-    if let Some(ctx) = enveloped.get("context") {
-        println!("Context  : {ctx}");
+    if detached_by_sigint {
+        println!("Detached : {inst_id} (still running in Starness Cloud)");
     }
-    if let Some(usage) = enveloped.get("usage") {
-        println!("Usage    : {usage}");
-    }
+    print_boundary_summary(&machine, &inst_id, instance_url.as_deref(), &snap);
     Ok(())
 }
 
@@ -3590,5 +4005,38 @@ x = X
         let out_str = String::from_utf8_lossy(&captured);
         assert!(out_str.contains("echo:id -un\n"), "stdout was: {out_str:?}");
         assert!(out_str.contains("resized-ok\n"), "stdout was: {out_str:?}");
+    }
+
+    #[test]
+    fn derive_project_slug_uses_sanitized_filename_or_starness_toml() {
+        assert_eq!(
+            derive_project_slug(Path::new("examples/ui_showcase.star")),
+            "ui-showcase"
+        );
+        assert_eq!(
+            derive_project_slug(Path::new("/tmp/My__Agent!!2026.star")),
+            "my-agent-2026"
+        );
+        let dir = std::env::temp_dir().join(format!("starness_proj_toml_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        std::fs::write(dir.join("starness.toml"), "[project]\nname = \"Acme Support\"\n").unwrap();
+        assert_eq!(derive_project_slug(&dir.join("main.star")), "acme-support");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshot_matches_until_respects_waiting_final_and_named_states() {
+        let waiting = json!({"status": "waiting", "active_states": ["flow.review"]});
+        let active = json!({"status": "active", "active_states": ["flow.draft"]});
+        let done = json!({"status": "completed", "done": true, "active_states": ["flow.done"]});
+
+        assert!(snapshot_matches_until(&waiting, "waiting"));
+        assert!(!snapshot_matches_until(&waiting, "final"));
+        assert!(snapshot_matches_until(&waiting, "review"));
+        assert!(!snapshot_matches_until(&active, "waiting"));
+        assert!(snapshot_matches_until(&active, "draft"));
+        assert!(snapshot_matches_until(&done, "waiting"));
+        assert!(snapshot_matches_until(&done, "final"));
+        assert!(snapshot_matches_until(&done, "review"));
     }
 }
