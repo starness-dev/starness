@@ -1,0 +1,60 @@
+---
+title: "Starness v0.4.1-rc1"
+description: "Release candidate adding /statecharts routes with accepted_events schemas in starness serve, --project upsert deploys and statechart-native milestone streaming for cloud runs, plus Cloudflare Workers AI and pre-response retry fixes."
+sidebar:
+  label: "v0.4.1-rc1 — 2026-12-24"
+  order: 999599
+---
+
+import { Tabs, TabItem } from "@astrojs/starlight/components";
+
+**Released:** 2026-12-24 · **Version:** `v0.4.1-rc1` · [GitHub Release](https://github.com/starness-dev/starness/releases/tag/v0.4.1-rc1) · [Full Diff (v0.4.0...v0.4.1-rc1)](https://github.com/starness-dev/starness/compare/v0.4.0...v0.4.1-rc1)
+
+### Install or upgrade Starness v0.4.1-rc1
+
+<Tabs>
+  <TabItem label="Homebrew">
+    ```bash
+    brew upgrade starness-dev/tap/starness
+    ```
+  </TabItem>
+  <TabItem label="Shell">
+    ```bash
+    curl -fsSL https://starness.dev/install.sh | sh
+    ```
+  </TabItem>
+  <TabItem label="Cargo">
+    ```bash
+    cargo install --git https://github.com/starness-dev/starness starness-cli
+    ```
+  </TabItem>
+</Tabs>
+
+See [Install & Agent Skill](/getting-started/install/) for checksum verification and coding-agent skill setup.
+
+Starness v0.4.1-rc1 introduces `/statecharts` HTTP routes with `accepted_events` schemas in `starness serve`, adds `--project` upsert deploys and statechart-native milestone streaming to cloud runs, and hardens runtime execution with Cloudflare Workers AI OpenAI-adapter mapping and pre-response error retries.
+
+## `/statecharts` routes & `accepted_events` schemas
+
+[Durable Hosting (`starness serve`)](/operations/serve/) now exposes `/statecharts` routes and includes `accepted_events` schemas in its API responses. Clients and integrations can inspect which events a statechart accepts and validate payloads dynamically without hardcoding workflow internals.
+
+Both the embedded Web UI and the [Multi-Channel Bridge (`starness-channels`)](/channels/overview/) client have been updated to use the new `/statecharts` routes and event schemas.
+
+## Cloud CLI: `--project` upsert deploys & milestone streaming
+
+The cloud CLI now supports upsert semantics when deploying with `--project`, letting you repeatedly deploy updates to the same project cleanly from local terminals or CI:
+
+```bash
+starness cloud deploy --project my-project
+```
+
+In addition, `cloud run` now streams statechart-native milestones directly to your terminal, surfacing workflow progression as states advance remotely. See the [CLI Reference & Agent LSP](/operations/cli-and-lsp/) for full command documentation.
+
+## Runtime fixes
+
+- **Cloudflare Workers AI adapter mapping**: `CloudflareWorkersAi` is now mapped to the OpenAI-compatible adapter across the IR model, [@starness/llm](/modules/llm/), and [@starness/decide](/modules/decide/), fixing provider dispatch for Cloudflare Workers AI endpoints.
+- **Pre-response error retries**: [@starness/llm](/modules/llm/) and [@starness/decide](/modules/decide/) now automatically retry pre-response errors (such as transient connection or transport failures before an HTTP response is returned), improving reliability for long-running workflows.
+
+## Documentation updates
+
+- Updated [Durable Hosting (`starness serve`)](/operations/serve/), [CLI Reference & Agent LSP](/operations/cli-and-lsp/), [Multi-Channel Bridge](/channels/overview/), [Costs, Usage & Budgeting](/operations/costs-and-budgeting/), and the built-in Agent Skill references to cover `/statecharts` routes, `--project` deploys, and cloud run milestone streaming.
