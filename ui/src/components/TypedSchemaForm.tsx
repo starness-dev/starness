@@ -8,9 +8,11 @@ export interface TypedSchemaFormProps {
   submitLabel: string;
   submittingLabel?: string;
   submitting?: boolean;
+  submitDisabled?: boolean;
   showInstanceIdField?: boolean;
   instanceId?: string;
   onInstanceIdChange?: (value: string) => void;
+  extraContent?: React.ReactNode;
   secondaryActions?: React.ReactNode;
   onSubmit: (values: Record<string, unknown>) => void | Promise<void>;
 }
@@ -78,9 +80,11 @@ export function TypedSchemaForm({
   submitLabel,
   submittingLabel = "Sending…",
   submitting = false,
+  submitDisabled = false,
   showInstanceIdField = false,
   instanceId = "",
   onInstanceIdChange,
+  extraContent,
   secondaryActions,
   onSubmit,
 }: TypedSchemaFormProps) {
@@ -115,7 +119,7 @@ export function TypedSchemaForm({
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (submitting) return;
+    if (submitting || submitDisabled) return;
     if (isUntypedEvent) {
       const trimmed = rawJson.trim();
       if (!trimmed) {
@@ -405,12 +409,14 @@ export function TypedSchemaForm({
         </div>
       )}
 
+      {extraContent}
+
       <div className="flex flex-col-reverse gap-2.5 border-t border-sky-300/10 pt-3.5 sm:flex-row sm:items-center sm:justify-between">
         <div className="flex flex-wrap items-center gap-2">{secondaryActions}</div>
         <button
           type="submit"
-          disabled={submitting}
-          className="starness-btn inline-flex min-h-[44px] w-full cursor-pointer items-center justify-center gap-2 rounded-xl bg-[#38bdf8] px-5 text-sm font-semibold text-[#030712] transition-opacity hover:bg-sky-300 disabled:cursor-not-allowed disabled:opacity-75 sm:min-h-[40px] sm:w-auto"
+          disabled={submitting || submitDisabled}
+          className="starness-btn inline-flex min-h-[44px] w-full cursor-pointer items-center justify-center gap-2 rounded-xl bg-[#38bdf8] px-5 text-sm font-semibold text-[#030712] transition-opacity hover:bg-sky-300 disabled:cursor-not-allowed disabled:opacity-45 sm:min-h-[40px] sm:w-auto"
         >
           {submitting && <SpinnerIcon className="h-4 w-4 text-[#030712]" />}
           <span>{submitting ? submittingLabel : submitLabel}</span>

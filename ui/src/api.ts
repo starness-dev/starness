@@ -87,6 +87,12 @@ export interface SimplifiedGraph {
   stats: DiagramStats;
 }
 
+export interface MachineSecretStatus {
+  name: string;
+  optional: boolean;
+  configured: boolean;
+}
+
 export interface MachineSummary {
   id: string;
   description: string | null;
@@ -95,6 +101,7 @@ export interface MachineSummary {
   default_context: Record<string, unknown>;
   input_schema?: JsonSchema | null;
   context_schema?: JsonSchema | null;
+  secrets?: MachineSecretStatus[];
   instance_counts: Record<string, number>;
   states_with_ui?: string[];
   initial_ui?: Spec | null;
@@ -236,6 +243,22 @@ export async function listMachines(): Promise<MachineSummary[]> {
     "/statecharts",
   );
   return data.statecharts ?? data.machines ?? [];
+}
+
+export async function setMachineSecret(
+  machineId: string,
+  name: string,
+  value: string,
+): Promise<MachineSecretStatus[]> {
+  const data = await fetchJson<{ ok: boolean; secrets: MachineSecretStatus[] }>(
+    `/statecharts/${encodeURIComponent(machineId)}/secrets`,
+    {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name, value }),
+    },
+  );
+  return data.secrets ?? [];
 }
 
 export async function getDiagram(machineId: string): Promise<string> {

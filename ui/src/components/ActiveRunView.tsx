@@ -37,6 +37,17 @@ interface ActiveRunViewProps {
   onCancelRun: () => Promise<void>;
   onUploadFile: (file: Blob, filename: string, mime?: string) => Promise<UploadedFile>;
   onOpenInspect: (initialTab?: "diagram" | "activity") => void;
+  onBackToWorkflow: () => void;
+  onShareInstance: () => void;
+}
+
+function isErrorTerminal(snapshot: InstanceSnapshot): boolean {
+  if (snapshot.status === "failed") return true;
+  if (snapshot.status === "completed") {
+    const leaf = snapshot.active_states[0]?.split(".").pop()?.toLowerCase() ?? "";
+    return ["failed", "error", "aborted", "timed_out", "timeout_failed"].includes(leaf);
+  }
+  return false;
 }
 
 function getLatestRunningInfo(traces: TraceRecord[], activeStates: string[]) {
@@ -122,6 +133,8 @@ export function ActiveRunView({
   onCancelRun,
   onUploadFile,
   onOpenInspect,
+  onBackToWorkflow,
+  onShareInstance,
 }: ActiveRunViewProps) {
   const [secondaryDialogEvent, setSecondaryDialogEvent] =
     useState<AcceptedEventSchema | null>(null);
@@ -146,6 +159,12 @@ export function ActiveRunView({
     return () => window.clearInterval(id);
   }, [snapshot.status]);
 
+  const errorTerminal = isErrorTerminal(snapshot);
+  const displayError =
+    snapshot.error ||
+    (typeof snapshot.context?.error === "string" && snapshot.context.error.trim()
+      ? snapshot.context.error
+      : "Run terminated with an unspecified error.");
   const activeStateLabel = snapshot.active_states.join(", ") || snapshot.status;
   const activeStateDesc = snapshot.active_states
     .map((sid) => snapshot.active_state_descriptions?.[sid])
@@ -190,66 +209,84 @@ export function ActiveRunView({
   return (
     <div className="starness-observatory-bg min-h-dvh w-full">
       <div className="mx-auto flex min-h-dvh w-full max-w-[680px] flex-col gap-5 px-4 py-6 sm:px-6 sm:py-10">
-        {/* Single-Run Header (strictly scoped to this run — no admin Runs switcher) */}
-        <header className="flex items-start justify-between gap-3">
-          <div className="min-w-0 flex flex-col gap-1.5">
-            <h1 className="truncate text-2xl font-bold text-slate-50 sm:text-3xl">
-              {humanizeTitle(snapshot.machine)}
-            </h1>
-            <p className="truncate font-mono text-xs text-slate-400">
-              {snapshot.id} · {snapshot.machine}
-              {activeStateDesc ? ` · ${activeStateDesc}` : ""}
-            </p>
-            <div className="mt-0.5 flex flex-wrap items-center gap-2">
-              <span
-                className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 font-mono text-[11px] ${
-                  snapshot.status === "completed"
-                    ? "border-emerald-400/35 bg-emerald-400/10 text-emerald-300"
-                    : snapshot.status === "failed"
-                      ? "border-rose-400/35 bg-rose-400/10 text-rose-300"
-                      : snapshot.status === "active"
-                        ? "border-sky-400/35 bg-sky-400/10 text-sky-300"
-                        : "border-slate-400/30 bg-slate-400/10 text-slate-200"
-                }`}
-              >
-                {snapshot.status === "active" ? (
-                  <SpinnerIcon className="h-3 w-3 text-[#38bdf8]" />
-                ) : (
-                  <span
-                    className={`h-1.5 w-1.5 rounded-full ${
-                      snapshot.status === "completed"
-                        ? "bg-emerald-400"
-                        : snapshot.status === "failed"
-                          ? "bg-rose-400"
-                          : "bg-slate-400"
-                    }`}
-                  />
-                )}
-                <span>{activeStateLabel}</span>
-              </span>
-            </div>
-          </div>
-
-          {/* Direct Inspect button on both Desktop & Mobile */}
+        {/* Single-Run Header */}
+        <header className="flex flex-col gap-2">
           <button
             type="button"
-            onClick={() => onOpenInspect("diagram")}
-            className="starness-btn inline-flex min-h-[40px] shrink-0 cursor-pointer items-center gap-2 rounded-xl border border-sky-300/25 bg-[#0d1424] px-3.5 text-xs font-semibold text-slate-200 hover:border-sky-300/45 hover:text-white"
+            onClick={onBackToWorkflow}
+            className="w-fit cursor-pointer font-mono text-xs text-slate-400 transition-colors hover:text-sky-300"
           >
-            <svg
-              width="14"
-              height="14"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="2"
-              aria-hidden="true"
-            >
-              <rect x="3" y="3" width="18" height="18" rx="3" />
-              <path d="M15 3v18" />
-            </svg>
-            <span>Inspect</span>
+            ← {humanizeTitle(snapshot.machine)}
           </button>
+
+          <div className="flex items-start justify-between gap-3">
+            <div className="min-w-0 flex flex-col gap-1.5">
+              <h1 className="truncate text-2xl font-bold text-slate-50 sm:text-3xl">
+                {humanizeTitle(snapshot.machine)}
+              </h1>
+              <p className="truncate font-mono text-xs text-slate-400">
+                {snapshot.id} · {snapshot.machine}
+                {activeStateDesc ? ` · ${activeStateDesc}` : ""}
+              </p>
+              <div className="mt-0.5 flex flex-wrap items-center gap-2">
+                <span
+                  className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 font-mono text-[11px] ${
+                    errorTerminal
+                      ? "border-rose-400/35 bg-rose-400/10 text-rose-300"
+                      : snapshot.status === "completed"
+                        ? "border-emerald-400/35 bg-emerald-400/10 text-emerald-300"
+                        : snapshot.status === "active"
+                          ? "border-sky-400/35 bg-sky-400/10 text-sky-300"
+                          : "border-slate-400/30 bg-slate-400/10 text-slate-200"
+                  }`}
+                >
+                  {snapshot.status === "active" ? (
+                    <SpinnerIcon className="h-3 w-3 text-[#38bdf8]" />
+                  ) : (
+                    <span
+                      className={`h-1.5 w-1.5 rounded-full ${
+                        errorTerminal
+                          ? "bg-rose-400"
+                          : snapshot.status === "completed"
+                            ? "bg-emerald-400"
+                            : "bg-slate-400"
+                      }`}
+                    />
+                  )}
+                  <span>{activeStateLabel}</span>
+                </span>
+              </div>
+            </div>
+
+            <div className="flex shrink-0 items-center gap-2">
+              <button
+                type="button"
+                onClick={onShareInstance}
+                className="starness-btn inline-flex min-h-[40px] cursor-pointer items-center rounded-xl border border-sky-300/20 bg-[#0d1424] px-3 text-xs font-medium text-slate-200 hover:border-sky-300/40 hover:text-white"
+              >
+                Share
+              </button>
+              <button
+                type="button"
+                onClick={() => onOpenInspect("diagram")}
+                className="starness-btn inline-flex min-h-[40px] cursor-pointer items-center gap-2 rounded-xl border border-sky-300/25 bg-[#0d1424] px-3.5 text-xs font-semibold text-slate-200 hover:border-sky-300/45 hover:text-white"
+              >
+                <svg
+                  width="14"
+                  height="14"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  aria-hidden="true"
+                >
+                  <rect x="3" y="3" width="18" height="18" rx="3" />
+                  <path d="M15 3v18" />
+                </svg>
+                <span>Inspect</span>
+              </button>
+            </div>
+          </div>
         </header>
 
         {/* Inline error banner (e.g. failed POST /events) */}
@@ -272,8 +309,8 @@ export function ActiveRunView({
 
         {/* Main Stage by Lifecycle Status */}
         <main className="flex flex-col gap-4">
-          {/* COMPLETED */}
-          {snapshot.status === "completed" && (
+          {/* COMPLETED (non-error terminal) */}
+          {snapshot.status === "completed" && !errorTerminal && (
             <section className="flex flex-col gap-4 rounded-2xl border border-emerald-400/30 bg-[#0d1424] p-5 sm:p-6">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
@@ -328,12 +365,19 @@ export function ActiveRunView({
                 >
                   Inspect run
                 </button>
+                <button
+                  type="button"
+                  onClick={onBackToWorkflow}
+                  className="starness-btn min-h-[40px] cursor-pointer rounded-xl bg-[#38bdf8] px-4 text-xs font-semibold text-[#030712] hover:bg-sky-300"
+                >
+                  Start another run
+                </button>
               </div>
             </section>
           )}
 
-          {/* FAILED */}
-          {snapshot.status === "failed" && (
+          {/* FAILED (status === "failed" OR error final state) */}
+          {errorTerminal && (
             <section className="flex flex-col gap-4 rounded-2xl border border-rose-400/35 bg-[#0d1424] p-5 sm:p-6">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
@@ -348,25 +392,36 @@ export function ActiveRunView({
               </div>
 
               <pre className="overflow-x-auto whitespace-pre-wrap rounded-xl border border-rose-400/25 bg-[#070d1c] p-3.5 font-mono text-xs leading-relaxed text-rose-200">
-                {snapshot.error || "Run terminated with an unspecified error."}
+                {displayError}
               </pre>
 
-              <div className="flex items-center justify-between">
-                <span className="font-mono text-xs text-slate-400">snap.error</span>
-                <button
-                  type="button"
-                  onClick={() => onOpenInspect("activity")}
-                  className="starness-btn min-h-[40px] cursor-pointer rounded-xl border border-rose-400/35 bg-rose-500/10 px-4 text-xs font-medium text-rose-100 hover:bg-rose-500/20"
-                >
-                  Inspect error
-                </button>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-mono text-xs text-slate-400">
+                  {formatDurationMs(snapshot.updated_at_ms - snapshot.created_at_ms)} total
+                </span>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => onOpenInspect("activity")}
+                    className="starness-btn min-h-[40px] cursor-pointer rounded-xl border border-rose-400/35 bg-rose-500/10 px-4 text-xs font-medium text-rose-100 hover:bg-rose-500/20"
+                  >
+                    Inspect error
+                  </button>
+                  <button
+                    type="button"
+                    onClick={onBackToWorkflow}
+                    className="starness-btn min-h-[40px] cursor-pointer rounded-xl bg-[#38bdf8] px-4 text-xs font-semibold text-[#030712] hover:bg-sky-300"
+                  >
+                    Start another run
+                  </button>
+                </div>
               </div>
             </section>
           )}
 
           {/* CANCELLED */}
           {snapshot.status === "cancelled" && (
-            <section className="flex items-center justify-between rounded-2xl border border-slate-400/25 bg-[#0d1424] px-5 py-4">
+            <section className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-400/25 bg-[#0d1424] px-5 py-4">
               <div className="flex items-center gap-2.5">
                 <span className="h-2 w-2 rounded-full bg-slate-400" />
                 <span className="text-sm font-semibold text-slate-100">Run cancelled</span>
@@ -374,13 +429,22 @@ export function ActiveRunView({
                   stopped in {activeStateLabel}
                 </span>
               </div>
-              <button
-                type="button"
-                onClick={() => onOpenInspect("activity")}
-                className="starness-btn cursor-pointer rounded-lg border border-sky-300/20 px-3 py-1.5 text-xs font-medium text-slate-300 hover:text-white"
-              >
-                Inspect
-              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => onOpenInspect("activity")}
+                  className="starness-btn cursor-pointer rounded-lg border border-sky-300/20 px-3 py-1.5 text-xs font-medium text-slate-300 hover:text-white"
+                >
+                  Inspect
+                </button>
+                <button
+                  type="button"
+                  onClick={onBackToWorkflow}
+                  className="starness-btn cursor-pointer rounded-lg bg-[#38bdf8] px-3 py-1.5 text-xs font-semibold text-[#030712] hover:bg-sky-300"
+                >
+                  Start another run
+                </button>
+              </div>
             </section>
           )}
 

@@ -19,34 +19,46 @@ import {
   uploadInstanceFile,
 } from "./api";
 import { ActiveRunView } from "./components/ActiveRunView";
+import { HomeView } from "./components/HomeView";
 import { InspectorPanel, type InspectorTab } from "./components/InspectorPanel";
+import { RunsView } from "./components/RunsView";
+import { ShareModal } from "./components/ShareModal";
 import { StartRunView } from "./components/StartRunView";
 import { createLayeredStateStore } from "./lib/layeredStore";
 
-interface RouteState {
-  machineId?: string;
-  instanceId?: string;
-}
+type RouteState =
+  | { view: "home" }
+  | { view: "start"; machineId: string }
+  | { view: "runs"; machineId: string }
+  | { view: "run"; machineId: string; instanceId: string };
 
 function parseRouteFromHash(): RouteState {
   const hash = window.location.hash.replace(/^#\/?/, "");
-  if (!hash) return {};
+  if (!hash) return { view: "home" };
   const parts = hash.split("/").filter(Boolean).map(decodeURIComponent);
   if (parts.length >= 3 && (parts[1] === "runs" || parts[1] === "instances")) {
-    return { machineId: parts[0], instanceId: parts[2] };
+    return { view: "run", machineId: parts[0], instanceId: parts[2] };
+  }
+  if (parts.length === 2 && (parts[1] === "runs" || parts[1] === "instances")) {
+    return { view: "runs", machineId: parts[0] };
   }
   if (parts.length >= 1) {
-    return { machineId: parts[0] };
+    return { view: "start", machineId: parts[0] };
   }
-  return {};
+  return { view: "home" };
 }
 
-function setRouteHash(machineId: string, instanceId?: string) {
-  const next = instanceId
-    ? `#/${encodeURIComponent(machineId)}/runs/${encodeURIComponent(instanceId)}`
-    : `#/${encodeURIComponent(machineId)}`;
-  if (window.location.hash !== next) {
-    window.location.hash = next;
+function navigateTo(next: RouteState) {
+  let hash = "#/";
+  if (next.view === "start") {
+    hash = `#/${encodeURIComponent(next.machineId)}`;
+  } else if (next.view === "runs") {
+    hash = `#/${encodeURIComponent(next.machineId)}/runs`;
+  } else if (next.view === "run") {
+    hash = `#/${encodeURIComponent(next.machineId)}/runs/${encodeURIComponent(next.instanceId)}`;
+  }
+  if (window.location.hash !== hash) {
+    window.location.hash = hash;
   }
 }
 
@@ -61,6 +73,10 @@ export function App() {
   const [simplifiedGraph, setSimplifiedGraph] = useState<SimplifiedGraph | null>(null);
   const [inspectOpen, setInspectOpen] = useState(false);
   const [inspectTab, setInspectTab] = useState<InspectorTab>("diagram");
+  const [shareTarget, setShareTarget] = useState<{
+    machine: MachineSummary;
+    instance?: InstanceSnapshot | null;
+  } | null>(null);
   const [submittingEvent, setSubmittingEvent] = useState<string | null>(null);
   const [runError, setRunError] = useState<string | null>(null);
   const [authRequired, setAuthRequired] = useState(false);
@@ -75,6 +91,11 @@ export function App() {
     return () => window.removeEventListener("hashchange", onHash);
   }, []);
 
+  const go = useCallback((next: RouteState) => {
+    navigateTo(next);
+    setRoute(next);
+  }, []);
+
   const handleApiError = useCallback((err: unknown) => {
     if (err instanceof UnauthorizedError) {
       setAuthRequired(true);
@@ -83,16 +104,12 @@ export function App() {
     return false;
   }, []);
 
-  // Load registered machines
   const refreshMachines = useCallback(async () => {
     try {
       const list = await listMachines();
       setMachines(list);
       setAuthRequired(false);
       setAuthError(null);
-      if (list.length > 0 && !parseRouteFromHash().machineId) {
-        setRoute({ machineId: list[0].id });
-      }
     } catch (err) {
       if (!handleApiError(err)) {
         setRunError(err instanceof Error ? err.message : String(err));
@@ -106,8 +123,9 @@ export function App() {
     void refreshMachines();
   }, [refreshMachines]);
 
-  const activeMachineId = route.machineId ?? machines[0]?.id ?? "";
-  const selectedMachine = machines.find((m) => m.id === activeMachineId) ?? machines[0] ?? null;
+  const activeMachineId = route.view === "home" ? "" : route.machineId;
+  const selectedMachine =
+    machines.find((m) => m.id === activeMachineId) ?? (route.view === "home" ? null : machines[0] ?? null);
 
   // Load diagrams and recent runs for the active machine
   useEffect(() => {
@@ -133,9 +151,26 @@ export function App() {
     };
   }, [activeMachineId, handleApiError]);
 
+  // Refresh instances whenever returning to Start Run or Runs views
+  useEffect(() => {
+    if (!activeMachineId || (route.view !== "runs" && route.view !== "start")) return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const insts = await listInstances(activeMachineId);
+        if (!cancelled) setInstances(insts);
+      } catch (err) {
+        if (!cancelled) handleApiError(err);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [activeMachineId, route.view, handleApiError]);
+
   // Load active instance snapshot + subscribe to live SSE trace
   useEffect(() => {
-    if (!activeMachineId || !route.instanceId) {
+    if (route.view !== "run" || !activeMachineId) {
       setSnapshot(null);
       setTraces([]);
       return;
@@ -181,7 +216,7 @@ export function App() {
       cancelled = true;
       unsub();
     };
-  }, [activeMachineId, route.instanceId, handleApiError]);
+  }, [activeMachineId, route, handleApiError]);
 
   const handleStartRun = async (opts: { id?: string; input?: Record<string, unknown> }) => {
     if (!activeMachineId) return;
@@ -190,8 +225,8 @@ export function App() {
     stateStoreRef.current = createLayeredStateStore();
     stateStoreRef.current.setServerContext(created.context);
     setSnapshot(created);
-    setRouteHash(activeMachineId, created.id);
-    setRoute({ machineId: activeMachineId, instanceId: created.id });
+    go({ view: "run", machineId: activeMachineId, instanceId: created.id });
+    void refreshMachines();
   };
 
   const handleSendEvent = async (
@@ -279,12 +314,12 @@ export function App() {
   if (loading) {
     return (
       <div className="starness-observatory-bg flex min-h-dvh items-center justify-center text-sm text-slate-400">
-        Loading statechart…
+        Loading statecharts…
       </div>
     );
   }
 
-  if (!selectedMachine) {
+  if (machines.length === 0) {
     return (
       <div className="starness-observatory-bg flex min-h-dvh items-center justify-center p-6 text-center text-sm text-slate-400">
         No statecharts registered on this server.
@@ -292,8 +327,64 @@ export function App() {
     );
   }
 
-  // Single-Run View
-  if (route.instanceId && snapshot) {
+  const shareModal = shareTarget && (
+    <ShareModal
+      open={Boolean(shareTarget)}
+      onClose={() => setShareTarget(null)}
+      machine={shareTarget.machine}
+      instance={shareTarget.instance}
+    />
+  );
+
+  // Home View (#/)
+  if (route.view === "home") {
+    return (
+      <>
+        <HomeView
+          machines={machines}
+          onStartRun={(machineId) => go({ view: "start", machineId })}
+          onViewRuns={(machineId) => go({ view: "runs", machineId })}
+        />
+        {shareModal}
+      </>
+    );
+  }
+
+  if (!selectedMachine) {
+    return (
+      <HomeView
+        machines={machines}
+        onStartRun={(machineId) => go({ view: "start", machineId })}
+        onViewRuns={(machineId) => go({ view: "runs", machineId })}
+      />
+    );
+  }
+
+  // Runs List View (#/:machine/runs)
+  if (route.view === "runs") {
+    return (
+      <>
+        <RunsView
+          machine={selectedMachine}
+          instances={instances}
+          onBackHome={() => {
+            void refreshMachines();
+            go({ view: "home" });
+          }}
+          onNewRunTab={() => go({ view: "start", machineId: selectedMachine.id })}
+          onOpenInstance={(instId) =>
+            go({ view: "run", machineId: selectedMachine.id, instanceId: instId })
+          }
+          onShareWorkflow={() => setShareTarget({ machine: selectedMachine })}
+          onShareInstance={(inst) => setShareTarget({ machine: selectedMachine, instance: inst })}
+        />
+        {shareModal}
+      </>
+    );
+  }
+
+  // Active Single-Run View (#/:machine/runs/:id)
+  if (route.view === "run" && snapshot) {
     return (
       <>
         <ActiveRunView
@@ -318,6 +409,11 @@ export function App() {
             setInspectTab(tab);
             setInspectOpen(true);
           }}
+          onBackToWorkflow={() => {
+            void refreshMachines();
+            go({ view: "start", machineId: selectedMachine.id });
+          }}
+          onShareInstance={() => setShareTarget({ machine: selectedMachine, instance: snapshot })}
         />
         <InspectorPanel
           open={inspectOpen}
@@ -328,27 +424,29 @@ export function App() {
           mermaidDiagram={mermaidDiagram}
           simplifiedGraph={simplifiedGraph}
         />
+        {shareModal}
       </>
     );
   }
 
-  // Start Run / Launcher View
+  // Start Run View (#/:machine)
   return (
-    <StartRunView
-      machines={machines}
-      selectedMachine={selectedMachine}
-      onSelectMachine={(id) => {
-        setRouteHash(id);
-        setRoute({ machineId: id });
-      }}
-      instances={instances}
-      onOpenInstance={(instId) => {
-        setRouteHash(selectedMachine.id, instId);
-        setRoute({ machineId: selectedMachine.id, instanceId: instId });
-      }}
-      mermaidDiagram={mermaidDiagram}
-      simplifiedGraph={simplifiedGraph}
-      onStartRun={handleStartRun}
-    />
+    <>
+      <StartRunView
+        selectedMachine={selectedMachine}
+        instances={instances}
+        mermaidDiagram={mermaidDiagram}
+        simplifiedGraph={simplifiedGraph}
+        onBackHome={() => {
+          void refreshMachines();
+          go({ view: "home" });
+        }}
+        onViewRuns={() => go({ view: "runs", machineId: selectedMachine.id })}
+        onShareWorkflow={() => setShareTarget({ machine: selectedMachine })}
+        onSecretsUpdated={refreshMachines}
+        onStartRun={handleStartRun}
+      />
+      {shareModal}
+    </>
   );
 }
