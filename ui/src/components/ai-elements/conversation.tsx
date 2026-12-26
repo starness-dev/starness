@@ -35,29 +35,46 @@ export const Conversation = ({
 }: ConversationProps) => {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const contentRef = useRef<HTMLDivElement | null>(null);
+  const stickToBottomRef = useRef(true);
   const [isAtBottom, setIsAtBottom] = useState(true);
 
   const checkIsAtBottom = useCallback(() => {
     const el = scrollRef.current;
     if (!el) return;
     const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
-    setIsAtBottom(distance <= 24);
+    const atBottom = distance <= 24;
+    stickToBottomRef.current = atBottom;
+    setIsAtBottom(atBottom);
+  }, []);
+
+  const snapToBottom = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    el.scrollTop = el.scrollHeight;
+    stickToBottomRef.current = true;
+    setIsAtBottom(true);
   }, []);
 
   useEffect(() => {
-    checkIsAtBottom();
+    // Always start scrolled to the latest message on mount
+    snapToBottom();
     const contentEl = contentRef.current;
     if (!contentEl || typeof ResizeObserver === "undefined") return;
     const ro = new ResizeObserver(() => {
-      checkIsAtBottom();
+      if (stickToBottomRef.current) {
+        snapToBottom();
+      } else {
+        checkIsAtBottom();
+      }
     });
     ro.observe(contentEl);
     return () => ro.disconnect();
-  }, [checkIsAtBottom]);
+  }, [checkIsAtBottom, snapToBottom]);
 
   const scrollToBottom = useCallback(() => {
     const el = scrollRef.current;
     if (!el) return;
+    stickToBottomRef.current = true;
     if (typeof el.scrollTo === "function") {
       el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
     } else {
