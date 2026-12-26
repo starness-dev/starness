@@ -1,4 +1,5 @@
 pub mod conversation;
+pub mod diagram;
 pub mod diagnostics;
 pub mod effect;
 pub mod media;
@@ -12,6 +13,10 @@ pub use conversation::{
     CanonicalMessage, ContentPart, MessageRole, NormalizedMessage, NormalizedToolCall,
     PairedToolCall, ToolCallRecord, ToolCallStatus, ToolResultRecord, normalize_conversation,
     pair_tool_results, synthesize_cancelled_results, unpaired_tool_calls,
+};
+pub use diagram::{
+    DiagramNodeKind, DiagramStats, ParallelGroupBox, SimplifiedEdge, SimplifiedGraph,
+    SimplifiedNode, find_state_by_id, humanize_identifier, simplify_machine,
 };
 pub use diagnostics::{
     DiagnosticRenderOptions, DiagnosticSeverity, IrDiagnostic, SourceSpan, SpannedDiagnostic,
