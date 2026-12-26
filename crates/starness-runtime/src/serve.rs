@@ -1432,14 +1432,80 @@ async fn dispatch_http_request(
                 .store
                 .count_instances_by_status(machine_id)
                 .unwrap_or_default();
-            Ok(res.json(StatusCode::OK, &machine_summary_json(reg, &counts)))
+            let summary = machine_summary_json(reg, &counts);
+            if prefers_agent_markdown(&parts.headers) {
+                let md = render_machine_agent_markdown(machine_id, &summary);
+                return Ok(res.text(StatusCode::OK, "text/markdown; charset=utf-8", &md));
+            }
+            Ok(res.json(StatusCode::OK, &summary))
+        }
+
+        ("POST", ["statecharts" | "machines", machine_id, "secrets"]) => {
+            let Some(reg) = catalog.machines.get(*machine_id) else {
+                return Ok(res.not_found(format!("statechart `{machine_id}` is not registered")));
+            };
+            let body_json: Value = match serde_json::from_slice(&body_bytes) {
+                Ok(v) => v,
+                Err(err) => {
+                    return Ok(res.json(
+                        StatusCode::BAD_REQUEST,
+                        &json!({ "error": format!("invalid JSON body: {err}") }),
+                    ));
+                }
+            };
+            let name = body_json
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let value = body_json
+                .get("value")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if name.is_empty() || value.is_empty() {
+                return Ok(res.json(
+                    StatusCode::BAD_REQUEST,
+                    &json!({ "error": "both `name` and non-empty `value` are required" }),
+                ));
+            }
+            let inspection = starness_starlark::inspect_compiled_chart(&reg.chart);
+            let Some(req_secret) = inspection.secrets.iter().find(|s| s.name == name) else {
+                return Ok(res.json(
+                    StatusCode::BAD_REQUEST,
+                    &json!({ "error": format!("secret `{name}` is not declared by statechart `{machine_id}`") }),
+                ));
+            };
+            let account = crate::builtins::secrets::scoped_keychain_account(Some(machine_id), name);
+            let secret_val = secrecy::SecretString::from(value.to_owned());
+            if let Err(err) =
+                crate::builtins::secrets::keychain_set(&req_secret.service, &account, &secret_val)
+            {
+                return Ok(res.json(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &json!({ "error": format!("failed storing secret `{name}`: {err:#}") }),
+                ));
+            }
+            let secrets = collect_machine_secret_statuses(reg);
+            Ok(res.json(StatusCode::OK, &json!({ "ok": true, "secrets": secrets })))
         }
 
         ("GET", ["statecharts" | "machines", machine_id, "diagram"]) => {
             let Some(reg) = catalog.machines.get(*machine_id) else {
                 return Ok(res.not_found(format!("machine `{machine_id}` is not registered")));
             };
-            Ok(res.text(StatusCode::OK, "text/plain; charset=utf-8", &reg.diagram))
+            match query_params.get("format").map(String::as_str) {
+                None | Some("mermaid") => {
+                    Ok(res.text(StatusCode::OK, "text/plain; charset=utf-8", &reg.diagram))
+                }
+                Some("graph") | Some("json") => {
+                    let graph = starness_ir::simplify_machine(&reg.chart.ir);
+                    Ok(res.json(StatusCode::OK, &serde_json::to_value(&graph)?))
+                }
+                Some(other) => Ok(res.json(
+                    StatusCode::BAD_REQUEST,
+                    &json!({"error": format!("unsupported diagram format `{other}` (expected `mermaid` or `graph`)")}),
+                )),
+            }
         }
 
         ("POST", ["statecharts" | "machines", machine_id, "instances"]) => {
@@ -1609,10 +1675,22 @@ async fn dispatch_http_request(
                 && !live.finalized.load(Ordering::SeqCst)
             {
                 let snap = sync_and_maybe_finalize(state, &live, None).await?;
-                return Ok(res.json(StatusCode::OK, &enriched_instance_json(&reg, &snap)?));
+                let enriched = enriched_instance_json(&reg, &snap)?;
+                if prefers_agent_markdown(&parts.headers) {
+                    let md = render_instance_agent_markdown(machine_id, instance_id, &enriched);
+                    return Ok(res.text(StatusCode::OK, "text/markdown; charset=utf-8", &md));
+                }
+                return Ok(res.json(StatusCode::OK, &enriched));
             }
             match state.store.get_instance(machine_id, instance_id)? {
-                Some(snap) => Ok(res.json(StatusCode::OK, &enriched_instance_json(&reg, &snap)?)),
+                Some(snap) => {
+                    let enriched = enriched_instance_json(&reg, &snap)?;
+                    if prefers_agent_markdown(&parts.headers) {
+                        let md = render_instance_agent_markdown(machine_id, instance_id, &enriched);
+                        return Ok(res.text(StatusCode::OK, "text/markdown; charset=utf-8", &md));
+                    }
+                    Ok(res.json(StatusCode::OK, &enriched))
+                }
                 None => Ok(res.not_found(format!(
                     "instance `{instance_id}` not found for machine `{machine_id}`"
                 ))),
@@ -1642,6 +1720,21 @@ async fn dispatch_http_request(
                     ));
                 }
             };
+
+            if let Some(schema) = reg
+                .chart
+                .ir
+                .schema
+                .events
+                .get(&event_type)
+                .and_then(|ev| ev.payload_schema.as_ref())
+                && let Err(msg) = validate_event_payload_schema(&schema.json_schema, &payload)
+            {
+                return Ok(res.json(
+                    StatusCode::BAD_REQUEST,
+                    &json!({ "error": format!("invalid payload for event `{event_type}`: {msg}") }),
+                ));
+            }
 
             let live = match ensure_live_instance(state, &reg, machine_id, instance_id).await? {
                 EnsureLiveResult::Live(l) => l,
@@ -2736,8 +2829,20 @@ fn enriched_instance_json(
                 Value::Object(entry)
             })
             .collect();
+        let mut active_state_descriptions = serde_json::Map::new();
+        for sid in &snap.active_states {
+            if let Some(desc) = starness_ir::find_state_by_id(&reg.chart.ir.states, sid)
+                .and_then(|node| node.description.as_deref())
+            {
+                active_state_descriptions.insert(sid.clone(), json!(desc));
+            }
+        }
         obj.insert("allowed_events".to_owned(), json!(allowed_events));
         obj.insert("accepted_events".to_owned(), json!(accepted_events));
+        obj.insert(
+            "active_state_descriptions".to_owned(),
+            Value::Object(active_state_descriptions),
+        );
         obj.insert("has_ui_view".to_owned(), json!(active_ui.is_some()));
         obj.insert("ui".to_owned(), active_ui.unwrap_or(Value::Null));
     }
@@ -2765,6 +2870,114 @@ fn collect_states_with_ui(
 }
 
 #[derive(Debug, Serialize)]
+struct MachineSecretStatus {
+    name: String,
+    optional: bool,
+    configured: bool,
+}
+
+fn collect_machine_secret_statuses(reg: &RegisteredMachine) -> Vec<MachineSecretStatus> {
+    let inspection = starness_starlark::inspect_compiled_chart(&reg.chart);
+    let gateway_configured = crate::builtins::secrets::is_ai_gateway_configured();
+    let machine_id = reg.chart.ir.id.as_str();
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for req in &inspection.secrets {
+        if !seen.insert(req.name.clone()) {
+            continue;
+        }
+        let configured = if req.implicit
+            && gateway_configured
+            && req.source == starness_ir::SecretSource::Env
+        {
+            true
+        } else {
+            matches!(
+                crate::builtins::secrets::check_secret_availability(
+                    req.source,
+                    &req.name,
+                    &req.service,
+                    Some(machine_id),
+                ),
+                crate::builtins::secrets::SecretAvailability::Available { .. }
+            )
+        };
+        out.push(MachineSecretStatus {
+            name: req.name.clone(),
+            optional: req.optional,
+            configured,
+        });
+    }
+    out
+}
+
+fn prefers_agent_markdown(headers: &hyper::HeaderMap) -> bool {
+    let Some(accept) = headers
+        .get(hyper::header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return false;
+    };
+    let lower = accept.to_ascii_lowercase();
+    (lower.contains("text/markdown") || lower.contains("text/plain"))
+        && !lower.contains("text/html")
+        && !lower.contains("application/json")
+}
+
+fn render_machine_agent_markdown(machine_id: &str, summary: &Value) -> String {
+    let desc = summary
+        .get("description")
+        .and_then(Value::as_str)
+        .unwrap_or("Durable Starness statechart");
+    let input_schema = summary
+        .get("input_schema")
+        .map(|s| serde_json::to_string_pretty(s).unwrap_or_default())
+        .unwrap_or_else(|| "{}".to_owned());
+    format!(
+        "# Starness Workflow: `{machine_id}`\n\n\
+         You are interacting with a Starness durable statechart ({desc}).\n\
+         Starness exposes typed states, SSE traces, and strict JSON event schemas over HTTP.\n\n\
+         - **Start a run**: `POST /statecharts/{machine_id}/instances`\n\
+         - **List runs**: `GET /statecharts/{machine_id}/instances`\n\
+         - **Diagram IR**: `GET /statecharts/{machine_id}/diagram?format=graph`\n\
+         - **Docs**: https://starness.dev/llms.txt\n\n\
+         ## Launch Input Schema\n\n```json\n{input_schema}\n```\n"
+    )
+}
+
+fn render_instance_agent_markdown(machine_id: &str, instance_id: &str, enriched: &Value) -> String {
+    let status = enriched
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let active = enriched
+        .get("active_states")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_default();
+    let accepted = enriched
+        .get("accepted_events")
+        .map(|v| serde_json::to_string_pretty(v).unwrap_or_default())
+        .unwrap_or_else(|| "[]".to_owned());
+    format!(
+        "# Starness Run: `{machine_id}` / `{instance_id}`\n\n\
+         You are interacting with a Starness durable statechart instance.\n\
+         Starness exposes typed states, SSE traces, and strict JSON event schemas over HTTP.\n\n\
+         - **Status**: `{status}` in `{active}`\n\
+         - **Inspect JSON**: `GET /statecharts/{machine_id}/instances/{instance_id}`\n\
+         - **Dispatch event**: `POST /statecharts/{machine_id}/instances/{instance_id}/events` with `{{\"type\": \"<EVENT>\", ...}}`\n\
+         - **Live SSE trace**: `GET /statecharts/{machine_id}/instances/{instance_id}/trace`\n\
+         - **Docs**: https://starness.dev/llms.txt\n\n\
+         ## Accepted Events\n\n```json\n{accepted}\n```\n"
+    )
+}
+
+#[derive(Debug, Serialize)]
 struct MachineSummary<'a> {
     id: &'a str,
     description: Option<&'a str>,
@@ -2772,7 +2985,11 @@ struct MachineSummary<'a> {
     completable: bool,
     default_context: &'a Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    input_schema: Option<&'a Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     context_schema: Option<&'a Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    secrets: Vec<MachineSecretStatus>,
     instance_counts: &'a HashMap<String, usize>,
     states_with_ui: Vec<String>,
     initial_ui: Option<Value>,
@@ -2799,6 +3016,13 @@ fn machine_summary_json(
         initial: reg.chart.ir.initial.as_str(),
         completable: reg.completable,
         default_context: &reg.chart.ir.context,
+        input_schema: reg
+            .chart
+            .ir
+            .schema
+            .input
+            .as_ref()
+            .map(|i| &i.json_schema),
         context_schema: reg
             .chart
             .ir
@@ -2806,12 +3030,81 @@ fn machine_summary_json(
             .context
             .as_ref()
             .map(|c| &c.json_schema),
+        secrets: collect_machine_secret_statuses(reg),
         instance_counts: counts,
         states_with_ui,
         initial_ui,
         initial_allowed_events,
     };
     serde_json::to_value(summary).unwrap_or(Value::Null)
+}
+
+fn validate_event_payload_schema(schema: &Value, payload: &Value) -> Result<(), String> {
+    let Some(schema_obj) = schema.as_object() else {
+        return Ok(());
+    };
+    let payload_obj = match payload {
+        Value::Object(map) => map,
+        Value::Null => {
+            let req = schema_obj
+                .get("required")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>())
+                .unwrap_or_default();
+            if req.is_empty() {
+                return Ok(());
+            }
+            return Err(format!("missing required field(s): {}", req.join(", ")));
+        }
+        _ => return Err("payload must be a JSON object".to_owned()),
+    };
+    if let Some(req) = schema_obj.get("required").and_then(Value::as_array) {
+        let missing: Vec<&str> = req
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|k| !payload_obj.contains_key(*k) || payload_obj[*k].is_null())
+            .collect();
+        if !missing.is_empty() {
+            return Err(format!("missing required field(s): {}", missing.join(", ")));
+        }
+    }
+    if let Some(props) = schema_obj.get("properties").and_then(Value::as_object) {
+        for (field, val) in payload_obj {
+            if let Some(prop_schema) = props.get(field).and_then(Value::as_object) {
+                if let Some(enum_vals) = prop_schema.get("enum").and_then(Value::as_array)
+                    && !enum_vals.contains(val)
+                {
+                    return Err(format!("field `{field}` must be one of {enum_vals:?}"));
+                }
+                if let Some(ty) = prop_schema.get("type") {
+                    let allowed: Vec<&str> = match ty {
+                        Value::String(s) => vec![s.as_str()],
+                        Value::Array(arr) => arr.iter().filter_map(Value::as_str).collect(),
+                        _ => Vec::new(),
+                    };
+                    if !allowed.is_empty() {
+                        let ok = allowed.iter().any(|t| match *t {
+                            "null" => val.is_null(),
+                            "boolean" => val.is_boolean(),
+                            "integer" => val.is_i64() || val.is_u64(),
+                            "number" => val.is_number(),
+                            "string" => val.is_string(),
+                            "array" => val.is_array(),
+                            "object" => val.is_object(),
+                            _ => true,
+                        });
+                        if !ok {
+                            return Err(format!(
+                                "field `{field}` has invalid type (expected {})",
+                                allowed.join(" | ")
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn parse_http_event(path_event: Option<&str>, body: &[u8]) -> anyhow::Result<(String, Value)> {

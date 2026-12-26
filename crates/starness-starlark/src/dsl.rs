@@ -1331,6 +1331,7 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
             &'v StarlarkStateNode<'v>,
         >,
         #[starlark(require = named)] input: Option<Value<'v>>,
+        #[starlark(require = named)] events: Option<UnpackDictEntries<SymbolOrEnum, Value<'v>>>,
         #[starlark(require = named)] context: Option<Value<'v>>,
         #[starlark(require = named)] output: Option<Value<'v>>,
         #[starlark(require = named)] description: Option<&str>,
@@ -1342,6 +1343,7 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
             initial,
             states,
             input,
+            events,
             context,
             output,
             description,
@@ -1361,6 +1363,7 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
             &'v StarlarkStateNode<'v>,
         >,
         #[starlark(require = named)] input: Option<Value<'v>>,
+        #[starlark(require = named)] events: Option<UnpackDictEntries<SymbolOrEnum, Value<'v>>>,
         #[starlark(require = named)] context: Option<Value<'v>>,
         #[starlark(require = named)] output: Option<Value<'v>>,
         #[starlark(require = named)] description: Option<&str>,
@@ -1372,6 +1375,7 @@ pub fn register_dsl(builder: &mut GlobalsBuilder) {
             initial,
             states,
             input,
+            events,
             context,
             output,
             description,
@@ -1940,6 +1944,7 @@ fn build_statechart_dsl<'v>(
     initial: &StarlarkStateId,
     states: UnpackDictEntries<&'v StarlarkStateId, &'v StarlarkStateNode<'v>>,
     input: Option<Value<'v>>,
+    events: Option<UnpackDictEntries<SymbolOrEnum, Value<'v>>>,
     context: Option<Value<'v>>,
     output: Option<Value<'v>>,
     description: Option<&str>,
@@ -1957,6 +1962,23 @@ fn build_statechart_dsl<'v>(
         }
         _ => None,
     };
+
+    let mut event_payload_types: Vec<(String, Option<Value<'v>>)> = Vec::new();
+    if let Some(ev_entries) = events {
+        for (ev_key, val) in ev_entries.entries {
+            let ev_name = ev_key.0;
+            if val.is_none() {
+                event_payload_types.push((ev_name, None));
+                continue;
+            }
+            parse_record_schema_value(val, heap).map_err(|e| {
+                anyhow::anyhow!(
+                    "statechart `events[{ev_name:?}]` must be a `record(...)` type constructor or `None`: {e:#}"
+                )
+            })?;
+            event_payload_types.push((ev_name, Some(val)));
+        }
+    }
 
     let (context_json, secret_errors, initial_record_context, context_init_callable) =
         match (input_record_type, context) {
@@ -2002,6 +2024,7 @@ fn build_statechart_dsl<'v>(
         context_json,
         initial_record_context,
         input_record_type,
+        event_payload_types,
         context_init_callable,
         unpack_optional_json(output)?.map(|j| j.0),
         description.map(str::to_owned),

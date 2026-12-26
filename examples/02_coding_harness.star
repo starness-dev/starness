@@ -50,6 +50,8 @@ load("@starness/secrets", "secret")
 
 # Events dispatched from the UI, CLI, or HTTP API.
 HarnessEvent = enum("PROMPT", "APPROVE", "DENY", "INTERRUPT", "EXIT")
+PromptPayload = record(text = field(str))
+DenyPayload = record(reason = field(str, ""))
 
 # Discrete permission verdicts returned by the `@starness/decide` classifier.
 PermAction = enum("ALLOW", "ASK_HUMAN", "DENY")
@@ -104,6 +106,13 @@ def build_chart() -> StateChart:
         id = "coding_harness",
         description = "Multi-turn coding harness with @starness/decide permission gate and invoke_all",
         initial = S.gather_input,
+        events = {
+            HarnessEvent.PROMPT: PromptPayload,
+            HarnessEvent.APPROVE: None,
+            HarnessEvent.DENY: DenyPayload,
+            HarnessEvent.INTERRUPT: None,
+            HarnessEvent.EXIT: None,
+        },
         context = CodingCtx(),
         states = {
             # 1. Wait for the user's next prompt (text and/or dragged files) or EXIT.
@@ -276,7 +285,7 @@ def has_prompt(_ctx: CodingCtx, ev: dict) -> bool:
 def select_model(ctx: CodingCtx) -> LlmModel:
     return llm_model(
         ctx.model,
-        api_key = secret("OPENAI_API_KEY", optional = True),
+        api_key = secret("OPENAI_API_KEY"),
         endpoint = ctx.llm_endpoint if ctx.llm_endpoint != "" else None,
     )
 
@@ -284,7 +293,7 @@ def select_decision_provider(ctx: CodingCtx) -> DecisionProvider:
     return openai_decision(
         model = ctx.decision_model,
         endpoint = ctx.decision_endpoint if ctx.decision_endpoint != "" else None,
-        api_key = secret("OPENAI_API_KEY", optional = True),
+        api_key = secret("OPENAI_API_KEY"),
     )
 
 def append_user_prompt(ctx: CodingCtx, ev: dict) -> CodingCtx:

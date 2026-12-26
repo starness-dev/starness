@@ -95,7 +95,7 @@ Every `.star` file is headless and runs across three interfaces without changing
 | Interface | Command | Best For |
 | :--- | :--- | :--- |
 | **Terminal TUI** | `starness run -i flow.star --ui flow.ui.json` | Interactive local sessions, approvals, and live trace inspection. |
-| **Built-in Web UI + HTTP/SSE** | `starness serve flow.star --ui flow.ui.json --db starness.db` | Durable multi-instance hosting at `http://127.0.0.1:8080/ui` with SQLite persistence. |
+| **Built-in Web UI + HTTP/SSE** | `starness serve flow.star --db starness.db` | Zero-config desktop & mobile Web UI at `http://127.0.0.1:8080/ui` with SQLite persistence (optional `--ui flow.ui.json` for rich widget overrides). |
 | **Headless CLI** | `starness run flow.star --events-stdin --trace -` | CI pipelines, scripts, and JSONL event streaming over stdin/stdout. |
 
 See [External UI View-Sheets](/operations/ui-view-sheets/) and [Durable Hosting (`starness serve`)](/operations/serve/) for full options.

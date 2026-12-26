@@ -31,6 +31,8 @@ load(
 load("@starness/exec", "invoke_cmd")
 
 ReviewEvent = enum("SUBMIT_TASK", "APPROVE", "REQUEST_CHANGES", "ABORT")
+TaskPayload = record(text = field(str))
+FeedbackPayload = record(comment = field(str))
 
 # Typed artifact schemas enforced via turn-scoped MCP tools before an agent turn can succeed.
 ImplementationReport = record(
@@ -96,6 +98,12 @@ def build_chart() -> StateChart:
         id = "coding_review_acp",
         description = "Multi-harness coding and peer review over @starness/acp with DiffReview sign-off",
         initial = S.gather_task,
+        events = {
+            ReviewEvent.SUBMIT_TASK: TaskPayload,
+            ReviewEvent.APPROVE: None,
+            ReviewEvent.REQUEST_CHANGES: FeedbackPayload,
+            ReviewEvent.ABORT: None,
+        },
         context = ReviewCtx(),
         states = {
             # 1. Wait for the user to submit a coding task (or abort).

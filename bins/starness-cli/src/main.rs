@@ -157,7 +157,7 @@ enum Commands {
         json: bool,
     },
 
-    /// Render a Mermaid `stateDiagram-v2` graph from a `.star` statechart file.
+    /// Render a Mermaid `stateDiagram-v2` graph or simplified JSON graph from a `.star` statechart file.
     Diagram {
         /// Path to the `.star` statechart file.
         file: PathBuf,
@@ -165,6 +165,10 @@ enum Commands {
         /// Exported variable name holding the `StateChart` (auto-discovered when omitted).
         #[arg(long)]
         export: Option<String>,
+
+        /// Output format: `mermaid` (default) or `json` (simplified constellation graph IR).
+        #[arg(long, default_value = "mermaid")]
+        format: String,
     },
 
     /// Statically inspect a `.star` statechart's capabilities, secrets, context schema, and diagram (zero I/O).
@@ -641,7 +645,11 @@ fn main() -> ExitCode {
             compare.as_deref(),
             json,
         ),
-        Commands::Diagram { file, export } => run_diagram(&file, export.as_deref()),
+        Commands::Diagram {
+            file,
+            export,
+            format,
+        } => run_diagram(&file, export.as_deref(), &format),
         Commands::Inspect {
             file,
             export,
@@ -2204,7 +2212,7 @@ fn run_test(
     }
 }
 
-fn run_diagram(file: &Path, export: Option<&str>) -> ExitCode {
+fn run_diagram(file: &Path, export: Option<&str>, format: &str) -> ExitCode {
     let compiled = match compile_starlark_file(file, export) {
         Ok(c) => c,
         Err(err) => {
@@ -2213,13 +2221,32 @@ fn run_diagram(file: &Path, export: Option<&str>) -> ExitCode {
         }
     };
 
-    match render_mermaid(&compiled) {
-        Ok(mermaid) => {
-            println!("{mermaid}");
-            ExitCode::SUCCESS
+    match format {
+        "mermaid" => match render_mermaid(&compiled) {
+            Ok(mermaid) => {
+                println!("{mermaid}");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("ERROR rendering diagram for {}:\n{err}", file.display());
+                ExitCode::from(1)
+            }
+        },
+        "json" | "graph" => {
+            let graph = starness_ir::simplify_machine(&compiled.ir);
+            match serde_json::to_string_pretty(&graph) {
+                Ok(out) => {
+                    println!("{out}");
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("ERROR serializing diagram graph for {}:\n{err}", file.display());
+                    ExitCode::from(1)
+                }
+            }
         }
-        Err(err) => {
-            eprintln!("ERROR rendering diagram for {}:\n{err}", file.display());
+        other => {
+            eprintln!("ERROR unsupported --format `{other}` (expected `mermaid` or `json`)");
             ExitCode::from(1)
         }
     }

@@ -1820,6 +1820,8 @@ pub struct StarlarkMachineGen<V: ValueLifetimeless> {
     pub initial_record_context: Option<V>,
     /// Optional frozen `RecordType` constructor declared via `statechart(input = ...)`.
     pub input_record_type: Option<V>,
+    /// Optional event payload `RecordType` constructors (`None` for zero-payload signals) declared via `statechart(events = { ... })`.
+    pub event_payload_types: Vec<(String, Option<V>)>,
     /// Optional callable slot (`lambda inp: Ctx(...)`) declared via `statechart(input = ..., context = ...)`.
     #[trace(unsafe_ignore)]
     #[allocative(skip)]
@@ -1840,6 +1842,11 @@ impl<'v> Freeze for StarlarkMachineGen<Value<'v>> {
             final_output_meta: self.final_output_meta.freeze(freezer)?,
             initial_record_context: self.initial_record_context.freeze(freezer)?,
             input_record_type: self.input_record_type.freeze(freezer)?,
+            event_payload_types: self
+                .event_payload_types
+                .into_iter()
+                .map(|(k, v)| Ok((k, v.freeze(freezer)?)))
+                .collect::<FreezeResult<Vec<_>>>()?,
             context_init_slot: self.context_init_slot,
         })
     }
@@ -1880,6 +1887,7 @@ pub fn build_and_validate_machine<'v>(
     context: serde_json::Value,
     initial_record_context: Option<Value<'v>>,
     input_record_type: Option<Value<'v>>,
+    event_payload_types: Vec<(String, Option<Value<'v>>)>,
     context_init_callable: Option<Value<'v>>,
     output: Option<serde_json::Value>,
     description: Option<String>,
@@ -1957,6 +1965,7 @@ pub fn build_and_validate_machine<'v>(
         final_output_meta,
         initial_record_context,
         input_record_type,
+        event_payload_types,
         context_init_slot,
     })
 }

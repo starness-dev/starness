@@ -12,6 +12,7 @@
 #   starness serve examples/ui_showcase.star --ui examples/ui_showcase.ui.json --bind 127.0.0.1:8080
 
 ShowcaseEvent = enum("NEXT", "BACK", "APPROVE", "REVISE", "PROMPT", "FINISH")
+PromptPayload = record(text = field(str))
 
 SAMPLE_MD = """# Release Checklist
 Review **Starness v0.2** before tagging. This paragraph intentionally wraps across multiple lines so you can verify line spacing, gutter icon vertical alignment against the first line of wrapped prose, and inline comment drawers right beneath any selected line.
@@ -108,6 +109,14 @@ chart: StateChart = statechart(
     id = "ui_showcase",
     description = "5-step catalog showcase exercising all 20 Web + TUI widgets (including AI Elements)",
     initial = S.display,
+    events = {
+        ShowcaseEvent.NEXT: None,
+        ShowcaseEvent.BACK: None,
+        ShowcaseEvent.APPROVE: None,
+        ShowcaseEvent.REVISE: None,
+        ShowcaseEvent.PROMPT: PromptPayload,
+        ShowcaseEvent.FINISH: None,
+    },
     context = ShowcaseCtx(),
     states = {
         S.display: state(
