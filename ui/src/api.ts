@@ -2,12 +2,99 @@ import type { Spec } from "@json-render/core";
 
 export type InstanceStatus = "active" | "waiting" | "completed" | "failed" | "cancelled";
 
+export interface JsonSchemaProperty {
+  type?: string | string[];
+  enum?: unknown[];
+  description?: string;
+  default?: unknown;
+  items?: JsonSchemaProperty;
+  properties?: Record<string, JsonSchemaProperty>;
+  required?: string[];
+  anyOf?: JsonSchemaProperty[];
+  additionalProperties?: boolean | JsonSchemaProperty;
+}
+
+export interface JsonSchema {
+  type?: string;
+  properties?: Record<string, JsonSchemaProperty>;
+  required?: string[];
+  description?: string;
+}
+
+export interface AcceptedEventSchema {
+  name: string;
+  payload_schema?: JsonSchema;
+  description?: string;
+}
+
+export type DiagramNodeKind =
+  | "acp"
+  | "llm"
+  | "decide"
+  | "exec"
+  | "http"
+  | "mcp"
+  | "human"
+  | "outcome"
+  | "stopped"
+  | "step";
+
+export interface SimplifiedNode {
+  id: string;
+  label: string;
+  kind: DiagramNodeKind;
+  role_label: string;
+  description?: string | null;
+  parallel_group?: string | null;
+  parallel_label?: string | null;
+  is_initial: boolean;
+  is_final: boolean;
+  rank: number;
+  lane: number;
+}
+
+export interface SimplifiedEdge {
+  from: string;
+  to: string;
+  label?: string | null;
+  is_loop_back: boolean;
+  is_human: boolean;
+}
+
+export interface ParallelGroupBox {
+  id: string;
+  label: string;
+  member_ids: string[];
+  rank: number;
+  min_lane: number;
+  max_lane: number;
+}
+
+export interface DiagramStats {
+  raw_nodes: number;
+  raw_edges: number;
+  simplified_nodes: number;
+  simplified_edges: number;
+}
+
+export interface SimplifiedGraph {
+  workflow_id: string;
+  title: string;
+  description?: string | null;
+  nodes: SimplifiedNode[];
+  edges: SimplifiedEdge[];
+  parallel_groups: ParallelGroupBox[];
+  stats: DiagramStats;
+}
+
 export interface MachineSummary {
   id: string;
   description: string | null;
   initial: string;
   completable: boolean;
   default_context: Record<string, unknown>;
+  input_schema?: JsonSchema | null;
+  context_schema?: JsonSchema | null;
   instance_counts: Record<string, number>;
   states_with_ui?: string[];
   initial_ui?: Spec | null;
@@ -20,6 +107,7 @@ export interface InstanceSnapshot {
   status: InstanceStatus;
   done: boolean;
   active_states: string[];
+  active_state_descriptions?: Record<string, string>;
   history: Record<string, string>;
   context: Record<string, unknown>;
   output: unknown;
@@ -27,6 +115,8 @@ export interface InstanceSnapshot {
   created_at_ms: number;
   updated_at_ms: number;
   allowed_events?: string[];
+  accepted_events?: AcceptedEventSchema[];
+  has_ui_view?: boolean;
   ui?: Spec | null;
 }
 
@@ -53,6 +143,17 @@ export class UnauthorizedError extends Error {
   constructor(message = "Authentication required") {
     super(message);
     this.name = "UnauthorizedError";
+  }
+}
+
+export class ApiError extends Error {
+  readonly status: number;
+  readonly body: unknown;
+  constructor(status: number, message: string, body?: unknown) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.body = body;
   }
 }
 
@@ -111,7 +212,21 @@ async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await authFetch(url, init);
   const text = await res.text();
   if (!res.ok) {
-    throw new Error(`${res.status} ${res.statusText}: ${text}`);
+    let parsed: unknown = undefined;
+    let message = `${res.status} ${res.statusText}`;
+    if (text) {
+      try {
+        parsed = JSON.parse(text);
+        if (parsed && typeof parsed === "object" && "error" in parsed && typeof (parsed as Record<string, unknown>).error === "string") {
+          message = (parsed as Record<string, string>).error;
+        } else {
+          message = `${res.status} ${res.statusText}: ${text}`;
+        }
+      } catch {
+        message = `${res.status} ${res.statusText}: ${text}`;
+      }
+    }
+    throw new ApiError(res.status, message, parsed);
   }
   return text ? (JSON.parse(text) as T) : ({} as T);
 }
@@ -129,6 +244,12 @@ export async function getDiagram(machineId: string): Promise<string> {
   return res.text();
 }
 
+export async function getDiagramGraph(machineId: string): Promise<SimplifiedGraph | null> {
+  const res = await authFetch(`/machines/${encodeURIComponent(machineId)}/diagram?format=graph`);
+  if (!res.ok) return null;
+  return (await res.json()) as SimplifiedGraph;
+}
+
 export async function listInstances(machineId: string): Promise<InstanceSnapshot[]> {
   const data = await fetchJson<{ instances: InstanceSnapshot[] }>(
     `/statecharts/${encodeURIComponent(machineId)}/instances`,
@@ -136,16 +257,33 @@ export async function listInstances(machineId: string): Promise<InstanceSnapshot
   return data.instances ?? [];
 }
 
+export interface CreateInstanceOptions {
+  id?: string;
+  input?: Record<string, unknown>;
+  context?: Record<string, unknown>;
+}
+
 export async function createInstance(
   machineId: string,
-  context?: Record<string, unknown>,
+  options?: CreateInstanceOptions | Record<string, unknown>,
 ): Promise<InstanceSnapshot> {
+  let body: Record<string, unknown> = {};
+  if (options) {
+    if ("id" in options || "input" in options || "context" in options) {
+      const opts = options as CreateInstanceOptions;
+      if (opts.id && opts.id.trim()) body.id = opts.id.trim();
+      if (opts.input && Object.keys(opts.input).length > 0) body.input = opts.input;
+      if (opts.context && Object.keys(opts.context).length > 0) body.context = opts.context;
+    } else {
+      body = { context: options };
+    }
+  }
   return fetchJson<InstanceSnapshot>(
     `/statecharts/${encodeURIComponent(machineId)}/instances`,
     {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify(context ? { context } : {}),
+      body: JSON.stringify(body),
     },
   );
 }

@@ -1486,6 +1486,30 @@ fn compile_frozen_machine_inner(
         .as_ref()
         .and_then(|ctor| resolve_record_type_from_ctor_value(ctor.value(), &type_registry));
     ir.schema.events = ir.collect_event_defs();
+    for (ev_name, frozen_ctor_opt) in &machine.event_payload_types {
+        if !ir.schema.events.contains_key(ev_name) {
+            let valid: Vec<&str> = ir.schema.events.keys().map(String::as_str).collect();
+            return Err(ChartCompileError::Eval(StarlarkErrorDetail::from_message(
+                "eval-error",
+                format!(
+                    "event `{ev_name}` declared in `statechart(events = ...)` is never handled by any `on` transition in `{}` (handled events: {})",
+                    ir.id,
+                    if valid.is_empty() {
+                        "none".to_owned()
+                    } else {
+                        valid.join(", ")
+                    }
+                ),
+            )));
+        }
+        if let Some(frozen_ctor) = frozen_ctor_opt
+            && let Some(schema) =
+                resolve_record_type_from_ctor_value(frozen_ctor.to_value(), &type_registry)
+            && let Some(ev_def) = ir.schema.events.get_mut(ev_name)
+        {
+            ev_def.payload_schema = Some(schema);
+        }
+    }
     ir.schema.final_outputs =
         resolve_final_output_schemas(machine, loaded_modules, &type_registry, &ast_scan);
 

@@ -1,16 +1,40 @@
 ---
-title: External UI View-Sheets (*.ui.json)
-description: Keep workflows 100% headless while declaring dual-target TUI and Web UI interfaces outside your .star file.
+title: Built-in Web UI & View-Sheets (*.ui.json)
+description: Zero-config statechart-native Web UI for every .star workflow, plus optional thin *.ui.json overrides for rich HITL widgets and Terminal TUI.
 ---
 
-Starness keeps `.star` files **100% headless**. To attach a lightweight human-in-the-loop interface for prototyping or running a workflow, pair any `.star` statechart with an optional `*.ui.json` view-sheet (`--ui`). The exact same JSON spec renders natively in:
+Starness keeps `.star` files **100% headless**. Every workflow gets a responsive, statechart-native Web UI out of the box at `/ui`, with optional thin `*.ui.json` overrides (`--ui`) when a state needs a specialized widget.
 
+## Layer 1: Zero-Config Statechart-Native UI (Default)
+
+Run `starness serve` with any `.star` file—no `.ui.json` required:
+
+```bash
+starness serve workflow.star --bind 127.0.0.1:8080 --db starness.db
+```
+
+Starness derives the desktop and mobile UI directly from your typed statechart IR:
+
+- **Start Run (`/ui/#/:machine`)**: Generates a typed launch form from the statechart's declared `input_schema` (or a clean 1-click launch card for zero-input workflows), with an optional `Instance ID` field, a `Diagram` preview tab, a `Runs (N)` menu, and pre-flight error banners (`412 Missing Secrets`, `409 Conflict`).
+- **Single-Run View (`/ui/#/:machine/runs/:id`)**: Strictly scoped to one instance for clean agent-to-human handoffs.
+  - **Waiting states**: Read-only context summary + the primary event's typed form inline + secondary actions as buttons (opening a modal dialog when they accept inputs).
+  - **In-flight & live execution**: Inline submitting spinners (`Sending…`) on event dispatch, and a live `@starness/*` streaming card (`ServiceProgress` tool calls, agent text, stdout) with `Cancel run`.
+  - **Terminal states**: Renders `final_state(output=...)` directly on the main screen with `Copy output`, or a rose error card for `Failed` runs with `Inspect error`.
+- **Inspector Drawer (Desktop) / Bottom Sheet (Mobile)**: One-tap `Inspect` opens two tabs:
+  - **Diagram**: `Mini | Summary | Full` switcher (`Mini` and `Summary` render Pure Constellation SVGs from `GET /machines/:m/diagram?format=graph`; `Full` renders the complete Harel Mermaid `stateDiagram-v2`) with zoom controls and live active-state highlighting.
+  - **Activity**: Filterable newest-first trace (`All`, `Invokes`, `Transitions`, `Errors` with counts), in-progress spinning cards for live invokes, `INPUT / OUTPUT` summaries, and a lazy client-side `Diff | Full context` toggle with copy.
+
+## Layer 2: Optional Thin View-Sheets (`*.ui.json`)
+
+When a specific state benefits from a rich domain widget—such as a multi-turn chat (`Conversation` + `PromptInput`), document review (`MarkdownReview`), or code review (`DiffReview`)—attach an optional `*.ui.json` file with `--ui`. Only override the states that need it; every other state falls back to Layer 1 automatically.
+
+The same `*.ui.json` spec renders in both:
 - **Terminal TUI** (`starness run -i workflow.star --ui workflow.ui.json`)
-- **Built-in Web UI** (`starness serve workflow.star --ui workflow.ui.json`, served at `/ui`)
+- **Built-in Web UI** (`starness serve workflow.star --ui workflow.ui.json`, at `/ui`)
 
-Starness statically validates every view name, state target, and dispatched event against your `.star` statechart automatically (or ahead of time via `starness check workflow.star --ui workflow.ui.json`).
+Starness statically validates every view name, state target, and dispatched event against your `.star` statechart via `starness check workflow.star --ui workflow.ui.json`.
 
-## Example View-Sheet
+### Example Thin View-Sheet
 
 ```json
 {
@@ -40,31 +64,27 @@ Starness statically validates every view name, state target, and dispatched even
       "root": "root",
       "elements": {
         "root": { "type": "Stack", "props": { "direction": "vertical", "gap": "md" }, "children": ["transcript", "btn_interrupt"] },
-        "transcript": { "type": "Conversation", "props": { "title": "Conversation", "messages": { "$state": "/messages" } } },
+        "transcript": {
+          "type": "Conversation",
+          "props": { "title": "Conversation", "messages": { "$state": "/messages" } }
+        },
         "btn_interrupt": {
           "type": "Button",
           "props": { "label": "Interrupt", "event": "INTERRUPT", "variant": "danger", "shortcut": "Esc" }
         }
-      }
-    },
-    "failed": {
-      "root": "root",
-      "elements": {
-        "root": { "type": "Stack", "props": { "direction": "vertical", "gap": "md" }, "children": ["err"] },
-        "err": { "type": "Alert", "props": { "variant": "danger", "title": "Error", "message": { "$state": "/error" } } }
       }
     }
   }
 }
 ```
 
-## Key Dual-Target Capabilities
+### Dual-Target Widget Capabilities
 
 - **20 built-in widgets**: `Stack`, `Card`, `Markdown`, `Alert`, `KeyValue`, `Table`, `Badge`, `TextInput`, `Textarea`, `Select`, `MultiSelect`, `Button`, `MarkdownReview`, `DiffReview`, plus AI widgets (`Conversation`, `PromptInput`, `ToolCall`, `Reasoning`, `TaskList`, `Terminal`).
 - **Canonical `Conversation` rendering**: Reads `{ "role", "parts": [...] }` canonical messages, pairs `tool_call` / `tool_result` strictly by `call_id`, displays errors via explicit `is_error`, and hides opaque `custom` provider blocks.
-- **Drag-and-drop file attachments**: Set `"allow_attachments": true` on `PromptInput` (configure the event payload key with `"files_field"`, default `"files"`). Works via native drag-and-drop/file picker in the Web UI (uploading to `POST .../files` and attaching `BlobRef` handles with `{blob_id, sha256, name, mime, size}`) and bracketed-paste drag-and-drop in macOS/Linux terminals. Both Web UI and TUI verify MIME types using magic-byte sniffing (`starness_ir::detect_mime`) rather than trusting filenames or browser headers alone.
+- **Drag-and-drop file attachments**: Set `"allow_attachments": true` on `PromptInput` (configure the event payload key with `"files_field"`, default `"files"`). Works via native drag-and-drop/file picker in the Web UI (`POST .../files` returning `BlobRef`) and bracketed-paste drag-and-drop in macOS/Linux terminals.
 - **Declarative shortcuts**: Set `"shortcut": "Esc"` on any `Button` to bind a keyboard shortcut in both the Web UI and Terminal TUI.
-- **Custom frontends & TUIs**: When you outgrow the built-in views, ignore `*.ui.json` and build custom web apps, custom TUIs, CLI tools, or desktop clients over `starness serve`'s HTTP + SSE API.
+- **Custom frontends & TUIs**: When you outgrow the built-in UI, build custom web apps, TUIs, or CLI tools directly over `starness serve`'s HTTP + SSE API.
 
 ## UI Showcase (`ui_showcase.star`)
 
@@ -77,8 +97,3 @@ starness run -i examples/ui_showcase.star --ui examples/ui_showcase.ui.json
 # Or open them in the built-in Web UI at http://127.0.0.1:8080/ui
 starness serve examples/ui_showcase.star --ui examples/ui_showcase.ui.json --bind 127.0.0.1:8080
 ```
-
-## See Also
-
-- [Durable Hosting (`starness serve`)](/operations/serve/) for hosting the Web UI over HTTP + SSE.
-- [Quickstart](/getting-started/quickstart/) for running workflows interactively in the TUI.

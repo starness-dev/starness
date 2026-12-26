@@ -50,6 +50,8 @@ load("@starness/mcp", "mcp_http_server", "mcp_result")
 load("@starness/secrets", "secret")
 
 HarnessEvent = enum("PROMPT", "APPROVE", "DENY", "INTERRUPT", "EXIT")
+PromptPayload = record(text = field(str))
+DenyPayload = record(reason = field(str, ""))
 PermAction = enum("ALLOW", "ASK_HUMAN", "DENY")
 
 # Typed JSON Schemas for the two tools exposed to the LLM (`bash` + remote `mcp_call`).
@@ -109,6 +111,13 @@ def build_chart() -> StateChart:
         id = "coding_harness_mcp",
         description = "Coding harness connected to a remote MCP server (OAuth 2.1 / Streamable HTTP)",
         initial = S.gather_input,
+        events = {
+            HarnessEvent.PROMPT: PromptPayload,
+            HarnessEvent.APPROVE: None,
+            HarnessEvent.DENY: DenyPayload,
+            HarnessEvent.INTERRUPT: None,
+            HarnessEvent.EXIT: None,
+        },
         context = McpHarnessCtx(),
         states = {
             # 1. Wait for the user's next prompt (text and/or dragged files) or EXIT.

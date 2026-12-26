@@ -22,8 +22,13 @@ load(
 )
 load("@starness/secrets", "secret")
 
-# Events the user (TUI, Web Studio, HTTP, or stdin) can send to this machine.
+# Events the user (TUI, Web UI, HTTP, or stdin) can send to this machine.
 ChatEvent = enum("PROMPT", "INTERRUPT")
+
+# Typed payload for PROMPT so `starness serve` validates inputs and `/ui` renders a typed form automatically.
+PromptPayload = record(
+    text = field(str),
+)
 
 # Immutable statechart context persisted across turns and rendered by `01_chat_harness.ui.json`.
 ChatCtx = record(
@@ -46,6 +51,10 @@ chart: StateChart = statechart(
     id = "chat_harness",
     description = "Minimal multi-turn AI chat harness powered by @starness/llm",
     initial = S.gather_input,
+    events = {
+        ChatEvent.PROMPT: PromptPayload,
+        ChatEvent.INTERRUPT: None,
+    },
     context = ChatCtx(),
     states = {
         # Quiescent state: waits for a PROMPT event (text and/or attached files).

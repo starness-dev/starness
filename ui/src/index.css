@@ -31,26 +31,38 @@
 :root,
 .dark {
   color-scheme: dark;
-  --radius: 0.625rem;
-  --background: oklch(0.141 0.005 285.823);
-  --foreground: oklch(0.985 0 0);
-  --card: oklch(0.21 0.006 285.885);
-  --card-foreground: oklch(0.985 0 0);
-  --popover: oklch(0.21 0.006 285.885);
-  --popover-foreground: oklch(0.985 0 0);
-  --primary: oklch(0.92 0.004 286.32);
-  --primary-foreground: oklch(0.21 0.006 285.885);
-  --secondary: oklch(0.274 0.006 286.033);
-  --secondary-foreground: oklch(0.985 0 0);
-  --muted: oklch(0.274 0.006 286.033);
-  --muted-foreground: oklch(0.705 0.015 286.067);
-  --accent: oklch(0.274 0.006 286.033);
-  --accent-foreground: oklch(0.985 0 0);
-  --destructive: oklch(0.704 0.191 22.216);
-  --destructive-foreground: oklch(0.985 0 0);
-  --border: oklch(1 0 0 / 12%);
-  --input: oklch(1 0 0 / 15%);
-  --ring: oklch(0.552 0.016 285.938);
+  --radius: 0.75rem;
+
+  /* Starness — Celestial Cartography / Observatory Palette */
+  --starness-bg: #030712;
+  --starness-panel: #070d1c;
+  --starness-card: #0d1424;
+  --starness-hairline: rgba(125, 211, 252, 0.14);
+  --starness-hairline-strong: rgba(125, 211, 252, 0.28);
+  --starness-cyan: #38bdf8;
+  --starness-cyan-soft: rgba(56, 189, 248, 0.14);
+  --starness-gold: #fbbf24;
+  --starness-gold-soft: rgba(251, 191, 36, 0.16);
+
+  --background: #030712;
+  --foreground: #f8fafc;
+  --card: #0d1424;
+  --card-foreground: #f8fafc;
+  --popover: #0d1424;
+  --popover-foreground: #f8fafc;
+  --primary: #38bdf8;
+  --primary-foreground: #030712;
+  --secondary: #132038;
+  --secondary-foreground: #e2e8f0;
+  --muted: #0f1a2e;
+  --muted-foreground: #94a3b8;
+  --accent: #132542;
+  --accent-foreground: #bae6fd;
+  --destructive: #f43f5e;
+  --destructive-foreground: #fff1f2;
+  --border: rgba(125, 211, 252, 0.14);
+  --input: rgba(125, 211, 252, 0.18);
+  --ring: #38bdf8;
 }
 
 @layer base {
@@ -58,11 +70,104 @@
     @apply border-border outline-ring/50;
   }
   body {
-    @apply bg-background text-foreground;
-    font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    background-color: var(--starness-bg);
+    color: var(--foreground);
+    font-family: "Plus Jakarta Sans", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  }
+  h1,
+  h2,
+  h3 {
+    font-family: "Space Grotesk", "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+    letter-spacing: -0.02em;
   }
   pre,
   code {
-    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   }
+}
+
+.starness-observatory-bg {
+  background-color: var(--starness-bg);
+  background-image:
+    radial-gradient(ellipse 75% 40% at 75% 0%, rgba(56, 189, 248, 0.11), transparent 70%),
+    radial-gradient(ellipse 45% 28% at 18% 0%, rgba(251, 191, 36, 0.09), transparent 65%);
+  background-repeat: no-repeat;
+}
+
+.starness-card {
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--starness-card) 92%, var(--starness-cyan) 8%) 0%,
+    var(--starness-card) 35%
+  );
+  border: 1px solid var(--starness-hairline);
+}
+
+/* Native modal drawer: mobile bottom sheet -> desktop right-docked drawer */
+dialog.starness-drawer {
+  position: fixed;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  color: var(--foreground);
+  background: var(--starness-panel);
+  inset: auto 0 0 0;
+  width: 100%;
+  max-width: 100%;
+  height: auto;
+  max-height: 86dvh;
+  border-top: 1px solid var(--starness-hairline-strong);
+  border-radius: 1rem 1rem 0 0;
+  box-shadow: 0 -16px 48px rgba(2, 6, 23, 0.75);
+}
+
+dialog.starness-drawer[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+@media (min-width: 640px) {
+  dialog.starness-drawer {
+    inset: 0 0 0 auto;
+    width: min(32rem, 100vw);
+    max-width: 32rem;
+    height: 100dvh;
+    max-height: 100dvh;
+    border-top: 0;
+    border-left: 1px solid var(--starness-hairline-strong);
+    border-radius: 0;
+    box-shadow: -16px 0 48px rgba(2, 6, 23, 0.75);
+  }
+}
+
+dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+  background-color: rgba(2, 6, 23, 0.72);
+  backdrop-filter: blur(4px);
+}
+
+dialog.starness-modal {
+  position: fixed;
+  margin: auto;
+  padding: 0;
+  border: 1px solid var(--starness-hairline-strong);
+  border-radius: 1rem;
+  background: var(--starness-panel);
+  color: var(--foreground);
+  width: min(30rem, calc(100vw - 2rem));
+  max-height: calc(100dvh - 2rem);
+  overflow: auto;
+  box-shadow: 0 24px 64px rgba(2, 6, 23, 0.82);
+}
+
+.starness-input:focus-visible,
+.starness-btn:focus-visible {
+  outline: none;
+  border-color: #38bdf8;
+  box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.22);
 }
