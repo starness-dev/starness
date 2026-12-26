@@ -17,7 +17,8 @@ import {
 } from "../lib/format";
 import { deepMergePayload, type LayeredStateStore } from "../lib/layeredStore";
 import { starnessRegistry } from "../registry";
-import { LiveTracesContext, UploadFileContext } from "./AiElements";
+import { ConversationView, LiveTracesContext, UploadFileContext } from "./AiElements";
+import { MessageResponse } from "@/components/ai-elements/message";
 import { StarnessFooter } from "./StarnessFooter";
 import { SpinnerIcon, TypedSchemaForm } from "./TypedSchemaForm";
 
@@ -110,15 +111,119 @@ function getLatestRunningInfo(traces: TraceRecord[], activeStates: string[]) {
   };
 }
 
+const VALID_MESSAGE_ROLES = new Set(["user", "assistant", "system", "tool"]);
+
+function isConversationArray(val: unknown): val is Array<Record<string, unknown>> {
+  if (!Array.isArray(val) || val.length === 0) return false;
+  return val.every((item) => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return false;
+    const obj = item as Record<string, unknown>;
+    return (
+      typeof obj.role === "string" &&
+      VALID_MESSAGE_ROLES.has(obj.role.toLowerCase()) &&
+      ("text" in obj || "parts" in obj || "raw" in obj)
+    );
+  });
+}
+
+function isMarkdownLike(val: string): boolean {
+  return val.length > 80 || /\n|\*\*|^#{1,3}\s|^[-*]\s|```/m.test(val);
+}
+
+function isCompactScalar(val: unknown): boolean {
+  if (typeof val === "number" || typeof val === "boolean") return true;
+  if (typeof val === "string") return val.length <= 80 && !val.includes("\n");
+  return false;
+}
+
+function stripNoisyFields(val: unknown): unknown {
+  if (Array.isArray(val)) return val.map(stripNoisyFields);
+  if (val && typeof val === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+      if (k === "raw" || k === "signature" || v === null || v === undefined || v === "") continue;
+      if (Array.isArray(v) && v.length === 0) continue;
+      out[k] = stripNoisyFields(v);
+    }
+    return out;
+  }
+  return val;
+}
+
 function formatContextValue(val: unknown): string {
   if (val === null || val === undefined) return "—";
   if (typeof val === "string") return val;
   if (typeof val === "number" || typeof val === "boolean") return String(val);
   try {
-    return JSON.stringify(val, null, 2);
+    return JSON.stringify(stripNoisyFields(val), null, 2);
   } catch {
     return String(val);
   }
+}
+
+function Layer1ContextValue({
+  val,
+  traces,
+  isActive,
+}: {
+  val: unknown;
+  traces: TraceRecord[];
+  isActive: boolean;
+}) {
+  if (isConversationArray(val)) {
+    return (
+      <LiveTracesContext.Provider value={{ traces, isActive }}>
+        <ConversationView messages={val} />
+      </LiveTracesContext.Provider>
+    );
+  }
+
+  if (typeof val === "string") {
+    if (isMarkdownLike(val)) {
+      return (
+        <div className="prose prose-invert prose-sm max-w-none text-slate-100">
+          <MessageResponse>{val}</MessageResponse>
+        </div>
+      );
+    }
+    return <div className="whitespace-pre-wrap break-words text-sm text-slate-100">{val}</div>;
+  }
+
+  if (typeof val === "number" || typeof val === "boolean") {
+    return <div className="font-mono text-sm text-slate-100">{String(val)}</div>;
+  }
+
+  const cleaned = stripNoisyFields(val);
+  if (cleaned && typeof cleaned === "object" && !Array.isArray(cleaned)) {
+    const entries = Object.entries(cleaned as Record<string, unknown>);
+    if (entries.length > 0 && entries.length <= 6 && entries.every(([, v]) => isCompactScalar(v))) {
+      return (
+        <dl className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+          {entries.map(([k, v]) => (
+            <div key={k} className="rounded-lg border border-sky-300/10 bg-[#070d1c] px-3 py-2">
+              <dt className="font-mono text-[10px] text-slate-400">{k}</dt>
+              <dd className="mt-0.5 break-all font-mono text-xs text-slate-100">{String(v)}</dd>
+            </div>
+          ))}
+        </dl>
+      );
+    }
+  }
+
+  const summary = Array.isArray(val)
+    ? `${val.length} ${val.length === 1 ? "item" : "items"}`
+    : `${Object.keys((cleaned as Record<string, unknown>) ?? {}).length} fields`;
+
+  return (
+    <details className="rounded-xl border border-sky-300/15 bg-[#070d1c]">
+      <summary className="cursor-pointer px-3 py-2 font-mono text-xs text-slate-300 hover:text-slate-100">
+        View structured data ({summary})
+      </summary>
+      <pre className="max-h-72 overflow-auto border-t border-sky-300/10 p-3 font-mono text-xs leading-relaxed text-slate-200">
+        {formatContextValue(val)}
+      </pre>
+    </details>
+  );
 }
 
 export function ActiveRunView({
@@ -544,31 +649,54 @@ export function ActiveRunView({
           {!snapshot.ui && snapshot.status === "waiting" && (
             <>
               {/* Context Summary Card */}
-              {contextEntries.length > 0 && (
-                <section className="flex flex-col gap-3 rounded-2xl border border-sky-300/15 bg-[#0d1424] p-5">
-                  {contextEntries.map(([key, val]) => {
-                    const propSchema = machine?.context_schema?.properties?.[key];
-                    return (
-                      <div
-                        key={key}
-                        className="flex flex-col gap-1 border-b border-sky-300/10 pb-3 last:border-b-0 last:pb-0"
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-xs font-semibold text-slate-300">
-                            {humanizeField(key)}
-                          </span>
-                          <span className="font-mono text-[11px] text-sky-300/80">
-                            {key}: {formatSchemaType(propSchema)}
-                          </span>
-                        </div>
-                        <div className="whitespace-pre-wrap break-words text-sm leading-relaxed text-slate-100">
-                          {formatContextValue(val)}
-                        </div>
+              {contextEntries.length > 0 && (() => {
+                const scalarEntries = contextEntries.filter(([, val]) => isCompactScalar(val));
+                const richEntries = contextEntries.filter(([, val]) => !isCompactScalar(val));
+                return (
+                  <section className="flex flex-col gap-4 rounded-2xl border border-sky-300/15 bg-[#0d1424] p-5">
+                    {scalarEntries.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-x-5 gap-y-2 border-b border-sky-300/10 pb-3 last:border-b-0 last:pb-0">
+                        {scalarEntries.map(([key, val]) => (
+                          <div key={key} className="flex items-baseline gap-2">
+                            <span className="text-xs font-medium text-slate-400">
+                              {humanizeField(key)}
+                            </span>
+                            <span className="font-mono text-xs font-semibold text-slate-100">
+                              {String(val)}
+                            </span>
+                          </div>
+                        ))}
                       </div>
-                    );
-                  })}
-                </section>
-              )}
+                    )}
+                    {richEntries.map(([key, val]) => {
+                      const propSchema = machine?.context_schema?.properties?.[key];
+                      const isConvo = isConversationArray(val);
+                      return (
+                        <div
+                          key={key}
+                          className="flex flex-col gap-2 border-b border-sky-300/10 pb-4 last:border-b-0 last:pb-0"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-semibold text-slate-300">
+                              {humanizeField(key)}
+                            </span>
+                            <span className="font-mono text-[11px] text-sky-300/80">
+                              {isConvo
+                                ? `${val.length} ${val.length === 1 ? "message" : "messages"}`
+                                : `${key}: ${formatSchemaType(propSchema)}`}
+                            </span>
+                          </div>
+                          <Layer1ContextValue
+                            val={val}
+                            traces={traces}
+                            isActive={snapshot.status === "active"}
+                          />
+                        </div>
+                      );
+                    })}
+                  </section>
+                );
+              })()}
 
               {/* Primary Event Inline Form + Secondary Action Buttons */}
               {primaryEvent && (
