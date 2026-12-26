@@ -7,9 +7,11 @@ let initialized = false;
 export function MermaidDiagram({
   source,
   activeStates,
+  hideControls = false,
 }: {
   source: string;
   activeStates?: string[];
+  hideControls?: boolean;
 }) {
   const id = useId().replace(/:/g, "_");
   const [svg, setSvg] = useState<string>("");
@@ -203,6 +205,15 @@ export function MermaidDiagram({
       </div>
     </div>
   );
+
+  if (hideControls) {
+    return (
+      <div
+        className="flex items-center justify-center"
+        dangerouslySetInnerHTML={{ __html: svg }}
+      />
+    );
+  }
 
   if (expanded) {
     return (

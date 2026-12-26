@@ -2,11 +2,12 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { InstanceSnapshot, SimplifiedGraph, TraceRecord } from "../api";
 import { formatClockTime, formatDurationMs } from "../lib/format";
 import { ConstellationDiagram } from "./ConstellationDiagram";
+import { DiagramViewport } from "./DiagramViewport";
 import { MermaidDiagram } from "./MermaidDiagram";
 import { SpinnerIcon } from "./TypedSchemaForm";
 
 export type InspectorTab = "diagram" | "activity";
-type DiagramDetail = "mini" | "summary" | "full";
+type DiagramDetail = "summary" | "full";
 type ActivityFilter = "all" | "invokes" | "transitions" | "errors";
 
 interface InspectorPanelProps {
@@ -107,6 +108,7 @@ export function InspectorPanel({
   const [tab, setTab] = useState<InspectorTab>(initialTab);
   const [diagramDetail, setDiagramDetail] = useState<DiagramDetail>("summary");
   const [zoom, setZoom] = useState(1);
+  const [offset, setOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const [filter, setFilter] = useState<ActivityFilter>("all");
   const [expandedSeq, setExpandedSeq] = useState<number | null>(null);
   const [contextMode, setContextMode] = useState<"diff" | "full">("diff");
@@ -233,11 +235,15 @@ export function InspectorPanel({
         <div className="flex min-h-0 flex-1 flex-col">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-sky-300/10 bg-[#050a16] px-4 py-2.5">
             <div className="inline-flex rounded-lg bg-[#0d1424] p-0.5">
-              {(["mini", "summary", "full"] as const).map((mode) => (
+              {(["summary", "full"] as const).map((mode) => (
                 <button
                   key={mode}
                   type="button"
-                  onClick={() => setDiagramDetail(mode)}
+                  onClick={() => {
+                    setDiagramDetail(mode);
+                    setZoom(1);
+                    setOffset({ x: 0, y: 0 });
+                  }}
                   className={`min-h-[32px] cursor-pointer rounded-md px-3 text-xs font-medium capitalize transition-colors ${
                     diagramDetail === mode
                       ? "bg-[#38bdf8] text-[#030712]"
@@ -252,14 +258,18 @@ export function InspectorPanel({
               <button
                 type="button"
                 aria-label="Zoom out"
-                onClick={() => setZoom((z) => Math.max(0.5, Number((z - 0.15).toFixed(2))))}
+                onClick={() => setZoom((z) => Math.max(0.4, Number((z / 1.18).toFixed(2))))}
                 className="flex h-7 w-7 cursor-pointer items-center justify-center rounded hover:bg-slate-800"
               >
                 −
               </button>
               <button
                 type="button"
-                onClick={() => setZoom(1)}
+                title="Reset zoom and pan"
+                onClick={() => {
+                  setZoom(1);
+                  setOffset({ x: 0, y: 0 });
+                }}
                 className="cursor-pointer px-1.5 hover:text-white"
               >
                 {Math.round(zoom * 100)}%
@@ -267,7 +277,7 @@ export function InspectorPanel({
               <button
                 type="button"
                 aria-label="Zoom in"
-                onClick={() => setZoom((z) => Math.min(2, Number((z + 0.15).toFixed(2))))}
+                onClick={() => setZoom((z) => Math.min(3, Number((z * 1.18).toFixed(2))))}
                 className="flex h-7 w-7 cursor-pointer items-center justify-center rounded hover:bg-slate-800"
               >
                 +
@@ -275,22 +285,27 @@ export function InspectorPanel({
             </div>
           </div>
 
-          <div className="min-h-0 flex-1 overflow-auto bg-[#030712]">
-            {diagramDetail !== "full" && simplifiedGraph ? (
-              <ConstellationDiagram
-                graph={simplifiedGraph}
-                variant={diagramDetail}
-                activeStates={snapshot.active_states}
-                zoom={zoom}
-              />
-            ) : (
-              <div className="p-3" style={{ transform: `scale(${zoom})`, transformOrigin: "top left" }}>
+          <div className="min-h-0 flex-1 overflow-hidden bg-[#030712]">
+            <DiagramViewport
+              zoom={zoom}
+              offset={offset}
+              onZoomChange={setZoom}
+              onOffsetChange={setOffset}
+            >
+              {diagramDetail === "summary" && simplifiedGraph ? (
+                <ConstellationDiagram
+                  graph={simplifiedGraph}
+                  variant="summary"
+                  activeStates={snapshot.active_states}
+                />
+              ) : (
                 <MermaidDiagram
                   source={mermaidDiagram}
                   activeStates={snapshot.active_states}
+                  hideControls
                 />
-              </div>
-            )}
+              )}
+            </DiagramViewport>
           </div>
         </div>
       ) : (
