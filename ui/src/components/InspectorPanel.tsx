@@ -302,6 +302,7 @@ export function InspectorPanel({
                 <MermaidDiagram
                   source={mermaidDiagram}
                   activeStates={snapshot.active_states}
+                  graph={simplifiedGraph}
                   hideControls
                 />
               )}

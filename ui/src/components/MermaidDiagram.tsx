@@ -1,16 +1,45 @@
 import { useEffect, useId, useRef, useState } from "react";
 import mermaid from "mermaid";
 import { Maximize2, Minimize2, RotateCcw, ZoomIn, ZoomOut } from "lucide-react";
+import type { SimplifiedGraph } from "../api";
 
 let initialized = false;
+
+const ROLE_CLASS_MAP: Record<string, string> = {
+  acp: "snAcp",
+  llm: "snLlm",
+  decide: "snDecide",
+  exec: "snExec",
+  http: "snHttp",
+  mcp: "snMcp",
+  human: "snHuman",
+  outcome: "snOutcome",
+  stopped: "snStopped",
+};
+
+const ROLE_CLASS_DEFS = [
+  "    classDef snAcp fill:#0c4a6e,stroke:#38bdf8,color:#f8fafc,stroke-width:1.6px",
+  "    classDef snLlm fill:#312e81,stroke:#818cf8,color:#f8fafc,stroke-width:1.6px",
+  "    classDef snDecide fill:#422006,stroke:#facc15,color:#fefce8,stroke-width:1.6px",
+  "    classDef snExec fill:#134e4a,stroke:#2dd4bf,color:#f8fafc,stroke-width:1.6px",
+  "    classDef snHttp fill:#1e3a8a,stroke:#60a5fa,color:#f8fafc,stroke-width:1.6px",
+  "    classDef snMcp fill:#581c87,stroke:#c084fc,color:#f8fafc,stroke-width:1.6px",
+  "    classDef snHuman fill:#4a044e,stroke:#e879f9,color:#fdf4ff,stroke-width:1.8px",
+  "    classDef snOutcome fill:#064e3b,stroke:#34d399,color:#ecfdf5,stroke-width:1.6px",
+  "    classDef snStopped fill:#0f172a,stroke:#64748b,color:#94a3b8,stroke-width:1.2px",
+];
+
+const ERROR_TERMINAL_RE = /\b(failed|error|aborted|cancelled|canceled|timed_out|timeout_failed)\b/i;
 
 export function MermaidDiagram({
   source,
   activeStates,
+  graph,
   hideControls = false,
 }: {
   source: string;
   activeStates?: string[];
+  graph?: SimplifiedGraph | null;
   hideControls?: boolean;
 }) {
   const id = useId().replace(/:/g, "_");
@@ -30,15 +59,66 @@ export function MermaidDiagram({
     if (!initialized) {
       mermaid.initialize({
         startOnLoad: false,
-        theme: "dark",
+        theme: "base",
         securityLevel: "strict",
+        fontFamily: '"Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif',
+        state: { padding: 12 },
+        themeVariables: {
+          background: "transparent",
+          primaryColor: "#132238",
+          primaryTextColor: "#f8fafc",
+          primaryBorderColor: "#38bdf8",
+          lineColor: "#7dd3fc",
+          secondaryColor: "#1e293b",
+          tertiaryColor: "#0d1424",
+          edgeLabelBackground: "#070d1c",
+          clusterBkg: "#0f1b2e",
+          clusterBorder: "#38bdf8",
+          transitionColor: "#7dd3fc",
+          transitionLabelColor: "#f1f5f9",
+          stateLabelColor: "#f8fafc",
+          specialStateColor: "#fbbf24",
+          fontSize: "14px",
+        },
       });
       initialized = true;
     }
 
     let cancelled = false;
     const renderKey = `mermaid_${id}_${Date.now()}`;
-    let decoratedSource = source;
+    const extraLines: string[] = [];
+
+    // Apply Constellation-consistent role colors matching the marketing site
+    const roleAssignments: string[] = [];
+    const assignedIds = new Set<string>();
+    if (graph?.nodes?.length) {
+      for (const node of graph.nodes) {
+        const leaf = node.id.split(".").pop()?.trim() ?? "";
+        if (!leaf || !/^[A-Za-z0-9_]+$/.test(leaf)) continue;
+        const cls = ROLE_CLASS_MAP[node.kind];
+        if (cls) {
+          roleAssignments.push(`    class ${leaf} ${cls}`);
+          assignedIds.add(leaf);
+        }
+      }
+    }
+    // Style error/stopped terminal states (which are elided from simplified summary graphs)
+    const terminalMatches = source.matchAll(/\b([A-Za-z0-9_]+)\s*-->\s*\[\*\]/g);
+    for (const m of terminalMatches) {
+      const stateId = m[1];
+      if (!stateId || assignedIds.has(stateId)) continue;
+      if (ERROR_TERMINAL_RE.test(stateId)) {
+        roleAssignments.push(`    class ${stateId} snStopped`);
+        assignedIds.add(stateId);
+      } else {
+        roleAssignments.push(`    class ${stateId} snOutcome`);
+        assignedIds.add(stateId);
+      }
+    }
+    if (roleAssignments.length > 0) {
+      extraLines.push(...ROLE_CLASS_DEFS, ...roleAssignments);
+    }
+
     if (activeStates && activeStates.length > 0) {
       const leafIds = Array.from(
         new Set(
@@ -48,11 +128,15 @@ export function MermaidDiagram({
         ),
       );
       if (leafIds.length > 0) {
-        decoratedSource = `${source}\n    classDef starnessActive fill:#0c4a6e,stroke:#38bdf8,stroke-width:2.5px,color:#f0f9ff\n${leafIds
-          .map((s) => `    class ${s} starnessActive`)
-          .join("\n")}\n`;
+        extraLines.push(
+          "    classDef starnessActive fill:#0c4a6e,stroke:#38bdf8,stroke-width:2.5px,color:#f0f9ff",
+          ...leafIds.map((s) => `    class ${s} starnessActive`),
+        );
       }
     }
+
+    const decoratedSource =
+      extraLines.length > 0 ? `${source}\n\n${extraLines.join("\n")}\n` : source;
     mermaid
       .render(renderKey, decoratedSource)
       .then(({ svg: rendered }) => {
@@ -70,7 +154,7 @@ export function MermaidDiagram({
     return () => {
       cancelled = true;
     };
-  }, [source, activeStates, id]);
+  }, [source, activeStates, graph, id]);
 
   useEffect(() => {
     if (!expanded) return;

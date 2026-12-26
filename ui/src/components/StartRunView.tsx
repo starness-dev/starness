@@ -453,7 +453,12 @@ export function StartRunView({
               {diagramMode === "summary" && simplifiedGraph ? (
                 <ConstellationDiagram graph={simplifiedGraph} variant="summary" />
               ) : (
-                <MermaidDiagram source={mermaidDiagram} activeStates={[]} hideControls />
+                <MermaidDiagram
+                  source={mermaidDiagram}
+                  activeStates={[]}
+                  graph={simplifiedGraph}
+                  hideControls
+                />
               )}
             </DiagramViewport>
           </div>
