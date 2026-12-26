@@ -36,14 +36,22 @@ export const Conversation = ({
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const contentRef = useRef<HTMLDivElement | null>(null);
   const stickToBottomRef = useRef(true);
+  const lastScrollTopRef = useRef(0);
   const [isAtBottom, setIsAtBottom] = useState(true);
 
-  const checkIsAtBottom = useCallback(() => {
+  const handleScroll = useCallback(() => {
     const el = scrollRef.current;
     if (!el) return;
     const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
-    const atBottom = distance <= 24;
-    stickToBottomRef.current = atBottom;
+    const atBottom = distance <= 32;
+    // Only disengage auto-scroll if the user explicitly scrolled UP.
+    // Content growing underneath does not count as scrolling up.
+    if (atBottom) {
+      stickToBottomRef.current = true;
+    } else if (el.scrollTop < lastScrollTopRef.current - 4) {
+      stickToBottomRef.current = false;
+    }
+    lastScrollTopRef.current = el.scrollTop;
     setIsAtBottom(atBottom);
   }, []);
 
@@ -51,25 +59,52 @@ export const Conversation = ({
     const el = scrollRef.current;
     if (!el) return;
     el.scrollTop = el.scrollHeight;
+    lastScrollTopRef.current = el.scrollTop;
     stickToBottomRef.current = true;
     setIsAtBottom(true);
   }, []);
 
   useEffect(() => {
-    // Always start scrolled to the latest message on mount
+    // Snap immediately and on next two animation frames so async Markdown /
+    // font layout finishes with the viewport pinned at the newest message.
     snapToBottom();
-    const contentEl = contentRef.current;
-    if (!contentEl || typeof ResizeObserver === "undefined") return;
-    const ro = new ResizeObserver(() => {
-      if (stickToBottomRef.current) {
-        snapToBottom();
-      } else {
-        checkIsAtBottom();
-      }
+    const raf1 = requestAnimationFrame(() => {
+      if (stickToBottomRef.current) snapToBottom();
     });
-    ro.observe(contentEl);
-    return () => ro.disconnect();
-  }, [checkIsAtBottom, snapToBottom]);
+    const raf2 = requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        if (stickToBottomRef.current) snapToBottom();
+      });
+    });
+
+    const contentEl = contentRef.current;
+    const ro =
+      contentEl && typeof ResizeObserver !== "undefined"
+        ? new ResizeObserver(() => {
+            if (stickToBottomRef.current) {
+              snapToBottom();
+            } else {
+              handleScroll();
+            }
+          })
+        : null;
+    if (ro && contentEl) ro.observe(contentEl);
+
+    const mo =
+      contentEl && typeof MutationObserver !== "undefined"
+        ? new MutationObserver(() => {
+            if (stickToBottomRef.current) snapToBottom();
+          })
+        : null;
+    if (mo && contentEl) mo.observe(contentEl, { childList: true, subtree: true, characterData: true });
+
+    return () => {
+      cancelAnimationFrame(raf1);
+      cancelAnimationFrame(raf2);
+      ro?.disconnect();
+      mo?.disconnect();
+    };
+  }, [handleScroll, snapToBottom]);
 
   const scrollToBottom = useCallback(() => {
     const el = scrollRef.current;
@@ -80,6 +115,7 @@ export const Conversation = ({
     } else {
       el.scrollTop = el.scrollHeight;
     }
+    lastScrollTopRef.current = el.scrollHeight;
     setIsAtBottom(true);
   }, []);
 
@@ -94,7 +130,7 @@ export const Conversation = ({
       >
         <div
           ref={scrollRef}
-          onScroll={checkIsAtBottom}
+          onScroll={handleScroll}
           className="h-full w-full overflow-y-auto"
         >
           {children}
