@@ -42,6 +42,10 @@ Ctx = record(
     error = field(str, ""),
 )
 
+AskPayload = record(
+    text = field(str),
+)
+
 # 2. Named guards and reducers (render cleanly in diagrams)
 def has_question(ctx, ev):
     return ev.get("text", "").strip() != ""
@@ -60,6 +64,7 @@ def build_chart() -> StateChart:
     return statechart(
         id = "qa_flow",
         initial = S.idle,
+        events = {"ASK": AskPayload},
         context = Ctx(),
         states = {
             S.idle: state(

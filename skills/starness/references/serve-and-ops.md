@@ -22,8 +22,12 @@ starness check examples/01_chat_harness.star --ui examples/01_chat_harness.ui.js
 starness run -i examples/01_chat_harness.star --ui examples/01_chat_harness.ui.json
 starness run -i examples/01_chat_harness.star
 
-# Multi-machine HTTP + SSE daemon + embedded Web Studio (/ui)
+# Multi-machine HTTP + SSE daemon + zero-config statechart-native Web UI (/ui)
+starness serve examples/01_chat_harness.star --bind 127.0.0.1:8080
+# Optional: attach thin *.ui.json overrides for specialized widgets (Conversation, MarkdownReview, DiffReview)
 starness serve examples/01_chat_harness.star --ui examples/01_chat_harness.ui.json --bind 127.0.0.1:8080
+# Export simplified constellation graph JSON IR from the CLI
+starness diagram examples/01_chat_harness.star --format json
 ```
 
 **Stdin event formats (`--events-stdin`):**
@@ -96,12 +100,12 @@ curl -s -X DELETE "http://127.0.0.1:8080/statecharts/coding_session_llm/instance
 - **Unix privilege drop.** Set `STARNESS_CHILD_UID` and `STARNESS_CHILD_GID` to unsigned 32-bit integers to run workflow child processes under an unprivileged UID and GID. The runtime applies the GID before the UID and returns an error before spawning if either value is invalid or set on a non-Unix host.
 
 ### All HTTP Routes
-- `GET /ui` (or `GET /` with `Accept: text/html`) — Embedded Starness Studio (`@json-render/react` + `<MarkdownReview>` + Mermaid diagram + live SSE trace + bearer token unlock prompt). Set `STARNESS_UI_DIR` to serve a custom local build.
+- `GET /ui` (or `GET /` with `Accept: text/html`) — Embedded statechart-native Web UI (zero-config Layer 1 forms + live streaming + `Mini | Summary | Full` Diagram & Activity Inspector + optional `.ui.json` Layer 2 overrides + bearer token unlock prompt). Single-run deep links use `/ui/#/:statechart/runs/:id`. Set `STARNESS_UI_DIR` to serve a custom local build.
 - `GET /health` — Liveness, loaded statecharts, live actor count, DB target (public).
 - `GET /trace` — Server-wide SSE / JSONL firehose across all statecharts and instances.
-- `GET /statecharts` / `GET /statecharts/:statechart` / `GET /statecharts/:statechart/diagram` (`/machines/*` kept as temporary alias).
+- `GET /statecharts` / `GET /statecharts/:statechart` (includes `input_schema` and `context_schema`) / `GET /statecharts/:statechart/diagram` (`?format=graph` returns `SimplifiedGraph` JSON IR; `/machines/*` kept as temporary alias).
 - `POST /statecharts/:statechart/instances` / `GET /statecharts/:statechart/instances` (`?status=active|waiting|completed|failed|cancelled`).
-- `GET /statecharts/:statechart/instances/:id` — Returns `InstanceSnapshot` enriched with active `ui` spec, `has_ui_view`, `allowed_events`, and `accepted_events` (with payload JSON Schemas).
+- `GET /statecharts/:statechart/instances/:id` — Returns `InstanceSnapshot` enriched with active `ui`, `has_ui_view`, `allowed_events`, typed `accepted_events` schemas, and `active_state_descriptions`.
 - `DELETE /statecharts/:statechart/instances/:id` — Cancel instance. With `?purge=true` (requires `--allow-purge` and terminal status; returns `403` if disabled or `409` if non-terminal), atomically deletes DB rows and drains blob objects from `object_store`.
 - `POST /statecharts/:statechart/instances/:id/events` / `POST /statecharts/:statechart/instances/:id/cancel`.
 - `POST /statecharts/:statechart/instances/:id/wake` — Idempotent on-demand wakeup for due `WallEpochMs` timers (`next_wake_at_epoch_ms` on snapshots).
