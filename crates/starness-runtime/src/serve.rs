@@ -1439,7 +1439,19 @@ async fn dispatch_http_request(
             let Some(reg) = catalog.machines.get(*machine_id) else {
                 return Ok(res.not_found(format!("machine `{machine_id}` is not registered")));
             };
-            Ok(res.text(StatusCode::OK, "text/plain; charset=utf-8", &reg.diagram))
+            match query_params.get("format").map(String::as_str) {
+                None | Some("mermaid") => {
+                    Ok(res.text(StatusCode::OK, "text/plain; charset=utf-8", &reg.diagram))
+                }
+                Some("graph") | Some("json") => {
+                    let graph = starness_ir::simplify_machine(&reg.chart.ir);
+                    Ok(res.json(StatusCode::OK, &serde_json::to_value(&graph)?))
+                }
+                Some(other) => Ok(res.json(
+                    StatusCode::BAD_REQUEST,
+                    &json!({"error": format!("unsupported diagram format `{other}` (expected `mermaid` or `graph`)")}),
+                )),
+            }
         }
 
         ("POST", ["statecharts" | "machines", machine_id, "instances"]) => {
@@ -1642,6 +1654,21 @@ async fn dispatch_http_request(
                     ));
                 }
             };
+
+            if let Some(schema) = reg
+                .chart
+                .ir
+                .schema
+                .events
+                .get(&event_type)
+                .and_then(|ev| ev.payload_schema.as_ref())
+                && let Err(msg) = validate_event_payload_schema(&schema.json_schema, &payload)
+            {
+                return Ok(res.json(
+                    StatusCode::BAD_REQUEST,
+                    &json!({ "error": format!("invalid payload for event `{event_type}`: {msg}") }),
+                ));
+            }
 
             let live = match ensure_live_instance(state, &reg, machine_id, instance_id).await? {
                 EnsureLiveResult::Live(l) => l,
@@ -2736,8 +2763,20 @@ fn enriched_instance_json(
                 Value::Object(entry)
             })
             .collect();
+        let mut active_state_descriptions = serde_json::Map::new();
+        for sid in &snap.active_states {
+            if let Some(desc) = starness_ir::find_state_by_id(&reg.chart.ir.states, sid)
+                .and_then(|node| node.description.as_deref())
+            {
+                active_state_descriptions.insert(sid.clone(), json!(desc));
+            }
+        }
         obj.insert("allowed_events".to_owned(), json!(allowed_events));
         obj.insert("accepted_events".to_owned(), json!(accepted_events));
+        obj.insert(
+            "active_state_descriptions".to_owned(),
+            Value::Object(active_state_descriptions),
+        );
         obj.insert("has_ui_view".to_owned(), json!(active_ui.is_some()));
         obj.insert("ui".to_owned(), active_ui.unwrap_or(Value::Null));
     }
@@ -2772,6 +2811,8 @@ struct MachineSummary<'a> {
     completable: bool,
     default_context: &'a Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    input_schema: Option<&'a Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     context_schema: Option<&'a Value>,
     instance_counts: &'a HashMap<String, usize>,
     states_with_ui: Vec<String>,
@@ -2799,6 +2840,13 @@ fn machine_summary_json(
         initial: reg.chart.ir.initial.as_str(),
         completable: reg.completable,
         default_context: &reg.chart.ir.context,
+        input_schema: reg
+            .chart
+            .ir
+            .schema
+            .input
+            .as_ref()
+            .map(|i| &i.json_schema),
         context_schema: reg
             .chart
             .ir
@@ -2812,6 +2860,74 @@ fn machine_summary_json(
         initial_allowed_events,
     };
     serde_json::to_value(summary).unwrap_or(Value::Null)
+}
+
+fn validate_event_payload_schema(schema: &Value, payload: &Value) -> Result<(), String> {
+    let Some(schema_obj) = schema.as_object() else {
+        return Ok(());
+    };
+    let payload_obj = match payload {
+        Value::Object(map) => map,
+        Value::Null => {
+            let req = schema_obj
+                .get("required")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>())
+                .unwrap_or_default();
+            if req.is_empty() {
+                return Ok(());
+            }
+            return Err(format!("missing required field(s): {}", req.join(", ")));
+        }
+        _ => return Err("payload must be a JSON object".to_owned()),
+    };
+    if let Some(req) = schema_obj.get("required").and_then(Value::as_array) {
+        let missing: Vec<&str> = req
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|k| !payload_obj.contains_key(*k) || payload_obj[*k].is_null())
+            .collect();
+        if !missing.is_empty() {
+            return Err(format!("missing required field(s): {}", missing.join(", ")));
+        }
+    }
+    if let Some(props) = schema_obj.get("properties").and_then(Value::as_object) {
+        for (field, val) in payload_obj {
+            if let Some(prop_schema) = props.get(field).and_then(Value::as_object) {
+                if let Some(enum_vals) = prop_schema.get("enum").and_then(Value::as_array)
+                    && !enum_vals.contains(val)
+                {
+                    return Err(format!("field `{field}` must be one of {enum_vals:?}"));
+                }
+                if let Some(ty) = prop_schema.get("type") {
+                    let allowed: Vec<&str> = match ty {
+                        Value::String(s) => vec![s.as_str()],
+                        Value::Array(arr) => arr.iter().filter_map(Value::as_str).collect(),
+                        _ => Vec::new(),
+                    };
+                    if !allowed.is_empty() {
+                        let ok = allowed.iter().any(|t| match *t {
+                            "null" => val.is_null(),
+                            "boolean" => val.is_boolean(),
+                            "integer" => val.is_i64() || val.is_u64(),
+                            "number" => val.is_number(),
+                            "string" => val.is_string(),
+                            "array" => val.is_array(),
+                            "object" => val.is_object(),
+                            _ => true,
+                        });
+                        if !ok {
+                            return Err(format!(
+                                "field `{field}` has invalid type (expected {})",
+                                allowed.join(" | ")
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn parse_http_event(path_event: Option<&str>, body: &[u8]) -> anyhow::Result<(String, Value)> {
