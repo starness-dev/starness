@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.4.1](https://github.com/starness-dev/starness/compare/v0.4.0...v0.4.1) (2026-12-26)
+
+
+### Features
+
+* **cli:** upsert --project deploy and statechart-native milestone stream for cloud run ([f771a33](https://github.com/starness-dev/starness/commit/f771a337c8042f7a8decb76077da8b6ce1b90fa8))
+* **serve:** add /statecharts routes, accepted_events schemas, and client updates ([b0d60ee](https://github.com/starness-dev/starness/commit/b0d60ee06cf31f7b737176debbbf10e0ff675a5c))
+
+
+### Bug Fixes
+
+* **runtime:** map CloudflareWorkersAi to OpenAI adapter and retry pre-response errors ([a791b31](https://github.com/starness-dev/starness/commit/a791b31e9361478e21908ff9758e323aebad1f60))
+* **runtime:** retry pre-response reqwest errors inside genai WebStream too ([d7827e6](https://github.com/starness-dev/starness/commit/d7827e6d75e6f60f4353761c57f6786a5718ddcf))
+
 ## [0.4.0](https://github.com/starness-dev/starness/compare/v0.3.0...v0.4.0) (2026-12-23)
 
 
