@@ -291,7 +291,7 @@ def has_prompt(_ctx: McpHarnessCtx, ev: dict) -> bool:
 def select_model(ctx: McpHarnessCtx) -> LlmModel:
     return llm_model(
         ctx.model,
-        api_key = secret("OPENAI_API_KEY", optional = True),
+        api_key = secret("OPENAI_API_KEY"),
         endpoint = ctx.llm_endpoint if ctx.llm_endpoint != "" else None,
     )
 
@@ -299,7 +299,7 @@ def select_decision_provider(ctx: McpHarnessCtx) -> DecisionProvider:
     return openai_decision(
         model = ctx.decision_model,
         endpoint = ctx.decision_endpoint if ctx.decision_endpoint != "" else None,
-        api_key = secret("OPENAI_API_KEY", optional = True),
+        api_key = secret("OPENAI_API_KEY"),
     )
 
 def append_user_prompt(ctx: McpHarnessCtx, ev: dict) -> McpHarnessCtx:

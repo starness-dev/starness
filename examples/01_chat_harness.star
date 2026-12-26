@@ -93,10 +93,10 @@ chart: StateChart = statechart(
             ],
             invoke = invoke_llm(
                 id = "chat_turn",
-                # `secret(..., optional = True)` resolves from env or OS Keychain at runtime and is scrubbed from traces.
+                # `secret("OPENAI_API_KEY")` resolves from env or OS Keychain at runtime and is scrubbed from traces.
                 model = lambda ctx: llm_model(
                     ctx.model,
-                    api_key = secret("OPENAI_API_KEY", optional = True),
+                    api_key = secret("OPENAI_API_KEY"),
                 ),
                 system = SYSTEM_PROMPT,
                 messages = lambda ctx: ctx.messages,
