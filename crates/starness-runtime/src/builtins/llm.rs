@@ -360,6 +360,9 @@ fn is_retryable_pre_response_genai_error(err: &genai::Error) -> bool {
             webc_error: genai::webc::Error::Reqwest(req_err),
             ..
         } => is_retryable_pre_response_reqwest_error(req_err),
+        genai::Error::WebStream { error, .. } => error
+            .downcast_ref::<reqwest::Error>()
+            .is_some_and(is_retryable_pre_response_reqwest_error),
         _ => false,
     }
 }
