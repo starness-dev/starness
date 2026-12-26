@@ -20,6 +20,73 @@ interface InspectorPanelProps {
   simplifiedGraph: SimplifiedGraph | null;
 }
 
+interface UsageInfo {
+  model?: string;
+  inputTokens?: number;
+  outputTokens?: number;
+  reasoningTokens?: number;
+  totalTokens?: number;
+  costUsd?: number;
+}
+
+function asNum(v: unknown): number | undefined {
+  return typeof v === "number" && Number.isFinite(v) ? v : undefined;
+}
+
+function formatUsd(cost: number): string {
+  if (cost === 0) return "$0.00";
+  if (cost < 0.001) return `$${cost.toFixed(5)}`;
+  if (cost < 0.1) return `$${cost.toFixed(4)}`;
+  return `$${cost.toFixed(3)}`;
+}
+
+function extractUsage(rec: TraceRecord): UsageInfo | null {
+  if (rec.kind === "usage_recorded") {
+    const t = (rec.tokens && typeof rec.tokens === "object"
+      ? (rec.tokens as Record<string, unknown>)
+      : {}) as Record<string, unknown>;
+    return {
+      model: typeof rec.model === "string" ? rec.model : undefined,
+      inputTokens: asNum(t.input_tokens),
+      outputTokens: asNum(t.output_tokens),
+      reasoningTokens: asNum(t.reasoning_tokens),
+      totalTokens: asNum(t.total_tokens),
+      costUsd: asNum(rec.metered_cost_usd) ?? asNum(rec.equivalent_cost_usd),
+    };
+  }
+  const out = rec.output && typeof rec.output === "object"
+    ? (rec.output as Record<string, unknown>)
+    : null;
+  const usage = out?.usage && typeof out.usage === "object"
+    ? (out.usage as Record<string, unknown>)
+    : null;
+  if (!usage) return null;
+  return {
+    model: typeof out?.model === "string" ? out.model : undefined,
+    inputTokens: asNum(usage.input_tokens) ?? asNum(usage.prompt_tokens),
+    outputTokens: asNum(usage.output_tokens) ?? asNum(usage.completion_tokens),
+    reasoningTokens: asNum(usage.reasoning_tokens),
+    totalTokens: asNum(usage.total_tokens),
+    costUsd: asNum(usage.cost_usd) ?? asNum(usage.equivalent_cost_usd),
+  };
+}
+
+function scrubTracePayload(val: unknown): unknown {
+  if (Array.isArray(val)) return val.map(scrubTracePayload);
+  if (val && typeof val === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+      if (k === "signature" && typeof v === "string" && v.length > 32) {
+        out[k] = `<opaque:${v.length}B>`;
+        continue;
+      }
+      out[k] = scrubTracePayload(v);
+    }
+    return out;
+  }
+  return val;
+}
+
 function classifyTrace(rec: TraceRecord): {
   category: "invoke" | "transition" | "error";
   moduleLabel?: string;
@@ -130,10 +197,41 @@ export function InspectorPanel({
     }
   }, [open]);
 
-  // Newest-first trace entries (excluding noisy high-frequency progress chunks from main rows)
+  // Newest-first trace entries (excluding noisy progress chunks and duplicate usage_recorded rows)
   const displayTraces = useMemo(() => {
-    const significant = traces.filter((t) => t.kind !== "service_progress");
+    const significant = traces.filter(
+      (t) => t.kind !== "service_progress" && t.kind !== "usage_recorded",
+    );
     return [...significant].reverse();
+  }, [traces]);
+
+  const runUsageTotals = useMemo(() => {
+    let totalTokens = 0;
+    let totalCostUsd = 0;
+    let hasUsage = false;
+    for (const t of traces) {
+      if (t.kind === "usage_recorded") {
+        const u = extractUsage(t);
+        if (u) {
+          hasUsage = true;
+          totalTokens += u.totalTokens ?? ((u.inputTokens ?? 0) + (u.outputTokens ?? 0));
+          totalCostUsd += u.costUsd ?? 0;
+        }
+      }
+    }
+    if (!hasUsage) {
+      for (const t of traces) {
+        if (t.kind === "service_finished") {
+          const u = extractUsage(t);
+          if (u) {
+            hasUsage = true;
+            totalTokens += u.totalTokens ?? ((u.inputTokens ?? 0) + (u.outputTokens ?? 0));
+            totalCostUsd += u.costUsd ?? 0;
+          }
+        }
+      }
+    }
+    return hasUsage ? { totalTokens, totalCostUsd } : null;
   }, [traces]);
 
   const counts = useMemo(() => {
@@ -349,6 +447,12 @@ export function InspectorPanel({
                 {label}
               </button>
             ))}
+            {runUsageTotals && (
+              <span className="ml-auto rounded-full border border-emerald-400/25 bg-emerald-400/10 px-2.5 py-0.5 font-mono text-[10px] text-emerald-200">
+                {runUsageTotals.totalTokens.toLocaleString()} tok ·{" "}
+                {formatUsd(runUsageTotals.totalCostUsd)}
+              </span>
+            )}
           </div>
 
           {/* Activity List */}
@@ -378,6 +482,7 @@ export function InspectorPanel({
             ) : (
               filteredTraces.map((rec, idx) => {
                 const info = classifyTrace(rec);
+                const usage = extractUsage(rec);
                 const isExpanded = expandedSeq === rec.seq;
                 const dur =
                   typeof rec.duration_ms === "number"
@@ -434,13 +539,46 @@ export function InspectorPanel({
                           {info.title}
                         </span>
                       </div>
-                      <span className="shrink-0 font-mono text-[10px] text-slate-400">
-                        {dur} {isExpanded ? "▾" : "▸"}
-                      </span>
+                      <div className="flex shrink-0 items-center gap-2 font-mono text-[10px] text-slate-400">
+                        {usage && (
+                          <span className="rounded-md border border-sky-300/15 bg-[#070d1c] px-1.5 py-0.5 text-sky-200">
+                            {usage.inputTokens !== undefined && usage.outputTokens !== undefined
+                              ? `${usage.inputTokens}→${usage.outputTokens} tok`
+                              : usage.totalTokens !== undefined
+                                ? `${usage.totalTokens} tok`
+                                : ""}
+                            {usage.costUsd !== undefined ? ` · ${formatUsd(usage.costUsd)}` : ""}
+                          </span>
+                        )}
+                        <span>
+                          {dur} {isExpanded ? "▾" : "▸"}
+                        </span>
+                      </div>
                     </button>
 
                     {isExpanded && (
                       <div className="flex flex-col gap-2.5 border-t border-sky-300/10 px-3 pb-3 pt-2.5">
+                        {usage && (
+                          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg border border-sky-300/15 bg-[#070d1c] px-2.5 py-2 font-mono text-[10px] text-slate-200">
+                            {usage.model && <span className="text-sky-300">{usage.model}</span>}
+                            {usage.inputTokens !== undefined && (
+                              <span>in: {usage.inputTokens.toLocaleString()}</span>
+                            )}
+                            {usage.outputTokens !== undefined && (
+                              <span>out: {usage.outputTokens.toLocaleString()}</span>
+                            )}
+                            {usage.reasoningTokens !== undefined && usage.reasoningTokens > 0 && (
+                              <span className="text-slate-400">
+                                reasoning: {usage.reasoningTokens.toLocaleString()}
+                              </span>
+                            )}
+                            {usage.costUsd !== undefined && (
+                              <span className="text-emerald-300">
+                                {formatUsd(usage.costUsd)}
+                              </span>
+                            )}
+                          </div>
+                        )}
                         {/* Unified Input / Output summary */}
                         {(rec.input !== undefined ||
                           rec.output !== undefined ||
@@ -451,7 +589,7 @@ export function InspectorPanel({
                               <div className="flex gap-2">
                                 <span className="w-10 shrink-0 text-slate-400">IN</span>
                                 <span className="break-all text-slate-300">
-                                  {JSON.stringify(rec.input)}
+                                  {JSON.stringify(scrubTracePayload(rec.input))}
                                 </span>
                               </div>
                             )}
@@ -459,7 +597,7 @@ export function InspectorPanel({
                               <div className="flex gap-2">
                                 <span className="w-10 shrink-0 text-slate-400">DATA</span>
                                 <span className="break-all text-slate-200">
-                                  {JSON.stringify(rec.payload)}
+                                  {JSON.stringify(scrubTracePayload(rec.payload))}
                                 </span>
                               </div>
                             )}
@@ -467,7 +605,7 @@ export function InspectorPanel({
                               <div className="flex gap-2">
                                 <span className="w-10 shrink-0 text-slate-400">OUT</span>
                                 <span className="break-all text-slate-100">
-                                  {JSON.stringify(rec.output)}
+                                  {JSON.stringify(scrubTracePayload(rec.output))}
                                 </span>
                               </div>
                             )}

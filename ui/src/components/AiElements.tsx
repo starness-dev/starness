@@ -680,8 +680,25 @@ export function ConversationView({
                     />
                   );
                 }
+                const roleLabel =
+                  msg.role === "user"
+                    ? "You"
+                    : msg.role === "assistant"
+                      ? "Agent"
+                      : msg.role === "system"
+                        ? "System"
+                        : "Tool";
                 return (
                   <Message key={idx} from={msg.role}>
+                    <span
+                      className={`font-mono text-[10px] font-semibold uppercase tracking-wider ${
+                        msg.role === "user"
+                          ? "ml-auto text-sky-300"
+                          : "text-slate-400"
+                      }`}
+                    >
+                      {roleLabel}
+                    </span>
                     <MessageContent>
                       {msg.reasoning && (
                         <ReasoningView title="Thinking" content={msg.reasoning} />
@@ -721,6 +738,9 @@ export function ConversationView({
 
               {live && (
                 <Message from="assistant">
+                  <span className="font-mono text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                    Agent
+                  </span>
                   <MessageContent>
                     {live.agentThought && (
                       <ReasoningView
