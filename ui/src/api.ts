@@ -245,7 +245,7 @@ export async function getDiagram(machineId: string): Promise<string> {
 }
 
 export async function getDiagramGraph(machineId: string): Promise<SimplifiedGraph | null> {
-  const res = await authFetch(`/machines/${encodeURIComponent(machineId)}/diagram?format=graph`);
+  const res = await authFetch(`/statecharts/${encodeURIComponent(machineId)}/diagram?format=graph`);
   if (!res.ok) return null;
   return (await res.json()) as SimplifiedGraph;
 }
