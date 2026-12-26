@@ -43,6 +43,7 @@ function initialValuesForSchema(
     const base = resolveBaseType(prop);
     if (base === "boolean") out[key] = false;
     else if (base === "enum" && prop.enum && prop.enum.length > 0) out[key] = prop.enum[0];
+    else if (base === "array" && Array.isArray(prop.items?.enum)) out[key] = [];
     else out[key] = "";
   }
   return out;
@@ -266,23 +267,95 @@ export function TypedSchemaForm({
                   {key}: {typeHint}
                 </span>
               </div>
-              <div className="grid grid-cols-2 gap-2 sm:flex sm:flex-wrap sm:gap-2">
-                {prop.enum.map((opt) => {
+              {prop.enum.length >= 6 ? (
+                <select
+                  id={fieldId}
+                  aria-label={humanizeField(key)}
+                  value={String(current ?? "")}
+                  onChange={(e) => setField(key, e.target.value)}
+                  className="starness-input min-h-[44px] w-full rounded-xl border border-sky-300/20 bg-[#070d1c] px-3 py-2 font-mono text-sm text-slate-100"
+                >
+                  {prop.enum.map((opt) => {
+                    const optStr = String(opt);
+                    return (
+                      <option key={optStr} value={optStr}>
+                        {optStr}
+                      </option>
+                    );
+                  })}
+                </select>
+              ) : (
+                <div className="grid grid-cols-2 gap-2 sm:flex sm:flex-wrap sm:gap-2">
+                  {prop.enum.map((opt) => {
+                    const optStr = String(opt);
+                    const active = String(current) === optStr;
+                    return (
+                      <button
+                        key={optStr}
+                        type="button"
+                        onClick={() => setField(key, opt)}
+                        className={`starness-btn flex min-h-[44px] items-center justify-center rounded-xl border px-3.5 font-mono text-xs transition-colors sm:min-h-[38px] ${
+                          active
+                            ? "border-[#38bdf8] bg-sky-400/15 font-semibold text-slate-50"
+                            : "border-sky-300/15 bg-[#070d1c] text-slate-400 hover:border-sky-300/30 hover:text-slate-200"
+                        }`}
+                      >
+                        {optStr}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+              {err && <p className="text-xs text-rose-300">{err}</p>}
+            </fieldset>
+          );
+        }
+
+        if (base === "array" && Array.isArray(prop.items?.enum) && prop.items.enum.length > 0) {
+          const selected = Array.isArray(values[key]) ? (values[key] as unknown[]) : [];
+          return (
+            <fieldset
+              key={key}
+              disabled={submitting}
+              className={`flex flex-col gap-2 transition-opacity ${
+                submitting ? "opacity-55" : ""
+              }`}
+            >
+              <div className="flex items-center justify-between">
+                <legend className="text-xs font-medium text-slate-200">
+                  {humanizeField(key)}
+                  {isReq ? " *" : ""}
+                </legend>
+                <span className="font-mono text-[11px] text-slate-400">
+                  {key}: {typeHint}
+                </span>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {prop.items.enum.map((opt) => {
                   const optStr = String(opt);
-                  const active = String(current) === optStr;
+                  const checked = selected.some((v) => String(v) === optStr);
                   return (
-                    <button
+                    <label
                       key={optStr}
-                      type="button"
-                      onClick={() => setField(key, opt)}
-                      className={`starness-btn flex min-h-[44px] items-center justify-center rounded-xl border px-3.5 font-mono text-xs transition-colors sm:min-h-[38px] ${
-                        active
-                          ? "border-[#38bdf8] bg-sky-400/15 font-semibold text-slate-50"
-                          : "border-sky-300/15 bg-[#070d1c] text-slate-400 hover:border-sky-300/30 hover:text-slate-200"
+                      className={`inline-flex min-h-[38px] cursor-pointer items-center gap-2 rounded-xl border px-3 font-mono text-xs transition-colors ${
+                        checked
+                          ? "border-[#38bdf8] bg-sky-400/15 text-slate-50"
+                          : "border-sky-300/15 bg-[#070d1c] text-slate-300 hover:border-sky-300/30"
                       }`}
                     >
-                      {optStr}
-                    </button>
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() => {
+                          const next = checked
+                            ? selected.filter((v) => String(v) !== optStr)
+                            : [...selected, opt];
+                          setField(key, next);
+                        }}
+                        className="accent-[#38bdf8]"
+                      />
+                      <span>{optStr}</span>
+                    </label>
                   );
                 })}
               </div>

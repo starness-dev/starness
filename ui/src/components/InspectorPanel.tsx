@@ -87,6 +87,31 @@ function scrubTracePayload(val: unknown): unknown {
   return val;
 }
 
+function extractDriverMeta(rec: TraceRecord): string | null {
+  const src = String(rec.src ?? rec.service ?? "");
+  const inp = rec.input && typeof rec.input === "object" ? (rec.input as Record<string, unknown>) : null;
+  const out = rec.output && typeof rec.output === "object" ? (rec.output as Record<string, unknown>) : null;
+
+  if (src.includes("http")) {
+    const method = typeof inp?.method === "string" ? inp.method.toUpperCase() : "";
+    const status = typeof out?.status === "number" ? `${out.status}` : "";
+    return [method, status].filter(Boolean).join(" · ") || null;
+  }
+  if (src.includes("exec")) {
+    const code = asNum(out?.exit_code) ?? asNum(out?.status);
+    if (code !== undefined) return `exit ${code}`;
+  }
+  if (src.includes("mcp")) {
+    const tool = typeof inp?.tool === "string" ? inp.tool : typeof inp?.name === "string" ? inp.name : "";
+    if (tool) return tool;
+  }
+  if (src.includes("acp")) {
+    const stop = typeof out?.stop_reason === "string" ? out.stop_reason : "";
+    if (stop) return stop;
+  }
+  return null;
+}
+
 function classifyTrace(rec: TraceRecord): {
   category: "invoke" | "transition" | "error";
   moduleLabel?: string;
@@ -100,6 +125,11 @@ function classifyTrace(rec: TraceRecord): {
     rec.ok === false ||
     Boolean(rec.error) ||
     kind === "invoke_error";
+
+  if (kind.includes("timer")) {
+    const state = String(rec.state ?? rec.timer_id ?? kind);
+    return { category: "transition", moduleLabel: "timer", title: state, isError, isHumanEvent: false };
+  }
 
   if (kind === "service_started" || kind === "service_finished" || kind === "service_progress") {
     const src = String(rec.src ?? rec.service ?? "");
@@ -117,7 +147,9 @@ function classifyTrace(rec: TraceRecord): {
                 ? "@starness/exec"
                 : src.includes("mcp")
                   ? "@starness/mcp"
-                  : src || "@starness/invoke";
+                  : src.includes("statechart")
+                    ? "child statechart"
+                    : src || "@starness/invoke";
     const state = String(rec.state ?? rec.id ?? kind);
     return { category: isError ? "error" : "invoke", moduleLabel, title: state, isError, isHumanEvent: false };
   }
@@ -483,6 +515,7 @@ export function InspectorPanel({
               filteredTraces.map((rec, idx) => {
                 const info = classifyTrace(rec);
                 const usage = extractUsage(rec);
+                const driverMeta = extractDriverMeta(rec);
                 const isExpanded = expandedSeq === rec.seq;
                 const dur =
                   typeof rec.duration_ms === "number"
@@ -540,6 +573,11 @@ export function InspectorPanel({
                         </span>
                       </div>
                       <div className="flex shrink-0 items-center gap-2 font-mono text-[10px] text-slate-400">
+                        {driverMeta && !usage && (
+                          <span className="rounded-md border border-sky-300/15 bg-[#070d1c] px-1.5 py-0.5 text-slate-200">
+                            {driverMeta}
+                          </span>
+                        )}
                         {usage && (
                           <span className="rounded-md border border-sky-300/15 bg-[#070d1c] px-1.5 py-0.5 text-sky-200">
                             {usage.inputTokens !== undefined && usage.outputTokens !== undefined

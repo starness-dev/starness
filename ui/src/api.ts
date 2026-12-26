@@ -115,6 +115,7 @@ export interface InstanceSnapshot {
   done: boolean;
   active_states: string[];
   active_state_descriptions?: Record<string, string>;
+  next_wake_at_epoch_ms?: number | null;
   history: Record<string, string>;
   context: Record<string, unknown>;
   output: unknown;

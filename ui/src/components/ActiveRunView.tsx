@@ -259,10 +259,14 @@ export function ActiveRunView({
   }, [secondaryDialogEvent]);
 
   useEffect(() => {
-    if (snapshot.status !== "active") return;
-    const id = window.setInterval(() => setNowMs(Date.now()), 250);
+    const hasTimer =
+      snapshot.status === "waiting" &&
+      typeof snapshot.next_wake_at_epoch_ms === "number" &&
+      snapshot.next_wake_at_epoch_ms > Date.now();
+    if (snapshot.status !== "active" && !hasTimer) return;
+    const id = window.setInterval(() => setNowMs(Date.now()), hasTimer ? 1000 : 250);
     return () => window.clearInterval(id);
-  }, [snapshot.status]);
+  }, [snapshot.status, snapshot.next_wake_at_epoch_ms]);
 
   const errorTerminal = isErrorTerminal(snapshot);
   const displayError =
@@ -414,6 +418,28 @@ export function ActiveRunView({
 
         {/* Main Stage by Lifecycle Status */}
         <main className="flex flex-col gap-4">
+          {/* TIMER PARKED BANNER (shown automatically when parked on an after timer) */}
+          {snapshot.status === "waiting" &&
+            typeof snapshot.next_wake_at_epoch_ms === "number" &&
+            snapshot.next_wake_at_epoch_ms > nowMs && (
+              <section className="flex items-center justify-between gap-3 rounded-2xl border border-sky-300/20 bg-[#0d1424] px-5 py-3.5">
+                <div className="flex flex-col gap-0.5">
+                  <div className="text-sm font-semibold text-slate-100">
+                    Resumes in{" "}
+                    <span className="font-mono text-sky-300">
+                      {formatDurationMs(snapshot.next_wake_at_epoch_ms - nowMs)}
+                    </span>
+                  </div>
+                  <div className="text-xs text-slate-400">
+                    Parked on an <code className="font-mono text-slate-300">after</code> timer in{" "}
+                    <code className="font-mono text-slate-300">{activeStateLabel}</code>.
+                  </div>
+                </div>
+                <span className="shrink-0 rounded-md border border-sky-300/20 bg-[#070d1c] px-2.5 py-1 font-mono text-[11px] text-slate-300">
+                  timer
+                </span>
+              </section>
+            )}
           {/* COMPLETED (non-error terminal) */}
           {snapshot.status === "completed" && !errorTerminal && (
             <section className="flex flex-col gap-4 rounded-2xl border border-emerald-400/30 bg-[#0d1424] p-5 sm:p-6">
