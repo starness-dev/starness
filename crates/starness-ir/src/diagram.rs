@@ -133,6 +133,74 @@ fn is_stopped_name(id: &str) -> bool {
         || lower.contains("timeout")
 }
 
+/// Returns `true` when any active state leaf represents an error-terminal outcome
+/// (`failed`, `error`, `aborted`, `timed_out`, `timeout_failed`).
+///
+/// Explicitly excludes `cancelled` / `canceled`, which map to the cancelled status rather than
+/// an error failure.
+pub fn is_error_terminal_state(active_states: &[String]) -> bool {
+    active_states.iter().any(|state| {
+        let leaf = state.rsplit('.').next().unwrap_or(state);
+        matches!(
+            leaf.to_ascii_lowercase().as_str(),
+            "failed" | "error" | "aborted" | "timed_out" | "timeout_failed"
+        )
+    })
+}
+
+/// Returns `true` when an event name represents a destructive or cancellation action.
+pub fn is_danger_event(event_name: &str) -> bool {
+    let upper = event_name.to_ascii_uppercase();
+    upper.contains("ABORT")
+        || upper.contains("CANCEL")
+        || upper.contains("DELETE")
+        || upper.contains("REJECT")
+        || upper.contains("KILL")
+}
+
+/// Converts `APPROVE_RELEASE` -> `Approve release` (sentence case, preserving acronyms).
+pub fn humanize_event(raw: &str) -> String {
+    let words: Vec<&str> = raw
+        .split(['_', '-'])
+        .filter(|part| !part.is_empty())
+        .collect();
+    if words.is_empty() {
+        return raw.to_owned();
+    }
+    words
+        .into_iter()
+        .enumerate()
+        .map(|(idx, part)| {
+            let lower = part.to_ascii_lowercase();
+            match lower.as_str() {
+                "pr" => "PR".to_owned(),
+                "sql" => "SQL".to_owned(),
+                "rag" => "RAG".to_owned(),
+                "llm" => "LLM".to_owned(),
+                "acp" => "ACP".to_owned(),
+                "mcp" => "MCP".to_owned(),
+                "api" => "API".to_owned(),
+                "http" => "HTTP".to_owned(),
+                "id" => "ID".to_owned(),
+                "url" => "URL".to_owned(),
+                _ if idx == 0 => {
+                    let mut chars = lower.chars();
+                    match chars.next() {
+                        Some(first) => {
+                            let mut s = first.to_uppercase().to_string();
+                            s.push_str(chars.as_str());
+                            s
+                        }
+                        None => String::new(),
+                    }
+                }
+                _ => lower,
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Converts a `snake_case` or `UPPER_SNAKE_CASE` identifier into a readable label.
 pub fn humanize_identifier(id: &str) -> String {
     let leaf = id.rsplit('.').next().unwrap_or(id);
@@ -897,5 +965,21 @@ mod tests {
         let encoded = serde_json::to_string(&graph).expect("serialize");
         let decoded: SimplifiedGraph = serde_json::from_str(&encoded).expect("deserialize");
         assert_eq!(decoded, graph);
+    }
+
+    #[test]
+    fn error_terminal_and_event_helpers_match_web_ui_semantics() {
+        assert!(is_error_terminal_state(&["failed".to_owned()]));
+        assert!(is_error_terminal_state(&["flow.timed_out".to_owned()]));
+        assert!(is_error_terminal_state(&["ABORTED".to_owned()]));
+        assert!(!is_error_terminal_state(&["cancelled".to_owned()]));
+        assert!(!is_error_terminal_state(&["canceled".to_owned()]));
+        assert!(!is_error_terminal_state(&["completed".to_owned()]));
+
+        assert_eq!(humanize_event("APPROVE_RELEASE"), "Approve release");
+        assert_eq!(humanize_event("REVIEW_PR_URL"), "Review PR URL");
+        assert!(is_danger_event("REJECT_DRAFT"));
+        assert!(is_danger_event("CANCEL"));
+        assert!(!is_danger_event("APPROVE"));
     }
 }

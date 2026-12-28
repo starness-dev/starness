@@ -159,6 +159,166 @@ pub struct EventDef {
     pub description: Option<String>,
 }
 
+/// Wire/CLI representation of an event accepted by the active state configuration,
+/// carrying its optional JSON Schema payload contract and human description.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AcceptedEventInfo {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload_schema: Option<JsonValue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// Validates an event `payload` against a JSON Schema object produced by [`TypeShape::to_json_schema`].
+///
+/// Enforces `required`, `enum`, and primitive/container `type` checks identically across
+/// `starness serve`, `starness run`, and the interactive TUI.
+pub fn validate_event_payload_schema(schema: &JsonValue, payload: &JsonValue) -> Result<(), String> {
+    let Some(schema_obj) = schema.as_object() else {
+        return Ok(());
+    };
+    let payload_obj = match payload {
+        JsonValue::Object(map) => map,
+        JsonValue::Null => {
+            let req = schema_obj
+                .get("required")
+                .and_then(JsonValue::as_array)
+                .map(|a| a.iter().filter_map(JsonValue::as_str).collect::<Vec<_>>())
+                .unwrap_or_default();
+            if req.is_empty() {
+                return Ok(());
+            }
+            return Err(format!("missing required field(s): {}", req.join(", ")));
+        }
+        _ => return Err("payload must be a JSON object".to_owned()),
+    };
+    if let Some(req) = schema_obj.get("required").and_then(JsonValue::as_array) {
+        let missing: Vec<&str> = req
+            .iter()
+            .filter_map(JsonValue::as_str)
+            .filter(|k| !payload_obj.contains_key(*k) || payload_obj[*k].is_null())
+            .collect();
+        if !missing.is_empty() {
+            return Err(format!("missing required field(s): {}", missing.join(", ")));
+        }
+    }
+    if let Some(props) = schema_obj.get("properties").and_then(JsonValue::as_object) {
+        for (field, val) in payload_obj {
+            if let Some(prop_schema) = props.get(field).and_then(JsonValue::as_object) {
+                if let Some(enum_vals) = prop_schema.get("enum").and_then(JsonValue::as_array)
+                    && !enum_vals.contains(val)
+                {
+                    return Err(format!("field `{field}` must be one of {enum_vals:?}"));
+                }
+                if let Some(ty) = prop_schema.get("type") {
+                    let allowed: Vec<&str> = match ty {
+                        JsonValue::String(s) => vec![s.as_str()],
+                        JsonValue::Array(arr) => arr.iter().filter_map(JsonValue::as_str).collect(),
+                        _ => Vec::new(),
+                    };
+                    if !allowed.is_empty() {
+                        let ok = allowed.iter().any(|t| match *t {
+                            "null" => val.is_null(),
+                            "boolean" => val.is_boolean(),
+                            "integer" => val.is_i64() || val.is_u64(),
+                            "number" => val.is_number(),
+                            "string" => val.is_string(),
+                            "array" => val.is_array(),
+                            "object" => val.is_object(),
+                            _ => true,
+                        });
+                        if !ok {
+                            return Err(format!(
+                                "field `{field}` has invalid type (expected {})",
+                                allowed.join(" | ")
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Formats a JSON Schema property as a concise Starlark-aligned type hint
+/// (`str`, `int`, `float`, `bool`, `dict`, `list[str]`, `str | None`, `enum`).
+pub fn format_starlark_type(prop: &JsonValue) -> String {
+    fn map_json_type(t: Option<&str>) -> &'static str {
+        match t {
+            Some("string") => "str",
+            Some("integer") => "int",
+            Some("number") => "float",
+            Some("boolean") => "bool",
+            Some("object") => "dict",
+            Some("array") => "list",
+            Some("null") => "None",
+            _ => "any",
+        }
+    }
+
+    let Some(obj) = prop.as_object() else {
+        return "any".to_owned();
+    };
+    if obj
+        .get("enum")
+        .and_then(JsonValue::as_array)
+        .is_some_and(|a| !a.is_empty())
+    {
+        return "enum".to_owned();
+    }
+    if let Some(any_of) = obj.get("anyOf").and_then(JsonValue::as_array) {
+        let mut parts = Vec::new();
+        let mut has_null = false;
+        for variant in any_of {
+            if variant.get("type").and_then(JsonValue::as_str) == Some("null") {
+                has_null = true;
+            } else {
+                parts.push(format_starlark_type(variant));
+            }
+        }
+        if has_null {
+            parts.push("None".to_owned());
+        }
+        if !parts.is_empty() {
+            return parts.join(" | ");
+        }
+    }
+    match obj.get("type") {
+        Some(JsonValue::Array(types)) => {
+            let has_null = types.iter().any(|t| t.as_str() == Some("null"));
+            let non_null = types
+                .iter()
+                .filter_map(JsonValue::as_str)
+                .find(|t| *t != "null");
+            let base = if non_null == Some("array") {
+                let item = obj
+                    .get("items")
+                    .map(format_starlark_type)
+                    .unwrap_or_else(|| "any".to_owned());
+                format!("list[{item}]")
+            } else {
+                map_json_type(non_null).to_owned()
+            };
+            if has_null {
+                format!("{base} | None")
+            } else {
+                base
+            }
+        }
+        Some(JsonValue::String(s)) if s == "array" => {
+            let item = obj
+                .get("items")
+                .map(format_starlark_type)
+                .unwrap_or_else(|| "any".to_owned());
+            format!("list[{item}]")
+        }
+        Some(JsonValue::String(s)) => map_json_type(Some(s.as_str())).to_owned(),
+        _ => "any".to_owned(),
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct MachineSchema {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -285,6 +445,65 @@ mod tests {
         assert_eq!(
             TypeShape::Named("Missing".to_owned()).to_json_schema(&defs),
             json!({})
+        );
+    }
+
+    #[test]
+    fn validate_event_payload_schema_enforces_required_enum_and_types() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "text": { "type": "string" },
+                "severity": { "type": "string", "enum": ["LOW", "HIGH"] },
+                "retries": { "type": "integer" },
+                "note": { "type": ["string", "null"] }
+            },
+            "required": ["text", "severity"]
+        });
+
+        assert!(validate_event_payload_schema(&schema, &json!({
+            "text": "hello",
+            "severity": "HIGH",
+            "retries": 3,
+            "note": null
+        })).is_ok());
+        assert!(
+            validate_event_payload_schema(&schema, &JsonValue::Null)
+                .unwrap_err()
+                .contains("missing required field(s): text, severity")
+        );
+        assert!(
+            validate_event_payload_schema(&schema, &json!({ "text": "hi", "severity": "MED" }))
+                .unwrap_err()
+                .contains("must be one of")
+        );
+        assert!(
+            validate_event_payload_schema(
+                &schema,
+                &json!({ "text": "hi", "severity": "LOW", "retries": "three" })
+            )
+            .unwrap_err()
+            .contains("invalid type")
+        );
+    }
+
+    #[test]
+    fn format_starlark_type_matches_web_ui_hints() {
+        assert_eq!(format_starlark_type(&json!({"type": "string"})), "str");
+        assert_eq!(format_starlark_type(&json!({"type": "integer"})), "int");
+        assert_eq!(format_starlark_type(&json!({"type": "number"})), "float");
+        assert_eq!(format_starlark_type(&json!({"type": "boolean"})), "bool");
+        assert_eq!(
+            format_starlark_type(&json!({"type": ["string", "null"]})),
+            "str | None"
+        );
+        assert_eq!(
+            format_starlark_type(&json!({"type": "array", "items": {"type": "string"}})),
+            "list[str]"
+        );
+        assert_eq!(
+            format_starlark_type(&json!({"type": "string", "enum": ["A", "B"]})),
+            "enum"
         );
     }
 }
