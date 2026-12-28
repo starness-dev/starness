@@ -7,14 +7,14 @@ description: Every starness subcommand plus the built-in Starlark Language Serve
 
 | Command | Description |
 | :--- | :--- |
-| `starness run <file.star> [--ui <ui.json>] [-i] [--json]` | Run a workflow headlessly (or interactively in the Terminal TUI with `-i`). Supports `--context '{...}'`, `--events-stdin`, `--trace -\|file.jsonl`, `--atif trajectory.json` (Harbor ATIF export), and `--json` (versioned `RunResult` on stdout). |
+| `starness run <file.star> [--input '{...}'] [--until waiting\|final\|<state>] [-i] [--format human\|json\|markdown] [--stream]` | Run a workflow headlessly (or interactively with `-i` and optional `--ui <ui.json>`). Supports `--input '{...}'` / `--context '{...}'`, local event payload validation, `--events-stdin`, `--until`, `--timeout-ms`, `--trace -\|file.jsonl`, `--atif trajectory.json`, `--format markdown`, and `--json` (`--stream` for NDJSON milestones + versioned `RunResult` with `accepted_events`, `active_state_descriptions`, `next_wake_at_epoch_ms`, `error_terminal`, `missing_secrets`, and `next_commands`). |
 | `starness serve <file_or_dir> [--ui <ui.json>] [--bind 127.0.0.1:8080] [--db starness.db]` | Host durable multi-instance workflows over HTTP + SSE with the built-in Web UI at `/ui`. |
 | `starness check <files...> [--ui <ui.json>] [--no-tests] [--no-evals] [--json]` | Ahead-of-time static typecheck, graph reachability check, secret-in-context check, `@starness/decide` and `@starness/llm` model compatibility check (via `models.dev`), `@starness/test` and `@starness/eval` validation, and UI view-sheet validation (zero I/O). |
 | `starness test <paths...> [--filter <substr>] [--json]` | Run deterministic offline `@starness/test` suites (`*_test.star` files or directories) with sealed stubs and virtual clocks. |
 | `starness eval <paths...> [--filter <substr>] [--trials N] [--max-cost-usd X] [--context '{...}'] [--out <dir>] [--compare <summary.json>] [--json]` | Run live, budgeted `@starness/eval` suites (`*_eval.star` files or directories) and emit Harbor-compatible `reward.json` + ATIF `trajectory.json` artifacts. |
-| `starness inspect <file.star> [--json]` | Statically audit a workflow's modules, capabilities, declared secrets, `--context` schema/defaults, external events, and Mermaid diagram (zero I/O). |
+| `starness inspect <file.star> [--format human\|json\|markdown] [--json] [--no-diagram]` | Statically audit a workflow's description, modules, capabilities, declared secrets, `input_schema`, `context_schema`, typed `accepted_events` schemas, Mermaid diagram, and `SimplifiedGraph` IR (zero I/O). |
 | `starness pull <repo/path[@ref]> [--dir <path>] [--minimal] [--force] [--json]` | Pull a workflow directly from any public or private Git repository (Go-style `github.com/<owner>/<repo>/<path>[@ref]`) using your local `git` credentials. Pass `--list [repo]` (with optional `--category` / `--search`) to browse a repo's `starness.catalog.json` catalog. |
-| `starness diagram <file.star>` | Output the verified control flow as a Mermaid `stateDiagram-v2`. |
+| `starness diagram <file.star> [--format mermaid\|json]` | Output the verified control flow as a Mermaid `stateDiagram-v2` (default) or simplified constellation graph JSON IR (`--format json`). |
 | `starness models <list\|show>` | Discover current LLM and Decisions API models from the local `models.dev` catalog (`--provider`, `--type chat\|decision\|all`, `--capability`, `--search`, `--limit`, `--all-providers`, `--json`, `--refresh`). |
 | `starness pricing <status\|update\|lookup>` | Inspect or refresh the local `models.dev` pricing & capability cache, or look up per-1M-token rates for a `(provider, model)` pair. |
 | `starness secrets <set\|check\|delete> <NAME>` | Manage API keys in the OS Keychain (macOS Keychain, Linux Secret Service, Windows Credential Manager). |
@@ -45,7 +45,8 @@ ANSI colors are automatically enabled on interactive terminals and disabled when
 
 - **Schema version:** `check`, `run`, `eval`, and the programmatic Rust API share `schema_version: 1` (`HEADLESS_SCHEMA_VERSION`).
 - **Error and exit-code parity:** Every early error (missing files, invalid `--context`, bad `--event`, compile failure, runtime error, or failing `on_final` output) still emits valid JSON on `stdout` with `ok: false` and exits non-zero.
-- **Conflicting flags:** `starness run --json` rejects `--trace -` and `--interactive` (`-i`) with a structured `RunResult` error because stdout carries only the final JSON payload.
+- **Conflicting flags:** `starness run --json` / `--format markdown` reject `--trace -` and `--interactive` (`-i`) with a structured error because stdout carries only the structured payload. `--stream` requires `--json`, and `--input` is mutually exclusive with `--context`.
+- **Error-terminal classification:** Clean transitions to final states named `failed`, `error`, `aborted`, `timed_out`, or `timeout_failed` set `error_terminal: true` while preserving `ok: true` and exit `0` so existing scripts and evals remain backwards-compatible.
 - **Programmatic Rust API:** `starness_runtime::headless` exposes `check_source`, `check_file`, `validate_chart_models`, `run_chart_headless`, and `complete_llm_headless` directly in-process without temporary `.star` files or subprocesses. `LlmCompletionRequest.api_key` is redacted in `Debug`, skipped during `Serialize`, and registered with `ExecCtx` secret scrubbing before calling the driver.
 
 ## Pulling & Sharing Workflows (`starness pull`)
