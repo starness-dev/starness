@@ -20,8 +20,8 @@ use starness_ir::{
 };
 use starness_runtime::builtins::acp::serve_chart_as_acp_agent;
 use starness_runtime::builtins::secrets::{
-    SecretAvailability, check_secret_availability, is_ai_gateway_configured,
-    preflight_check_chart_secrets,
+    SecretAvailability, check_required_secrets_with_gateway, check_secret_availability,
+    is_ai_gateway_configured, preflight_check_chart_secrets,
 };
 use starness_runtime::{
     AtifExportMeta, CheckFileReport, CheckSuiteReport, EvalRunOptions, EvalSuiteReport,
@@ -171,7 +171,7 @@ enum Commands {
         format: String,
     },
 
-    /// Statically inspect a `.star` statechart's capabilities, secrets, context schema, and diagram (zero I/O).
+    /// Statically inspect a `.star` statechart's capabilities, secrets, input/context/event schemas, and diagram (zero I/O).
     Inspect {
         /// Path to the `.star` statechart file.
         file: PathBuf,
@@ -180,11 +180,15 @@ enum Commands {
         #[arg(long)]
         export: Option<String>,
 
-        /// Emit machine-readable JSON metadata (includes Mermaid diagram unless `--no-diagram` is set).
+        /// Output format: `human` (default), `json`, or `markdown`.
+        #[arg(long, value_name = "FORMAT")]
+        format: Option<String>,
+
+        /// Emit machine-readable JSON metadata (shorthand for `--format json`).
         #[arg(long)]
         json: bool,
 
-        /// Omit the Mermaid `stateDiagram-v2` string from `--json` output.
+        /// Omit the Mermaid diagram and simplified graph IR from `--json` output.
         #[arg(long)]
         no_diagram: bool,
     },
@@ -232,7 +236,11 @@ enum Commands {
         #[arg(long)]
         export: Option<String>,
 
-        /// Optional JSON object merged into the machine's initial `context`.
+        /// JSON object passed as statechart `input` (mutually exclusive with `--context`).
+        #[arg(long, value_name = "JSON")]
+        input: Option<String>,
+
+        /// Optional JSON object merged into the machine's initial `context` (mutually exclusive with `--input`).
         #[arg(long)]
         context: Option<String>,
 
@@ -249,8 +257,16 @@ enum Commands {
         #[arg(long = "events-stdin", alias = "stdin")]
         events_stdin: bool,
 
+        /// Statechart boundary predicate to wait for in async runs: `waiting` (default), `final`, or a specific state ID.
+        #[arg(long, default_value = "waiting", value_name = "BOUNDARY")]
+        until: String,
+
+        /// Optional safety timeout in milliseconds while waiting for the `--until` boundary.
+        #[arg(long = "timeout-ms", value_name = "MS")]
+        timeout_ms: Option<u64>,
+
         /// Run an interactive terminal UI when the statechart waits for human input (renders
-        /// `--ui` `json-render` view-sheets or falls back to an `allowed_events` picker).
+        /// `--ui` `json-render` view-sheets or falls back to Layer 1 typed forms and context views).
         #[arg(short = 'i', long = "interactive")]
         interactive: bool,
 
@@ -288,7 +304,15 @@ enum Commands {
         #[arg(long)]
         skip_preflight: bool,
 
-        /// Emit machine-readable JSON `RunResult` on stdout (routes progress logs to stderr).
+        /// Output format: `human` (default), `json`, or `markdown`.
+        #[arg(long, value_name = "FORMAT")]
+        format: Option<String>,
+
+        /// With `--json`, stream line-delimited JSON (NDJSON) milestones followed by the final `RunResult`.
+        #[arg(long)]
+        stream: bool,
+
+        /// Emit machine-readable JSON `RunResult` on stdout (shorthand for `--format json`; routes progress logs to stderr).
         #[arg(long)]
         json: bool,
     },
@@ -653,9 +677,19 @@ fn main() -> ExitCode {
         Commands::Inspect {
             file,
             export,
+            format,
             json,
             no_diagram,
-        } => run_inspect(&file, export.as_deref(), json, no_diagram),
+        } => {
+            let fmt = match resolve_output_format(json, format.as_deref()) {
+                Ok(f) => f,
+                Err(msg) => {
+                    eprintln!("ERROR {msg}");
+                    return ExitCode::from(1);
+                }
+            };
+            run_inspect(&file, export.as_deref(), fmt, no_diagram)
+        }
         Commands::Pull {
             target,
             list,
@@ -678,10 +712,13 @@ fn main() -> ExitCode {
         Commands::Run {
             file,
             export,
+            input,
             context,
             force_async,
             events,
             events_stdin,
+            until,
+            timeout_ms,
             interactive,
             ui,
             trace,
@@ -691,17 +728,29 @@ fn main() -> ExitCode {
             require_pricing,
             no_usage_summary,
             skip_preflight,
+            format,
+            stream,
             json,
         } => {
-            if json {
+            let output_format = match resolve_output_format(json, format.as_deref()) {
+                Ok(f) => f,
+                Err(msg) => {
+                    eprintln!("ERROR {msg}");
+                    if json {
+                        print_run_result_json(&RunResult::from_error("", msg, 0), false);
+                    }
+                    return ExitCode::from(1);
+                }
+            };
+            if output_format != CliOutputFormat::Human {
                 HUMAN_TO_STDERR.store(true, Ordering::Relaxed);
             }
             let cli_budget = match build_cli_budget(max_tokens, max_cost_usd, require_pricing) {
                 Ok(b) => b,
                 Err(msg) => {
                     eprintln!("ERROR {msg}");
-                    if json {
-                        print_run_result_json(&RunResult::from_error("", msg, 0));
+                    if output_format == CliOutputFormat::Json {
+                        print_run_result_json(&RunResult::from_error("", msg, 0), stream);
                     }
                     return ExitCode::from(1);
                 }
@@ -709,10 +758,13 @@ fn main() -> ExitCode {
             run_execute(
                 &file,
                 export.as_deref(),
+                input.as_deref(),
                 context.as_deref(),
                 force_async,
                 &events,
                 events_stdin,
+                &until,
+                timeout_ms,
                 interactive,
                 ui.as_deref(),
                 trace.as_deref(),
@@ -720,7 +772,8 @@ fn main() -> ExitCode {
                 cli_budget,
                 no_usage_summary,
                 skip_preflight,
-                json,
+                output_format,
+                stream,
             )
         }
         Commands::Serve {
@@ -2212,6 +2265,177 @@ fn run_test(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CliOutputFormat {
+    Human,
+    Json,
+    Markdown,
+}
+
+fn resolve_output_format(json: bool, format: Option<&str>) -> Result<CliOutputFormat, String> {
+    match (json, format.map(|s| s.trim().to_ascii_lowercase()).as_deref()) {
+        (true, None | Some("json")) => Ok(CliOutputFormat::Json),
+        (true, Some(other)) => Err(format!("`--json` cannot be combined with `--format {other}`")),
+        (false, None | Some("human")) => Ok(CliOutputFormat::Human),
+        (false, Some("json")) => Ok(CliOutputFormat::Json),
+        (false, Some("markdown" | "md")) => Ok(CliOutputFormat::Markdown),
+        (false, Some(other)) => Err(format!(
+            "unsupported `--format` `{other}` (expected `human`, `json`, or `markdown`)"
+        )),
+    }
+}
+
+fn format_schema_fields_inline(schema: &Value) -> Option<String> {
+    let props = schema.get("properties").and_then(Value::as_object)?;
+    if props.is_empty() {
+        return None;
+    }
+    let required: HashSet<&str> = schema
+        .get("required")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let mut parts = Vec::with_capacity(props.len());
+    for (k, v) in props {
+        let req_mark = if required.contains(k.as_str()) { "*" } else { "" };
+        parts.push(format!("{k}{req_mark}: {}", starness_ir::format_starlark_type(v)));
+    }
+    Some(format!("{{ {} }}", parts.join(", ")))
+}
+
+fn validate_local_event_payload(
+    ir: &starness_ir::MachineDef,
+    event_type: &str,
+    payload: &Value,
+) -> Result<(), String> {
+    if let Some(schema) = ir
+        .schema
+        .events
+        .get(event_type)
+        .and_then(|ev| ev.payload_schema.as_ref())
+    {
+        starness_ir::validate_event_payload_schema(&schema.json_schema, payload)
+            .map_err(|msg| format!("invalid payload for event `{event_type}`: {msg}"))?;
+    }
+    Ok(())
+}
+
+fn local_matches_until(
+    active_states: &[String],
+    done: bool,
+    has_autonomous: bool,
+    until: &str,
+) -> bool {
+    if done {
+        return true;
+    }
+    match until.trim().to_ascii_lowercase().as_str() {
+        "" | "waiting" | "quiescent" => !has_autonomous,
+        "final" | "done" | "completed" => false,
+        target => active_states.iter().any(|s| {
+            s.eq_ignore_ascii_case(target)
+                || s.rsplit('.')
+                    .next()
+                    .is_some_and(|leaf| leaf.eq_ignore_ascii_case(target))
+        }),
+    }
+}
+
+pub(crate) fn format_countdown_ms(remaining_ms: i64) -> String {
+    if remaining_ms <= 0 {
+        return "due now".to_owned();
+    }
+    let secs = (remaining_ms + 999) / 1000;
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m {:02}s", secs / 60, secs % 60)
+    } else {
+        format!("{}h {:02}m", secs / 3600, (secs % 3600) / 60)
+    }
+}
+
+pub(crate) fn event_payload_skeleton(schema: &Value) -> Option<String> {
+    let props = schema.get("properties").and_then(Value::as_object)?;
+    if props.is_empty() {
+        return None;
+    }
+    let req: Vec<&str> = schema
+        .get("required")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let keys: Vec<&str> = if req.is_empty() {
+        props.keys().take(2).map(String::as_str).collect()
+    } else {
+        req
+    };
+    let mut map = serde_json::Map::new();
+    for key in keys {
+        let sample = props.get(key).map_or_else(
+            || Value::String(format!("<{key}>")),
+            |p| {
+                p.get("enum")
+                    .and_then(Value::as_array)
+                    .and_then(|a| a.first())
+                    .cloned()
+                    .unwrap_or_else(|| match starness_ir::format_starlark_type(p).as_str() {
+                        "int" => Value::from(0),
+                        "float" => Value::from(0.0),
+                        "bool" => Value::from(false),
+                        s if s.starts_with("list") => Value::Array(Vec::new()),
+                        "dict" => Value::Object(serde_json::Map::new()),
+                        _ => Value::String(format!("<{key}>")),
+                    })
+            },
+        );
+        map.insert(key.to_owned(), sample);
+    }
+    serde_json::to_string(&Value::Object(map)).ok()
+}
+
+fn build_local_next_commands(
+    file_display: &str,
+    accepted: &[starness_ir::AcceptedEventInfo],
+    missing_secrets: &[String],
+) -> Vec<String> {
+    if !missing_secrets.is_empty() {
+        let mut cmds: Vec<String> = missing_secrets
+            .iter()
+            .map(|s| format!("starness secrets set {s}"))
+            .collect();
+        cmds.push(format!("starness run {file_display}"));
+        return cmds;
+    }
+    let mut cmds = Vec::new();
+    for ev in accepted {
+        if let Some(schema) = ev.payload_schema.as_ref()
+            && let Some(skel) = event_payload_skeleton(schema)
+            && let Ok(mut obj) = serde_json::from_str::<serde_json::Map<String, Value>>(&skel)
+        {
+            obj.insert("type".to_owned(), Value::String(ev.name.clone()));
+            if let Ok(full) = serde_json::to_string(&Value::Object(obj)) {
+                cmds.push(format!("starness run {file_display} -e '{full}'"));
+                continue;
+            }
+        }
+        cmds.push(format!("starness run {file_display} -e {}", ev.name));
+    }
+    if !accepted.is_empty() {
+        cmds.push(format!("starness run -i {file_display}"));
+    }
+    cmds
+}
+
+fn format_local_run_markdown(result: &RunResult) -> String {
+    let enriched = serde_json::json!({
+        "status": if result.error_terminal { format!("{} (error terminal)", result.status) } else { result.status.clone() },
+        "active_states": result.final_states,
+        "accepted_events": result.accepted_events,
+    });
+    starness_runtime::render_instance_agent_markdown(&result.machine_id, "local", &enriched)
+}
+
 fn run_diagram(file: &Path, export: Option<&str>, format: &str) -> ExitCode {
     let compiled = match compile_starlark_file(file, export) {
         Ok(c) => c,
@@ -2255,7 +2479,7 @@ fn run_diagram(file: &Path, export: Option<&str>, format: &str) -> ExitCode {
 fn run_inspect(
     file: &Path,
     export: Option<&str>,
-    json_output: bool,
+    output_format: CliOutputFormat,
     no_diagram: bool,
 ) -> ExitCode {
     let compiled = match compile_starlark_file(file, export) {
@@ -2275,10 +2499,11 @@ fn run_inspect(
                 return ExitCode::from(1);
             }
         }
+        inspection.simplified_graph = Some(starness_ir::simplify_machine(&compiled.ir));
     }
 
-    if json_output {
-        match serde_json::to_string_pretty(&inspection) {
+    match output_format {
+        CliOutputFormat::Json => match serde_json::to_string_pretty(&inspection) {
             Ok(rendered) => {
                 println!("{rendered}");
                 return ExitCode::SUCCESS;
@@ -2287,7 +2512,16 @@ fn run_inspect(
                 eprintln!("ERROR serializing inspection JSON: {err}");
                 return ExitCode::from(1);
             }
+        },
+        CliOutputFormat::Markdown => {
+            let summary = serde_json::to_value(&inspection).unwrap_or(Value::Null);
+            print!(
+                "{}",
+                starness_runtime::render_machine_agent_markdown(&inspection.id, &summary)
+            );
+            return ExitCode::SUCCESS;
         }
+        CliOutputFormat::Human => {}
     }
 
     println!(
@@ -2301,6 +2535,14 @@ fn run_inspect(
             "no"
         }
     );
+    if let Some(ref desc) = inspection.description {
+        println!("Description: {desc}");
+    }
+    if let Some(ref inp_schema) = inspection.input_schema
+        && let Some(inline) = format_schema_fields_inline(inp_schema)
+    {
+        println!("Input schema: {inline}");
+    }
     if !inspection.modules.is_empty() {
         println!("Modules: {}", inspection.modules.join(", "));
     }
@@ -2357,8 +2599,30 @@ fn run_inspect(
             println!("  - <dynamic secret(...) name detected; resolved at runtime>");
         }
     }
-    if !inspection.events.is_empty() {
-        println!("Events: {}", inspection.events.join(", "));
+    if !inspection.accepted_events.is_empty() {
+        let has_metadata = inspection
+            .accepted_events
+            .iter()
+            .any(|e| e.payload_schema.is_some() || e.description.is_some());
+        if has_metadata {
+            println!("Events:");
+            for ev in &inspection.accepted_events {
+                let desc = ev
+                    .description
+                    .as_deref()
+                    .map(|d| format!(" ({d})"))
+                    .unwrap_or_default();
+                let fields = ev
+                    .payload_schema
+                    .as_ref()
+                    .and_then(format_schema_fields_inline)
+                    .map(|s| format!(" {s}"))
+                    .unwrap_or_default();
+                println!("  - {}{desc}{fields}", ev.name);
+            }
+        } else {
+            println!("Events: {}", inspection.events.join(", "));
+        }
     }
     if let Some(obj) = inspection.context_defaults.as_object()
         && !obj.is_empty()
@@ -2404,21 +2668,42 @@ fn run_inspect(
     ExitCode::SUCCESS
 }
 
-fn print_run_result_json(res: &RunResult) {
-    println!(
-        "{}",
-        serde_json::to_string_pretty(res).unwrap_or_else(|_| "{}".to_owned())
+fn print_run_result_json(res: &RunResult, compact: bool) {
+    let serialized = if compact {
+        serde_json::to_string(res)
+    } else {
+        serde_json::to_string_pretty(res)
+    };
+    println!("{}", serialized.unwrap_or_else(|_| "{}".to_owned()));
+}
+
+fn emit_local_stream_milestone(rec: &TraceRecord) {
+    let should_emit = matches!(
+        rec.event,
+        TraceEvent::Started { .. }
+            | TraceEvent::Transition { .. }
+            | TraceEvent::ServiceStarted { .. }
+            | TraceEvent::ServiceFinished { .. }
+            | TraceEvent::UsageRecorded { .. }
+            | TraceEvent::Error { .. }
+            | TraceEvent::Stopped { .. }
     );
+    if should_emit {
+        println!("{}", rec.to_json_line());
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn run_execute(
     file: &Path,
     export: Option<&str>,
+    input_override: Option<&str>,
     context_override: Option<&str>,
     force_async: bool,
     raw_events: &[String],
     events_stdin: bool,
+    until: &str,
+    timeout_ms: Option<u64>,
     interactive: bool,
     ui_path: Option<&Path>,
     trace_target: Option<&str>,
@@ -2426,43 +2711,53 @@ fn run_execute(
     cli_budget: Option<starness_ir::BudgetOverride>,
     no_usage_summary: bool,
     skip_preflight: bool,
-    json_output: bool,
+    output_format: CliOutputFormat,
+    stream: bool,
 ) -> ExitCode {
     let run_started = Instant::now();
-    if json_output {
+    let file_display = file.display().to_string();
+    let structured_stdout = output_format != CliOutputFormat::Human;
+    let json_output = output_format == CliOutputFormat::Json;
+    if structured_stdout {
         HUMAN_TO_STDERR.store(true, Ordering::Relaxed);
-        if trace_target == Some("-") {
-            let msg = "`--json` cannot be combined with `--trace -` (both write to stdout)";
-            eprintln!("ERROR {msg}");
-            print_run_result_json(&RunResult::from_error(
-                "",
-                msg,
-                duration_ms_u64(run_started.elapsed()),
-            ));
-            return ExitCode::from(1);
-        }
-        if interactive {
-            let msg = "`--json` cannot be combined with `--interactive`";
-            eprintln!("ERROR {msg}");
-            print_run_result_json(&RunResult::from_error(
-                "",
-                msg,
-                duration_ms_u64(run_started.elapsed()),
-            ));
-            return ExitCode::from(1);
-        }
     }
     let fail_early = |machine_id: &str, msg: String| -> ExitCode {
         eprintln!("ERROR {msg}");
         if json_output {
-            print_run_result_json(&RunResult::from_error(
-                machine_id,
-                msg,
-                duration_ms_u64(run_started.elapsed()),
-            ));
+            print_run_result_json(
+                &RunResult::from_error(machine_id, msg, duration_ms_u64(run_started.elapsed())),
+                stream,
+            );
+        } else if output_format == CliOutputFormat::Markdown {
+            let res =
+                RunResult::from_error(machine_id, msg, duration_ms_u64(run_started.elapsed()));
+            print!("{}", format_local_run_markdown(&res));
         }
         ExitCode::from(1)
     };
+
+    if stream && !json_output {
+        return fail_early("", "`--stream` requires `--json` (or `--format json`)".to_owned());
+    }
+    if input_override.is_some() && context_override.is_some() {
+        return fail_early("", "cannot pass both `--input` and `--context`".to_owned());
+    }
+    if structured_stdout {
+        if trace_target == Some("-") {
+            return fail_early(
+                "",
+                "`--json` / `--format markdown` cannot be combined with `--trace -` (both write to stdout)"
+                    .to_owned(),
+            );
+        }
+        if interactive {
+            return fail_early(
+                "",
+                "`--json` / `--format markdown` cannot be combined with `--interactive`"
+                    .to_owned(),
+            );
+        }
+    }
 
     let trace_out = match trace_target.map(open_trace_sink).transpose() {
         Ok(sink) => sink,
@@ -2511,15 +2806,57 @@ fn run_execute(
         None
     };
 
+    let launch_flag = if input_override.is_some() {
+        "--input"
+    } else {
+        "--context"
+    };
+    let launch_raw = input_override.or(context_override);
+
+    if !skip_preflight {
+        let inspection = inspect_compiled_chart(&compiled);
+        let gateway = is_ai_gateway_configured();
+        let missing =
+            check_required_secrets_with_gateway(&inspection.secrets, Some(&compiled.ir.id), gateway);
+        if !missing.is_empty()
+            && let Err(err) =
+                preflight_check_chart_secrets(&inspection.secrets, Some(&compiled.ir.id), gateway)
+        {
+            let mut details = format!("{err:#}");
+            details.push_str(
+                "\nPass `--skip-preflight` to bypass this check if the secret is only used in an untaken branch.",
+            );
+            let missing_names: Vec<String> = missing.into_iter().map(|m| m.name).collect();
+            let next_cmds = build_local_next_commands(&file_display, &[], &missing_names);
+            eprintln!("ERROR {details}");
+            let res = RunResult::from_missing_secrets(
+                &machine_id,
+                details,
+                missing_names,
+                next_cmds,
+                duration_ms_u64(run_started.elapsed()),
+            );
+            if json_output {
+                print_run_result_json(&res, stream);
+            } else if output_format == CliOutputFormat::Markdown {
+                print!("{}", format_local_run_markdown(&res));
+            }
+            return ExitCode::from(1);
+        }
+    }
+
     if compiled.context_init_callable.is_some() || compiled.input_record_type.is_some() {
-        let raw_input: Option<Value> = match context_override {
+        let raw_input: Option<Value> = match launch_raw {
             Some(patch_str) => match serde_json::from_str::<Value>(patch_str) {
                 Ok(v @ Value::Object(_)) => Some(v),
                 Ok(_) => {
-                    return fail_early(&machine_id, "`--context` must be a JSON object".to_owned());
+                    return fail_early(
+                        &machine_id,
+                        format!("`{launch_flag}` must be a JSON object"),
+                    );
                 }
                 Err(err) => {
-                    return fail_early(&machine_id, format!("invalid `--context` JSON: {err}"));
+                    return fail_early(&machine_id, format!("invalid `{launch_flag}` JSON: {err}"));
                 }
             },
             None => None,
@@ -2530,7 +2867,7 @@ fn run_execute(
                 return fail_early(&machine_id, format!("{err:#}"));
             }
         }
-    } else if let Some(patch_str) = context_override {
+    } else if let Some(patch_str) = launch_raw {
         match serde_json::from_str::<Value>(patch_str) {
             Ok(Value::Object(patch_map)) => match &mut compiled.ir.context {
                 Value::Object(ctx_map) => {
@@ -2544,32 +2881,18 @@ fn run_execute(
                 _ => {
                     return fail_early(
                         &machine_id,
-                        "cannot merge `--context` JSON object into non-object initial context"
-                            .to_owned(),
+                        format!(
+                            "cannot merge `{launch_flag}` JSON object into non-object initial context"
+                        ),
                     );
                 }
             },
             Ok(_) => {
-                return fail_early(&machine_id, "`--context` must be a JSON object".to_owned());
+                return fail_early(&machine_id, format!("`{launch_flag}` must be a JSON object"));
             }
             Err(err) => {
-                return fail_early(&machine_id, format!("invalid `--context` JSON: {err}"));
+                return fail_early(&machine_id, format!("invalid `{launch_flag}` JSON: {err}"));
             }
-        }
-    }
-
-    if !skip_preflight {
-        let inspection = inspect_compiled_chart(&compiled);
-        if let Err(err) = preflight_check_chart_secrets(
-            &inspection.secrets,
-            Some(&compiled.ir.id),
-            is_ai_gateway_configured(),
-        ) {
-            let mut details = format!("{err:#}");
-            details.push_str(
-                "\nPass `--skip-preflight` to bypass this check if the secret is only used in an untaken branch.",
-            );
-            return fail_early(&machine_id, details);
         }
     }
 
@@ -2581,27 +2904,43 @@ fn run_execute(
     let uses_simulated_clock = raw_events
         .iter()
         .any(|e| e.trim().starts_with("after:"));
+    let custom_until = !matches!(
+        until.trim().to_ascii_lowercase().as_str(),
+        "" | "waiting" | "quiescent"
+    );
 
-    if (force_async || events_stdin || interactive || uses_builtin_async) && !uses_simulated_clock {
+    if (force_async
+        || events_stdin
+        || interactive
+        || uses_builtin_async
+        || custom_until
+        || timeout_ms.is_some())
+        && !uses_simulated_clock
+    {
         return run_execute_async(
             compiled,
+            &file_display,
             action_names,
             service_names,
             raw_events,
             events_stdin,
+            until,
+            timeout_ms,
             interactive,
             ui_sheet,
             trace_out,
             atif_path,
             cli_budget,
             no_usage_summary,
-            json_output,
+            output_format,
+            stream,
             run_started,
         );
     }
 
     run_execute_sync(
         compiled,
+        &file_display,
         action_names,
         service_names,
         raw_events,
@@ -2609,7 +2948,8 @@ fn run_execute(
         atif_path,
         cli_budget,
         no_usage_summary,
-        json_output,
+        output_format,
+        stream,
         run_started,
     )
 }
@@ -2649,6 +2989,49 @@ macro_rules! say {
             println!($($arg)*);
         }
     };
+}
+
+fn print_human_boundary_footer(result: &RunResult, file_display: &str) {
+    if !result.active_state_descriptions.is_empty() {
+        for (sid, desc) in &result.active_state_descriptions {
+            say!("State `{sid}`: {desc}");
+        }
+    }
+    if let Some(wake_ms) = result.next_wake_at_epoch_ms {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        say!(
+            "Timer    : resumes in {} ({wake_ms} epoch ms)",
+            format_countdown_ms(wake_ms - now_ms)
+        );
+    }
+    if !result.accepted_events.is_empty() {
+        say!("Accepted events:");
+        for ev in &result.accepted_events {
+            let desc = ev
+                .description
+                .as_deref()
+                .map(|d| format!(" ({d})"))
+                .unwrap_or_default();
+            let fields = ev
+                .payload_schema
+                .as_ref()
+                .and_then(format_schema_fields_inline)
+                .map(|s| format!(" {s}"))
+                .unwrap_or_default();
+            say!("  - {}{desc}{fields}", ev.name);
+        }
+        let next =
+            build_local_next_commands(file_display, &result.accepted_events, &result.missing_secrets);
+        if !next.is_empty() {
+            say!("Next:");
+            for cmd in next {
+                say!("  {cmd}");
+            }
+        }
+    }
 }
 
 type TraceSink = Box<dyn Write + Send>;
@@ -2727,19 +3110,24 @@ fn build_cli_callbacks(
 #[allow(clippy::too_many_arguments)]
 fn run_execute_async(
     compiled: CompiledChart,
+    file_display: &str,
     action_names: HashSet<String>,
     service_names: HashSet<String>,
     raw_events: &[String],
     events_stdin: bool,
+    until: &str,
+    timeout_ms: Option<u64>,
     interactive: bool,
     ui_sheet: Option<UiViewSheet>,
     trace_out: Option<TraceSink>,
     atif_path: Option<&Path>,
     cli_budget: Option<starness_ir::BudgetOverride>,
     no_usage_summary: bool,
-    json_output: bool,
+    output_format: CliOutputFormat,
+    stream: bool,
     run_started: Instant,
 ) -> ExitCode {
+    let json_output = output_format == CliOutputFormat::Json;
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -2749,11 +3137,14 @@ fn run_execute_async(
             let msg = format!("building Tokio runtime: {err}");
             eprintln!("ERROR {msg}");
             if json_output {
-                print_run_result_json(&RunResult::from_error(
-                    &compiled.ir.id,
-                    msg,
-                    duration_ms_u64(run_started.elapsed()),
-                ));
+                print_run_result_json(
+                    &RunResult::from_error(
+                        &compiled.ir.id,
+                        msg,
+                        duration_ms_u64(run_started.elapsed()),
+                    ),
+                    stream,
+                );
             }
             return ExitCode::from(1);
         }
@@ -2770,11 +3161,14 @@ fn run_execute_async(
                 let msg = format!("starting `{}`: {err}", compiled.ir.id);
                 eprintln!("ERROR {msg}");
                 if json_output {
-                    print_run_result_json(&RunResult::from_error(
-                        &compiled.ir.id,
-                        msg,
-                        duration_ms_u64(run_started.elapsed()),
-                    ));
+                    print_run_result_json(
+                        &RunResult::from_error(
+                            &compiled.ir.id,
+                            msg,
+                            duration_ms_u64(run_started.elapsed()),
+                        ),
+                        stream,
+                    );
                 }
                 return ExitCode::from(1);
             }
@@ -2802,8 +3196,11 @@ fn run_execute_async(
                 &actor,
                 raw_events,
                 events_stdin,
+                until,
+                timeout_ms,
                 interactive,
                 ui_sheet.as_ref(),
+                stream && json_output,
             )
             .await
         };
@@ -2819,6 +3216,15 @@ fn run_execute_async(
         }
         let final_states = actor.active_states();
         let done = actor.is_done();
+        let next_wake_at_epoch_ms = if done {
+            None
+        } else {
+            actor
+                .snapshot()
+                .await
+                .ok()
+                .and_then(|s| s.next_wake_at_epoch_ms())
+        };
         let output = match actor.resolved_output().await {
             Ok(val) => val,
             Err(err) => {
@@ -2840,37 +3246,57 @@ fn run_execute_async(
         tokio::task::spawn_blocking(move || finish_trace_writer(trace_writer))
             .await
             .ok();
-        if !no_usage_summary && !json_output {
-            let summary = starness_runtime::format_usage_summary(&usage_report);
-            if !summary.is_empty() {
-                say!("\n{summary}");
-            }
-        }
         let ok = run_error.is_none() && view.status() != starness_runtime::engine::MachineStatus::Error;
         if !ok && code == ExitCode::SUCCESS {
             code = ExitCode::from(1);
         }
-        if json_output {
-            let status_enum = if !ok {
-                starness_runtime::engine::MachineStatus::Error
-            } else {
-                view.status()
-            };
-            let result = RunResult {
-                schema_version: HEADLESS_SCHEMA_VERSION,
-                ok,
-                machine_id: compiled.ir.id.clone(),
-                status: status_enum.as_str().to_owned(),
-                done,
-                final_states,
-                output,
-                context,
-                error: run_error,
-                usage: usage_report,
-                duration_ms: duration_ms_u64(run_started.elapsed()),
-                transitions: count_transitions(&records),
-            };
-            print_run_result_json(&result);
+        let status_enum = if !ok {
+            starness_runtime::engine::MachineStatus::Error
+        } else {
+            view.status()
+        };
+        let error_terminal = !ok || starness_ir::is_error_terminal_state(&final_states);
+        let accepted_events = if done || !ok {
+            Vec::new()
+        } else {
+            compiled.ir.accepted_events_for_active_states(&final_states)
+        };
+        let active_state_descriptions = compiled.ir.active_state_descriptions(&final_states);
+        let next_commands = build_local_next_commands(file_display, &accepted_events, &[]);
+        let result = RunResult {
+            schema_version: HEADLESS_SCHEMA_VERSION,
+            ok,
+            machine_id: compiled.ir.id.clone(),
+            status: status_enum.as_str().to_owned(),
+            done,
+            final_states,
+            output,
+            context,
+            error: run_error,
+            usage: usage_report,
+            duration_ms: duration_ms_u64(run_started.elapsed()),
+            transitions: count_transitions(&records),
+            accepted_events,
+            active_state_descriptions,
+            next_wake_at_epoch_ms,
+            error_terminal,
+            missing_secrets: Vec::new(),
+            next_commands,
+        };
+        match output_format {
+            CliOutputFormat::Json => print_run_result_json(&result, stream),
+            CliOutputFormat::Markdown => print!("{}", format_local_run_markdown(&result)),
+            CliOutputFormat::Human => {
+                if !use_fullscreen_tui {
+                    print_human_boundary_footer(&result, file_display);
+                }
+                if !no_usage_summary {
+                    let summary = starness_runtime::format_usage_summary(&result.usage);
+                    if !summary.is_empty() {
+                        say!("\n{summary}");
+                    }
+                }
+            }
         }
         code
     });
@@ -3076,21 +3502,29 @@ fn print_service_finished_record(rec: &TraceRecord) {
     }
 }
 
-fn drain_service_finished(trace_rx: &mut TraceReceiver) {
+fn drain_service_finished(trace_rx: &mut TraceReceiver, stream_ndjson: bool) {
     for rec in trace_rx.drain() {
+        if stream_ndjson {
+            emit_local_stream_milestone(&rec);
+        }
         print_service_finished_record(&rec);
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn drive_async(
     compiled: &CompiledChart,
     actor: &StarnessActor,
     raw_events: &[String],
     events_stdin: bool,
+    until: &str,
+    timeout_ms: Option<u64>,
     interactive: bool,
     ui_sheet: Option<&UiViewSheet>,
+    stream_ndjson: bool,
 ) -> Result<(), (ExitCode, String)> {
     let mut trace_rx = actor.subscribe_traces();
+    let deadline = timeout_ms.map(|ms| tokio::time::Instant::now() + Duration::from_millis(ms));
     let init_ctx = actor.context().await.unwrap_or(Value::Null);
     say!(
         "[init] machine=`{}` active={:?} context={}",
@@ -3098,7 +3532,7 @@ async fn drive_async(
         actor.active_states(),
         init_ctx
     );
-    drain_service_finished(&mut trace_rx);
+    drain_service_finished(&mut trace_rx, stream_ndjson);
 
     let mut step_num: usize = 0;
     for raw in raw_events {
@@ -3124,6 +3558,10 @@ async fn drive_async(
                 return Err((ExitCode::from(1), msg));
             }
         };
+        if let Err(msg) = validate_local_event_payload(&compiled.ir, &event_type, &payload) {
+            eprintln!("ERROR {msg}");
+            return Err((ExitCode::from(1), msg));
+        }
 
         let res = if payload.is_null() {
             actor.send(&event_type).await
@@ -3155,7 +3593,7 @@ async fn drive_async(
         let mut prev_states = actor.active_states();
 
         loop {
-            drain_service_finished(&mut trace_rx);
+            drain_service_finished(&mut trace_rx, stream_ndjson);
             let view = rx.borrow_and_update().clone();
             let current_states = actor.active_states();
             if current_states != prev_states {
@@ -3174,6 +3612,12 @@ async fn drive_async(
                 break;
             }
             let has_autonomous = active_states_have_autonomous_work(&compiled.ir, &current_states);
+            if !interactive
+                && !stdin_open
+                && local_matches_until(&current_states, actor.is_done(), has_autonomous, until)
+            {
+                break;
+            }
             if !has_autonomous && interactive {
                 let ctx = actor.context().await.unwrap_or(Value::Null);
                 let ir_clone = compiled.ir.clone();
@@ -3264,8 +3708,26 @@ async fn drive_async(
                     eprintln!("\nInterrupted (Ctrl-C); stopping `{}`...", compiled.ir.id);
                     return Err((ExitCode::from(130), msg));
                 }
+                _ = async {
+                    match deadline {
+                        Some(d) => tokio::time::sleep_until(d).await,
+                        None => std::future::pending().await,
+                    }
+                }, if deadline.is_some() => {
+                    let ms = timeout_ms.unwrap_or(0);
+                    let msg = format!(
+                        "timed out after {ms}ms waiting for `--until {until}` in `{}` (active={:?})",
+                        compiled.ir.id,
+                        actor.active_states()
+                    );
+                    eprintln!("ERROR {msg}");
+                    return Err((ExitCode::from(1), msg));
+                }
                 maybe_trace = trace_rx.recv() => {
                     if let Some(rec) = maybe_trace {
+                        if stream_ndjson {
+                            emit_local_stream_milestone(&rec);
+                        }
                         print_service_finished_record(&rec);
                     }
                 }
@@ -3300,6 +3762,10 @@ async fn drive_async(
                                     continue;
                                 }
                             };
+                            if let Err(msg) = validate_local_event_payload(&compiled.ir, &event_type, &payload) {
+                                eprintln!("ERROR {msg}");
+                                return Err((ExitCode::from(1), msg));
+                            }
                             step_num += 1;
                             let res = if payload.is_null() {
                                 actor.send(&event_type).await
@@ -3341,7 +3807,7 @@ async fn drive_async(
         }
     }
 
-    drain_service_finished(&mut trace_rx);
+    drain_service_finished(&mut trace_rx, stream_ndjson);
     let final_ctx = actor.context().await.unwrap_or(Value::Null);
     say!(
         "[done] machine=`{}` active={:?} done={} output={} context={}",
@@ -3357,6 +3823,7 @@ async fn drive_async(
 #[allow(clippy::too_many_arguments)]
 fn run_execute_sync(
     compiled: CompiledChart,
+    file_display: &str,
     action_names: HashSet<String>,
     service_names: HashSet<String>,
     raw_events: &[String],
@@ -3364,9 +3831,11 @@ fn run_execute_sync(
     atif_path: Option<&Path>,
     cli_budget: Option<starness_ir::BudgetOverride>,
     no_usage_summary: bool,
-    json_output: bool,
+    output_format: CliOutputFormat,
+    stream: bool,
     run_started: Instant,
 ) -> ExitCode {
+    let json_output = output_format == CliOutputFormat::Json;
     let mut callbacks = build_cli_callbacks(action_names, service_names, false);
     if let Some(budget) = cli_budget {
         callbacks = callbacks.with_budget_override(budget);
@@ -3378,11 +3847,21 @@ fn run_execute_sync(
             let msg = format!("starting `{}`: {err}", compiled.ir.id);
             eprintln!("ERROR {msg}");
             if json_output {
-                print_run_result_json(&RunResult::from_error(
+                print_run_result_json(
+                    &RunResult::from_error(
+                        &compiled.ir.id,
+                        msg,
+                        duration_ms_u64(run_started.elapsed()),
+                    ),
+                    stream,
+                );
+            } else if output_format == CliOutputFormat::Markdown {
+                let res = RunResult::from_error(
                     &compiled.ir.id,
                     msg,
                     duration_ms_u64(run_started.elapsed()),
-                ));
+                );
+                print!("{}", format_local_run_markdown(&res));
             }
             return ExitCode::from(1);
         }
@@ -3394,6 +3873,11 @@ fn run_execute_sync(
     };
     let final_states = runner.active_states();
     let done = runner.is_done();
+    let next_wake_at_epoch_ms = if done {
+        None
+    } else {
+        runner.snapshot().next_wake_at_epoch_ms()
+    };
     let output = match runner.resolved_output() {
         Ok(val) => val,
         Err(err) => {
@@ -3417,42 +3901,65 @@ fn run_execute_sync(
     let hub = runner.trace_hub();
     hub.close();
     let records = hub.history();
+    if stream && json_output {
+        for rec in &records {
+            emit_local_stream_milestone(rec);
+        }
+    }
     if let Some(atif_out) = atif_path {
         write_atif_file(atif_out, &records, &usage_report);
     }
     drop(runner);
     finish_trace_writer(trace_writer);
-    if !no_usage_summary && !json_output {
-        let summary = starness_runtime::format_usage_summary(&usage_report);
-        if !summary.is_empty() {
-            say!("\n{summary}");
-        }
-    }
     let ok = run_error.is_none() && status != starness_runtime::engine::MachineStatus::Error;
     if !ok && code == ExitCode::SUCCESS {
         code = ExitCode::from(1);
     }
-    if json_output {
-        let status_enum = if !ok {
-            starness_runtime::engine::MachineStatus::Error
-        } else {
-            status
-        };
-        let result = RunResult {
-            schema_version: HEADLESS_SCHEMA_VERSION,
-            ok,
-            machine_id: compiled.ir.id.clone(),
-            status: status_enum.as_str().to_owned(),
-            done,
-            final_states,
-            output,
-            context,
-            error: run_error,
-            usage: usage_report,
-            duration_ms: duration_ms_u64(run_started.elapsed()),
-            transitions: count_transitions(&records),
-        };
-        print_run_result_json(&result);
+    let status_enum = if !ok {
+        starness_runtime::engine::MachineStatus::Error
+    } else {
+        status
+    };
+    let error_terminal = !ok || starness_ir::is_error_terminal_state(&final_states);
+    let accepted_events = if done || !ok {
+        Vec::new()
+    } else {
+        compiled.ir.accepted_events_for_active_states(&final_states)
+    };
+    let active_state_descriptions = compiled.ir.active_state_descriptions(&final_states);
+    let next_commands = build_local_next_commands(file_display, &accepted_events, &[]);
+    let result = RunResult {
+        schema_version: HEADLESS_SCHEMA_VERSION,
+        ok,
+        machine_id: compiled.ir.id.clone(),
+        status: status_enum.as_str().to_owned(),
+        done,
+        final_states,
+        output,
+        context,
+        error: run_error,
+        usage: usage_report,
+        duration_ms: duration_ms_u64(run_started.elapsed()),
+        transitions: count_transitions(&records),
+        accepted_events,
+        active_state_descriptions,
+        next_wake_at_epoch_ms,
+        error_terminal,
+        missing_secrets: Vec::new(),
+        next_commands,
+    };
+    match output_format {
+        CliOutputFormat::Json => print_run_result_json(&result, stream),
+        CliOutputFormat::Markdown => print!("{}", format_local_run_markdown(&result)),
+        CliOutputFormat::Human => {
+            print_human_boundary_footer(&result, file_display);
+            if !no_usage_summary {
+                let summary = starness_runtime::format_usage_summary(&result.usage);
+                if !summary.is_empty() {
+                    say!("\n{summary}");
+                }
+            }
+        }
     }
     code
 }
@@ -3503,6 +4010,10 @@ fn drive_sync(
                 return Err((ExitCode::from(1), msg));
             }
         };
+        if let Err(msg) = validate_local_event_payload(&compiled.ir, &event_type, &payload) {
+            eprintln!("ERROR {msg}");
+            return Err((ExitCode::from(1), msg));
+        }
 
         let send_res = if payload.is_null() {
             runner.send(&event_type)
