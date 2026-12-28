@@ -7,7 +7,7 @@ use std::path::Path;
 use anyhow::{Context, bail};
 use indexmap::IndexMap;
 use secrecy::{ExposeSecret, SecretString};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use starness_ir::{CredentialScope, SECRET_MARKER_KEY, SecretSource};
 
@@ -649,6 +649,47 @@ pub struct MissingSecret {
     pub service: String,
     pub hint: String,
     pub implicit: bool,
+}
+
+/// Summary of a declared secret's configuration status without ever exposing its value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChartSecretStatus {
+    pub name: String,
+    pub source: SecretSource,
+    pub service: String,
+    pub optional: bool,
+    pub configured: bool,
+}
+
+/// Evaluates configuration availability for every deduplicated secret declared by a chart.
+pub fn collect_secret_statuses(
+    requirements: &[starness_starlark::SecretRequirement],
+    machine_id: Option<&str>,
+    gateway_configured: bool,
+) -> Vec<ChartSecretStatus> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for req in requirements {
+        if !seen.insert(req.name.clone()) {
+            continue;
+        }
+        let configured = if req.implicit && gateway_configured && req.source == SecretSource::Env {
+            true
+        } else {
+            matches!(
+                check_secret_availability(req.source, &req.name, &req.service, machine_id),
+                SecretAvailability::Available { .. }
+            )
+        };
+        out.push(ChartSecretStatus {
+            name: req.name.clone(),
+            source: req.source,
+            service: req.service.clone(),
+            optional: req.optional,
+            configured,
+        });
+    }
+    out
 }
 
 /// Checks whether a secret is currently available without exposing its plaintext value.

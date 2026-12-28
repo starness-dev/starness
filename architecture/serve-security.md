@@ -14,7 +14,7 @@ This guide documents the threat model, authentication hooks, CORS defaults, blob
 
 Embedders implement `ServeAuthenticator` to enforce bearer auth, JWTs, mTLS proxy headers, or per-machine RBAC:
 
-- `AuthAction`: `Read`, `DispatchEvent`, `UploadBlob`, `DownloadBlob`, `CancelInstance`, `PurgeInstance`, `InternalTimerTick`, `Mcp`.
+- `AuthAction`: `Read`, `DispatchEvent`, `UploadBlob`, `DownloadBlob`, `CancelInstance`, `PurgeInstance`, `InternalTimerTick`, `Reload`, `WriteSecret`, `Mcp`.
 - `AuthRequest`: carries `method`, `path`, `action`, `machine_id`, `instance_id`, `authorization_header`, and lowercase request `headers`.
 - `AuthError::Unauthorized` maps to `401 Unauthorized` with `WWW-Authenticate: Bearer realm="starness"`.
 - `AuthError::Forbidden` maps to `403 Forbidden`.

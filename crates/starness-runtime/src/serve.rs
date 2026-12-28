@@ -1475,6 +1475,16 @@ async fn dispatch_http_request(
                     &json!({ "error": format!("secret `{name}` is not declared by statechart `{machine_id}`") }),
                 ));
             };
+            if req_secret.source == starness_ir::SecretSource::File {
+                return Ok(res.json(
+                    StatusCode::BAD_REQUEST,
+                    &json!({
+                        "error": format!(
+                            "secret `{name}` uses `source = \"file\"` and cannot be stored in the OS keychain; create the file at `{name}` instead"
+                        )
+                    }),
+                ));
+            }
             let account = crate::builtins::secrets::scoped_keychain_account(Some(machine_id), name);
             let secret_val = secrecy::SecretString::from(value.to_owned());
             if let Err(err) =
@@ -1728,7 +1738,7 @@ async fn dispatch_http_request(
                 .events
                 .get(&event_type)
                 .and_then(|ev| ev.payload_schema.as_ref())
-                && let Err(msg) = validate_event_payload_schema(&schema.json_schema, &payload)
+                && let Err(msg) = starness_ir::validate_event_payload_schema(&schema.json_schema, &payload)
             {
                 return Ok(res.json(
                     StatusCode::BAD_REQUEST,
@@ -2603,6 +2613,9 @@ fn classify_auth_route<'a>(
         ("POST", ["reload"]) => Some((AuthAction::Reload, None, None)),
         (_, ["mcp"]) => Some((AuthAction::Mcp, None, None)),
         (_, ["statecharts" | "machines", m, "mcp"]) => Some((AuthAction::Mcp, Some(m), None)),
+        ("POST", ["statecharts" | "machines", m, "secrets"]) => {
+            Some((AuthAction::WriteSecret, Some(m), None))
+        }
         ("POST", ["statecharts" | "machines", m, "instances", id, "files"]) => {
             Some((AuthAction::UploadBlob, Some(m), Some(id)))
         }
@@ -2796,52 +2809,34 @@ fn enriched_instance_json(
 ) -> anyhow::Result<Value> {
     let mut val = serde_json::to_value(snap)?;
     if let Some(obj) = val.as_object_mut() {
-        let (allowed_events, active_ui) = if snap.status.is_terminal() {
-            (Vec::new(), None)
+        let (allowed_events, accepted_events, active_ui) = if snap.status.is_terminal() {
+            (Vec::new(), Vec::new(), None)
         } else {
             let events = reg
                 .chart
                 .ir
                 .allowed_events_for_active_states(&snap.active_states);
+            let accepted = reg
+                .chart
+                .ir
+                .accepted_events_for_active_states(&snap.active_states);
             let ui = reg
                 .ui_sheet
                 .as_ref()
                 .and_then(|sheet| {
                     sheet.resolve_for_active_states(&reg.chart.ir, &snap.active_states, &snap.context)
                 });
-            (events, ui)
+            (events, accepted, ui)
         };
-        let accepted_events: Vec<Value> = allowed_events
-            .iter()
-            .map(|ev_name| {
-                let ev_def = reg.chart.ir.schema.events.get(ev_name);
-                let mut entry = serde_json::Map::new();
-                entry.insert("name".to_owned(), json!(ev_name));
-                if let Some(schema) = ev_def
-                    .and_then(|d| d.payload_schema.as_ref())
-                    .map(|p| &p.json_schema)
-                {
-                    entry.insert("payload_schema".to_owned(), schema.clone());
-                }
-                if let Some(desc) = ev_def.and_then(|d| d.description.as_deref()) {
-                    entry.insert("description".to_owned(), json!(desc));
-                }
-                Value::Object(entry)
-            })
-            .collect();
-        let mut active_state_descriptions = serde_json::Map::new();
-        for sid in &snap.active_states {
-            if let Some(desc) = starness_ir::find_state_by_id(&reg.chart.ir.states, sid)
-                .and_then(|node| node.description.as_deref())
-            {
-                active_state_descriptions.insert(sid.clone(), json!(desc));
-            }
-        }
+        let active_state_descriptions = reg
+            .chart
+            .ir
+            .active_state_descriptions(&snap.active_states);
         obj.insert("allowed_events".to_owned(), json!(allowed_events));
         obj.insert("accepted_events".to_owned(), json!(accepted_events));
         obj.insert(
             "active_state_descriptions".to_owned(),
-            Value::Object(active_state_descriptions),
+            json!(active_state_descriptions),
         );
         obj.insert("has_ui_view".to_owned(), json!(active_ui.is_some()));
         obj.insert("ui".to_owned(), active_ui.unwrap_or(Value::Null));
@@ -2869,46 +2864,15 @@ fn collect_states_with_ui(
     }
 }
 
-#[derive(Debug, Serialize)]
-struct MachineSecretStatus {
-    name: String,
-    optional: bool,
-    configured: bool,
-}
-
-fn collect_machine_secret_statuses(reg: &RegisteredMachine) -> Vec<MachineSecretStatus> {
+fn collect_machine_secret_statuses(
+    reg: &RegisteredMachine,
+) -> Vec<crate::builtins::secrets::ChartSecretStatus> {
     let inspection = starness_starlark::inspect_compiled_chart(&reg.chart);
-    let gateway_configured = crate::builtins::secrets::is_ai_gateway_configured();
-    let machine_id = reg.chart.ir.id.as_str();
-    let mut seen = std::collections::HashSet::new();
-    let mut out = Vec::new();
-    for req in &inspection.secrets {
-        if !seen.insert(req.name.clone()) {
-            continue;
-        }
-        let configured = if req.implicit
-            && gateway_configured
-            && req.source == starness_ir::SecretSource::Env
-        {
-            true
-        } else {
-            matches!(
-                crate::builtins::secrets::check_secret_availability(
-                    req.source,
-                    &req.name,
-                    &req.service,
-                    Some(machine_id),
-                ),
-                crate::builtins::secrets::SecretAvailability::Available { .. }
-            )
-        };
-        out.push(MachineSecretStatus {
-            name: req.name.clone(),
-            optional: req.optional,
-            configured,
-        });
-    }
-    out
+    crate::builtins::secrets::collect_secret_statuses(
+        &inspection.secrets,
+        Some(reg.chart.ir.id.as_str()),
+        crate::builtins::secrets::is_ai_gateway_configured(),
+    )
 }
 
 fn prefers_agent_markdown(headers: &hyper::HeaderMap) -> bool {
@@ -2924,7 +2888,8 @@ fn prefers_agent_markdown(headers: &hyper::HeaderMap) -> bool {
         && !lower.contains("application/json")
 }
 
-fn render_machine_agent_markdown(machine_id: &str, summary: &Value) -> String {
+/// Renders a concise Markdown agent handoff summary for a statechart definition.
+pub fn render_machine_agent_markdown(machine_id: &str, summary: &Value) -> String {
     let desc = summary
         .get("description")
         .and_then(Value::as_str)
@@ -2945,7 +2910,12 @@ fn render_machine_agent_markdown(machine_id: &str, summary: &Value) -> String {
     )
 }
 
-fn render_instance_agent_markdown(machine_id: &str, instance_id: &str, enriched: &Value) -> String {
+/// Renders a concise Markdown agent handoff summary for a running or terminal statechart instance.
+pub fn render_instance_agent_markdown(
+    machine_id: &str,
+    instance_id: &str,
+    enriched: &Value,
+) -> String {
     let status = enriched
         .get("status")
         .and_then(Value::as_str)
@@ -2989,7 +2959,7 @@ struct MachineSummary<'a> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     context_schema: Option<&'a Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    secrets: Vec<MachineSecretStatus>,
+    secrets: Vec<crate::builtins::secrets::ChartSecretStatus>,
     instance_counts: &'a HashMap<String, usize>,
     states_with_ui: Vec<String>,
     initial_ui: Option<Value>,
@@ -3037,74 +3007,6 @@ fn machine_summary_json(
         initial_allowed_events,
     };
     serde_json::to_value(summary).unwrap_or(Value::Null)
-}
-
-fn validate_event_payload_schema(schema: &Value, payload: &Value) -> Result<(), String> {
-    let Some(schema_obj) = schema.as_object() else {
-        return Ok(());
-    };
-    let payload_obj = match payload {
-        Value::Object(map) => map,
-        Value::Null => {
-            let req = schema_obj
-                .get("required")
-                .and_then(Value::as_array)
-                .map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>())
-                .unwrap_or_default();
-            if req.is_empty() {
-                return Ok(());
-            }
-            return Err(format!("missing required field(s): {}", req.join(", ")));
-        }
-        _ => return Err("payload must be a JSON object".to_owned()),
-    };
-    if let Some(req) = schema_obj.get("required").and_then(Value::as_array) {
-        let missing: Vec<&str> = req
-            .iter()
-            .filter_map(Value::as_str)
-            .filter(|k| !payload_obj.contains_key(*k) || payload_obj[*k].is_null())
-            .collect();
-        if !missing.is_empty() {
-            return Err(format!("missing required field(s): {}", missing.join(", ")));
-        }
-    }
-    if let Some(props) = schema_obj.get("properties").and_then(Value::as_object) {
-        for (field, val) in payload_obj {
-            if let Some(prop_schema) = props.get(field).and_then(Value::as_object) {
-                if let Some(enum_vals) = prop_schema.get("enum").and_then(Value::as_array)
-                    && !enum_vals.contains(val)
-                {
-                    return Err(format!("field `{field}` must be one of {enum_vals:?}"));
-                }
-                if let Some(ty) = prop_schema.get("type") {
-                    let allowed: Vec<&str> = match ty {
-                        Value::String(s) => vec![s.as_str()],
-                        Value::Array(arr) => arr.iter().filter_map(Value::as_str).collect(),
-                        _ => Vec::new(),
-                    };
-                    if !allowed.is_empty() {
-                        let ok = allowed.iter().any(|t| match *t {
-                            "null" => val.is_null(),
-                            "boolean" => val.is_boolean(),
-                            "integer" => val.is_i64() || val.is_u64(),
-                            "number" => val.is_number(),
-                            "string" => val.is_string(),
-                            "array" => val.is_array(),
-                            "object" => val.is_object(),
-                            _ => true,
-                        });
-                        if !ok {
-                            return Err(format!(
-                                "field `{field}` has invalid type (expected {})",
-                                allowed.join(" | ")
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-    }
-    Ok(())
 }
 
 fn parse_http_event(path_event: Option<&str>, body: &[u8]) -> anyhow::Result<(String, Value)> {
@@ -7313,7 +7215,9 @@ chart = statechart(
                     | crate::AuthAction::UploadBlob => Ok(crate::AuthIdentity {
                         subject: "operator".to_owned(),
                     }),
-                    crate::AuthAction::DownloadBlob | crate::AuthAction::PurgeInstance => {
+                    crate::AuthAction::DownloadBlob
+                    | crate::AuthAction::PurgeInstance
+                    | crate::AuthAction::WriteSecret => {
                         Err(crate::AuthError::Forbidden("action denied by policy".to_owned()))
                     }
                     _ => Err(crate::AuthError::Unauthorized("denied".to_owned())),
@@ -7383,6 +7287,16 @@ chart = statechart(
         )
         .await;
         assert_eq!(purge_st, 403);
+
+        let (sec_st, _, _) = send_http_bytes(
+            addr,
+            "POST",
+            "/statecharts/rbac_m/secrets",
+            &[("Content-Type", "application/json")],
+            br#"{"name":"API_KEY","value":"secret"}"#,
+        )
+        .await;
+        assert_eq!(sec_st, 403);
 
         shutdown.notify_waiters();
         task.await.unwrap().unwrap();
@@ -8436,6 +8350,71 @@ chart = statechart(
         assert_eq!(after["status"], "completed");
         assert_eq!(after["context"]["note"], "lgtm");
         assert_eq!(after["accepted_events"], json!([]));
+
+        shutdown.notify_waiters();
+        server_task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn post_secrets_rejects_file_source_secret_with_bad_request() {
+        let src = r#"
+load("@starness/secrets", "secret")
+load("@starness/http", "http_request", "invoke_http")
+
+S = state_space("fetch", "done")
+chart = statechart(
+    id = "file_secret_flow",
+    initial = S.fetch,
+    states = {
+        S.fetch: state(
+            invoke = [invoke_http(
+                request = http_request(
+                    method = "GET",
+                    url = "https://example.invalid",
+                    headers = {"X-Key": secret("/tmp/my.key", source = "file")},
+                ),
+                on_done = S.done,
+            )],
+        ),
+        S.done: final_state(),
+    },
+)
+"#;
+        let compiled = starness_starlark::compile_starlark_str("file_secret.star", src, None)
+            .expect("compile chart");
+        let (listener, addr) = bind_serve_listener("127.0.0.1:0").await.unwrap();
+        let shutdown = Arc::new(Notify::new());
+        let server_task = tokio::spawn(serve_charts_http(
+            vec![ServeDefinition {
+                chart: compiled,
+                callbacks: HostCallbacks::default(),
+                ui_sheet: None,
+            }],
+            listener,
+            ServeOptions {
+                bind_addr: addr.to_string(),
+                shutdown: Some(Arc::clone(&shutdown)),
+                ..ServeOptions::default()
+            },
+        ));
+
+        let (st, _, body) = send_http_bytes(
+            addr,
+            "POST",
+            "/statecharts/file_secret_flow/secrets",
+            &[("content-type", "application/json")],
+            br#"{"name":"/tmp/my.key","value":"abc"}"#,
+        )
+        .await;
+        assert_eq!(st, 400);
+        let body_json: Value = serde_json::from_slice(&body).unwrap();
+        assert!(
+            body_json["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("source = \"file\""),
+            "unexpected body: {body_json}"
+        );
 
         shutdown.notify_waiters();
         server_task.await.unwrap().unwrap();
