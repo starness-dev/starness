@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.4.1](https://github.com/starness-dev/starness/compare/v0.4.0...v0.4.1) (2026-12-29)
+
+
+### Features
+
+* **cli,ir,runtime:** Statechart-Native Unix/Agent CLI contracts, cloud trace fixes, and shared runtime helpers ([#102](https://github.com/starness-dev/starness/issues/102)) ([ff74868](https://github.com/starness-dev/starness/commit/ff74868d38771e63c8657f45e6c2f8354ef4678d))
+* **cli:** upsert --project deploy and statechart-native milestone stream for cloud run ([f771a33](https://github.com/starness-dev/starness/commit/f771a337c8042f7a8decb76077da8b6ce1b90fa8))
+* **serve:** add /statecharts routes, accepted_events schemas, and client updates ([b0d60ee](https://github.com/starness-dev/starness/commit/b0d60ee06cf31f7b737176debbbf10e0ff675a5c))
+* **ui,ir,runtime:** statechart-native Web UI, SimplifiedGraph IR, and typed event schemas ([#101](https://github.com/starness-dev/starness/issues/101)) ([a98209d](https://github.com/starness-dev/starness/commit/a98209d724a4a95b8d47302c45077539ef899a96))
+
+
+### Bug Fixes
+
+* **pricing:** refresh vendored models.dev snapshot ([#103](https://github.com/starness-dev/starness/issues/103)) ([46dcc9e](https://github.com/starness-dev/starness/commit/46dcc9e3bee241b42f6b6aeda8349d2603401a85))
+* **runtime:** map CloudflareWorkersAi to OpenAI adapter and retry pre-response errors ([a791b31](https://github.com/starness-dev/starness/commit/a791b31e9361478e21908ff9758e323aebad1f60))
+* **runtime:** retry pre-response reqwest errors inside genai WebStream too ([d7827e6](https://github.com/starness-dev/starness/commit/d7827e6d75e6f60f4353761c57f6786a5718ddcf))
+
 ## [0.4.0](https://github.com/starness-dev/starness/compare/v0.3.0...v0.4.0) (2026-12-23)
 
 
