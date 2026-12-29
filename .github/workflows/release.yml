@@ -44,16 +44,23 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - target: aarch64-apple-darwin
+          - name: macos-universal
             os: macos-15
-          - target: x86_64-apple-darwin
-            os: macos-15
+            targets: "aarch64-apple-darwin x86_64-apple-darwin"
+            rust_targets: "aarch64-apple-darwin, x86_64-apple-darwin"
+            artifact_name: starness-apple-darwin
           # Build Linux binaries on Ubuntu 22.04 (glibc 2.35) so release tarballs run cleanly
           # inside Debian 12 Bookworm (glibc 2.36), Ubuntu 22.04, and Ubuntu 24.04 containers.
-          - target: x86_64-unknown-linux-gnu
+          - name: linux-x86_64
             os: ubuntu-22.04
-          - target: aarch64-unknown-linux-gnu
+            targets: "x86_64-unknown-linux-gnu"
+            rust_targets: "x86_64-unknown-linux-gnu"
+            artifact_name: starness-x86_64-unknown-linux-gnu
+          - name: linux-aarch64
             os: ubuntu-22.04-arm
+            targets: "aarch64-unknown-linux-gnu"
+            rust_targets: "aarch64-unknown-linux-gnu"
+            artifact_name: starness-aarch64-unknown-linux-gnu
     runs-on: ${{ matrix.os }}
     env:
       TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || needs.release-please.outputs.tag_name }}
@@ -64,19 +71,23 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.rust_targets }}
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.os }}-${{ matrix.target }}
+          key: ${{ matrix.os }}-${{ matrix.name }}
           workspaces: |
             . -> target
             integrations/channels -> integrations/channels/target
 
       - name: Build release binaries
         run: |
-          cargo build --release --target ${{ matrix.target }} -p starness-cli
-          cargo build --release --manifest-path integrations/channels/Cargo.toml --target ${{ matrix.target }}
+          set -euo pipefail
+          for TARGET in ${{ matrix.targets }}; do
+            echo "==> Building for ${TARGET}"
+            cargo build --release --target "${TARGET}" -p starness-cli
+            cargo build --release --manifest-path integrations/channels/Cargo.toml --target "${TARGET}"
+          done
 
       - name: Sign & notarize macOS binary (when Apple Developer secrets are configured)
         if: runner.os == 'macOS' && env.APPLE_CERTIFICATE_BASE64 != ''
@@ -89,10 +100,28 @@ jobs:
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
         run: |
           set -euo pipefail
-          BIN="target/${{ matrix.target }}/release/starness"
-          CH_BIN="integrations/channels/target/${{ matrix.target }}/release/starness-channels"
           KEYCHAIN_PATH="$RUNNER_TEMP/starness-signing.keychain-db"
           KEYCHAIN_PW="$(openssl rand -hex 16)"
+          trap 'security delete-keychain "$KEYCHAIN_PATH" 2>/dev/null || true' EXIT
+
+          retry_cmd() {
+            local max_attempts=3
+            local delay=15
+            local attempt=1
+            while true; do
+              if "$@"; then
+                return 0
+              fi
+              if [ "$attempt" -ge "$max_attempts" ]; then
+                echo "Command failed after ${max_attempts} attempts: $*" >&2
+                return 1
+              fi
+              echo "Attempt ${attempt}/${max_attempts} failed; retrying in ${delay}s: $*" >&2
+              sleep "$delay"
+              attempt=$((attempt + 1))
+              delay=$((delay * 2))
+            done
+          }
 
           echo "$APPLE_CERTIFICATE_BASE64" | base64 --decode > "$RUNNER_TEMP/cert.p12"
           security create-keychain -p "$KEYCHAIN_PW" "$KEYCHAIN_PATH"
@@ -102,33 +131,40 @@ jobs:
           security list-keychains -d user -s "$KEYCHAIN_PATH"
           security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PW" "$KEYCHAIN_PATH"
 
-          for B in "$BIN" "$CH_BIN"; do
-            codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$B"
-            codesign --verify --verbose=2 "$B"
-          done
-
-          if [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ] && [ -n "${APPLE_APP_PASSWORD:-}" ]; then
+          for TARGET in ${{ matrix.targets }}; do
+            BIN="target/${TARGET}/release/starness"
+            CH_BIN="integrations/channels/target/${TARGET}/release/starness-channels"
             for B in "$BIN" "$CH_BIN"; do
-              ZIP_PATH="$RUNNER_TEMP/$(basename "$B")-notarize.zip"
-              ditto -c -k --keepParent "$B" "$ZIP_PATH"
-              xcrun notarytool submit "$ZIP_PATH" \
-                --apple-id "$APPLE_ID" \
-                --team-id "$APPLE_TEAM_ID" \
-                --password "$APPLE_APP_PASSWORD" \
-                --wait
+              retry_cmd codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$B"
+              codesign --verify --verbose=2 "$B"
             done
-          fi
+
+            if [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ] && [ -n "${APPLE_APP_PASSWORD:-}" ]; then
+              for B in "$BIN" "$CH_BIN"; do
+                ZIP_PATH="$RUNNER_TEMP/${TARGET}-$(basename "$B")-notarize.zip"
+                ditto -c -k --keepParent "$B" "$ZIP_PATH"
+                retry_cmd xcrun notarytool submit "$ZIP_PATH" \
+                  --apple-id "$APPLE_ID" \
+                  --team-id "$APPLE_TEAM_ID" \
+                  --password "$APPLE_APP_PASSWORD" \
+                  --wait
+              done
+            fi
+          done
 
       - name: Package tarballs
         run: |
+          set -euo pipefail
           mkdir -p dist
-          tar -czf "dist/starness-${{ matrix.target }}.tar.gz" -C "target/${{ matrix.target }}/release" starness
-          tar -czf "dist/starness-channels-${{ matrix.target }}.tar.gz" -C "integrations/channels/target/${{ matrix.target }}/release" starness-channels
+          for TARGET in ${{ matrix.targets }}; do
+            tar -czf "dist/starness-${TARGET}.tar.gz" -C "target/${TARGET}/release" starness
+            tar -czf "dist/starness-channels-${TARGET}.tar.gz" -C "integrations/channels/target/${TARGET}/release" starness-channels
+          done
 
       - uses: actions/upload-artifact@v4
         with:
-          name: starness-${{ matrix.target }}
-          path: dist/starness*-${{ matrix.target }}.tar.gz
+          name: ${{ matrix.artifact_name }}
+          path: dist/starness*-*.tar.gz
 
   publish:
     needs: [release-please, build]
