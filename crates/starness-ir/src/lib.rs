@@ -16,7 +16,8 @@ pub use conversation::{
 };
 pub use diagram::{
     DiagramNodeKind, DiagramStats, ParallelGroupBox, SimplifiedEdge, SimplifiedGraph,
-    SimplifiedNode, find_state_by_id, humanize_identifier, simplify_machine,
+    SimplifiedNode, find_state_by_id, humanize_event, humanize_identifier, is_danger_event,
+    is_error_terminal_state, simplify_machine,
 };
 pub use diagnostics::{
     DiagnosticRenderOptions, DiagnosticSeverity, IrDiagnostic, SourceSpan, SpannedDiagnostic,
@@ -27,7 +28,10 @@ pub use effect::{
     ValueExpr,
 };
 pub use media::{MediaKind, classify_content_type, detect_mime, infer_mime_from_filename};
-pub use schema::{EventDef, MachineSchema, NamedTypeSchema, RecordFieldShape, TypeShape};
+pub use schema::{
+    AcceptedEventInfo, EventDef, MachineSchema, NamedTypeSchema, RecordFieldShape, TypeShape,
+    format_starlark_type, validate_event_payload_schema,
+};
 pub use secret::{CredentialScope, DEFAULT_KEYCHAIN_SERVICE, SecretRef, SecretSource};
 pub use state_path::StatePath;
 pub use ui::{DiffSide, ReviewAnchor, ReviewComment};
@@ -1772,6 +1776,41 @@ impl MachineDef {
                 if seen.insert(ev.clone()) {
                     out.push(ev);
                 }
+            }
+        }
+        out
+    }
+
+    /// Returns typed metadata ([`AcceptedEventInfo`]) for every event accepted by `active_states`.
+    pub fn accepted_events_for_active_states(
+        &self,
+        active_states: &[String],
+    ) -> Vec<AcceptedEventInfo> {
+        self.allowed_events_for_active_states(active_states)
+            .into_iter()
+            .map(|name| {
+                let ev_def = self.schema.events.get(&name);
+                AcceptedEventInfo {
+                    name,
+                    payload_schema: ev_def
+                        .and_then(|d| d.payload_schema.as_ref())
+                        .map(|p| p.json_schema.clone()),
+                    description: ev_def.and_then(|d| d.description.clone()),
+                }
+            })
+            .collect()
+    }
+
+    /// Collects human-readable descriptions attached to any state in `active_states`.
+    pub fn active_state_descriptions(&self, active_states: &[String]) -> BTreeMap<String, String> {
+        let mut out = BTreeMap::new();
+        for sid in active_states {
+            let leaf = sid.rsplit('.').next().unwrap_or(sid.as_str());
+            let desc = find_state_by_id(&self.states, sid)
+                .or_else(|| find_state_by_id(&self.states, leaf))
+                .and_then(|node| node.description.as_deref());
+            if let Some(d) = desc {
+                out.insert(sid.clone(), d.to_owned());
             }
         }
         out

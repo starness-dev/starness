@@ -16,6 +16,7 @@ pub enum AuthAction {
     PurgeInstance,
     InternalTimerTick,
     Reload,
+    WriteSecret,
     Mcp,
 }
 

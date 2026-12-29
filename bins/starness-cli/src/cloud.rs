@@ -114,13 +114,17 @@ pub struct CloudSendArgs {
     #[arg(long, value_name = "JSON")]
     pub payload: Option<String>,
 
-    /// Target workspace ID (`ws_...`) or slug.
-    #[arg(long, value_name = "WORKSPACE")]
+    /// Target project ID (`ws_...`) or slug.
+    #[arg(long = "project", alias = "workspace", value_name = "PROJECT")]
     pub workspace: Option<String>,
 
     /// Override the Starness Cloud Control Plane API base URL (`STARNESS_CLOUD_URL`).
     #[arg(long = "cloud-url", value_name = "URL")]
     pub cloud_url: Option<String>,
+
+    /// Output format: `human` (default), `json`, or `markdown`.
+    #[arg(long, value_name = "FORMAT")]
+    pub format: Option<String>,
 
     /// Emit machine-readable JSON (`schema_version: 1`) on stdout.
     #[arg(long)]
@@ -491,6 +495,10 @@ pub struct CloudRunArgs {
     #[arg(long = "cloud-url", value_name = "URL")]
     pub cloud_url: Option<String>,
 
+    /// Output format: `human` (default), `json`, or `markdown`.
+    #[arg(long, value_name = "FORMAT")]
+    pub format: Option<String>,
+
     /// Emit machine-readable JSON (`schema_version: 1`) on stdout.
     #[arg(long)]
     pub json: bool,
@@ -504,8 +512,8 @@ pub struct CloudLogsArgs {
     /// Workflow instance ID.
     pub instance_id: String,
 
-    /// Target workspace ID (`ws_...`) or slug.
-    #[arg(long, value_name = "WORKSPACE")]
+    /// Target project ID (`ws_...`) or slug.
+    #[arg(long = "project", alias = "workspace", value_name = "PROJECT")]
     pub workspace: Option<String>,
 
     /// Return trace records strictly after this sequence number.
@@ -678,8 +686,22 @@ pub fn run_cloud(action: CloudCommand) -> ExitCode {
     match action {
         CloudCommand::Status(args) => run_with_runtime(args.json, exec_status(args)),
         CloudCommand::Deploy(args) => run_deploy(args),
-        CloudCommand::Run(args) => run_with_runtime(args.json, exec_run(args)),
-        CloudCommand::Send(args) => run_with_runtime(args.json, exec_send(args)),
+        CloudCommand::Run(args) => {
+            let json_mode = args.json
+                || args
+                    .format
+                    .as_deref()
+                    .is_some_and(|f| f.eq_ignore_ascii_case("json"));
+            run_with_runtime(json_mode, exec_run(args))
+        }
+        CloudCommand::Send(args) => {
+            let json_mode = args.json
+                || args
+                    .format
+                    .as_deref()
+                    .is_some_and(|f| f.eq_ignore_ascii_case("json"));
+            run_with_runtime(json_mode, exec_send(args))
+        }
         CloudCommand::Logs(args) => run_with_runtime(args.json, exec_logs(args)),
         CloudCommand::Secrets { action } => {
             let json_mode = match &action {
@@ -1648,8 +1670,159 @@ fn snapshot_matches_until(snap: &Value, until: &str) -> bool {
     }
 }
 
+fn resolve_cloud_output_mode(
+    json_flag: bool,
+    format_flag: Option<&str>,
+) -> Result<(bool, bool), CloudError> {
+    match (
+        json_flag,
+        format_flag.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+    ) {
+        (true, None | Some("json")) => Ok((true, false)),
+        (true, Some(other)) => Err(CloudError::InvalidInput {
+            code: "conflicting_arguments",
+            message: format!("cannot combine `--json` with `--format {other}`"),
+        }),
+        (false, None | Some("human")) => Ok((false, false)),
+        (false, Some("json")) => Ok((true, false)),
+        (false, Some("markdown" | "md")) => Ok((false, true)),
+        (false, Some(other)) => Err(CloudError::InvalidInput {
+            code: "invalid_format",
+            message: format!(
+                "unsupported `--format` `{other}` (expected `human`, `json`, or `markdown`)"
+            ),
+        }),
+    }
+}
+
 fn milestone_from_trace_record(record: &Value) -> Option<(Value, String)> {
     let seq = record.get("seq").and_then(Value::as_u64);
+
+    // Primary wire format: flattened `TraceRecord` with `kind` tag (`starness_runtime::trace`).
+    if let Some(kind) = record.get("kind").and_then(Value::as_str) {
+        match kind {
+            "started" => {
+                let states: Vec<&str> = record
+                    .get("states")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(Value::as_str).collect())
+                    .unwrap_or_default();
+                let joined = states.join(", ");
+                return Some((
+                    json!({ "kind": "started", "seq": seq, "states": states }),
+                    format!("-> started [{joined}]"),
+                ));
+            }
+            "transition" => {
+                let event_name = record
+                    .get("event")
+                    .and_then(|e| e.get("type").or(Some(e)))
+                    .and_then(Value::as_str)
+                    .unwrap_or("event");
+                let to: Vec<&str> = record
+                    .get("to")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(Value::as_str).collect())
+                    .unwrap_or_default();
+                let to_str = to.join(", ");
+                return Some((
+                    json!({ "kind": "transition", "seq": seq, "event": event_name, "to": to }),
+                    format!("-> event `{event_name}` => [{to_str}]"),
+                ));
+            }
+            "service_started" => {
+                let service = record
+                    .get("src")
+                    .or_else(|| record.get("service"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("invoke");
+                let state = record.get("state").and_then(Value::as_str).unwrap_or("");
+                let human = if state.is_empty() {
+                    format!(".. invoking `{service}`")
+                } else {
+                    format!(".. invoking `{service}` in `{state}`")
+                };
+                return Some((
+                    json!({ "kind": "invoking", "seq": seq, "service": service, "state": state }),
+                    human,
+                ));
+            }
+            "service_finished" => {
+                let service = record
+                    .get("src")
+                    .or_else(|| record.get("service"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("invoke");
+                let ok = record.get("ok").and_then(Value::as_bool).unwrap_or(true);
+                let dur = record.get("duration_ms").and_then(Value::as_u64);
+                let dur_suffix = dur.map(|d| format!(" ({d}ms)")).unwrap_or_default();
+                let status = if ok { "ok" } else { "error" };
+                return Some((
+                    json!({
+                        "kind": "service_finished",
+                        "seq": seq,
+                        "service": service,
+                        "ok": ok,
+                        "duration_ms": dur
+                    }),
+                    format!("<- `{service}` {status}{dur_suffix}"),
+                ));
+            }
+            "usage_recorded" => {
+                let model = record.get("model").and_then(Value::as_str).unwrap_or("model");
+                let total_tok = record
+                    .get("tokens")
+                    .and_then(|t| t.get("total_tokens"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let cost = record
+                    .get("metered_cost_usd")
+                    .or_else(|| record.get("equivalent_cost_usd"))
+                    .and_then(Value::as_f64);
+                let cost_str = cost
+                    .map(starness_runtime::format_usd)
+                    .unwrap_or_else(|| "unpriced".to_owned());
+                return Some((
+                    json!({
+                        "kind": "usage",
+                        "seq": seq,
+                        "model": model,
+                        "total_tokens": total_tok,
+                        "cost_usd": cost
+                    }),
+                    format!(
+                        "   usage {model}: {} tok ({cost_str})",
+                        starness_runtime::format_count(total_tok)
+                    ),
+                ));
+            }
+            "error" => {
+                let msg = record
+                    .get("message")
+                    .or_else(|| record.get("error"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("error");
+                return Some((
+                    json!({ "kind": "error", "seq": seq, "message": msg }),
+                    format!("!! error: {msg}"),
+                ));
+            }
+            "stopped" => {
+                let states: Vec<&str> = record
+                    .get("states")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(Value::as_str).collect())
+                    .unwrap_or_default();
+                return Some((
+                    json!({ "kind": "stopped", "seq": seq, "states": states }),
+                    format!("-> stopped [{}]", states.join(", ")),
+                ));
+            }
+            _ => return None,
+        }
+    }
+
+    // Legacy nested `record["event"]` fallback for older control-plane test fixtures.
     let ev = record.get("event")?;
     if let Some(obj) = ev.as_object() {
         if let Some(entered) = obj.get("StateEntered").or_else(|| obj.get("state_entered")) {
@@ -1696,7 +1869,15 @@ fn build_next_commands(
         if let Some(accepted) = snap.get("accepted_events").and_then(Value::as_array) {
             for ev in accepted {
                 if let Some(name) = ev.get("name").and_then(Value::as_str) {
-                    cmds.push(format!("starness cloud send {machine} {inst_id} {name}"));
+                    if let Some(schema) = ev.get("payload_schema")
+                        && let Some(skel) = crate::event_payload_skeleton(schema)
+                    {
+                        cmds.push(format!(
+                            "starness cloud send {machine} {inst_id} {name} --payload '{skel}'"
+                        ));
+                    } else {
+                        cmds.push(format!("starness cloud send {machine} {inst_id} {name}"));
+                    }
                 }
             }
         } else if let Some(allowed) = snap.get("allowed_events").and_then(Value::as_array) {
@@ -1717,14 +1898,16 @@ fn emit_milestone(
     milestone: &Value,
     human_line: &str,
     milestones: &mut Vec<Value>,
-    args: &CloudRunArgs,
+    json_mode: bool,
+    markdown_mode: bool,
+    stream: bool,
 ) {
     milestones.push(milestone.clone());
-    if args.json && args.stream {
+    if json_mode && stream {
         if let Ok(line) = serde_json::to_string(milestone) {
             println!("{line}");
         }
-    } else if !args.json {
+    } else if !json_mode && !markdown_mode {
         println!("{human_line}");
     }
 }
@@ -1736,19 +1919,46 @@ fn print_boundary_summary(
     snap: &Value,
 ) {
     let status = snap.get("status").and_then(Value::as_str).unwrap_or("-");
-    println!("Status   : {status}");
-    if let Some(states) = snap
+    let active_states: Vec<String> = snap
         .get("active_states")
         .or_else(|| snap.get("states"))
         .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let is_error_term =
+        status == "failed" || starness_ir::is_error_terminal_state(&active_states);
+    if is_error_term {
+        println!("Status   : {status} (error terminal)");
+    } else {
+        println!("Status   : {status}");
+    }
+    if !active_states.is_empty() {
+        println!("States   : {}", active_states.join(", "));
+    }
+    if let Some(descs) = snap
+        .get("active_state_descriptions")
+        .and_then(Value::as_object)
     {
-        let joined: Vec<&str> = states.iter().filter_map(Value::as_str).collect();
-        if !joined.is_empty() {
-            println!("States   : {}", joined.join(", "));
+        for (sid, d) in descs {
+            if let Some(desc_str) = d.as_str() {
+                println!("Desc     : {sid} — {desc_str}");
+            }
         }
     }
     if let Some(wake_ms) = snap.get("next_wake_at_epoch_ms").and_then(Value::as_i64) {
-        println!("Wakes at : {wake_ms} (epoch ms)");
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        println!(
+            "Wakes at : in {} ({wake_ms} epoch ms)",
+            crate::format_countdown_ms(wake_ms - now_ms)
+        );
     }
     if status == "waiting" {
         if let Some(accepted) = snap.get("accepted_events").and_then(Value::as_array)
@@ -1795,13 +2005,14 @@ fn print_boundary_summary(
 }
 
 async fn exec_run(args: CloudRunArgs) -> Result<(), CloudError> {
+    let (json_mode, markdown_mode) = resolve_cloud_output_mode(args.json, args.format.as_deref())?;
     if args.input.is_some() && args.context.is_some() {
         return Err(CloudError::InvalidInput {
             code: "conflicting_arguments",
             message: "cannot pass both `--input` and `--context`".to_owned(),
         });
     }
-    let cfg = resolve_cloud_config(args.cloud_url.as_deref(), args.json)?;
+    let cfg = resolve_cloud_config(args.cloud_url.as_deref(), json_mode)?;
     let machine = validate_path_segment("statechart", &args.machine)?;
     let input_val = match args.input.as_deref() {
         Some(raw) => Some(parse_json_object_arg("--input", raw)?),
@@ -1866,7 +2077,14 @@ async fn exec_run(args: CloudRunArgs) -> Result<(), CloudError> {
         Some(u) => format!("Created  : {inst_id} ({u})"),
         None => format!("Created  : {inst_id}"),
     };
-    emit_milestone(&created_milestone, &created_line, &mut milestones, &args);
+    emit_milestone(
+        &created_milestone,
+        &created_line,
+        &mut milestones,
+        json_mode,
+        markdown_mode,
+        args.stream,
+    );
 
     let mut detached_by_sigint = false;
     if !args.detach && !snapshot_matches_until(&snap, &args.until) && inst_id != "-" {
@@ -1907,7 +2125,14 @@ async fn exec_run(args: CloudRunArgs) -> Result<(), CloudError> {
                                     if let Ok(rec) = serde_json::from_str::<Value>(&frame)
                                         && let Some((m_val, m_line)) = milestone_from_trace_record(&rec)
                                     {
-                                        emit_milestone(&m_val, &m_line, &mut milestones, &args);
+                                        emit_milestone(
+                                            &m_val,
+                                            &m_line,
+                                            &mut milestones,
+                                            json_mode,
+                                            markdown_mode,
+                                            args.stream,
+                                        );
                                     }
                                 }
                             }
@@ -1957,7 +2182,7 @@ async fn exec_run(args: CloudRunArgs) -> Result<(), CloudError> {
         "accepted_events": snap.get("accepted_events").cloned().unwrap_or(Value::Null),
         "next_wake_at_epoch_ms": snap.get("next_wake_at_epoch_ms").cloned().unwrap_or(Value::Null),
     });
-    if args.json && args.stream {
+    if json_mode && args.stream {
         if let Ok(line) = serde_json::to_string(&final_milestone) {
             println!("{line}");
         }
@@ -1978,8 +2203,16 @@ async fn exec_run(args: CloudRunArgs) -> Result<(), CloudError> {
         }
     }
 
-    if args.json {
+    if json_mode {
         return print_json_stdout(&enveloped);
+    }
+
+    if markdown_mode {
+        print!(
+            "{}",
+            starness_runtime::render_instance_agent_markdown(&machine, &inst_id, &snap)
+        );
+        return Ok(());
     }
 
     if detached_by_sigint {
@@ -1996,12 +2229,14 @@ fn format_trace_record_line(record: &Value) -> String {
         .map(|s| format!("#{s}"))
         .unwrap_or_else(|| "#?".to_owned());
     let kind = record
-        .get("event")
-        .and_then(|ev| {
-            ev.as_str()
-                .or_else(|| ev.as_object().and_then(|o| o.keys().next()).map(String::as_str))
+        .get("kind")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            record.get("event").and_then(|ev| {
+                ev.as_str()
+                    .or_else(|| ev.as_object().and_then(|o| o.keys().next()).map(String::as_str))
+            })
         })
-        .or_else(|| record.get("kind").and_then(Value::as_str))
         .unwrap_or("event");
     format!("{seq} {kind} {record}")
 }
@@ -2058,7 +2293,7 @@ async fn exec_logs(args: CloudLogsArgs) -> Result<(), CloudError> {
 
     if !args.follow {
         let url = format!(
-            "{}/v1/workspaces/{ws_id}/machines/{machine}/instances/{instance_id}/trace?after={}&format=jsonl&follow=false",
+            "{}/v1/projects/{ws_id}/statecharts/{machine}/instances/{instance_id}/trace?after={}&format=jsonl&follow=false",
             cfg.base_url, args.after
         );
         let resp = tokio::select! {
@@ -2122,7 +2357,7 @@ async fn exec_logs(args: CloudLogsArgs) -> Result<(), CloudError> {
     }
 
     let url = format!(
-        "{}/v1/workspaces/{ws_id}/machines/{machine}/instances/{instance_id}/trace?after={}&follow=true",
+        "{}/v1/projects/{ws_id}/statecharts/{machine}/instances/{instance_id}/trace?after={}&follow=true",
         cfg.base_url, args.after
     );
     let mut resp = tokio::select! {
@@ -2472,7 +2707,8 @@ fn exec_logout_with_store(args: LogoutArgs, store: &dyn TokenStore) -> Result<()
 }
 
 async fn exec_send(args: CloudSendArgs) -> Result<(), CloudError> {
-    let cfg = resolve_cloud_config(args.cloud_url.as_deref(), args.json)?;
+    let (json_mode, markdown_mode) = resolve_cloud_output_mode(args.json, args.format.as_deref())?;
+    let cfg = resolve_cloud_config(args.cloud_url.as_deref(), json_mode)?;
     let machine = validate_path_segment("machine", &args.machine)?;
     let instance_id = validate_path_segment("instance_id", &args.instance_id)?;
     let event_name = args.event.trim();
@@ -2506,10 +2742,24 @@ async fn exec_send(args: CloudSendArgs) -> Result<(), CloudError> {
             .json(&Value::Object(body)),
     )
     .await?;
-    let enveloped = ensure_headless_envelope(payload);
+    let next_commands = build_next_commands(&machine, &instance_id, &payload);
+    let mut enveloped = ensure_headless_envelope(payload.clone());
+    if let Some(obj) = enveloped.as_object_mut()
+        && !next_commands.is_empty()
+    {
+        obj.insert("next_commands".to_owned(), json!(next_commands));
+    }
 
-    if args.json {
+    if json_mode {
         return print_json_stdout(&enveloped);
+    }
+
+    if markdown_mode {
+        print!(
+            "{}",
+            starness_runtime::render_instance_agent_markdown(&machine, &instance_id, &payload)
+        );
+        return Ok(());
     }
 
     let status = enveloped
@@ -2517,6 +2767,8 @@ async fn exec_send(args: CloudSendArgs) -> Result<(), CloudError> {
         .and_then(Value::as_str)
         .unwrap_or("-");
     println!("Sent {event_name} -> {machine}/{instance_id} (status: {status})");
+    let instance_url = payload.get("instance_url").and_then(Value::as_str);
+    print_boundary_summary(&machine, &instance_id, instance_url, &payload);
     Ok(())
 }
 
@@ -4038,5 +4290,52 @@ x = X
         assert!(snapshot_matches_until(&done, "waiting"));
         assert!(snapshot_matches_until(&done, "final"));
         assert!(snapshot_matches_until(&done, "review"));
+    }
+
+    #[test]
+    fn flattened_trace_records_decode_milestones_and_log_lines_accurately() {
+        let tr = json!({
+            "seq": 2,
+            "t_ms": 15,
+            "machine": "flow",
+            "kind": "transition",
+            "event": { "type": "APPROVE", "payload": null, "origin": "external" },
+            "from": ["review"],
+            "to": ["done"]
+        });
+        let (m_val, m_line) = milestone_from_trace_record(&tr).expect("transition milestone");
+        assert_eq!(m_val["kind"], "transition");
+        assert_eq!(m_val["event"], "APPROVE");
+        assert!(m_line.contains("APPROVE"), "line: {m_line}");
+
+        let log_line = format_trace_record_line(&tr);
+        assert!(log_line.starts_with("#2 transition "), "log: {log_line}");
+
+        let svc = json!({
+            "seq": 3,
+            "kind": "service_started",
+            "state": "draft",
+            "src": "@starness/llm"
+        });
+        let (svc_val, svc_line) = milestone_from_trace_record(&svc).expect("service milestone");
+        assert_eq!(svc_val["kind"], "invoking");
+        assert_eq!(svc_val["service"], "@starness/llm");
+        assert!(svc_line.contains("@starness/llm"));
+
+        let snap = json!({
+            "status": "waiting",
+            "accepted_events": [
+                {
+                    "name": "APPROVE",
+                    "payload_schema": {
+                        "type": "object",
+                        "properties": { "note": { "type": "string" } },
+                        "required": ["note"]
+                    }
+                }
+            ]
+        });
+        let cmds = build_next_commands("flow", "inst-1", &snap);
+        assert!(cmds[0].contains("--payload '{\"note\":\"<note>\"}'"), "cmds: {cmds:?}");
     }
 }

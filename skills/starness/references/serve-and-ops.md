@@ -10,17 +10,22 @@ Use `starness run` for one-shot automation, CI jobs, or local interactive sessio
 
 ```bash
 # Run to completion and stream lossless JSONL traces to stdout
-starness run workflow.star --context '{"repo":"starness-dev/starness"}' --trace -
+starness run workflow.star --input '{"repo":"starness-dev/starness"}' --trace -
 
-# Interactive / human-in-the-loop workflow (events sent line-by-line on stdin)
+# Agent-friendly structured output (--json, --json --stream NDJSON milestones, or --format markdown handoff)
+starness run workflow.star --input '{"topic":"v0.5"}' --until waiting --json
+starness run workflow.star --input '{"topic":"v0.5"}' --format markdown
+starness inspect workflow.star --format markdown
+
+# Interactive / human-in-the-loop workflow (events sent line-by-line on stdin; validated against typed event schemas)
 starness run examples/02_coding_harness.star --events-stdin --trace session.jsonl
 
 # Validate a statechart and its optional external UI view-sheet
 starness check examples/01_chat_harness.star --ui examples/01_chat_harness.ui.json
 
-# Interactive terminal TUI (renders --ui view-sheet with drag-and-drop paste & shortcuts, or falls back to an allowed_events picker)
-starness run -i examples/01_chat_harness.star --ui examples/01_chat_harness.ui.json
+# Interactive terminal session (optional --ui view-sheet)
 starness run -i examples/01_chat_harness.star
+starness run -i examples/01_chat_harness.star --ui examples/01_chat_harness.ui.json
 
 # Multi-machine HTTP + SSE daemon + zero-config statechart-native Web UI (/ui)
 starness serve examples/01_chat_harness.star --bind 127.0.0.1:8080

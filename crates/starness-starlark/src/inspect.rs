@@ -15,7 +15,8 @@ use starlark_syntax::syntax::ast::{
 };
 use starness_ir::model::ProviderId;
 use starness_ir::{
-    EffectSpec, SECRET_MARKER_KEY, SecretSource, ServiceRef, StateId, StateKind, StateNodeDef,
+    AcceptedEventInfo, EffectSpec, SECRET_MARKER_KEY, SecretSource, ServiceRef, SimplifiedGraph,
+    StateId, StateKind, StateNodeDef,
 };
 
 use crate::loader::CompiledChart;
@@ -213,14 +214,20 @@ pub struct ChildStateChartInfo {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChartInspection {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     pub initial: String,
     pub modules: Vec<String>,
     pub capabilities: Vec<CapabilityInfo>,
     pub secrets: Vec<SecretRequirement>,
     pub has_dynamic_secrets: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_schema: Option<JsonValue>,
     pub context_schema: Option<JsonValue>,
     pub context_defaults: JsonValue,
     pub events: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accepted_events: Vec<AcceptedEventInfo>,
     pub states: StateStats,
     pub has_human_in_the_loop: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -229,6 +236,8 @@ pub struct ChartInspection {
     pub child_statecharts: Vec<ChildStateChartInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mermaid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub simplified_graph: Option<SimplifiedGraph>,
 }
 
 /// Scans a single parsed user `.star` `AstModule` for imports, `secret(...)` calls, and
@@ -1248,12 +1257,32 @@ pub fn inspect_compiled_chart(compiled: &CompiledChart) -> ChartInspection {
             .then_with(|| a.service.cmp(&b.service))
     });
 
+    let input_schema = compiled
+        .ir
+        .schema
+        .input
+        .as_ref()
+        .map(|inp| inp.json_schema.clone());
     let context_schema = compiled
         .ir
         .schema
         .context
         .as_ref()
         .map(|ctx| ctx.json_schema.clone());
+    let event_list: Vec<String> = events.into_iter().collect();
+    let accepted_events: Vec<AcceptedEventInfo> = event_list
+        .iter()
+        .map(|name| {
+            let ev_def = compiled.ir.schema.events.get(name);
+            AcceptedEventInfo {
+                name: name.clone(),
+                payload_schema: ev_def
+                    .and_then(|d| d.payload_schema.as_ref())
+                    .map(|p| p.json_schema.clone()),
+                description: ev_def.and_then(|d| d.description.clone()),
+            }
+        })
+        .collect();
 
     let terminal_outputs: Vec<TerminalOutputInfo> = compiled
         .ir
@@ -1272,19 +1301,23 @@ pub fn inspect_compiled_chart(compiled: &CompiledChart) -> ChartInspection {
 
     ChartInspection {
         id: compiled.ir.id.clone(),
+        description: compiled.ir.description.clone(),
         initial: compiled.ir.initial.as_str().to_owned(),
         modules: compiled.ast_scan.modules.iter().cloned().collect(),
         capabilities,
         secrets,
         has_dynamic_secrets: compiled.ast_scan.has_dynamic_secrets,
+        input_schema,
         context_schema,
         context_defaults: compiled.ir.context.clone(),
-        events: events.into_iter().collect(),
+        events: event_list,
+        accepted_events,
         states: state_stats,
         has_human_in_the_loop: has_hitl,
         terminal_outputs,
         child_statecharts,
         mermaid: None,
+        simplified_graph: None,
     }
 }
 
@@ -2097,5 +2130,69 @@ chart = statechart(
             assert!(!found.optional, "explicit `{name}` must have optional == false");
             assert!(!found.implicit, "explicit `{name}` must have implicit == false");
         }
+    }
+
+    #[test]
+    fn chart_inspection_populates_description_input_schema_and_accepted_events() {
+        let src = r#"
+Input = record(
+    topic = field(str),
+    max_turns = field(int, 3),
+)
+Ctx = record(
+    topic = field(str, ""),
+    note = field(str, ""),
+)
+ApprovePayload = record(
+    note = field(str),
+)
+S = state_space("reviewing", "done")
+
+chart = statechart(
+    id = "typed_inspect_test",
+    description = "Review workflow",
+    initial = S.reviewing,
+    input = Input,
+    context = lambda inp: Ctx(topic = inp.topic),
+    events = {
+        "APPROVE": ApprovePayload,
+        "CANCEL": None,
+    },
+    states = {
+        S.reviewing: state(
+            description = "Waiting for approval",
+            on = [
+                transition(event = "APPROVE", target = S.done),
+                transition(event = "CANCEL", target = S.done),
+            ],
+        ),
+        S.done: final_state(),
+    },
+)
+"#;
+        let compiled =
+            crate::compile_starlark_str("typed_inspect.star", src, None).expect("compile chart");
+        let mut inspection = inspect_compiled_chart(&compiled);
+        inspection.simplified_graph = Some(starness_ir::simplify_machine(&compiled.ir));
+
+        assert_eq!(inspection.description.as_deref(), Some("Review workflow"));
+        let inp_schema = inspection.input_schema.as_ref().expect("input_schema");
+        assert_eq!(inp_schema["required"], serde_json::json!(["topic"]));
+        let approve = inspection
+            .accepted_events
+            .iter()
+            .find(|e| e.name == "APPROVE")
+            .expect("APPROVE event");
+        assert!(approve.payload_schema.is_some());
+        let cancel = inspection
+            .accepted_events
+            .iter()
+            .find(|e| e.name == "CANCEL")
+            .expect("CANCEL event");
+        assert!(cancel.payload_schema.is_none());
+
+        let roundtrip: ChartInspection =
+            serde_json::from_str(&serde_json::to_string(&inspection).unwrap()).unwrap();
+        assert_eq!(roundtrip, inspection);
     }
 }

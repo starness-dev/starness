@@ -494,6 +494,18 @@ pub struct RunResult {
     pub usage: UsageReport,
     pub duration_ms: u64,
     pub transitions: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accepted_events: Vec<starness_ir::AcceptedEventInfo>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub active_state_descriptions: std::collections::BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_wake_at_epoch_ms: Option<i64>,
+    #[serde(default)]
+    pub error_terminal: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_secrets: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub next_commands: Vec<String>,
 }
 
 impl RunResult {
@@ -512,7 +524,28 @@ impl RunResult {
             usage: UsageReport::default(),
             duration_ms,
             transitions: 0,
+            accepted_events: Vec::new(),
+            active_state_descriptions: std::collections::BTreeMap::new(),
+            next_wake_at_epoch_ms: None,
+            error_terminal: true,
+            missing_secrets: Vec::new(),
+            next_commands: Vec::new(),
         }
+    }
+
+    /// Builds a preflight missing-secrets error [`RunResult`] with structured secret names and
+    /// actionable CLI recovery commands.
+    pub fn from_missing_secrets(
+        machine_id: impl Into<String>,
+        error: impl Into<String>,
+        missing_secrets: Vec<String>,
+        next_commands: Vec<String>,
+        duration_ms: u64,
+    ) -> Self {
+        let mut res = Self::from_error(machine_id, error, duration_ms);
+        res.missing_secrets = missing_secrets;
+        res.next_commands = next_commands;
+        res
     }
 }
 
@@ -642,12 +675,24 @@ fn run_chart_headless_sync(
     };
     let done = runner.is_done();
     let final_states = runner.active_states();
+    let next_wake_at_epoch_ms = if done {
+        None
+    } else {
+        runner.snapshot().next_wake_at_epoch_ms()
+    };
+    let accepted_events = if done || status_enum == MachineStatus::Error {
+        Vec::new()
+    } else {
+        chart.ir.accepted_events_for_active_states(&final_states)
+    };
+    let active_state_descriptions = chart.ir.active_state_descriptions(&final_states);
     let context = runner.context().clone();
     let usage = runner.usage_report();
     let hub = runner.trace_hub();
     hub.close();
     let transitions = count_transitions(&hub.history());
     let ok = run_error.is_none() && status_enum != MachineStatus::Error;
+    let error_terminal = !ok || starness_ir::is_error_terminal_state(&final_states);
 
     RunResult {
         schema_version: HEADLESS_SCHEMA_VERSION,
@@ -662,6 +707,12 @@ fn run_chart_headless_sync(
         usage,
         duration_ms: duration_ms_u64(started.elapsed()),
         transitions,
+        accepted_events,
+        active_state_descriptions,
+        next_wake_at_epoch_ms,
+        error_terminal,
+        missing_secrets: Vec::new(),
+        next_commands: Vec::new(),
     }
 }
 
@@ -763,6 +814,21 @@ async fn run_chart_headless_async(
     };
     let done = actor.is_done();
     let final_states = actor.active_states();
+    let next_wake_at_epoch_ms = if done {
+        None
+    } else {
+        actor
+            .snapshot()
+            .await
+            .ok()
+            .and_then(|s| s.next_wake_at_epoch_ms())
+    };
+    let accepted_events = if done || status_enum == MachineStatus::Error {
+        Vec::new()
+    } else {
+        chart.ir.accepted_events_for_active_states(&final_states)
+    };
+    let active_state_descriptions = chart.ir.active_state_descriptions(&final_states);
     let context = actor.context().await.unwrap_or(Value::Null);
     let usage = actor.usage_report();
     actor.stop().await;
@@ -770,6 +836,7 @@ async fn run_chart_headless_async(
     hub.close();
     let transitions = hub.transition_count();
     let ok = run_error.is_none() && status_enum != MachineStatus::Error;
+    let error_terminal = !ok || starness_ir::is_error_terminal_state(&final_states);
 
     RunResult {
         schema_version: HEADLESS_SCHEMA_VERSION,
@@ -784,6 +851,12 @@ async fn run_chart_headless_async(
         usage,
         duration_ms: duration_ms_u64(started.elapsed()),
         transitions,
+        accepted_events,
+        active_state_descriptions,
+        next_wake_at_epoch_ms,
+        error_terminal,
+        missing_secrets: Vec::new(),
+        next_commands: Vec::new(),
     }
 }
 
@@ -2013,6 +2086,12 @@ chart = statechart(
                     usage: usage.clone(),
                     duration_ms: dur,
                     transitions,
+                    accepted_events: Vec::new(),
+                    active_state_descriptions: std::collections::BTreeMap::new(),
+                    next_wake_at_epoch_ms: None,
+                    error_terminal: false,
+                    missing_secrets: Vec::new(),
+                    next_commands: Vec::new(),
                 };
                 let decoded_run: RunResult =
                     serde_json::from_str(&serde_json::to_string(&run).unwrap()).unwrap();

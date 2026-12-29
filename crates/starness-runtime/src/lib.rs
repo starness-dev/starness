@@ -66,12 +66,14 @@ pub use timer_scheduler::{
     TIMER_CALLBACK_URL_ENV, TimerScheduler, TimerSchedulerEvent,
 };
 pub use builtins::secrets::{
-    is_ai_gateway_configured, preflight_check_chart_secrets,
+    ChartSecretStatus, collect_secret_statuses, is_ai_gateway_configured,
+    preflight_check_chart_secrets,
 };
 pub use serve::{
     CommandKeepAwake, KEEP_AWAKE_ACQUIRE_ARGS_ENV, KEEP_AWAKE_CMD_ENV,
     KEEP_AWAKE_RELEASE_ARGS_ENV, KeepAwakeHook, NoopKeepAwake, PersistedChartState,
-    ServeDefinition, ServeOptions, bind_serve_listener, record_compound_history, serve_charts_http,
+    ServeDefinition, ServeOptions, bind_serve_listener, record_compound_history,
+    render_instance_agent_markdown, render_machine_agent_markdown, serve_charts_http,
 };
 pub use serve_auth::{
     AuthAction, AuthError, AuthIdentity, AuthRequest, BearerTokenAuthenticator,

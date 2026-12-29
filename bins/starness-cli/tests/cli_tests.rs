@@ -5562,3 +5562,185 @@ fn serve_refuses_unauthenticated_non_loopback_bind_and_honors_env_token() {
     let _ = child.kill();
     let _ = child.wait();
 }
+
+#[test]
+fn statechart_native_cli_diagram_inspect_run_validation_and_markdown_contracts() {
+    let dir = std::env::temp_dir().join(format!(
+        "starness_native_cli_e2e_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let star_file = dir.join("approval.star");
+    std::fs::write(
+        &star_file,
+        r#"
+Input = record(
+    topic = field(str),
+)
+Ctx = record(
+    topic = field(str, ""),
+    note = field(str, ""),
+)
+ApprovePayload = record(
+    note = field(str),
+)
+S = state_space("reviewing", "approved", "failed")
+
+chart = statechart(
+    id = "approval_e2e",
+    description = "Typed approval flow",
+    initial = S.reviewing,
+    input = Input,
+    context = lambda inp: Ctx(topic = inp.topic),
+    events = {
+        "APPROVE": ApprovePayload,
+        "FAIL": None,
+    },
+    states = {
+        S.reviewing: state(
+            description = "Waiting for reviewer decision",
+            on = [
+                transition(
+                    event = "APPROVE",
+                    target = S.approved,
+                    assign = lambda ctx, ev: ctx.set(note = ev.note),
+                ),
+                transition(event = "FAIL", target = S.failed),
+            ],
+        ),
+        S.approved: final_state(),
+        S.failed: final_state(),
+    },
+)
+"#,
+    )
+    .unwrap();
+
+    // 1. `starness diagram --format json` outputs the SimplifiedGraph JSON IR.
+    let diag = Command::new(bin_path())
+        .args(["diagram", star_file.to_str().unwrap(), "--format", "json"])
+        .output()
+        .unwrap();
+    assert!(diag.status.success(), "stderr: {}", String::from_utf8_lossy(&diag.stderr));
+    let diag_json: serde_json::Value = serde_json::from_slice(&diag.stdout).unwrap();
+    let diag_nodes = diag_json["nodes"].as_array().unwrap();
+    assert!(diag_nodes.iter().any(|n| n["id"] == "reviewing"), "diag:\n{diag_json}");
+    assert!(diag_nodes.iter().any(|n| n["id"] == "approved"), "diag:\n{diag_json}");
+
+    // 2. `starness inspect --json` includes input_schema, accepted_events, simplified_graph.
+    let insp_json = Command::new(bin_path())
+        .args(["inspect", star_file.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(insp_json.status.success());
+    let insp: serde_json::Value = serde_json::from_slice(&insp_json.stdout).unwrap();
+    assert_eq!(insp["description"], "Typed approval flow");
+    assert!(insp["input_schema"]["properties"]["topic"].is_object());
+    assert!(insp["simplified_graph"]["nodes"].is_array());
+    assert!(
+        insp["accepted_events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["name"] == "APPROVE" && e["payload_schema"].is_object())
+    );
+
+    // 3. `starness inspect --format markdown` produces agent handoff markdown.
+    let insp_md = Command::new(bin_path())
+        .args(["inspect", star_file.to_str().unwrap(), "--format", "markdown"])
+        .output()
+        .unwrap();
+    assert!(insp_md.status.success());
+    let md_str = String::from_utf8_lossy(&insp_md.stdout);
+    assert!(md_str.contains("# Starness Workflow: `approval_e2e`"));
+    assert!(md_str.contains("## Launch Input Schema"));
+
+    // 4. `starness run --input` parked in `reviewing` returns accepted_events + active_state_descriptions.
+    let wait_out = Command::new(bin_path())
+        .args([
+            "run",
+            star_file.to_str().unwrap(),
+            "--input",
+            r#"{"topic":"v0.5"}"#,
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(wait_out.status.success(), "stderr: {}", String::from_utf8_lossy(&wait_out.stderr));
+    let wait_json: serde_json::Value = serde_json::from_slice(&wait_out.stdout).unwrap();
+    assert_eq!(wait_json["ok"], true);
+    assert_eq!(wait_json["error_terminal"], false);
+    assert_eq!(wait_json["active_state_descriptions"]["reviewing"], "Waiting for reviewer decision");
+    assert_eq!(wait_json["accepted_events"][0]["name"], "APPROVE");
+    assert!(!wait_json["next_commands"].as_array().unwrap().is_empty());
+
+    // 5. Invalid typed event payload fails locally with `ok: false` JSON and non-zero exit.
+    let bad_ev = Command::new(bin_path())
+        .args([
+            "run",
+            star_file.to_str().unwrap(),
+            "--input",
+            r#"{"topic":"v0.5"}"#,
+            "-e",
+            "APPROVE",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_ev.status.success());
+    let bad_json: serde_json::Value = serde_json::from_slice(&bad_ev.stdout).unwrap();
+    assert_eq!(bad_json["ok"], false);
+    assert!(
+        bad_json["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("missing required field(s): note"),
+        "bad_json: {bad_json}"
+    );
+
+    // 6. Clean transition to error-named final state `failed` sets `error_terminal: true`, `ok: true`, exit 0.
+    let err_term = Command::new(bin_path())
+        .args([
+            "run",
+            star_file.to_str().unwrap(),
+            "--input",
+            r#"{"topic":"v0.5"}"#,
+            "-e",
+            "FAIL",
+            "--json",
+            "--stream",
+        ])
+        .output()
+        .unwrap();
+    assert!(err_term.status.success(), "stderr: {}", String::from_utf8_lossy(&err_term.stderr));
+    let lines: Vec<&str> = std::str::from_utf8(&err_term.stdout)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    assert!(lines.len() >= 2, "expected NDJSON milestones + final result: {lines:?}");
+    let final_res: serde_json::Value = serde_json::from_str(lines.last().unwrap()).unwrap();
+    assert_eq!(final_res["ok"], true);
+    assert_eq!(final_res["done"], true);
+    assert_eq!(final_res["error_terminal"], true);
+
+    // 7. `--format markdown` emits agent-readable Markdown handoff.
+    let run_md = Command::new(bin_path())
+        .args([
+            "run",
+            star_file.to_str().unwrap(),
+            "--input",
+            r#"{"topic":"v0.5"}"#,
+            "--format",
+            "markdown",
+        ])
+        .output()
+        .unwrap();
+    assert!(run_md.status.success());
+    let run_md_str = String::from_utf8_lossy(&run_md.stdout);
+    assert!(run_md_str.contains("# Starness Run: `approval_e2e`"));
+    assert!(run_md_str.contains("## Accepted Events"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
